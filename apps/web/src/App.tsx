@@ -6,17 +6,27 @@ import { MessageView } from "./components/MessageView.js";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
-import { Sidebar } from "./components/Sidebar.js";
+import { Sidebar, type ProjectSummary } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
 import { SettingsPanel } from "./components/SettingsPanel.js";
+import { ContextPanel } from "./components/ContextPanel.js";
+import { DocumentPanel } from "./components/DocumentPanel.js";
+
+interface BranchRow {
+  id: string;
+  parent_id: string | null;
+  head_message_id: string | null;
+}
 
 interface AppState {
   bootstrapped: boolean;
   chats: Chat[];
+  projects: ProjectSummary[];
+  activeProjectId: string | null;
   activeChatId: string | null;
   activeBranchId: string | null;
-  branchCount: number;
+  branches: BranchRow[];
   messages: Message[];
   streamingMessageId: string | null;
   streamingText: string;
@@ -26,19 +36,40 @@ interface AppState {
   subagentActivity: SubagentActivityItem[];
   error: string | null;
   showSettings: boolean;
+  sidePanel: null | "context" | "documents";
+  activeDocId: string | null;
   sidebarOpen: boolean;
   theme: "system" | "light" | "dark";
 }
 
 const THEME_KEY = "noesis-theme";
 
+function syncUrl(chatId: string | null, branchId: string | null, projectId: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (chatId) url.searchParams.set("chat", chatId);
+    else url.searchParams.delete("chat");
+    if (branchId) url.searchParams.set("branch", branchId);
+    else url.searchParams.delete("branch");
+    if (projectId) url.searchParams.set("project", projectId);
+    else url.searchParams.delete("project");
+    if (url.toString() !== window.location.href) {
+      window.history.pushState({}, "", url.toString());
+    }
+  } catch {
+    // ignore in restricted environments
+  }
+}
+
 export default function App() {
   const [state, setState] = useState<AppState>({
     bootstrapped: false,
     chats: [],
+    projects: [],
+    activeProjectId: null,
     activeChatId: null,
     activeBranchId: null,
-    branchCount: 1,
+    branches: [],
     messages: [],
     streamingMessageId: null,
     streamingText: "",
@@ -48,6 +79,8 @@ export default function App() {
     subagentActivity: [],
     error: null,
     showSettings: false,
+    sidePanel: null,
+    activeDocId: null,
     sidebarOpen: false,
     theme: (localStorage.getItem(THEME_KEY) as AppState["theme"]) ?? "system",
   });
@@ -59,6 +92,10 @@ export default function App() {
   const [connectDismissed, setConnectDismissed] = useState(
     () => localStorage.getItem("noesis-connect-dismissed") === "1",
   );
+  const [draftSeed, setDraftSeed] = useState<{ text: string; seq: number } | null>(null);
+  const draftSeedSeq = useRef(0);
+  // Lazily created chat ID for an uncreated empty thread; reused across retries so zero empty-chat pileup occurs (§3.1).
+  const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
 
   const {
     connectionsLoaded,
@@ -83,18 +120,19 @@ export default function App() {
   // Theme application.
   useEffect(() => {
     const root = document.documentElement;
-    if (state.theme === "system") {
-      root.removeAttribute("data-theme");
-    } else {
-      root.setAttribute("data-theme", state.theme);
-    }
+    if (state.theme === "system") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", state.theme);
     localStorage.setItem(THEME_KEY, state.theme);
   }, [state.theme]);
 
   const refreshChats = useCallback(async () => {
     try {
-      const res = await api.listChats();
-      setState((s) => ({ ...s, chats: res.chats }));
+      const [chatRes, projRes] = await Promise.all([api.listChats(), api.listProjects()]);
+      setState((s) => ({
+        ...s,
+        chats: chatRes.chats,
+        projects: projRes.projects as unknown as ProjectSummary[],
+      }));
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setConnected(false);
@@ -112,17 +150,19 @@ export default function App() {
   const streamCleanup = stream.cleanupRef;
 
   const loadChat = useCallback(
-    async (chatId: string, branchId?: string) => {
+    async (chatId: string, branchId?: string, pushUrl = true) => {
       try {
         streamCleanup.current?.();
         streamCleanup.current = null;
         clearPickedSources();
+        lazyChatRef.current = null;
         const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
+        const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
         setState((s) => ({
           ...s,
           activeChatId: chatId,
-          activeBranchId: res.activeBranchId ?? res.branches[0]?.id ?? null,
-          branchCount: res.branches.length,
+          activeBranchId: resolvedBranch,
+          branches: res.branches,
           messages: res.messages,
           streamingMessageId: null,
           streamingText: "",
@@ -132,6 +172,7 @@ export default function App() {
           error: null,
           sidebarOpen: false,
         }));
+        if (pushUrl) syncUrl(chatId, resolvedBranch, stateRef.current.activeProjectId);
       } catch (err) {
         setState((s) => ({ ...s, error: String(err) }));
       }
@@ -139,7 +180,7 @@ export default function App() {
     [clearPickedSources, streamCleanup],
   );
 
-  // Initial health check.
+  // Initial health check + restore URL chat/branch/project on reload.
   useEffect(() => {
     api
       .health()
@@ -149,10 +190,31 @@ export default function App() {
         if (h.bootstrapped) {
           void refreshChats();
           void loadModelPicker();
+          const params = new URLSearchParams(window.location.search);
+          const urlProject = params.get("project");
+          const urlChat = params.get("chat");
+          const urlBranch = params.get("branch") ?? undefined;
+          if (urlProject) setState((s) => ({ ...s, activeProjectId: urlProject }));
+          if (urlChat) void loadChat(urlChat, urlBranch, false);
         }
       })
       .catch(() => setConnected(false));
-  }, [refreshChats, loadModelPicker]);
+  }, [refreshChats, loadModelPicker, loadChat]);
+
+  // Browser back/forward navigation (§3.3).
+  useEffect(() => {
+    const onPop = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlProject = params.get("project");
+      const urlChat = params.get("chat");
+      const urlBranch = params.get("branch") ?? undefined;
+      setState((s) => ({ ...s, activeProjectId: urlProject }));
+      if (urlChat) void loadChat(urlChat, urlBranch, false);
+      else setState((s) => ({ ...s, activeChatId: null, activeBranchId: null, branches: [], messages: [] }));
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [loadChat]);
 
   // Flush streaming text into the message list when a run ends.
   useEffect(() => {
@@ -164,7 +226,7 @@ export default function App() {
     if (!text) {
       const chatId = state.activeChatId;
       const branchId = state.activeBranchId;
-      if (chatId) void loadChat(chatId, branchId ?? undefined);
+      if (chatId) void loadChat(chatId, branchId ?? undefined, false);
       return;
     }
     setState((s) => ({
@@ -183,7 +245,6 @@ export default function App() {
 
   const handleSubmit = useCallback(
     async (payload: ComposerSubmitPayload): Promise<ComposerSubmitResult> => {
-      if (!state.activeChatId) return { outcome: "rejected", message: "No chat selected." };
       if (hasConnection && !selectedModelRow) {
         const message = "Choose a model in the header before sending.";
         setState((s) => ({ ...s, error: message }));
@@ -195,11 +256,42 @@ export default function App() {
         return { outcome: "rejected", message };
       }
       setState((s) => ({ ...s, error: null }));
+
+      // §3.1: Lazily create a chat on first send when none is active, reusing
+      // the same chat ID across retries so no empty-chat pileup occurs.
+      let targetChatId = state.activeChatId;
+      let targetBranchId = state.activeBranchId;
+      if (!targetChatId) {
+        if (lazyChatRef.current) {
+          targetChatId = lazyChatRef.current.chatId;
+          targetBranchId = lazyChatRef.current.branchId;
+        } else {
+          try {
+            const created = await api.createChat("New chat", false, state.activeProjectId);
+            targetChatId = created.chat.id;
+            const detail = await api.getChat(targetChatId);
+            targetBranchId = detail.activeBranchId ?? detail.branches[0]?.id ?? null;
+            lazyChatRef.current = { chatId: targetChatId, branchId: targetBranchId };
+            setState((s) => ({
+              ...s,
+              activeChatId: targetChatId,
+              activeBranchId: targetBranchId,
+              branches: detail.branches,
+            }));
+            syncUrl(targetChatId, targetBranchId, state.activeProjectId);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            setState((s) => ({ ...s, error: message }));
+            return { outcome: "rejected", message };
+          }
+        }
+      }
+
       try {
         const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
-        const res = await api.submitTurn(state.activeChatId, {
+        const res = await api.submitTurn(targetChatId, {
           text: payload.text,
-          branchId: state.activeBranchId ?? undefined,
+          branchId: targetBranchId ?? undefined,
           expectedHeadMessageId: head,
           effort: payload.effort === "auto" ? undefined : payload.effort,
           detail: payload.detail,
@@ -210,21 +302,25 @@ export default function App() {
           modelRefId: selectedModelRow.id,
           idempotencyKey: payload.idempotencyKey,
         });
+        lazyChatRef.current = null;
         setState((s) => ({
           ...s,
-          messages: [
-            ...s.messages,
-            {
-              id: res.userMessageId,
-              chatId: state.activeChatId!,
-              branchId: res.branchId ?? s.activeBranchId ?? "",
-              parentId: null,
-              role: "user",
-              content: payload.text,
-              status: "complete",
-              createdAt: new Date().toISOString(),
-            } as Message,
-          ],
+          activeChatId: targetChatId,
+          messages: s.messages.some((m) => m.id === res.userMessageId)
+            ? s.messages
+            : [
+                ...s.messages,
+                {
+                  id: res.userMessageId,
+                  chatId: targetChatId!,
+                  branchId: res.branchId ?? s.activeBranchId ?? "",
+                  parentId: null,
+                  role: "user",
+                  content: payload.text,
+                  status: "complete",
+                  createdAt: new Date().toISOString(),
+                } as Message,
+              ],
           activeBranchId: res.branchId ?? s.activeBranchId,
         }));
         subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
@@ -240,6 +336,7 @@ export default function App() {
     [
       state.activeChatId,
       state.activeBranchId,
+      state.activeProjectId,
       state.messages,
       hasConnection,
       selectedModelRow,
@@ -258,7 +355,7 @@ export default function App() {
       const chatId = state.activeChatId;
       const branchId = state.activeBranchId;
       setState((s) => ({ ...s, runState: "idle", activeRunId: null }));
-      if (chatId) void loadChat(chatId, branchId ?? undefined);
+      if (chatId) void loadChat(chatId, branchId ?? undefined, false);
       if (!(err instanceof ApiError)) setState((s) => ({ ...s, error: String(err) }));
     }
   }, [state.activeRunId, state.runStateVersion, state.activeChatId, state.activeBranchId, loadChat]);
@@ -273,9 +370,9 @@ export default function App() {
   }, []);
 
   const handleNewChat = useCallback(
-    async (temporary = false) => {
+    async (temporary = false, projectId: string | null = null) => {
       try {
-        const res = await api.createChat("New chat", temporary);
+        const res = await api.createChat("New chat", temporary, temporary ? null : projectId);
         await refreshChats();
         await loadChat(res.chat.id);
       } catch (err) {
@@ -292,12 +389,62 @@ export default function App() {
         ...s,
         chats: s.chats.filter((c) => c.id !== chatId),
         activeChatId: s.activeChatId === chatId ? null : s.activeChatId,
+        activeBranchId: s.activeChatId === chatId ? null : s.activeBranchId,
         messages: s.activeChatId === chatId ? [] : s.messages,
       }));
     } catch (err) {
       setState((s) => ({ ...s, error: String(err) }));
     }
   }, []);
+
+  const handleSaveAsDocument = useCallback(
+    async (assistantMessageId: string, content: string) => {
+      if (!state.activeChatId || !state.activeBranchId) return;
+      try {
+        const title = content.split("\n")[0]?.replace(/^#+\s*/, "").slice(0, 80) || "Saved document";
+        const res = await api.createDocument({
+          chatId: state.activeChatId,
+          branchId: state.activeBranchId,
+          title,
+          format: "custom",
+          author: "model",
+          sourceMessageIds: [assistantMessageId],
+        });
+        setState((s) => ({ ...s, sidePanel: "documents", activeDocId: String(res.document["id"]) }));
+      } catch (err) {
+        setState((s) => ({ ...s, error: String(err) }));
+      }
+    },
+    [state.activeChatId, state.activeBranchId],
+  );
+
+  const handleEditResend = useCallback(
+    async (userMessageId: string, newText: string) => {
+      if (!state.activeChatId || !selectedModelRow) return;
+      const idx = state.messages.findIndex((m) => m.id === userMessageId);
+      const prevMsg = idx > 0 ? state.messages[idx - 1] : null;
+      try {
+        let targetBranchId = state.activeBranchId;
+        if (prevMsg) {
+          const br = await api.branchFrom(state.activeChatId, prevMsg.id, `edit_${Date.now()}`, "branch");
+          targetBranchId = br.branchId;
+          await loadChat(state.activeChatId, targetBranchId);
+        }
+        const res = await api.submitTurn(state.activeChatId, {
+          text: newText,
+          branchId: targetBranchId ?? undefined,
+          expectedHeadMessageId: prevMsg ? prevMsg.id : null,
+          modelRefId: selectedModelRow.id,
+          idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        });
+        await loadChat(state.activeChatId, res.branchId);
+        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
+      } catch (err) {
+        setState((s) => ({ ...s, error: String(err) }));
+      }
+    },
+    [state.activeChatId, state.activeBranchId, state.messages, selectedModelRow, loadChat, subscribeToRun],
+  );
 
   if (connected === null) {
     return (
@@ -332,19 +479,76 @@ export default function App() {
   }
 
   const activeChat = state.chats.find((c) => c.id === state.activeChatId);
+  const activeProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
+  const branchIdx = state.branches.findIndex((b) => b.id === state.activeBranchId);
+
+  const cycleTheme = () => {
+    setState((s) => ({
+      ...s,
+      theme: s.theme === "system" ? "dark" : s.theme === "dark" ? "light" : "system",
+    }));
+  };
 
   return (
     <div className="app-shell">
       <Sidebar
         chats={state.chats}
+        projects={state.projects}
         activeChatId={state.activeChatId}
+        activeProjectId={state.activeProjectId}
         open={state.sidebarOpen}
-        onSelect={loadChat}
+        onSelect={(id, br) => void loadChat(id, br)}
+        onSelectProject={(pid) => {
+          setState((s) => ({ ...s, activeProjectId: pid, activeChatId: null, activeBranchId: null, messages: [], branches: [] }));
+          syncUrl(null, null, pid);
+        }}
+        onCreateProject={async (input) => {
+          const res = await api.createProject(input);
+          await refreshChats();
+          const pid = String(res.project["id"]);
+          setState((s) => ({ ...s, activeProjectId: pid, activeChatId: null, messages: [] }));
+          syncUrl(null, null, pid);
+        }}
+        onArchiveProject={async (pid, archived) => {
+          await api.updateProject(pid, { archived });
+          if (state.activeProjectId === pid) setState((s) => ({ ...s, activeProjectId: null }));
+          await refreshChats();
+        }}
+        onDeleteProject={async (pid) => {
+          await api.deleteProject(pid, false);
+          if (state.activeProjectId === pid) setState((s) => ({ ...s, activeProjectId: null }));
+          await refreshChats();
+        }}
         onNew={handleNewChat}
+        onRename={async (chatId, title) => {
+          await api.updateChat(chatId, { title });
+          await refreshChats();
+        }}
+        onPin={async (chatId, pinned) => {
+          await api.updateChat(chatId, { pinned });
+          await refreshChats();
+        }}
+        onArchive={async (chatId, archived) => {
+          await api.updateChat(chatId, { archived });
+          await refreshChats();
+        }}
+        onExportChat={async (chatId) => {
+          const data = await api.exportChat(chatId);
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `noesis-chat-${chatId}.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }}
         onDelete={handleDeleteChat}
         onOpenSettings={() => setState((s) => ({ ...s, showSettings: true }))}
         onClose={() => setState((s) => ({ ...s, sidebarOpen: false }))}
       />
+
       <div className="main-area">
         <header className="topbar">
           <button
@@ -357,7 +561,35 @@ export default function App() {
           <span className="brand" style={{ fontWeight: 650 }}>
             Noesis
           </span>
+          {activeProject && (
+            <span style={{ fontSize: 13, fontWeight: 500 }}>
+              {activeProject.icon || "📁"} {activeProject.name}
+            </span>
+          )}
           {activeChat && <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{activeChat.title}</span>}
+          {state.branches.length > 1 && state.activeChatId && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+              <button
+                className="icon-btn"
+                aria-label="Previous branch"
+                disabled={branchIdx <= 0}
+                onClick={() => void loadChat(state.activeChatId!, state.branches[branchIdx - 1]!.id)}
+              >
+                ‹
+              </button>
+              <span>
+                {branchIdx + 1}/{state.branches.length}
+              </span>
+              <button
+                className="icon-btn"
+                aria-label="Next branch"
+                disabled={branchIdx < 0 || branchIdx >= state.branches.length - 1}
+                onClick={() => void loadChat(state.activeChatId!, state.branches[branchIdx + 1]!.id)}
+              >
+                ›
+              </button>
+            </span>
+          )}
           <div style={{ flex: 1 }} />
           {hasConnection && (
             <select
@@ -377,6 +609,30 @@ export default function App() {
               })}
             </select>
           )}
+          <button
+            className={`btn ghost ${state.sidePanel === "context" ? "active" : ""}`}
+            style={{ fontSize: 12, padding: "4px 8px" }}
+            onClick={() => setState((s) => ({ ...s, sidePanel: s.sidePanel === "context" ? null : "context" }))}
+            aria-label="Toggle context panel"
+          >
+            Context
+          </button>
+          <button
+            className={`btn ghost ${state.sidePanel === "documents" ? "active" : ""}`}
+            style={{ fontSize: 12, padding: "4px 8px" }}
+            onClick={() => setState((s) => ({ ...s, sidePanel: s.sidePanel === "documents" ? null : "documents" }))}
+            aria-label="Toggle documents panel"
+          >
+            Docs
+          </button>
+          <button
+            className="icon-btn"
+            onClick={cycleTheme}
+            aria-label={`Theme: ${state.theme}`}
+            title={`Theme: ${state.theme} (click to switch)`}
+          >
+            {state.theme === "dark" ? "🌙" : state.theme === "light" ? "☀" : "◐"}
+          </button>
           <span className={`status-dot ${state.error ? "err" : "ok"}`} aria-label={state.error ? "Error" : "Connected"} />
         </header>
 
@@ -386,128 +642,150 @@ export default function App() {
           </div>
         )}
 
-        <main className="transcript" aria-label="Conversation">
-          <div className="reading-column">
-            {state.subagentActivity.length > 0 && (
-              <details className="activity-panel" aria-label="Subagent activity">
-                <summary>
-                  Subagent activity ({state.subagentActivity.length}) ·{" "}
-                  {state.subagentActivity.some((a) => a.status === "running") ? "running" : "settled"}
-                </summary>
-                <div className="activity-list">
-                  {state.subagentActivity.map((item) => (
-                    <div key={item.callId} className="activity-item">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
-                        <strong>{item.objective}</strong>
-                        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          {item.modelId ?? "inherited"} · {item.status}
-                          {item.durationMs != null ? ` · ${item.durationMs}ms` : ""}
-                          {item.usage ? ` · ${item.usage.inputTokens}+${item.usage.outputTokens} tok` : ""}
-                        </span>
-                        {item.status === "running" && item.childRunId && (
-                          <button
-                            className="btn ghost"
-                            onClick={() => void handleCancelChild(item.childRunId!)}
-                            aria-label={`Cancel subagent ${item.callId}`}
-                          >
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                      {item.excerpt && (
-                        <pre style={{ fontSize: 12, whiteSpace: "pre-wrap", marginTop: 4 }}>{item.excerpt}</pre>
-                      )}
+        <div className="workspace-split">
+          <div className="workspace-chat">
+            <main className="transcript" aria-label="Conversation">
+              <div className="reading-column">
+                {state.subagentActivity.length > 0 && (
+                  <details className="activity-panel" aria-label="Subagent activity">
+                    <summary>
+                      Subagent activity ({state.subagentActivity.length}) ·{" "}
+                      {state.subagentActivity.some((a) => a.status === "running") ? "running" : "settled"}
+                    </summary>
+                    <div className="activity-list">
+                      {state.subagentActivity.map((item) => (
+                        <div key={item.callId} className="activity-item">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
+                            <strong>{item.objective}</strong>
+                            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                              {item.modelId ?? "inherited"} · {item.status}
+                              {item.durationMs != null ? ` · ${item.durationMs}ms` : ""}
+                              {item.usage ? ` · ${item.usage.inputTokens}+${item.usage.outputTokens} tok` : ""}
+                            </span>
+                            {item.status === "running" && item.childRunId && (
+                              <button
+                                className="btn ghost"
+                                onClick={() => void handleCancelChild(item.childRunId!)}
+                                aria-label={`Cancel subagent ${item.callId}`}
+                              >
+                                Cancel
+                              </button>
+                            )}
+                          </div>
+                          {item.excerpt && (
+                            <pre style={{ fontSize: 12, whiteSpace: "pre-wrap", marginTop: 4 }}>{item.excerpt}</pre>
+                          )}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              </details>
-            )}
+                  </details>
+                )}
 
-            {state.messages.length === 0 && !state.streamingMessageId ? (
-              <EmptyState
-                onExample={(t) =>
-                  void handleSubmit({
-                    text: t,
-                    effort: "auto",
-                    detail: "adaptive",
-                    workScope: "chat",
-                    attachmentIds: [],
-                    useSubagents: false,
-                    idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
-                  })
-                }
-              />
-            ) : (
-              state.messages.map((message) => (
-                <MessageView
-                  key={message.id}
-                  message={message}
-                  isStreaming={message.id === state.streamingMessageId}
-                  streamingText={state.streamingText}
-                  onBranch={async (msgId) => {
-                    if (!state.activeChatId) return;
-                    try {
-                      const r = await api.branchFrom(state.activeChatId, msgId, `branch_${Date.now()}`, "branch");
-                      await loadChat(state.activeChatId, r.branchId);
-                    } catch (err) {
-                      setState((s) => ({ ...s, error: String(err) }));
-                    }
-                  }}
-                  onFork={async (msgId) => {
-                    if (!state.activeChatId) return;
-                    try {
-                      const r = await api.branchFrom(state.activeChatId, msgId, `fork_${Date.now()}`, "fork");
-                      await refreshChats();
-                      await loadChat(r.chatId, r.branchId);
-                    } catch (err) {
-                      setState((s) => ({ ...s, error: String(err) }));
-                    }
-                  }}
-                  onRegenerate={async (assistantId) => {
-                    if (!state.activeChatId) return;
-                    const idx = state.messages.findIndex((m) => m.id === assistantId);
-                    const userMsg = state.messages.slice(0, idx).reverse().find((m) => m.role === "user");
-                    if (!userMsg) return;
-                    try {
-                      const r = await api.regenerate(state.activeChatId, userMsg.id, `regen_${Date.now()}`);
-                      await loadChat(state.activeChatId, r.branchId);
-                      subscribeToRun(r.runId, r.messageId);
-                    } catch (err) {
-                      setState((s) => ({ ...s, error: String(err) }));
-                    }
-                  }}
-                  onContinue={async (assistantId) => {
-                    if (!state.activeChatId) return;
-                    try {
-                      const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`);
-                      subscribeToRun(r.runId, r.messageId);
-                    } catch (err) {
-                      setState((s) => ({ ...s, error: String(err) }));
-                    }
-                  }}
+                {state.messages.length === 0 && !state.streamingMessageId ? (
+                  <EmptyState
+                    projectName={activeProject?.name ?? null}
+                    onExample={(t) => setDraftSeed({ text: t, seq: ++draftSeedSeq.current })}
+                  />
+                ) : (
+                  state.messages.map((message) => (
+                    <MessageView
+                      key={message.id}
+                      message={message}
+                      isStreaming={message.id === state.streamingMessageId}
+                      streamingText={state.streamingText}
+                      onBranch={async (msgId) => {
+                        if (!state.activeChatId) return;
+                        try {
+                          const r = await api.branchFrom(state.activeChatId, msgId, `branch_${Date.now()}`, "branch");
+                          await loadChat(state.activeChatId, r.branchId);
+                        } catch (err) {
+                          setState((s) => ({ ...s, error: String(err) }));
+                        }
+                      }}
+                      onFork={async (msgId) => {
+                        if (!state.activeChatId) return;
+                        try {
+                          const r = await api.branchFrom(state.activeChatId, msgId, `fork_${Date.now()}`, "fork");
+                          await refreshChats();
+                          await loadChat(r.chatId, r.branchId);
+                        } catch (err) {
+                          setState((s) => ({ ...s, error: String(err) }));
+                        }
+                      }}
+                      onRegenerate={async (assistantId) => {
+                        if (!state.activeChatId) return;
+                        const idx = state.messages.findIndex((m) => m.id === assistantId);
+                        const userMsg = state.messages.slice(0, idx).reverse().find((m) => m.role === "user");
+                        if (!userMsg) return;
+                        try {
+                          const r = await api.regenerate(state.activeChatId, userMsg.id, `regen_${Date.now()}`);
+                          await loadChat(state.activeChatId, r.branchId);
+                          subscribeToRun(r.runId, r.messageId);
+                        } catch (err) {
+                          setState((s) => ({ ...s, error: String(err) }));
+                        }
+                      }}
+                      onContinue={async (assistantId) => {
+                        if (!state.activeChatId) return;
+                        try {
+                          const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`);
+                          subscribeToRun(r.runId, r.messageId);
+                        } catch (err) {
+                          setState((s) => ({ ...s, error: String(err) }));
+                        }
+                      }}
+                      onSaveAsDocument={handleSaveAsDocument}
+                      onEditResend={handleEditResend}
+                    />
+                  ))
+                )}
+              </div>
+            </main>
+
+            <div className="composer-bar">
+              <div className="composer-inner">
+                <Composer
+                  onSubmit={handleSubmit}
+                  subagentsAvailable
+                  onStop={handleStop}
+                  isStreaming={state.runState === "running" && state.streamingMessageId != null}
+                  disabled={false}
+                  chatId={state.activeChatId}
+                  branchId={state.activeBranchId}
+                  onAttach={handleAttach}
+                  pickerFiles={pickerFiles}
+                  pickedSourceIds={pickedSourceIds}
+                  onTogglePickedSource={togglePickedSource}
+                  onOpenPicker={() => void loadPickerFiles()}
+                  draftSeed={draftSeed}
                 />
-              ))
-            )}
+              </div>
+            </div>
           </div>
-        </main>
 
-        <div className="composer-bar">
-          <div className="composer-inner">
-            <Composer
-              onSubmit={handleSubmit}
-              subagentsAvailable
-              onStop={handleStop}
-              isStreaming={state.runState === "running" && state.streamingMessageId != null}
-              disabled={!state.activeChatId}
+          {state.sidePanel === "context" && (
+            <ContextPanel
               chatId={state.activeChatId}
               branchId={state.activeBranchId}
-              onAttach={handleAttach}
-              pickerFiles={pickerFiles}
+              messages={state.messages}
+              modelRefId={selectedModelRow?.id ?? null}
               pickedSourceIds={pickedSourceIds}
-              onTogglePickedSource={togglePickedSource}
-              onOpenPicker={() => void loadPickerFiles()}
+              onClose={() => setState((s) => ({ ...s, sidePanel: null }))}
+              onRefreshChat={() => {
+                if (state.activeChatId) void loadChat(state.activeChatId, state.activeBranchId ?? undefined, false);
+              }}
             />
-          </div>
+          )}
+
+          {state.sidePanel === "documents" && (
+            <DocumentPanel
+              chatId={state.activeChatId}
+              branchId={state.activeBranchId}
+              projectId={state.activeProjectId}
+              initialDocId={state.activeDocId}
+              onClose={() => setState((s) => ({ ...s, sidePanel: null, activeDocId: null }))}
+            />
+          )}
         </div>
       </div>
 
@@ -523,18 +801,17 @@ export default function App() {
   );
 }
 
-function EmptyState({ onExample }: { onExample: (text: string) => void }) {
+function EmptyState({ projectName, onExample }: { projectName: string | null; onExample: (text: string) => void }) {
   const examples = [
-    "What are you working on?",
     "Explain this error message",
     "Compare two approaches to caching",
     "Draft an implementation brief",
   ];
   return (
     <div className="empty-state">
-      <h1>What are you working on?</h1>
+      <h1>{projectName ? `Project · ${projectName}` : "What are you working on?"}</h1>
       <div className="examples">
-        {examples.slice(1).map((ex) => (
+        {examples.map((ex) => (
           <button key={ex} className="example-chip" onClick={() => onExample(ex)}>
             {ex}
           </button>

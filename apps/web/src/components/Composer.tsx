@@ -57,6 +57,8 @@ interface ComposerProps {
   onTogglePickedSource?: (id: string) => void;
   /** Called when the picker dialog opens so scope can load lazily. */
   onOpenPicker?: () => void;
+  /** Optional external draft seed (e.g. clicking an example chip fills the draft without auto-sending). */
+  draftSeed?: { text: string; seq: number } | null;
 }
 
 const draftTimers = new Map<string, number>();
@@ -77,6 +79,7 @@ export function Composer({
   onTogglePickedSource,
   onOpenPicker,
   subagentsAvailable = false,
+  draftSeed = null,
 }: ComposerProps) {
   const [text, setText] = useState("");
   const [effort, setEffort] = useState("auto");
@@ -106,6 +109,13 @@ export function Composer({
   // uncertain network retries. Changing any part of the snapshot (or server
   // acceptance) mints a fresh key.
   const pendingKeyRef = useRef<{ snapshot: string; key: string } | null>(null);
+
+  // Apply external draft seed (e.g. example chip or prompt preset) for editing without auto-sending.
+  useEffect(() => {
+    if (!draftSeed) return;
+    setText(draftSeed.text);
+    textareaRef.current?.focus();
+  }, [draftSeed]);
 
   // Restore the saved draft when the branch changes.
   useEffect(() => {

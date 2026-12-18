@@ -72,11 +72,19 @@ export const api = {
     request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text, attachmentIds }) }),
   listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string }> }>("/drafts"),
   getChat: (idOrPath: string) => request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`),
-  createChat: (title?: string, temporary?: boolean) =>
-    request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title, temporary: temporary ?? false }) }),
+  createChat: (title?: string, temporary?: boolean, projectId?: string | null) =>
+    request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title, temporary: temporary ?? false, projectId: projectId ?? null }) }),
   updateChat: (id: string, patch: Record<string, unknown>) =>
     request<{ chat: Chat }>(`/chats/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteChat: (id: string) => request<{ ok: boolean }>(`/chats/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  exportChat: (id: string) => request<Record<string, unknown>>(`/chats/${encodeURIComponent(id)}/export`),
+  importChat: (payload: Record<string, unknown>) =>
+    request<{ chat: Chat }>("/chats/import", { method: "POST", body: JSON.stringify(payload) }),
+  setMessageExcluded: (chatId: string, messageId: string, excluded: boolean) =>
+    request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ contextExcluded: excluded }),
+    }),
 
   search: (q: string) => request<SearchResponse>(`/search?q=${encodeURIComponent(q)}`),
 
@@ -138,11 +146,83 @@ export const api = {
 
   getUsage: () => request<{ usage: Record<string, unknown> }>("/usage"),
 
-  listProjects: () => request<{ projects: Array<Record<string, unknown>> }>("/projects"),
+  listProjects: (includeArchived = false) =>
+    request<{ projects: Array<Record<string, unknown>> }>(`/projects${includeArchived ? "?includeArchived=1" : ""}`),
+  getProject: (id: string) =>
+    request<{
+      project: Record<string, unknown>;
+      chats: Array<Record<string, unknown>>;
+      sources: Array<Record<string, unknown>>;
+      documents: Array<Record<string, unknown>>;
+      memories: Array<Record<string, unknown>>;
+    }>(`/projects/${encodeURIComponent(id)}`),
   createProject: (body: Record<string, unknown>) => request<{ project: Record<string, unknown> }>("/projects", { method: "POST", body: JSON.stringify(body) }),
+  updateProject: (id: string, patch: Record<string, unknown>) =>
+    request<{ project: Record<string, unknown> }>(`/projects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteProject: (id: string, deleteChats = false) =>
+    request<{ ok: boolean }>(`/projects/${encodeURIComponent(id)}${deleteChats ? "?deleteChats=1" : ""}`, { method: "DELETE" }),
 
+  listMemories: (scope?: string, scopeId?: string) => {
+    const qs = new URLSearchParams();
+    if (scope) qs.set("scope", scope);
+    if (scopeId) qs.set("scopeId", scopeId);
+    const q = qs.toString();
+    return request<{ memories: Array<Record<string, unknown>> }>(`/memories${q ? `?${q}` : ""}`);
+  },
+  createMemory: (body: { content: string; scope?: "global" | "chat" | "project"; scopeId?: string | null }) =>
+    request<{ memory: Record<string, unknown> }>("/memories", { method: "POST", body: JSON.stringify(body) }),
+  updateMemory: (id: string, content: string) =>
+    request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
+  deleteMemory: (id: string) => request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listPins: (scope: "branch" | "chat" | "project", scopeId: string) =>
+    request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>(
+      `/pins?scope=${encodeURIComponent(scope)}&scopeId=${encodeURIComponent(scopeId)}`,
+    ),
+  createPin: (scope: "branch" | "chat" | "project", scopeId: string, text: string) =>
+    request<{ pin: { id: string; scope: string; scopeId: string; text: string } }>("/pins", {
+      method: "POST",
+      body: JSON.stringify({ scope, scopeId, text }),
+    }),
+  deletePin: (id: string) => request<{ ok: boolean }>(`/pins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listDocuments: (opts: { chatId?: string; projectId?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.chatId) qs.set("chatId", opts.chatId);
+    if (opts.projectId) qs.set("projectId", opts.projectId);
+    const q = qs.toString();
+    return request<{ documents: Array<Record<string, unknown>> }>(`/documents${q ? `?${q}` : ""}`);
+  },
+  createDocument: (body: Record<string, unknown>) =>
+    request<{ document: Record<string, unknown>; sections?: Array<{ title: string; text: string }> }>("/documents", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getDocuments: (id: string) => request<{ document: Record<string, unknown>; revisions: Array<Record<string, unknown>> }>(`/documents/${encodeURIComponent(id)}`),
-  exportDocument: (id: string, format: string) => request<Record<string, unknown>>(`/documents/${encodeURIComponent(id)}/export?format=${format}`),
+  reviseDocument: (id: string, body: Record<string, unknown>) =>
+    request<{ document: { id: string; currentRevision: number } }>(`/documents/${encodeURIComponent(id)}/revisions`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  restoreDocument: (id: string, targetRevision: number, baseRevision: number, changeSummary?: string) =>
+    request<{ document: { id: string; currentRevision: number } }>(`/documents/${encodeURIComponent(id)}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ targetRevision, baseRevision, changeSummary }),
+    }),
+  exportDocument: (id: string, format: string, revision?: number) =>
+    request<Record<string, unknown>>(
+      `/documents/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}${revision ? `&revision=${revision}` : ""}`,
+    ),
+  exportDocumentBlob: async (id: string, format: "markdown" | "json", revision?: number): Promise<{ blob: Blob; filename: string }> => {
+    const url = `${BASE}/documents/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}${revision ? `&revision=${revision}` : ""}`;
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) throw new ApiError(`Export failed (HTTP ${res.status})`, res.status);
+    const disp = res.headers.get("content-disposition") ?? "";
+    const match = /filename="([^"]+)"/.exec(disp);
+    const filename = match?.[1] ?? `${id}-r${revision ?? 1}.${format === "markdown" ? "md" : "json"}`;
+    const blob = await res.blob();
+    return { blob, filename };
+  },
 
   getContext: (chatId: string, branchId?: string) =>
     request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),

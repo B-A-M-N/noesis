@@ -190,8 +190,19 @@ export const CreateDocumentRequest = z.object({
   chatId: ID,
   branchId: ID,
   title: z.string().min(1).max(300),
-  format: z.enum(["design", "decision_record", "implementation_brief", "exact_edits", "custom"]),
+  format: z.enum(["design", "decision_record", "implementation_brief", "exact_edits", "custom"]).default("custom"),
   sourceMessageIds: z.array(ID).default([]),
+  author: z.enum(["model", "user"]).default("user"),
+  sections: z
+    .array(
+      z.object({
+        id: ID.optional(),
+        title: z.string(),
+        text: z.string(),
+        order: z.number().int().nonnegative().optional(),
+      }),
+    )
+    .optional(),
 });
 
 export const ReviseDocumentRequest = z.object({
@@ -214,9 +225,9 @@ export const ReviseDocumentRequest = z.object({
 
 export const ExportDocumentRequest = z.object({
   format: z.enum(["markdown", "json"]),
-  revision: z.number().int().positive().optional(),
-  includeRawSources: z.boolean().default(false),
-  includeCredentials: z.boolean().default(false),
+  revision: z.coerce.number().int().positive().optional(),
+  includeRawSources: z.coerce.boolean().default(false),
+  includeCredentials: z.coerce.boolean().default(false),
 });
 
 export const EffortPreferenceRequest = z.object({

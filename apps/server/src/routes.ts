@@ -3,11 +3,10 @@ import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   BootstrapRequest, LoginRequest, TurnRequest, BranchRequest,
-  CreateDocumentRequest, ReviseDocumentRequest,
-  ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
-  GrantRequest, CreateProjectRequest,
+  EffortPreferenceRequest, CompareRequest, SearchRequest, CreateChatRequest,
+  GrantRequest,
   EffortRequest, Detail, RegenerateRequest, ContinueRequest,
-  MemoryRequest, DraftRequest, SubagentPreferences, ContextPreviewRequest, PromptPresetRequest,
+  DraftRequest, SubagentPreferences, ContextPreviewRequest, PromptPresetRequest,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
@@ -16,6 +15,8 @@ import { assembleTurnContext } from "./context/assemble-turn.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerConnectionRoutes } from "./routes/connections.js";
 import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
+import { registerDocumentRoutes } from "./routes/documents.js";
+import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
@@ -64,6 +65,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerRunRoutes(app, ctx, repo);
   registerConnectionRoutes(app, ctx, repo);
   registerSourcesAndMcpRoutes(app, ctx);
+  registerDocumentRoutes(app, ctx);
+  registerProjectAndMemoryRoutes(app, ctx);
 
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
 
@@ -207,6 +210,89 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     }
     repo.deleteChat(id);
     return { ok: true };
+  });
+
+  // --- Private conversation export & validated reimport (§3.3) ---
+
+  app.get("/api/v1/chats/:id/export", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branches = repo.listBranches(id);
+    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
+    const payload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      chat: { title: chat.title, archived: Boolean(chat.archived), pinned: Boolean(chat.pinned) },
+      branches: branches.map((b) => ({ id: b.id, parentId: b.parent_id, headMessageId: b.head_message_id })),
+      messages: messages.map((m) => ({
+        id: m["id"],
+        branchId: m["branchId"],
+        parentId: m["parentId"],
+        role: m["role"],
+        content: m["content"],
+        status: m["status"],
+        createdAt: m["createdAt"],
+      })),
+    };
+    reply.header("content-type", "application/json; charset=utf-8");
+    reply.header("content-disposition", `attachment; filename="noesis-chat-${id}.json"`);
+    return payload;
+  });
+
+  const ImportChatSchema = z.object({
+    schemaVersion: z.literal(1),
+    chat: z.object({ title: z.string().min(1).max(200) }),
+    branches: z.array(z.object({ id: z.string(), parentId: z.string().nullable().optional(), headMessageId: z.string().nullable().optional() })).min(1),
+    messages: z.array(
+      z.object({
+        id: z.string(),
+        branchId: z.string(),
+        parentId: z.string().nullable().optional(),
+        role: z.enum(["user", "assistant", "system", "tool"]),
+        content: z.string(),
+        status: z.string().default("complete"),
+      }),
+    ),
+  });
+
+  app.post("/api/v1/chats/import", async (request, reply) => {
+    const body = validate(ImportChatSchema, request.body, reply);
+    if (!body) return;
+    const tx = ctx.db.transaction(() => {
+      const chat = repo.createChat(body.chat.title, null, { temporary: false });
+      const initialBranch = repo.listBranches(chat.id)[0]!;
+      const branchMap = new Map<string, string>();
+      // First imported branch maps to the auto-created initial branch; additional branches get fresh IDs.
+      branchMap.set(body.branches[0]!.id, initialBranch.id);
+      for (let i = 1; i < body.branches.length; i++) {
+        const b = body.branches[i]!;
+        const newBr = repo.createBranch(chat.id, b.parentId ? (branchMap.get(b.parentId) ?? initialBranch.id) : initialBranch.id, null);
+        branchMap.set(b.id, newBr.id);
+      }
+      const msgMap = new Map<string, string>();
+      for (const m of body.messages) {
+        const targetBranch = branchMap.get(m.branchId) ?? initialBranch.id;
+        const parentId = m.parentId ? (msgMap.get(m.parentId) ?? null) : null;
+        const inserted = repo.appendMessage({
+          chatId: chat.id,
+          branchId: targetBranch,
+          parentMessageId: parentId,
+          role: m.role,
+          content: m.content,
+          status: m.status,
+        });
+        msgMap.set(m.id, inserted.id);
+      }
+      for (const b of body.branches) {
+        const targetBranch = branchMap.get(b.id);
+        const mappedHead = b.headMessageId ? msgMap.get(b.headMessageId) ?? null : null;
+        if (targetBranch && mappedHead) repo.setBranchHead(targetBranch, mappedHead);
+      }
+      return chat;
+    });
+    const chat = tx();
+    return reply.code(201).send({ chat });
   });
 
   app.get("/api/v1/search", async (request, reply) => {
@@ -427,59 +513,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     });
   });
 
-  app.post("/api/v1/documents", async (request, reply) => {
-    const body = validate(CreateDocumentRequest, request.body, reply);
-    if (!body) return;
-    const id = newId("doc"); const now = new Date().toISOString();
-    ctx.db.prepare("INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)").run(id, body.chatId, body.branchId, body.title, body.format, now, now);
-    ctx.db.prepare("INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, '[]', NULL, ?)").run(newId("dv"), id, JSON.stringify([]), now);
-    return reply.code(201).send({ document: { id, title: body.title, format: body.format, currentRevision: 1 } });
-  });
-
-  app.get("/api/v1/documents/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
-    if (!doc) return notFound(reply, "Document not found");
-    const revisions = ctx.db.prepare("SELECT * FROM document_versions WHERE document_id = ? ORDER BY revision").all(id) as Array<Record<string, unknown>>;
-    return { document: redactSecrets(doc), revisions: revisions.map(redactSecrets) };
-  });
-
-  app.post("/api/v1/documents/:id/revisions", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const body = validate(ReviseDocumentRequest, request.body, reply);
-    if (!body) return;
-    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
-    if (!doc) return notFound(reply, "Document not found");
-    if (doc["current_revision"] !== body.baseRevision) return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: doc["current_revision"] });
-    const newRevision = (doc["current_revision"] as number) + 1; const now = new Date().toISOString();
-    ctx.db.prepare("INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(newId("dv"), id, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), JSON.stringify(body.editRecords ?? []), body.changeSummary ?? null, now);
-    ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
-    return { document: { id, currentRevision: newRevision } };
-  });
-
-  app.get("/api/v1/documents/:id/export", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const body = validate(ExportDocumentRequest, request.query ?? {}, reply);
-    if (!body) return;
-    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
-    if (!doc) return notFound(reply, "Document not found");
-    const revision = body.revision ?? (doc["current_revision"] as number);
-    const version = ctx.db.prepare("SELECT * FROM document_versions WHERE document_id = ? AND revision = ?").get(id, revision) as Record<string, unknown> | null;
-    if (!version) return notFound(reply, "Revision not found");
-    if (body.format === "json") {
-      reply.header("content-type", "application/json");
-      return { document: redactSecrets(doc), revision, exportMeta: { revision, freshness: "fresh", redaction: body.includeCredentials ? "none" : "credentials-omitted", exportedAt: new Date().toISOString() } };
-    }
-    const sections = JSON.parse(version["sections_json"] as string) as Array<{ title: string; text: string }>;
-    const lines: string[] = [`# ${doc["title"]}`, ""];
-    for (const section of sections) { lines.push(`## ${section.title}`, "", section.text, ""); }
-    lines.push("---", `*Exported revision ${revision} · ${new Date().toISOString()}*`);
-    reply.header("content-type", "text/markdown; charset=utf-8");
-    reply.header("content-disposition", `attachment; filename="${id}-r${revision}.md"`);
-    return lines.join("\n");
-  });
-
   app.put("/api/v1/effort-preference", async (request, reply) => {
     const body = validate(EffortPreferenceRequest, request.body, reply);
     if (!body) return;
@@ -575,14 +608,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return { ok: true, messageId: id, excluded: Boolean(body.excluded) };
   });
 
-  app.post("/api/v1/pins", async (request, reply) => {
-    const body = validate(PinRequest, request.body, reply);
-    if (!body) return;
-    const id = newId("pin");
-    ctx.db.prepare("INSERT INTO pins (id, scope, scope_id, text, created_at) VALUES (?, ?, ?, ?, ?)").run(id, body.scope, body.scopeId, body.text, new Date().toISOString());
-    return reply.code(201).send({ pin: { id, scope: body.scope, scopeId: body.scopeId, text: body.text } });
-  });
-
   app.get("/api/v1/settings", async (request) => {
     const userId = currentUser(request);
     const row = ctx.db.prepare("SELECT * FROM settings WHERE user_id = ?").get(userId) as Record<string, unknown> | null;
@@ -672,42 +697,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.delete("/api/v1/grants/:id", async (request) => {
     const { id } = request.params as { id: string };
     ctx.db.prepare("UPDATE grants SET revoked_at = ? WHERE id = ?").run(new Date().toISOString(), id);
-    return { ok: true };
-  });
-
-  app.get("/api/v1/projects", async () => ({ projects: (ctx.db.prepare("SELECT * FROM projects ORDER BY created_at").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
-  app.post("/api/v1/projects", async (request, reply) => {
-    const body = validate(CreateProjectRequest, request.body, reply);
-    if (!body) return;
-    const id = newId("proj"); const now = new Date().toISOString();
-    ctx.db.prepare("INSERT INTO projects (id, name, instructions, allowed_connection_ids, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)").run(id, body.name, body.instructions ?? "", now, now);
-    return reply.code(201).send({ project: { id, name: body.name } });
-  });
-
-  // --- Memories (user-approved, inspectable, editable) ---
-
-  app.get("/api/v1/memories", async (request) => {
-    const userId = currentUser(request);
-    const rows = ctx.db.prepare("SELECT * FROM memories WHERE user_id = ? ORDER BY updated_at DESC").all(userId) as Array<Record<string, unknown>>;
-    return { memories: rows.map(redactSecrets) };
-  });
-
-  app.post("/api/v1/memories", async (request, reply) => {
-    const body = validate(MemoryRequest, request.body, reply);
-    if (!body) return;
-    const userId = currentUser(request);
-    const now = new Date().toISOString();
-    const id = newId("mem");
-    ctx.db.prepare("INSERT INTO memories (id, user_id, content, scope, scope_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', ?, ?)")
-      .run(id, userId, body.content, body.scope, body.scopeId ?? null, now, now);
-    return reply.code(201).send({ memory: { id, content: body.content, scope: body.scope, scopeId: body.scopeId ?? null } });
-  });
-
-  app.delete("/api/v1/memories/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const userId = currentUser(request);
-    const result = ctx.db.prepare("DELETE FROM memories WHERE id = ? AND user_id = ?").run(id, userId);
-    if (result.changes === 0) return notFound(reply, "Memory not found");
     return { ok: true };
   });
 

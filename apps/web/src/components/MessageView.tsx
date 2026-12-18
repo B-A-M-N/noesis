@@ -10,20 +10,39 @@ export interface MessageViewProps {
   onFork: (messageId: string) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onContinue: (assistantMessageId: string) => void;
+  onSaveAsDocument?: (assistantMessageId: string, content: string) => void;
+  onEditResend?: (userMessageId: string, newText: string) => void;
 }
 
-/** One conversation message: rendering, outcome details and message actions. */
-export function MessageView({ message, isStreaming, streamingText, onBranch, onFork, onRegenerate, onContinue }: MessageViewProps) {
+/** One conversation message: rendering, outcome details, read-aloud, edit-resend, and document save. */
+export function MessageView({
+  message,
+  isStreaming,
+  streamingText,
+  onBranch,
+  onFork,
+  onRegenerate,
+  onContinue,
+  onSaveAsDocument,
+  onEditResend,
+}: MessageViewProps) {
   const content = isStreaming ? streamingText : message.content;
   const [copied, setCopied] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
-  // Derived outcome helper: never infer completeness from loop count; the
-  // persisted status and finish reason are the source of truth.
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState(message.content);
+  const [speaking, setSpeaking] = useState(false);
+
   const outcome =
-    message.status === "complete" ? "completed" :
-    message.status === "partial" ? "partial" :
-    message.status === "cancelled" ? "stopped" :
-    message.status === "failed" ? "failed" : message.status;
+    message.status === "complete"
+      ? "completed"
+      : message.status === "partial"
+        ? "partial"
+        : message.status === "cancelled"
+          ? "stopped"
+          : message.status === "failed"
+            ? "failed"
+            : message.status;
   const settings = (message as { settings?: { model?: string | null; finishReason?: string | null; effort?: string | null } | null }).settings ?? null;
   const usage = (message as { usage?: { inputTokens?: number; outputTokens?: number; reasoningTokens?: number | null } | null }).usage ?? null;
   const hasDetails = !isStreaming && (settings?.model || settings?.finishReason || usage);
@@ -38,15 +57,60 @@ export function MessageView({ message, isStreaming, streamingText, onBranch, onF
     }
   };
 
+  const canSpeak = typeof window !== "undefined" && "speechSynthesis" in window;
+  const toggleSpeak = () => {
+    if (!canSpeak) return;
+    if (speaking) {
+      window.speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(content);
+    utter.onend = () => setSpeaking(false);
+    utter.onerror = () => setSpeaking(false);
+    setSpeaking(true);
+    window.speechSynthesis.speak(utter);
+  };
+
   return (
     <article className="message" data-role={message.role}>
       <span className="message-role">{message.role === "user" ? "You" : "Assistant"}</span>
       <div className="message-content">
-        <Markdown text={content} />
-        {isStreaming && <span className="partial-badge">streaming…</span>}
-        {message.status === "partial" && !isStreaming && <span className="partial-badge">partial</span>}
-        {message.status === "cancelled" && <span className="partial-badge">stopped</span>}
-        {message.status === "failed" && <span className="partial-badge">failed</span>}
+        {editing ? (
+          <div>
+            <textarea
+              aria-label="Edit message"
+              value={editText}
+              onChange={(e) => setEditText(e.target.value)}
+              rows={3}
+              style={{ width: "100%", marginBottom: 6 }}
+            />
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="btn primary"
+                disabled={!editText.trim()}
+                onClick={() => {
+                  onEditResend?.(message.id, editText.trim());
+                  setEditing(false);
+                }}
+              >
+                Save &amp; resend
+              </button>
+              <button className="btn ghost" onClick={() => { setEditing(false); setEditText(message.content); }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <Markdown text={content} />
+            {isStreaming && <span className="partial-badge">streaming…</span>}
+            {message.status === "partial" && !isStreaming && <span className="partial-badge">partial</span>}
+            {message.status === "cancelled" && <span className="partial-badge">stopped</span>}
+            {message.status === "failed" && <span className="partial-badge">failed</span>}
+          </>
+        )}
       </div>
       {hasDetails && (
         <div className="message-details">
@@ -68,7 +132,17 @@ export function MessageView({ message, isStreaming, streamingText, onBranch, onF
         <button className="icon-btn" aria-label="Copy message" onClick={copy} title={copied ? "Copied" : "Copy"}>
           {copied ? "✓" : "⧉"}
         </button>
-        {message.role === "assistant" && (
+        {message.role === "user" && onEditResend && !editing && (
+          <button
+            className="icon-btn"
+            aria-label="Edit and resend"
+            onClick={() => { setEditText(message.content); setEditing(true); }}
+            title="Edit and resend as a new branch"
+          >
+            ✎
+          </button>
+        )}
+        {message.role === "assistant" && !isStreaming && (
           <>
             <button className="icon-btn" aria-label="Regenerate this answer" onClick={() => onRegenerate(message.id)} title="Regenerate">
               ↻
@@ -79,6 +153,26 @@ export function MessageView({ message, isStreaming, streamingText, onBranch, onF
             <button className="icon-btn" aria-label="Fork into a new chat" onClick={() => onFork(message.id)} title="Fork to new chat">
               ⎇
             </button>
+            {onSaveAsDocument && content.trim().length > 0 && (
+              <button
+                className="icon-btn"
+                aria-label="Save as document"
+                onClick={() => onSaveAsDocument(message.id, content)}
+                title="Save as versioned document"
+              >
+                📄
+              </button>
+            )}
+            {canSpeak && content.trim().length > 0 && (
+              <button
+                className="icon-btn"
+                aria-label={speaking ? "Stop reading aloud" : "Read aloud"}
+                onClick={toggleSpeak}
+                title={speaking ? "Stop reading aloud" : "Read aloud (browser speech synthesis)"}
+              >
+                {speaking ? "⏹" : "🔊"}
+              </button>
+            )}
             {(message.status === "partial" || settings?.finishReason === "length") && (
               <button
                 className={"icon-btn" + (settings?.finishReason === "length" ? " continue-hint" : "")}

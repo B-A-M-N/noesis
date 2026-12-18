@@ -1,0 +1,218 @@
+import { z } from "zod";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { CreateProjectRequest, MemoryRequest, PinRequest } from "@noesis/contracts";
+import { newId } from "@noesis/sources/util";
+import type { ServerContext } from "../context.js";
+import { redactSecrets } from "../storage/vault.js";
+import { validate, notFound } from "./http.js";
+
+function currentUser(request: FastifyRequest): string {
+  return (request as FastifyRequest & { user: { id: string } }).user.id;
+}
+
+const UpdateProjectRequest = z.object({
+  name: z.string().min(1).max(200).optional(),
+  instructions: z.string().max(50_000).optional(),
+  icon: z.string().max(32).nullable().optional(),
+  color: z.string().max(32).nullable().optional(),
+  defaultModelRefId: z.string().max(128).nullable().optional(),
+  archived: z.boolean().optional(),
+});
+
+const UpdateMemoryRequest = z.object({
+  content: z.string().min(1).max(5000),
+});
+
+/** Projects, Memories, and Pins routes (§3.4, §3.5, §5). */
+export function registerProjectAndMemoryRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db">,
+): void {
+  // --- Projects ---
+
+  app.get("/api/v1/projects", async (request) => {
+    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === "1";
+    const rows = ctx.db
+      .prepare(
+        `SELECT p.*,
+           (SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id AND c.temporary = 0 AND c.archived = 0) AS chat_count
+         FROM projects p
+         ${includeArchived ? "" : "WHERE p.archived = 0"}
+         ORDER BY p.updated_at DESC, p.created_at DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return { projects: rows.map(redactSecrets) };
+  });
+
+  app.get("/api/v1/projects/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const project = ctx.db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!project) return notFound(reply, "Project not found");
+    const chats = ctx.db
+      .prepare("SELECT * FROM chats WHERE project_id = ? AND temporary = 0 ORDER BY pinned DESC, updated_at DESC")
+      .all(id) as Array<Record<string, unknown>>;
+    const sources = ctx.db
+      .prepare("SELECT * FROM sources WHERE project_id = ? ORDER BY updated_at DESC")
+      .all(id) as Array<Record<string, unknown>>;
+    const documents = ctx.db
+      .prepare(
+        `SELECT d.* FROM documents d JOIN chats c ON c.id = d.chat_id
+         WHERE c.project_id = ? ORDER BY d.updated_at DESC`,
+      )
+      .all(id) as Array<Record<string, unknown>>;
+    const memories = ctx.db
+      .prepare("SELECT * FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC")
+      .all(currentUser(request), id) as Array<Record<string, unknown>>;
+    return {
+      project: redactSecrets(project),
+      chats: chats.map(redactSecrets),
+      sources: sources.map(redactSecrets),
+      documents: documents.map(redactSecrets),
+      memories: memories.map(redactSecrets),
+    };
+  });
+
+  app.post("/api/v1/projects", async (request, reply) => {
+    const body = validate(CreateProjectRequest, request.body, reply);
+    if (!body) return;
+    const id = newId("proj");
+    const now = new Date().toISOString();
+    ctx.db
+      .prepare(
+        `INSERT INTO projects (id, name, instructions, icon, color, default_model_ref_id, archived, allowed_connection_ids, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+      )
+      .run(id, body.name, body.instructions ?? "", body.icon ?? null, body.color ?? null, body.defaultModelRefId ?? null, now, now);
+    const created = ctx.db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as Record<string, unknown>;
+    return reply.code(201).send({ project: redactSecrets(created) });
+  });
+
+  app.patch("/api/v1/projects/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(UpdateProjectRequest, request.body, reply);
+    if (!body) return;
+    const existing = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(id);
+    if (!existing) return notFound(reply, "Project not found");
+
+    const fields: string[] = ["updated_at = ?"];
+    const values: unknown[] = [new Date().toISOString()];
+    if (body.name !== undefined) { fields.push("name = ?"); values.push(body.name); }
+    if (body.instructions !== undefined) { fields.push("instructions = ?"); values.push(body.instructions); }
+    if (body.icon !== undefined) { fields.push("icon = ?"); values.push(body.icon); }
+    if (body.color !== undefined) { fields.push("color = ?"); values.push(body.color); }
+    if (body.defaultModelRefId !== undefined) { fields.push("default_model_ref_id = ?"); values.push(body.defaultModelRefId); }
+    if (body.archived !== undefined) { fields.push("archived = ?"); values.push(body.archived ? 1 : 0); }
+    values.push(id);
+    ctx.db.prepare(`UPDATE projects SET ${fields.join(", ")} WHERE id = ?`).run(...values);
+    const updated = ctx.db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as Record<string, unknown>;
+    return { project: redactSecrets(updated) };
+  });
+
+  app.delete("/api/v1/projects/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const deleteChats = (request.query as { deleteChats?: string }).deleteChats === "1";
+    const existing = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(id);
+    if (!existing) return notFound(reply, "Project not found");
+
+    const tx = ctx.db.transaction(() => {
+      if (deleteChats) {
+        const chats = ctx.db.prepare("SELECT id FROM chats WHERE project_id = ?").all(id) as Array<{ id: string }>;
+        for (const c of chats) {
+          ctx.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(c.id);
+          ctx.db.prepare("DELETE FROM chats WHERE id = ?").run(c.id);
+        }
+      } else {
+        // Detach chats safely so history survives project deletion.
+        ctx.db.prepare("UPDATE chats SET project_id = NULL WHERE project_id = ?").run(id);
+      }
+      ctx.db.prepare("DELETE FROM memories WHERE scope = 'project' AND scope_id = ?").run(id);
+      ctx.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+    });
+    tx();
+    return { ok: true, deletedChats: deleteChats };
+  });
+
+  // --- Memories (user-approved, inspectable, editable) ---
+
+  app.get("/api/v1/memories", async (request) => {
+    const userId = currentUser(request);
+    const q = request.query as { scope?: string; scopeId?: string };
+    let rows: Array<Record<string, unknown>>;
+    if (q.scope && q.scopeId) {
+      rows = ctx.db
+        .prepare("SELECT * FROM memories WHERE user_id = ? AND scope = ? AND scope_id = ? ORDER BY updated_at DESC")
+        .all(userId, q.scope, q.scopeId) as Array<Record<string, unknown>>;
+    } else if (q.scope) {
+      rows = ctx.db
+        .prepare("SELECT * FROM memories WHERE user_id = ? AND scope = ? ORDER BY updated_at DESC")
+        .all(userId, q.scope) as Array<Record<string, unknown>>;
+    } else {
+      rows = ctx.db
+        .prepare("SELECT * FROM memories WHERE user_id = ? ORDER BY updated_at DESC")
+        .all(userId) as Array<Record<string, unknown>>;
+    }
+    return { memories: rows.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/memories", async (request, reply) => {
+    const body = validate(MemoryRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const now = new Date().toISOString();
+    const id = newId("mem");
+    ctx.db
+      .prepare("INSERT INTO memories (id, user_id, content, scope, scope_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', ?, ?)")
+      .run(id, userId, body.content, body.scope, body.scopeId ?? null, now, now);
+    return reply.code(201).send({ memory: { id, content: body.content, scope: body.scope, scopeId: body.scopeId ?? null } });
+  });
+
+  app.patch("/api/v1/memories/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(UpdateMemoryRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const res = ctx.db
+      .prepare("UPDATE memories SET content = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .run(body.content, new Date().toISOString(), id, userId);
+    if (res.changes === 0) return notFound(reply, "Memory not found");
+    return { ok: true };
+  });
+
+  app.delete("/api/v1/memories/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const result = ctx.db.prepare("DELETE FROM memories WHERE id = ? AND user_id = ?").run(id, userId);
+    if (result.changes === 0) return notFound(reply, "Memory not found");
+    return { ok: true };
+  });
+
+  // --- Pins (context controls) ---
+
+  app.get("/api/v1/pins", async (request) => {
+    const q = request.query as { scope?: string; scopeId?: string };
+    if (q.scope && q.scopeId) {
+      const rows = ctx.db
+        .prepare("SELECT * FROM pins WHERE scope = ? AND scope_id = ? ORDER BY created_at ASC")
+        .all(q.scope, q.scopeId);
+      return { pins: rows };
+    }
+    return { pins: ctx.db.prepare("SELECT * FROM pins ORDER BY created_at DESC LIMIT 100").all() };
+  });
+
+  app.post("/api/v1/pins", async (request, reply) => {
+    const body = validate(PinRequest, request.body, reply);
+    if (!body) return;
+    const id = newId("pin");
+    ctx.db
+      .prepare("INSERT INTO pins (id, scope, scope_id, text, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, body.scope, body.scopeId, body.text, new Date().toISOString());
+    return reply.code(201).send({ pin: { id, scope: body.scope, scopeId: body.scopeId, text: body.text } });
+  });
+
+  app.delete("/api/v1/pins/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const res = ctx.db.prepare("DELETE FROM pins WHERE id = ?").run(id);
+    if (res.changes === 0) return notFound(reply, "Pin not found");
+    return { ok: true };
+  });
+}

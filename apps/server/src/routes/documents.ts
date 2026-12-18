@@ -1,0 +1,257 @@
+import { z } from "zod";
+import type { FastifyInstance } from "fastify";
+import { CreateDocumentRequest, ReviseDocumentRequest, ExportDocumentRequest } from "@noesis/contracts";
+import { newId } from "@noesis/sources/util";
+import type { ServerContext } from "../context.js";
+import { redactSecrets } from "../storage/vault.js";
+import { validate, notFound, conflict } from "./http.js";
+
+const RestoreDocumentRequest = z.object({
+  targetRevision: z.number().int().positive(),
+  baseRevision: z.number().int().positive(),
+  changeSummary: z.string().max(1000).optional(),
+});
+
+function safeFilename(title: string, id: string, revision: number, ext: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return `${slug || id}-r${revision}.${ext}`;
+}
+
+/** Documents & versioned deliverables routes (§3.6, §5). */
+export function registerDocumentRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db">,
+): void {
+  /** Scoped document listing (by chatId or projectId). */
+  app.get("/api/v1/documents", async (request) => {
+    const q = request.query as { chatId?: string; projectId?: string };
+    let rows: Array<Record<string, unknown>>;
+    if (q.chatId) {
+      rows = ctx.db
+        .prepare("SELECT * FROM documents WHERE chat_id = ? ORDER BY updated_at DESC")
+        .all(q.chatId) as Array<Record<string, unknown>>;
+    } else if (q.projectId) {
+      rows = ctx.db
+        .prepare(
+          `SELECT d.* FROM documents d
+           JOIN chats c ON c.id = d.chat_id
+           WHERE c.project_id = ?
+           ORDER BY d.updated_at DESC`,
+        )
+        .all(q.projectId) as Array<Record<string, unknown>>;
+    } else {
+      rows = ctx.db
+        .prepare(
+          `SELECT d.* FROM documents d
+           JOIN chats c ON c.id = d.chat_id
+           WHERE c.temporary = 0
+           ORDER BY d.updated_at DESC LIMIT 100`,
+        )
+        .all() as Array<Record<string, unknown>>;
+    }
+    return { documents: rows.map(redactSecrets) };
+  });
+
+  /** Create a document + meaningful revision 1 atomically from explicit sections or authorized source messages. */
+  app.post("/api/v1/documents", async (request, reply) => {
+    const body = validate(CreateDocumentRequest, request.body, reply);
+    if (!body) return;
+
+    const chat = ctx.db.prepare("SELECT id FROM chats WHERE id = ?").get(body.chatId);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branch = ctx.db.prepare("SELECT id, chat_id FROM branches WHERE id = ?").get(body.branchId) as
+      | { id: string; chat_id: string }
+      | undefined;
+    if (!branch || branch.chat_id !== body.chatId) return notFound(reply, "Branch not found");
+
+    // Populate revision 1 sections from explicit payload or authorized source messages.
+    let initialSections: Array<{ id?: string; title: string; text: string; order?: number }> = [];
+    if (body.sections && body.sections.length > 0) {
+      initialSections = body.sections;
+    } else if (body.sourceMessageIds.length > 0) {
+      for (let i = 0; i < body.sourceMessageIds.length; i++) {
+        const msgId = body.sourceMessageIds[i]!;
+        const msg = ctx.db
+          .prepare("SELECT id, role, content FROM messages WHERE id = ? AND chat_id = ?")
+          .get(msgId, body.chatId) as { id: string; role: string; content: string } | undefined;
+        if (!msg) return notFound(reply, `Source message ${msgId} not found in this chat`);
+        initialSections.push({
+          id: newId("sec"),
+          title: body.sourceMessageIds.length === 1 ? body.title : `Section ${i + 1}`,
+          text: msg.content,
+          order: i,
+        });
+      }
+    }
+
+    const id = newId("doc");
+    const now = new Date().toISOString();
+    const tx = ctx.db.transaction(() => {
+      ctx.db
+        .prepare(
+          "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .run(id, body.chatId, body.branchId, body.title, body.format, now, now);
+      ctx.db
+        .prepare(
+          "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, ?, 0, ?, '[]', ?, ?)",
+        )
+        .run(newId("dv"), id, body.author, JSON.stringify(initialSections), "Initial revision", now);
+    });
+    tx();
+
+    return reply.code(201).send({
+      document: { id, chatId: body.chatId, branchId: body.branchId, title: body.title, format: body.format, currentRevision: 1 },
+      sections: initialSections,
+    });
+  });
+
+  app.get("/api/v1/documents/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = request.query as { projectId?: string };
+    const doc = ctx.db
+      .prepare("SELECT d.*, c.project_id AS chat_project_id FROM documents d JOIN chats c ON c.id = d.chat_id WHERE d.id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!doc) return notFound(reply, "Document not found");
+    if (q.projectId && doc["chat_project_id"] !== q.projectId) {
+      return notFound(reply, "Document is not in scope for this project");
+    }
+    const revisions = ctx.db
+      .prepare("SELECT * FROM document_versions WHERE document_id = ? ORDER BY revision")
+      .all(id) as Array<Record<string, unknown>>;
+    return { document: redactSecrets(doc), revisions: revisions.map(redactSecrets) };
+  });
+
+  /** Transactional compare-and-set revision creation on baseRevision. */
+  app.post("/api/v1/documents/:id/revisions", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ReviseDocumentRequest, request.body, reply);
+    if (!body) return;
+
+    const tx = ctx.db.transaction(() => {
+      const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+      if (!doc) return { status: "not_found" as const };
+      if (doc["current_revision"] !== body.baseRevision) {
+        return { status: "conflict" as const, actual: doc["current_revision"] as number };
+      }
+      const newRevision = (doc["current_revision"] as number) + 1;
+      const now = new Date().toISOString();
+      ctx.db
+        .prepare(
+          "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          newId("dv"),
+          id,
+          newRevision,
+          body.author,
+          body.baseRevision,
+          JSON.stringify(body.sections),
+          JSON.stringify(body.editRecords ?? []),
+          body.changeSummary ?? null,
+          now,
+        );
+      ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
+      return { status: "ok" as const, currentRevision: newRevision };
+    });
+
+    const res = tx();
+    if (res.status === "not_found") return notFound(reply, "Document not found");
+    if (res.status === "conflict") return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: res.actual });
+    return { document: { id, currentRevision: res.currentRevision } };
+  });
+
+  /** Restore a previous revision as a new immutable revision atomically. */
+  app.post("/api/v1/documents/:id/restore", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(RestoreDocumentRequest, request.body, reply);
+    if (!body) return;
+
+    const tx = ctx.db.transaction(() => {
+      const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+      if (!doc) return { status: "not_found" as const, msg: "Document not found" };
+      if (doc["current_revision"] !== body.baseRevision) {
+        return { status: "conflict" as const, actual: doc["current_revision"] as number };
+      }
+      const target = ctx.db
+        .prepare("SELECT sections_json, edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
+        .get(id, body.targetRevision) as { sections_json: string; edit_records_json: string } | undefined;
+      if (!target) return { status: "not_found" as const, msg: `Revision ${body.targetRevision} not found` };
+
+      const newRevision = (doc["current_revision"] as number) + 1;
+      const now = new Date().toISOString();
+      ctx.db
+        .prepare(
+          "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?)",
+        )
+        .run(
+          newId("dv"),
+          id,
+          newRevision,
+          body.baseRevision,
+          target.sections_json,
+          target.edit_records_json,
+          body.changeSummary ?? `Restored from revision ${body.targetRevision}`,
+          now,
+        );
+      ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
+      return { status: "ok" as const, currentRevision: newRevision };
+    });
+
+    const res = tx();
+    if (res.status === "not_found") return notFound(reply, res.msg);
+    if (res.status === "conflict") return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: res.actual });
+    return { document: { id, currentRevision: res.currentRevision } };
+  });
+
+  /** Export a chosen revision as complete JSON (including sections + editRecords + honest provenance) or Markdown. */
+  app.get("/api/v1/documents/:id/export", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ExportDocumentRequest, request.query ?? {}, reply);
+    if (!body) return;
+    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!doc) return notFound(reply, "Document not found");
+    const revision = body.revision ?? (doc["current_revision"] as number);
+    const version = ctx.db
+      .prepare("SELECT * FROM document_versions WHERE document_id = ? AND revision = ?")
+      .get(id, revision) as Record<string, unknown> | undefined;
+    if (!version) return notFound(reply, "Revision not found");
+
+    const sections = JSON.parse(String(version["sections_json"] ?? "[]")) as Array<{ title: string; text: string }>;
+    const editRecords = JSON.parse(String(version["edit_records_json"] ?? "[]")) as unknown[];
+    const title = String(doc["title"] ?? id);
+
+    if (body.format === "json") {
+      reply.header("content-type", "application/json; charset=utf-8");
+      reply.header("content-disposition", `attachment; filename="${safeFilename(title, id, revision, "json")}"`);
+      return {
+        document: redactSecrets(doc),
+        revision,
+        author: version["author"],
+        changeSummary: version["change_summary"] ?? null,
+        createdAt: version["created_at"],
+        sections,
+        editRecords,
+        exportMeta: {
+          revision,
+          freshness: "snapshot",
+          redaction: "credentials-omitted",
+          exportedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    const lines: string[] = [`# ${title}`, ""];
+    for (const section of sections) {
+      lines.push(`## ${section.title}`, "", section.text, "");
+    }
+    lines.push("---", `*Exported revision ${revision} · ${new Date().toISOString()}*`);
+    reply.header("content-type", "text/markdown; charset=utf-8");
+    reply.header("content-disposition", `attachment; filename="${safeFilename(title, id, revision, "md")}"`);
+    return lines.join("\n");
+  });
+}

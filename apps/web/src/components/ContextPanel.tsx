@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api.js";
+import type { Message } from "@noesis/contracts";
+
+interface ContextPanelProps {
+  chatId: string | null;
+  branchId: string | null;
+  messages: Message[];
+  modelRefId: string | null;
+  pickedSourceIds: string[];
+  onClose: () => void;
+  onRefreshChat: () => void;
+}
+
+interface PreviewData {
+  branchId: string;
+  headMessageId: string | null;
+  messageCount: number;
+  modelContextTokens: number | null;
+  effectiveOutputReserve: number;
+  messages: Array<{ role: string; preview: string }>;
+  report?: {
+    estimatedInputTokens?: number;
+    included?: Array<{ kind: string; label: string; tokens?: number }>;
+    omitted?: Array<{ kind: string; label: string; reason: string }>;
+  };
+  sourceTruncations?: Array<{ sourceId: string; path: string; originalChars: number; keptChars: number }>;
+  attachmentWarnings?: Array<{ attachmentId: string; filename: string; reason: string }>;
+}
+
+export function ContextPanel({
+  chatId,
+  branchId,
+  messages,
+  modelRefId,
+  pickedSourceIds,
+  onClose,
+  onRefreshChat,
+}: ContextPanelProps) {
+  const [preview, setPreview] = useState<PreviewData | null>(null);
+  const [pins, setPins] = useState<Array<{ id: string; text: string }>>([]);
+  const [newPin, setNewPin] = useState("");
+  const [draftCheck, setDraftCheck] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    if (!chatId || !branchId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const [prevRes, pinRes] = await Promise.all([
+        api.previewContext(chatId, {
+          branchId,
+          text: draftCheck,
+          sourceScopeIds: pickedSourceIds,
+          modelRefId: modelRefId || undefined,
+        }),
+        api.listPins("branch", branchId),
+      ]);
+      setPreview(prevRes.preview as unknown as PreviewData);
+      setPins(pinRes.pins.map((p) => ({ id: p.id, text: p.text })));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [chatId, branchId, draftCheck, pickedSourceIds, modelRefId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const addPin = async () => {
+    if (!branchId || !newPin.trim()) return;
+    try {
+      await api.createPin("branch", branchId, newPin.trim());
+      setNewPin("");
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const removePin = async (pinId: string) => {
+    try {
+      await api.deletePin(pinId);
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const toggleExclude = async (msgId: string, currentlyExcluded: boolean) => {
+    if (!chatId) return;
+    try {
+      await api.setMessageExcluded(chatId, msgId, !currentlyExcluded);
+      onRefreshChat();
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  return (
+    <aside className="side-panel" aria-label="Context inspector">
+      <div className="side-panel-header">
+        <strong>Context</strong>
+        <button className="icon-btn" onClick={onClose} aria-label="Close context panel">
+          ✕
+        </button>
+      </div>
+
+      {!chatId || !branchId ? (
+        <p style={{ fontSize: 13, color: "var(--text-muted)", padding: 12 }}>
+          Start or select a conversation to inspect its context.
+        </p>
+      ) : (
+        <div className="side-panel-body">
+          {error && <div className="error-banner" role="alert">{error}</div>}
+
+          <div className="field">
+            <label htmlFor="ctx-draft-preview">Preview with pending draft</label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                id="ctx-draft-preview"
+                value={draftCheck}
+                onChange={(e) => setDraftCheck(e.target.value)}
+                placeholder="Optional draft text…"
+              />
+              <button className="btn ghost" onClick={() => void load()} disabled={loading}>
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          {preview && (
+            <div className="panel-card">
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Messages: <strong>{preview.messageCount}</strong> · Output reserve:{" "}
+                <strong>{preview.effectiveOutputReserve}</strong>
+                <br />
+                Window:{" "}
+                <strong>
+                  {preview.modelContextTokens != null ? `${preview.modelContextTokens} tokens` : "unknown"}
+                </strong>
+                {preview.report?.estimatedInputTokens != null && (
+                  <>
+                    {" "}
+                    · Est. input: <strong>{preview.report.estimatedInputTokens}</strong>
+                  </>
+                )}
+              </div>
+
+              {preview.sourceTruncations && preview.sourceTruncations.length > 0 && (
+                <div style={{ marginTop: 8, fontSize: 12, color: "var(--danger)" }}>
+                  Truncated sources: {preview.sourceTruncations.map((t) => `${t.path} (${t.keptChars}/${t.originalChars} chars)`).join(", ")}
+                </div>
+              )}
+              {preview.attachmentWarnings && preview.attachmentWarnings.length > 0 && (
+                <div style={{ marginTop: 8, fontSize: 12, color: "var(--danger)" }}>
+                  Warnings: {preview.attachmentWarnings.map((w) => `${w.filename}: ${w.reason}`).join("; ")}
+                </div>
+              )}
+
+              <details style={{ marginTop: 8 }}>
+                <summary style={{ fontSize: 12, cursor: "pointer" }}>
+                  Outbound turn order ({preview.messages.length})
+                </summary>
+                <ol style={{ fontSize: 12, paddingLeft: 18, margin: "6px 0 0" }}>
+                  {preview.messages.map((m, i) => (
+                    <li key={i} style={{ marginBottom: 4 }}>
+                      <strong>{m.role}</strong>: {m.preview}
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            </div>
+          )}
+
+          <div className="panel-section">
+            <h3 style={{ fontSize: 13, margin: "12px 0 6px" }}>Branch pins ({pins.length})</h3>
+            <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+              <input
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value)}
+                placeholder="Pin constraint or note…"
+                aria-label="New pin text"
+              />
+              <button className="btn primary" onClick={() => void addPin()} disabled={!newPin.trim()}>
+                Pin
+              </button>
+            </div>
+            {pins.map((p) => (
+              <div key={p.id} className="panel-list-row">
+                <span style={{ fontSize: 12 }}>{p.text}</span>
+                <button className="icon-btn" onClick={() => void removePin(p.id)} aria-label="Remove pin">
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="panel-section">
+            <h3 style={{ fontSize: 13, margin: "12px 0 6px" }}>Transcript inclusion</h3>
+            {messages.map((m) => {
+              const excluded = Boolean((m as unknown as { contextExcluded?: boolean }).contextExcluded);
+              return (
+                <div key={m.id} className="panel-list-row">
+                  <span style={{ fontSize: 12, opacity: excluded ? 0.5 : 1 }}>
+                    <strong>{m.role}</strong>: {m.content.slice(0, 48)}
+                  </span>
+                  <button
+                    className="btn ghost"
+                    style={{ fontSize: 11, padding: "2px 6px" }}
+                    onClick={() => void toggleExclude(m.id, excluded)}
+                  >
+                    {excluded ? "Include" : "Exclude"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

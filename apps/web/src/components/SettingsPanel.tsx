@@ -5,7 +5,7 @@ interface SettingsPanelProps {
   onClose: () => void;
 }
 
-type Tab = "connections" | "subagents" | "mcp" | "usage";
+type Tab = "connections" | "subagents" | "memory" | "mcp" | "usage";
 
 export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [tab, setTab] = useState<Tab>("connections");
@@ -32,6 +32,13 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [subAllowedReadTools, setSubAllowedReadTools] = useState<string>("");
   const [subSaved, setSubSaved] = useState<string | null>(null);
 
+  // Memories & Prompt Presets (§3.4).
+  const [memories, setMemories] = useState<Array<Record<string, unknown>>>([]);
+  const [newMemory, setNewMemory] = useState("");
+  const [presets, setPresets] = useState<Array<{ id: string; name: string; content: string }>>([]);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [newPresetContent, setNewPresetContent] = useState("");
+
   // New MCP form.
   const [mcpName, setMcpName] = useState("");
   const [mcpTransport, setMcpTransport] = useState<"streamable_http" | "stdio">("streamable_http");
@@ -40,17 +47,21 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 
   const load = async () => {
     try {
-      const [conns, mcps, use, models, settingsRes] = await Promise.all([
+      const [conns, mcps, use, models, settingsRes, memRes, presetRes] = await Promise.all([
         api.listConnections(),
         api.listMcpServers(),
         api.getUsage(),
         api.listModels(),
         api.getSettings(),
+        api.listMemories(),
+        api.listPromptPresets(),
       ]);
       setConnections(conns.connections as Array<Record<string, unknown>>);
       setMcpServers(mcps.servers as Array<Record<string, unknown>>);
       setUsage(use.usage);
       setModelRows(models.models as Array<Record<string, unknown>>);
+      setMemories(memRes.memories);
+      setPresets(presetRes.presets);
       const rawSub = settingsRes.settings?.["subagents_json"];
       if (typeof rawSub === "string" && rawSub.length > 0) {
         try {
@@ -207,13 +218,21 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         </div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
-          {(["connections", "subagents", "mcp", "usage"] as Tab[]).map((t) => (
+          {(["connections", "subagents", "memory", "mcp", "usage"] as Tab[]).map((t) => (
             <button
               key={t}
               className={`btn ${tab === t ? "primary" : "ghost"}`}
               onClick={() => setTab(t)}
             >
-              {t === "connections" ? "Connections" : t === "subagents" ? "Subagents" : t === "mcp" ? "MCP" : "Usage"}
+              {t === "connections"
+                ? "Connections"
+                : t === "subagents"
+                  ? "Subagents"
+                  : t === "memory"
+                    ? "Memory & Presets"
+                    : t === "mcp"
+                      ? "MCP"
+                      : "Usage"}
             </button>
           ))}
         </div>
@@ -237,6 +256,16 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                   <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                     <button className="btn" onClick={() => testConnection(String(conn["id"]))}>
                       Test & discover models
+                    </button>
+                    <button
+                      className="btn ghost"
+                      style={{ color: "var(--danger)" }}
+                      onClick={async () => {
+                        await api.deleteConnection(String(conn["id"]));
+                        await load();
+                      }}
+                    >
+                      Remove
                     </button>
                     {connModels.length > 0 && (
                       <label style={{ fontSize: 13 }}>
@@ -375,6 +404,99 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
             <button className="btn primary" onClick={() => void saveSubagents()}>
               Save subagent preferences
             </button>
+          </div>
+        )}
+
+        {tab === "memory" && (
+          <div>
+            <h2 style={{ fontSize: 15, margin: "0 0 8px" }}>Saved memories</h2>
+            <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              Owner-approved notes injected into ordinary conversations (never temporary chats).
+            </p>
+            <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+              <input
+                value={newMemory}
+                onChange={(e) => setNewMemory(e.target.value)}
+                placeholder="Add a memory note…"
+                aria-label="New memory"
+                style={{ flex: 1 }}
+              />
+              <button
+                className="btn primary"
+                disabled={!newMemory.trim()}
+                onClick={async () => {
+                  await api.createMemory({ content: newMemory.trim(), scope: "global" });
+                  setNewMemory("");
+                  await load();
+                }}
+              >
+                Add
+              </button>
+            </div>
+            {memories.map((m) => (
+              <div key={String(m["id"])} className="panel-list-row" style={{ marginBottom: 6 }}>
+                <span style={{ fontSize: 13 }}>{String(m["content"])}</span>
+                <button
+                  className="icon-btn"
+                  aria-label="Delete memory"
+                  onClick={async () => {
+                    await api.deleteMemory(String(m["id"]));
+                    await load();
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "16px 0" }} />
+            <h2 style={{ fontSize: 15, margin: "0 0 8px" }}>Prompt presets</h2>
+            <div className="field">
+              <input
+                value={newPresetName}
+                onChange={(e) => setNewPresetName(e.target.value)}
+                placeholder="Preset name"
+                aria-label="Preset name"
+                style={{ marginBottom: 6 }}
+              />
+              <textarea
+                value={newPresetContent}
+                onChange={(e) => setNewPresetContent(e.target.value)}
+                placeholder="Reusable prompt text…"
+                aria-label="Preset content"
+                rows={3}
+              />
+              <button
+                className="btn primary"
+                style={{ marginTop: 6 }}
+                disabled={!newPresetName.trim() || !newPresetContent.trim()}
+                onClick={async () => {
+                  await api.createPromptPreset(newPresetName.trim(), newPresetContent.trim());
+                  setNewPresetName("");
+                  setNewPresetContent("");
+                  await load();
+                }}
+              >
+                Save preset
+              </button>
+            </div>
+            {presets.map((p) => (
+              <div key={p.id} className="panel-list-row" style={{ marginBottom: 6 }}>
+                <span style={{ fontSize: 13 }}>
+                  <strong>{p.name}</strong>: {p.content.slice(0, 60)}
+                </span>
+                <button
+                  className="icon-btn"
+                  aria-label={`Delete preset ${p.name}`}
+                  onClick={async () => {
+                    await api.deletePromptPreset(p.id);
+                    await load();
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
