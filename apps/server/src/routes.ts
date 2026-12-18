@@ -14,6 +14,7 @@ import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/r
 import { createAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
 import { persistSource, persistSnapshot, listScopedSources } from "./db/source-store.js";
+import { acceptTurn } from "./conversations/submit-turn.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
@@ -81,11 +82,6 @@ export function toMessageDTO(row: RawMessageRow): Record<string, unknown> {
 }
 
 export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
-  /** Latest immutable version for a source, from the persisted store. */
-  const latestVersionId = (sourceId: string): string | null => {
-    const row = ctx.db.prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1").get(sourceId) as { id: string } | undefined;
-    return row?.id ?? null;
-  };
   const repo = new Repository(ctx.db);
   const sources = ctx.sources;
   const mcp = ctx.mcp;
@@ -398,165 +394,41 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const body = validate(TurnRequest, request.body, reply);
     if (!body) return;
     const userId = currentUser(request);
-    const chat = repo.getChat(id);
-    if (!chat) return notFound(reply, "Chat not found");
-
-    // Resolve the branch before anything else. An explicit branch wins;
-    // otherwise the chat's persisted active branch; otherwise the first.
-    const branchId = body.branchId ?? chat.active_branch_id ?? repo.listBranches(id)[0]?.id;
-    if (!branchId) return notFound(reply, "No branch available");
-    const branch = repo.getBranch(branchId);
-    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
-
-    // Referenced objects must exist before any mutation: a turn naming
-    // missing attachments or sources would freeze a run that cannot honor
-    // its declared inputs.
-    for (const sourceId of body.sourceScopeIds) {
-      const record = ctx.sources.getSource(sourceId);
-      if (!record) return notFound(reply, `Source ${sourceId} not found`);
-      // Scope ownership: a source is eligible for this chat only if it is
-      // chat-owned, owner-library scope, or project-scoped to the chat's
-      // project. A matching ID alone never grants access.
-      const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(id) as { project_id: string | null } | undefined;
-      const eligible =
-        record.chatId === id ||
-        record.accessScope === "owner" ||
-        (record.accessScope === "project" && record.projectId != null && record.projectId === chatRow?.project_id);
-      if (!eligible) return notFound(reply, `Source ${sourceId} is not in scope for this chat`);
+    const result = await acceptTurn(repo, ctx, id, body, userId);
+    switch (result.outcome) {
+      case "not_found":
+        return notFound(reply, result.message);
+      case "unprocessable":
+        return unprocessable(reply, result.message, result.details);
+      case "conflict":
+        return conflict(reply, result.message, result.details);
+      case "replayed":
+        return reply.code(202).send(result.response);
+      case "accepted":
+        break;
     }
-    for (const attachmentId of body.attachmentIds) {
-      const row = ctx.db.prepare("SELECT id FROM attachments WHERE id = ?").get(attachmentId);
-      if (!row) return notFound(reply, `Attachment ${attachmentId} not found`);
-    }
-
-    // Resolve the model selection BEFORE any mutation so an invalid selection
-    // cannot append a message, change the title or create a run.
-    let connectionId: string | null = null;
-    let modelId: string | null = null;
-    if (body.modelRefId != null) {
-      // Opaque catalog row identity — no colon-splitting, no ambiguity.
-      const catalogRow = ctx.db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
-      if (!catalogRow) return unprocessable(reply, "Selected model no longer exists in the catalog; pick a model again", { modelRefId: body.modelRefId });
-      connectionId = catalogRow.connection_id;
-      modelId = catalogRow.model_id;
-    } else if (body.connectionId != null) {
-      connectionId = body.connectionId;
-      if (!repo.getConnection(connectionId)) return notFound(reply, "Connection not found");
-      modelId = body.modelId ?? (repo.getConnection(connectionId)?.["default_model_id"] as string | null) ?? null;
-    } else if (body.modelId != null) {
-      // Explicit model id without a connection: require exactly one owning
-      // connection, otherwise the request is ambiguous.
-      const owners = ctx.db.prepare("SELECT connection_id FROM models WHERE model_id = ?").all(body.modelId) as Array<{ connection_id: string }>;
-      const distinct = [...new Set(owners.map((o) => o.connection_id))];
-      if (distinct.length === 0) return unprocessable(reply, `Model "${body.modelId}" is not in any connection catalog`);
-      if (distinct.length > 1) {
-        return unprocessable(reply, `Model "${body.modelId}" exists in ${distinct.length} connections; select a specific model`, {
-          modelRefIds: ctx.db.prepare(`SELECT id FROM models WHERE model_id = ? AND connection_id IN (${distinct.map(() => "?").join(",")})`).all(...distinct).map((r) => (r as { id: string }).id),
-        });
-      }
-      connectionId = distinct[0]!;
-      modelId = body.modelId;
-    } else {
-      // Fall back to the persisted per-chat model (from the last turn) then the connection default.
-      const lastAssistant = ctx.db.prepare(
-        `SELECT settings_json FROM messages WHERE chat_id = ? AND role = 'assistant' AND settings_json IS NOT NULL ORDER BY created_at DESC LIMIT 1`,
-      ).get(id) as { settings_json: string } | undefined;
-      if (lastAssistant) {
-        const settings = JSON.parse(lastAssistant.settings_json) as { connectionId?: string | null; model?: string | null };
-        if (settings.connectionId && settings.model) {
-          connectionId = settings.connectionId;
-          modelId = settings.model;
-        }
-      }
-      if (modelId == null) {
-        const defaults = repo.listConnections(userId).filter((c) => c["default_model_id"] != null && c["enabled"] !== 0);
-        if (defaults.length === 1) {
-          connectionId = defaults[0]!["id"] as string;
-          modelId = defaults[0]!["default_model_id"] as string;
-        } else if (defaults.length > 1) {
-          return unprocessable(reply, "Multiple connections have default models; select a model for this turn");
-        }
-      }
-    }
-    // No implicit first-row routing: a resolvable connection without a model
-    // must be chosen explicitly per turn.
-    if (connectionId != null && modelId == null) {
-      return unprocessable(reply, "No default model is configured for this connection; select a model for this turn or set a default", {
-        connectionId,
-        models: ctx.db.prepare("SELECT model_id FROM models WHERE connection_id = ? ORDER BY model_id").all(connectionId).map((r) => (r as { model_id: string }).model_id),
-      });
-    }
-    if (modelId == null) {
-      return unprocessable(reply, "No model is configured; add a connection and select a model before sending");
-    }
-
-    const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
-    const resolution = resolveReasoning({
-      capability, turnOverride: body.effort, workScope: body.workScope, detail: body.detail ?? "adaptive",
-      task: { extraction: false, explanation: false, complex: body.workScope !== "chat", explicitDeep: false, evidenceInScope: body.sourceScopeIds.length > 0 },
-      responseAllowance: 4096,
-    });
-
-    const budget = body.budget
-      ? { ...defaultBudgetFor(body.workScope), ...body.budget }
-      : defaultBudgetFor(body.workScope);
-
-    // Omitted expectedHeadMessageId = "I accept whatever the current head is"
-    // (single-client convenience). Explicit null = "I expect an empty branch".
-    const expectedHead = body.expectedHeadMessageId === undefined ? branch.head_message_id : body.expectedHeadMessageId;
-    const appended = repo.submitTurn({
-      userId,
-      idempotencyKey: body.idempotencyKey,
-      requestDigest: digest(body),
-      chatId: id,
-      branchId,
-      expectedHeadMessageId: expectedHead,
-      text: body.text,
-      settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
-      run: {
-        workScope: body.workScope,
-        connectionId,
-        modelId,
-        budget,
-        frozenInput: {
-          text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds,
-          // Version freeze: the exact snapshots this run is authorized to see.
-          // A later refresh creates a new version; this run never switches.
-          sourceVersionIds: body.sourceScopeIds.map((sid) => latestVersionId(sid)).filter((v): v is string => v != null),
-          effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope,
-          writeFormat: body.writeFormat ?? null,
-          temperature: body.temperature ?? null,
-          topP: body.topP ?? null,
-          maxOutputTokens: body.maxOutputTokens ?? null,
-        },
-      },
-      assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
-      deriveTitle: true,
-    });
-    if (!appended.ok) {
-      if (appended.reason === "replayed") return reply.code(202).send(appended.response);
-      if (appended.reason === "idempotency_conflict") {
-        return conflict(reply, "Idempotency key reused with a different payload");
-      }
-      return conflict(reply, "Branch head changed; reload and resubmit against the current head", {
-        expectedHead: expectedHead,
-        actualHead: appended.actualHead,
-      });
-    }
-
+    const appended = result.response as unknown as {
+      run: { id: string; state_version: number };
+      userMessage: { id: string };
+      assistantMessage: { id: string };
+      branchId: string;
+      resolution: unknown;
+    };
     // The chat's persisted active branch follows the latest interaction.
-    if (chat.active_branch_id !== branchId) repo.updateChat(id, { activeBranchId: branchId });
+    const freshChat = repo.getChat(id);
+    if (freshChat && freshChat.active_branch_id !== appended.branchId) {
+      repo.updateChat(id, { activeBranchId: appended.branchId });
+    }
     ctx.enqueueRun(appended.run.id);
-    const response = {
+    return reply.code(202).send({
       userMessageId: appended.userMessage.id,
       messageId: appended.assistantMessage.id,
       runId: appended.run.id,
-      branchId,
+      branchId: appended.branchId,
       headMessageId: appended.assistantMessage.id,
       stateVersion: appended.run.state_version,
-      resolution: toEffortSelection(resolution),
-    };
-    return reply.code(202).send(response);
+      resolution: appended.resolution,
+    });
   });
 
   app.get("/api/v1/runs/:id", async (request, reply) => {
