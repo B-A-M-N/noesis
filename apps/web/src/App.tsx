@@ -265,6 +265,22 @@ export default function App() {
     setMessages: (fn) => setState((s) => ({ ...s, messages: fn(s.messages) })),
     getChatId: () => stateRef.current.activeChatId,
     getBranchId: () => stateRef.current.activeBranchId,
+    onTerminalReconcile: (cid, bid) => {
+      void api
+        .getChat(bid ? `${cid}?branchId=${encodeURIComponent(bid)}` : cid)
+        .then((res) => {
+          if (stateRef.current.activeChatId !== cid) return;
+          const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
+          if (bid && stateRef.current.activeBranchId !== bid) return;
+          setState((s) => ({
+            ...s,
+            branches: res.branches,
+            messages: res.messages,
+            activeBranchId: resolvedBranch,
+          }));
+        })
+        .catch(() => {});
+    },
   });
   const { subscribeToRun } = stream;
   const streamCleanup = stream.cleanupRef;
@@ -286,20 +302,27 @@ export default function App() {
           activeBranchId: resolvedBranch,
           branches: res.branches,
           messages: res.messages,
-          streamingMessageId: null,
+          streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
-          activeRunId: null,
-          runState: "idle",
+          activeRunId: res.activeRun?.runId ?? null,
+          runState: res.activeRun ? "running" : "idle",
+          runStateVersion: res.activeRun?.stateVersion ?? 0,
           subagentActivity: [],
           error: null,
           sidebarOpen: false,
         }));
+        if (res.activeRun) {
+          subscribeToRun(res.activeRun.runId, res.activeRun.messageId, res.activeRun.stateVersion, {
+            chatId,
+            branchId: resolvedBranch,
+          });
+        }
         if (pushUrl) syncUrl(chatId, resolvedBranch, resolvedProjectId);
       } catch (err) {
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
-    [clearPickedSources, streamCleanup],
+    [clearPickedSources, streamCleanup, subscribeToRun],
   );
 
   // Initial health check + restore URL chat/branch/project on reload.
@@ -453,7 +476,10 @@ export default function App() {
               ],
           activeBranchId: res.branchId ?? s.activeBranchId,
         }));
-        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
+        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
+          chatId: targetChatId,
+          branchId: res.branchId ?? targetBranchId,
+        });
         void refreshChats();
         return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
       } catch (err) {
@@ -565,7 +591,12 @@ export default function App() {
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
         await loadChat(state.activeChatId, res.branchId);
-        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
+        if (stateRef.current.activeRunId !== res.runId) {
+          subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
+            chatId: state.activeChatId,
+            branchId: res.branchId ?? state.activeBranchId,
+          });
+        }
         return true;
       } catch (err) {
         setState((s) => ({ ...s, error: String(err) }));

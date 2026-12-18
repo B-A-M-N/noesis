@@ -189,7 +189,37 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       const branch = repo.getBranch(resolvedBranchId);
       if (branch && branch.chat_id === id) {
         const path = repo.ancestorPath(resolvedBranchId);
-        return { chat, branches, messages: path.map(toMessageDTO), activeBranchId: resolvedBranchId, headMessageId: branch.head_message_id };
+        const pathMessageIds = new Set(path.map((m) => m.id));
+        const liveRunRow = ctx.db.prepare(
+          `SELECT id, assistant_message_id, state, state_version
+           FROM runs
+           WHERE chat_id = ?
+             AND branch_id = ?
+             AND parent_run_id IS NULL
+             AND assistant_message_id IS NOT NULL
+             AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        ).get(id, resolvedBranchId) as
+          | { id: string; assistant_message_id: string | null; state: string; state_version: number }
+          | undefined;
+        const activeRun =
+          liveRunRow && liveRunRow.assistant_message_id && pathMessageIds.has(liveRunRow.assistant_message_id)
+            ? {
+                runId: liveRunRow.id,
+                messageId: liveRunRow.assistant_message_id,
+                state: liveRunRow.state,
+                stateVersion: liveRunRow.state_version,
+              }
+            : null;
+        return {
+          chat,
+          branches,
+          messages: path.map(toMessageDTO),
+          activeBranchId: resolvedBranchId,
+          headMessageId: branch.head_message_id,
+          activeRun,
+        };
       }
       if (query) return notFound(reply, "Branch not found");
     }

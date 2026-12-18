@@ -54,12 +54,19 @@ export function normalizeChat(raw: unknown): Chat {
 }
 
 export interface ChatListResponse { chats: Chat[]; }
+export interface ActiveRunDescriptor {
+  runId: string;
+  messageId: string;
+  state: string;
+  stateVersion: number;
+}
 export interface ChatDetailResponse {
   chat: Chat;
   branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
   messages: Message[];
   activeBranchId?: string;
   headMessageId?: string | null;
+  activeRun?: ActiveRunDescriptor | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
 export interface TurnResponse {
