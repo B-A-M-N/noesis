@@ -98,3 +98,128 @@ export function buildContext(input: BuildContextInput): BuiltContext {
     omittedCount: omitted.length,
   };
 }
+
+/** Inputs to the authoritative request assembly, resolved by the caller. */
+export interface RequestAssemblyInput {
+  /** Chronological eligible history: role + content, ancestor order, no placeholders. */
+  history: Array<{ role: "user" | "assistant"; content: string; messageId: string }>;
+  /** The current user request (always included and last). */
+  currentRequest: string;
+  /** System frame parts: personal instructions, approved memories, policy. */
+  systemParts: string[];
+  /** Granted source material blocks (already authorized at acceptance). */
+  sourceBlocks: string[];
+  /** Attached-file material blocks. */
+  attachmentBlocks: string[];
+  /** Model context window; null when unknown. */
+  contextTokens: number | null;
+  /** Output reserve (from the reasoning resolution). */
+  outputReserve: number;
+  /** Protocol/tool overhead reserve. */
+  overheadReserve: number;
+}
+
+export interface AssembledRequest {
+  messages: PortableMessage[];
+  /** Compact report derived from the exact assembled input. */
+  report: {
+    systemParts: number;
+    historyMessages: number;
+    sourceFiles: number;
+    attachments: number;
+    includedMessageIds: string[];
+    omitted: Array<{ messageId: string; reason: string }>;
+    tokenEstimate: number;
+    estimateMethod: "conservative_estimate";
+    contextTokens: number | null;
+    outputReserve: number;
+    unknownWindow: boolean;
+  };
+}
+
+/**
+ * The single request-assembly function used by BOTH dispatch and the context
+ * inspector. The worker passes resolved history/sources; the preview route
+ * resolves the same fields through the same helpers. Keeping one body is what
+ * makes the inspector authoritative rather than an approximation.
+ */
+export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
+  const messages: PortableMessage[] = [];
+  const includedMessageIds: string[] = [];
+  const omitted: AssembledRequest["report"]["omitted"] = [];
+  let used = 0;
+
+  if (input.systemParts.length > 0) {
+    const text = input.systemParts.join("\n");
+    messages.push({ role: "system", parts: [{ kind: "text", text }] });
+    used += estimateTokens(text);
+  }
+
+  const sourceText = input.sourceBlocks.join("\n\n");
+  const attachText = input.attachmentBlocks.join("\n\n");
+  const fixedCost =
+    (sourceText ? estimateTokens(`Attached source material:\n\n${sourceText}`) : 0) +
+    (attachText ? estimateTokens(`Attached files:\n\n${attachText}`) : 0);
+
+  // History is mandatory unless the window is known and cannot fit it: drop
+  // whole oldest messages first, never silently truncate pinned material
+  // (the current request is never droppable).
+  const history = input.history;
+  if (input.contextTokens != null) {
+    const available = input.contextTokens - input.overheadReserve - input.outputReserve;
+    let budget = Math.max(0, available - fixedCost - estimateTokens(input.currentRequest));
+    // Walk newest-first, keep what fits; omit oldest overflow explicitly.
+    const kept: typeof history = [];
+    for (let i = history.length - 1; i >= 0; i--) {
+      const cost = estimateTokens(history[i]!.content);
+      if (cost <= budget) {
+        kept.unshift(history[i]!);
+        budget -= cost;
+      } else {
+        omitted.unshift({ messageId: history[i]!.messageId, reason: "omitted: context budget" });
+      }
+    }
+    for (const m of kept) {
+      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }] });
+      includedMessageIds.push(m.messageId);
+      used += estimateTokens(m.content);
+    }
+  } else {
+    // Unknown window: include everything; the report labels the estimate.
+    for (const m of history) {
+      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }] });
+      includedMessageIds.push(m.messageId);
+      used += estimateTokens(m.content);
+    }
+  }
+
+  if (sourceText) {
+    messages.push({ role: "user", parts: [{ kind: "text", text: `Attached source material:\n\n${sourceText}` }] });
+    used += estimateTokens(`Attached source material:\n\n${sourceText}`);
+  }
+  if (attachText) {
+    messages.push({ role: "user", parts: [{ kind: "text", text: `Attached files:\n\n${attachText}` }] });
+    used += estimateTokens(`Attached files:\n\n${attachText}`);
+  }
+
+  // The current request is always included and last.
+  messages.push({ role: "user", parts: [{ kind: "text", text: input.currentRequest }] });
+  used += estimateTokens(input.currentRequest);
+
+  return {
+    messages,
+    report: {
+      systemParts: input.systemParts.length,
+      historyMessages: includedMessageIds.length,
+      sourceFiles: input.sourceBlocks.length,
+      attachments: input.attachmentBlocks.length,
+      includedMessageIds,
+      omitted,
+      tokenEstimate: used,
+      estimateMethod: "conservative_estimate",
+      contextTokens: input.contextTokens,
+      outputReserve: input.outputReserve,
+      unknownWindow: input.contextTokens == null,
+    },
+  };
+}

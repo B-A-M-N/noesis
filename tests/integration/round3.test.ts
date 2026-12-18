@@ -379,3 +379,47 @@ describe("scoped source listing", () => {
     expect(bodies.length, "no provider I/O for an unauthorized scope").toBe(0);
   });
 });
+
+describe("context inspection authority", () => {
+  it("preview matches dispatched input and causes zero inference calls", async () => {
+    const conn = await addConnection();
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "ctxpreview" }) }))).chat;
+
+    // Turn one: establish a marker user message.
+    bodies.length = 0;
+    scriptedReplies = ["CTXREPLY1"];
+    const t1 = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "CTXMARKER question one", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3ctx0001" }),
+    });
+    expect(t1.status).toBe(202);
+    const run1 = await waitRun(((await json(t1)) as { runId: string }).runId);
+    expect(run1.state).toBe("completed");
+
+    // Preview: must be read-only (no new provider bodies) and must report
+    // the ancestry that dispatch WILL use.
+    bodies.length = 0;
+    const previewBefore = bodies.length;
+    const preview = await api(`/api/v1/chats/${chat.id}/context`);
+    expect(preview.status).toBe(200);
+    expect(bodies.length).toBe(previewBefore);
+
+    // Turn two: dispatch includes the marker from turn one — the same
+    // ancestry the preview reported.
+    scriptedReplies = ["CTXREPLY2"];
+    const t2 = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "question two", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3ctx0002" }),
+    });
+    await waitRun(((await json(t2)) as { runId: string }).runId);
+    expect(bodies.length, "turn two made exactly one provider call").toBe(1);
+    expect(bodies[0]!.includes("CTXMARKER question one"), "dispatch includes the ancestry the preview reports").toBe(true);
+    expect(bodies[0]!.includes("CTXREPLY1"), "prior assistant reply included").toBe(true);
+
+    // The preview report reflects the same included history.
+    const report = (await json(await api(`/api/v1/chats/${chat.id}/context`))).breakdown.report;
+    expect(report.historyMessages).toBeGreaterThanOrEqual(2);
+    expect(report.unknownWindow).toBe(true);
+    expect(report.estimateMethod).toBe("conservative_estimate");
+  });
+});

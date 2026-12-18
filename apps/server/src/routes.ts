@@ -10,7 +10,7 @@ import {
   EffortRequest, Detail, SaveModelCatalogRequest, RegenerateRequest, ContinueRequest,
   MemoryRequest, DraftRequest,
 } from "@noesis/contracts";
-import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
+import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/runtime";
 import { createAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
 import { persistSource, persistSnapshot, listScopedSources } from "./db/source-store.js";
@@ -1166,13 +1166,18 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { id } = request.params as { id: string };
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branches = repo.listBranches(id);
-    const branch = branches[0];
-    if (!branch) return notFound(reply, "No branch");
-    const messages = repo.listMessages(branch.id);
-    const items = messages.map((m, i) => ({ kind: "message" as const, id: m.id, label: `${m.role} ${i + 1}`, text: m.content, rank: i }));
-    const built = buildContext({ items, contextTokens: 128_000, overheadReserve: 2000, outputReserve: 4096 });
-    return { breakdown: built.breakdown };
+    // The preview resolves the SAME fields the dispatcher resolves: active
+    // branch head, ancestry, granted sources, attachments — through the
+    // worker's authoritative assembly. Read-only; zero inference calls.
+    const branchId = chat["active_branch_id"] ?? repo.listBranches(id)[0]?.id;
+    if (!branchId) return notFound(reply, "No branch");
+    // The head user message stands in for a run's parent so the preview
+    // shows what the NEXT turn would include.
+    const head = repo.listMessages(branchId).filter((m) => m.role === "user").at(-1);
+    const pseudoRun = { id: "preview", chat_id: id, branch_id: branchId, parent_message_id: head?.id ?? null };
+    const pendingScope = ctx.pendingPreviewScope.get(id) ?? { sourceScopeIds: [] as string[], attachmentIds: [] as string[] };
+    const assembled = ctx.worker.assembleChatRequest(pseudoRun, { ...pendingScope, text: "" }, repo);
+    return { breakdown: { report: assembled.report, messageCount: assembled.messages.length } };
   });
 
   app.post("/api/v1/operator/backup", async (request, reply) => {

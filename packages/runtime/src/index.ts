@@ -1,8 +1,8 @@
 export { resolveReasoning, resolveForModel, toEffortSelection } from "./reasoning-resolver.js";
 export type { ResolverInput, Resolution, TaskCharacteristics } from "./reasoning-resolver.js";
 export { mapEffortToWire } from "./wire.js";
-export { buildContext } from "./context.js";
-export type { ContextItem, BuildContextInput, BuiltContext } from "./context.js";
+export { buildContext, assembleRequest } from "./context.js";
+export type { ContextItem, BuildContextInput, BuiltContext, RequestAssemblyInput, AssembledRequest } from "./context.js";
 export { BudgetLedger, BudgetExhaustedError } from "./budget.js";
 export type { Reservation, LedgerState } from "./budget.js";
 export { defaultBudgetFor, checkLimits, shouldStop, systemClock } from "./limits.js";

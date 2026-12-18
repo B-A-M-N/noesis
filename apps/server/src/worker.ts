@@ -1,6 +1,6 @@
 import { createAdapter } from "@noesis/providers";
 import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
-import { resolveReasoning, toEffortSelection, TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
+import { resolveReasoning, toEffortSelection, TEMPLATES, validateStructured, shouldStop, assembleRequest } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { newId, sha256 } from "@noesis/sources";
 import { persistEvidence } from "./db/source-store.js";
@@ -144,13 +144,18 @@ export class RunWorker {
       // through the submitted user message, excluding the streaming
       // placeholder and sibling branches. The same material the context
       // inspector reports. Memories and granted source snapshots bind here.
-      const messages: PortableMessage[] = this.buildChatContext(run, frozen, repo);
+      const dispatchState: { messages: PortableMessage[] } = { messages: [] };
       if (frozen.continueOf && typeof frozen.prefix === "string") {
-        messages.push({ role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] });
+        // Continue: the eligible prefix precedes the continuation request.
+        // Assemble without the duplicate current request, then add the
+        // recorded prefix and the explicit continuation instruction.
+        const assembled = this.assembleChatRequest(run, { ...frozen, text: "" }, repo);
+        const messages: PortableMessage[] = assembled.messages;
         messages.push({ role: "assistant", parts: [{ kind: "text", text: frozen.prefix }] });
         messages.push({ role: "user", parts: [{ kind: "text", text: "Continue exactly where the previous answer stopped. Do not repeat text already written." }] });
+        dispatchState.messages = messages;
       } else {
-        messages.push({ role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] });
+        dispatchState.messages = this.buildChatContext(run, frozen, repo);
       }
 
       const effortSelection: EffortSelection = frozen.effortSelection
@@ -169,7 +174,7 @@ export class RunWorker {
       const toolAliasMap = this.buildToolAliasMap();
 
       const dispatch: DispatchRequest = {
-        messages,
+        messages: dispatchState.messages,
         tools: this.dispatchTools(run.branch_id),
         model: modelId,
         effortSelection,
@@ -197,7 +202,7 @@ export class RunWorker {
       // guarded dispatch with correlated tool results until a final response,
       // cancellation or budget stop. Each iteration is one attempt with its
       // own reservation; no SQL transaction is held across network I/O.
-      const convo: PortableMessage[] = [...messages];
+      const convo: PortableMessage[] = [...dispatchState.messages];
       for (;;) {
         if (consumed.modelCalls >= budget.maxModelCalls) {
           // Out of budget with a pending answer: stop with what exists.
@@ -817,8 +822,20 @@ export class RunWorker {
     frozen: { sourceScopeIds?: string[]; attachmentIds?: string[] },
     repo: Repository,
   ): PortableMessage[] {
-    const out: PortableMessage[] = [];
-    // System frame: personal instructions and approved memories.
+    const assembled = this.assembleChatRequest(run, frozen, repo);
+    return assembled.messages;
+  }
+
+  /**
+   * The authoritative request assembly, shared with the context preview
+   * (GET /chats/:id/context resolves the same inputs through the same
+   * helpers). Returns messages plus a compact inclusion/omission report.
+   */
+  assembleChatRequest(
+    run: { id: string; chat_id: string; branch_id: string; parent_message_id: string | null },
+    frozen: { sourceScopeIds?: string[]; attachmentIds?: string[]; text?: string },
+    repo: Repository,
+  ): ReturnType<typeof assembleRequest> {
     const systemParts: string[] = [];
     const userRow = this.ctx.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
     if (userRow) {
@@ -829,67 +846,59 @@ export class RunWorker {
         .all(userRow.id) as Array<{ content: string }>;
       for (const m of memories) systemParts.push(`Remembered preference: ${m.content}`);
     }
-    if (systemParts.length > 0) {
-      out.push({ role: "system", parts: [{ kind: "text", text: systemParts.join("\n") }] });
-    }
     // Ancestry: walk parents from ABOVE the run's parent message to the root.
-    // The run's parent is the submitted user message; processRun appends its
+    // The run's parent is the submitted user message; the caller appends its
     // text as the final user turn, so including it here would duplicate it.
-    const chain: Array<{ role: string; content: string; status: string }> = [];
+    const chain: Array<{ role: string; content: string; status: string; id: string }> = [];
     const visited = new Set<string>();
-    const parentRow = run.parent_message_id
-      ? repo.getMessage(run.parent_message_id)
-      : undefined;
+    const parentRow = run.parent_message_id ? repo.getMessage(run.parent_message_id) : undefined;
     let cursor: string | null = parentRow?.parent_message_id ?? null;
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
       const row = repo.getMessage(cursor);
       if (!row) break;
-      if (row.status !== "streaming") chain.unshift({ role: row.role, content: row.content, status: row.status });
+      if (row.status !== "streaming") chain.unshift({ role: row.role, content: row.content, status: row.status, id: row.id });
       cursor = row.parent_message_id;
     }
-    for (const m of chain) {
-      out.push({ role: m.role as "user" | "assistant", parts: [{ kind: "text", text: m.content }] });
-    }
+    const history = chain
+      .filter((m) => m.role === "user" || m.role === "assistant")
+      .map((m) => ({ role: m.role as "user" | "assistant", content: m.content, messageId: m.id }));
     // Granted source snapshots in the run's frozen scope: bound excerpt per file.
-    const sourceIds = frozen.sourceScopeIds ?? [];
-    if (sourceIds.length > 0) {
-      const sourceParts: string[] = [];
-      for (const sourceId of sourceIds) {
-        const snap = this.ctx.sources.latestSnapshot(sourceId);
-        if (!snap) continue;
-        for (const file of snap.files) {
-          if (file.excluded) continue;
-          const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
-          sourceParts.push(`--- ${file.path} ---\n${content}`);
-        }
-      }
-      if (sourceParts.length > 0) {
-        out.push({ role: "user", parts: [{ kind: "text", text: `Attached source material:\n\n${sourceParts.join("\n\n")}` }] });
+    const sourceBlocks: string[] = [];
+    for (const sourceId of frozen.sourceScopeIds ?? []) {
+      const snap = this.ctx.sources.latestSnapshot(sourceId);
+      if (!snap) continue;
+      for (const file of snap.files) {
+        if (file.excluded) continue;
+        const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
+        sourceBlocks.push(`--- ${file.path} ---\n${content}`);
       }
     }
     // Attachment contents compatible with a text request.
-    const attachmentIds = frozen.attachmentIds ?? [];
-    if (attachmentIds.length > 0) {
-      const attachParts: string[] = [];
-      for (const attachmentId of attachmentIds) {
-        const row = this.ctx.db
-          .prepare("SELECT a.source_id, a.filename FROM attachments a WHERE a.id = ?")
-          .get(attachmentId) as { source_id: string | null; filename: string } | undefined;
-        if (!row?.source_id) continue;
-        const snap = this.ctx.sources.latestSnapshot(row.source_id);
-        if (!snap) continue;
-        for (const file of snap.files) {
-          if (file.excluded) continue;
-          const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
-          attachParts.push(`--- ${row.filename} / ${file.path} ---\n${content}`);
-        }
-      }
-      if (attachParts.length > 0) {
-        out.push({ role: "user", parts: [{ kind: "text", text: `Attached files:\n\n${attachParts.join("\n\n")}` }] });
+    const attachmentBlocks: string[] = [];
+    for (const attachmentId of frozen.attachmentIds ?? []) {
+      const row = this.ctx.db
+        .prepare("SELECT a.source_id, a.filename FROM attachments a WHERE a.id = ?")
+        .get(attachmentId) as { source_id: string | null; filename: string } | undefined;
+      if (!row?.source_id) continue;
+      const snap = this.ctx.sources.latestSnapshot(row.source_id);
+      if (!snap) continue;
+      for (const file of snap.files) {
+        if (file.excluded) continue;
+        const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
+        attachmentBlocks.push(`--- ${row.filename} / ${file.path} ---\n${content}`);
       }
     }
-    return out;
+    return assembleRequest({
+      history,
+      currentRequest: frozen.text ?? "",
+      systemParts,
+      sourceBlocks,
+      attachmentBlocks,
+      contextTokens: null, // window limits arrive with capability data; unknown stays labeled
+      outputReserve: 4096,
+      overheadReserve: 2000,
+    });
   }
 
   /** Parse tool arguments; invalid JSON or non-object JSON becomes null so the call is rejected, never executed with empty arguments. */

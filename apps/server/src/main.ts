@@ -94,9 +94,12 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     restore: async (path) => {
       return restoreBackup(db, dbPath, join(config.dataDir, "storage"), path);
     },
+    worker: null as unknown as RunWorker, // assigned immediately below
+    pendingPreviewScope: new Map<string, { sourceScopeIds: string[]; attachmentIds: string[] }>(),
   };
 
   const worker = new RunWorker(ctx);
+  ctx.worker = worker;
 
   const app = Fastify({
     logger: { level: config.logLevel },
