@@ -68,8 +68,11 @@ function buildBody(request: DispatchRequest): Record<string, unknown> {
   }
   const wire = request.effortSelection.wire;
   if (wire) {
-    // Compatible endpoints vary; pass the mapped field through at top level.
-    body[wire.field] = wire.value;
+    // Compatible endpoints (Ollama, LM Studio, vLLM, llama.cpp, gateways) use
+    // the top-level "reasoning_effort" key; a dotted "reasoning.effort" key
+    // is not a nested field and would be ignored or rejected by real servers.
+    const field = wire.field === "reasoning.effort" ? "reasoning_effort" : wire.field;
+    body[field] = wire.value;
   }
   if (request.temperature != null) body["temperature"] = request.temperature;
   return body;

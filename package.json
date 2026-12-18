@@ -39,5 +39,9 @@
     "tsx": "4.23.16",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "fflate": "0.8.4"
   }
 }

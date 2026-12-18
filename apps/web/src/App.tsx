@@ -19,6 +19,7 @@ interface AppState {
   streamingText: string;
   activeRunId: string | null;
   runState: string;
+  runStateVersion: number;
   error: string | null;
   showSettings: boolean;
   sidebarOpen: boolean;
@@ -39,6 +40,7 @@ export default function App() {
     streamingText: "",
     activeRunId: null,
     runState: "idle",
+    runStateVersion: 0,
     error: null,
     showSettings: false,
     sidebarOpen: false,
@@ -135,9 +137,32 @@ export default function App() {
       .catch(() => setConnected(false));
   }, [refreshChats, loadModelPicker]);
 
-  const subscribeToRun = useCallback((runId: string, messageId: string) => {
+  const subscribeToRun = useCallback((runId: string, messageId: string, stateVersion = 0) => {
     streamCleanup.current?.();
-    setState((s) => ({ ...s, activeRunId: runId, streamingMessageId: messageId, streamingText: "", runState: "running" }));
+    setState((s) => ({
+      ...s,
+      activeRunId: runId,
+      streamingMessageId: messageId,
+      streamingText: "",
+      runState: "running",
+      runStateVersion: stateVersion,
+      // Show the assistant placeholder immediately; deltas append to it.
+      messages: s.messages.some((m) => m.id === messageId)
+        ? s.messages
+        : [
+            ...s.messages,
+            {
+              id: messageId,
+              chatId: s.activeChatId ?? "",
+              branchId: s.activeBranchId ?? "",
+              parentId: null,
+              role: "assistant",
+              content: "",
+              status: "streaming",
+              createdAt: new Date().toISOString(),
+            } as Message,
+          ],
+    }));
 
     const cleanup = openRunStream(
       runId,
@@ -147,10 +172,25 @@ export default function App() {
             case "response.delta":
               return { ...s, streamingText: s.streamingText + (event as { text: string }).text };
             case "status":
-              return { ...s, runState: (event as { state: string }).state };
+              return { ...s, runState: (event as { state: string }).state, runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0) };
             case "terminal": {
-              const terminal = event as { state: string };
-              return { ...s, runState: terminal.state, activeRunId: null };
+              const terminal = event as { state: string; finalMessageId?: string | null };
+              // Reconcile the final content: the persisted message wins even
+              // when no or partial deltas arrived. Then close the stream.
+              const finalId = terminal.finalMessageId ?? s.streamingMessageId;
+              const finalText = finalId === s.streamingMessageId ? s.streamingText : null;
+              streamCleanup.current?.();
+              streamCleanup.current = null;
+              return {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === finalId && finalText != null && finalText.length > 0
+                    ? { ...m, content: finalText, status: terminal.state === "completed" ? "complete" : terminal.state === "cancelled" ? "cancelled" : "partial" }
+                    : m,
+                ),
+                runState: terminal.state,
+                activeRunId: null,
+              };
             }
             default:
               return s;
@@ -158,19 +198,30 @@ export default function App() {
         });
       },
       () => {
-        // Reconnect handled internally; surface a soft error.
+        // Reconnect is attempted internally; a permanent failure surfaces a
+        // soft error without clearing the partial answer.
       },
     );
     streamCleanup.current = cleanup;
   }, []);
 
-  // Flush streaming text into the message list when a run ends.
+  // Flush streaming text into the message list when a run ends. When no
+  // streamed text arrived (deltas missed, stream closed early), reload the
+  // chat so the persisted answer wins over the empty placeholder.
   useEffect(() => {
     if (state.runState === "idle" || state.runState === "running") return;
-    if (!state.streamingMessageId || !state.streamingText) return;
+    if (!state.streamingMessageId) return;
     const msgId = state.streamingMessageId;
     const text = state.streamingText;
     const runState = state.runState;
+    if (!text) {
+      const chatId = state.activeChatId;
+      const branchId = state.activeBranchId;
+      if (chatId) {
+        void loadChat(chatId, branchId ?? undefined);
+      }
+      return;
+    }
     setState((s) => ({
       ...s,
       messages: s.messages.map((m) =>
@@ -181,21 +232,29 @@ export default function App() {
       streamingMessageId: null,
       streamingText: "",
     }));
-  }, [state.runState, state.streamingMessageId, state.streamingText]);
+  }, [state.runState, state.streamingMessageId, state.streamingText, state.activeChatId, state.activeBranchId, loadChat]);
 
   useEffect(() => () => streamCleanup.current?.(), []);
 
   const handleSubmit = useCallback(
-    async (text: string, effort: string, detail: string, workScope: string) => {
+    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = []) => {
       if (!state.activeChatId) return;
       if (hasConnection && !selectedModel) {
         setState((s) => ({ ...s, error: "Choose a model in the header before sending." }));
         return;
       }
       setState((s) => ({ ...s, error: null }));
-      const [connectionId, modelId] = selectedModel ? selectedModel.split(":") : [undefined, undefined];
+      const selected = models.find((m) => m["connection_id"] + ":" + m["model_id"] === selectedModel);
+      if (!selected) {
+        setState((s) => ({ ...s, error: "Select a configured model before sending." }));
+        return;
+      }
+      const connectionId = String(selected["connection_id"]);
+      const modelId = String(selected["model_id"]);
       try {
         const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
+        // Opaque catalog row identity when available; structured pair otherwise.
+        const modelRefId = selected["id"] != null ? String(selected["id"]) : undefined;
         const res = await api.submitTurn(state.activeChatId, {
           text,
           branchId: state.activeBranchId ?? undefined,
@@ -203,8 +262,10 @@ export default function App() {
           effort: effort === "auto" ? undefined : effort,
           detail,
           workScope,
-          connectionId: connectionId ?? undefined,
-          modelId: modelId ?? undefined,
+          attachmentIds,
+          connectionId: modelRefId ? undefined : connectionId,
+          modelId: modelRefId ? undefined : modelId,
+          modelRefId,
           idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         });
         setState((s) => ({
@@ -212,9 +273,9 @@ export default function App() {
           messages: [
             ...s.messages,
             {
-              id: `tmp_user_${Date.now()}`,
+              id: res.userMessageId,
               chatId: state.activeChatId!,
-              branchId: "",
+              branchId: res.branchId ?? s.activeBranchId ?? "",
               parentId: null,
               role: "user",
               content: text,
@@ -222,25 +283,34 @@ export default function App() {
               createdAt: new Date().toISOString(),
             } as Message,
           ],
+          activeBranchId: res.branchId ?? s.activeBranchId,
         }));
-        subscribeToRun(res.runId, res.messageId);
+        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
         void refreshChats();
       } catch (err) {
         setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
       }
     },
-    [state.activeChatId, state.activeBranchId, state.messages, hasConnection, selectedModel, refreshChats, subscribeToRun],
+    [state.activeChatId, state.activeBranchId, state.messages, hasConnection, selectedModel, models, refreshChats, subscribeToRun],
   );
 
   const handleStop = useCallback(async () => {
     if (!state.activeRunId) return;
     try {
-      await api.runAction(state.activeRunId, { action: "cancel", expectedStateVersion: 0 });
+      // Track the version the server last reported; a conflict reloads and
+      // reconciles already-terminal runs instead of failing silently.
+      await api.runAction(state.activeRunId, { action: "cancel", expectedStateVersion: state.runStateVersion });
       setState((s) => ({ ...s, runState: "cancelled", activeRunId: null }));
     } catch (err) {
-      setState((s) => ({ ...s, error: String(err) }));
+      // 409: the run already reached a terminal state. Reload so the
+      // persisted answer replaces the streaming placeholder.
+      const chatId = state.activeChatId;
+      const branchId = state.activeBranchId;
+      setState((s) => ({ ...s, runState: "idle", activeRunId: null }));
+      if (chatId) void loadChat(chatId, branchId ?? undefined);
+      if (!(err instanceof ApiError)) setState((s) => ({ ...s, error: String(err) }));
     }
-  }, [state.activeRunId]);
+  }, [state.activeRunId, state.runStateVersion, state.activeChatId, state.activeBranchId, loadChat]);
 
   const handleNewChat = useCallback(async (temporary = false) => {
     try {
@@ -271,7 +341,8 @@ export default function App() {
   }, []);
 
   const handleAttach = useCallback(async (file: File) => {
-    await api.uploadSource(file, state.activeChatId ?? undefined);
+    const res = await api.uploadSource(file, state.activeChatId ?? undefined);
+    return { attachmentId: (res as { attachmentId?: string }).attachmentId };
   }, [state.activeChatId]);
 
   if (connected === null) {
@@ -353,7 +424,7 @@ export default function App() {
         <main className="transcript" aria-label="Conversation">
           <div className="reading-column">
             {state.messages.length === 0 && !state.streamingMessageId ? (
-              <EmptyState onExample={(t) => handleSubmit(t, "auto", "adaptive", "chat")} />
+              <EmptyState onExample={(t) => handleSubmit(t, "auto", "adaptive", "chat", [])} />
             ) : (
               state.messages.map((message) => (
                 <MessageView
@@ -406,15 +477,6 @@ export default function App() {
                 />
               ))
             )}
-            {state.streamingMessageId && (
-              <div className="message" aria-live="polite">
-                <span className="message-role">Assistant</span>
-                <div className="message-content">
-                  <Markdown text={state.streamingText} />
-                  {state.runState === "running" && <span className="partial-badge">streaming…</span>}
-                </div>
-              </div>
-            )}
           </div>
         </main>
 
@@ -423,7 +485,7 @@ export default function App() {
             <Composer
               onSubmit={handleSubmit}
               onStop={handleStop}
-              isStreaming={state.runState === "running"}
+              isStreaming={state.runState === "running" && state.streamingMessageId != null}
               disabled={!state.activeChatId}
               chatId={state.activeChatId}
               branchId={state.activeBranchId}
@@ -490,7 +552,8 @@ function MessageView({ message, isStreaming, streamingText, onBranch, onFork, on
       <span className="message-role">{message.role === "user" ? "You" : "Assistant"}</span>
       <div className="message-content">
         <Markdown text={content} />
-        {message.status === "partial" && <span className="partial-badge">partial</span>}
+        {isStreaming && <span className="partial-badge">streaming…</span>}
+        {message.status === "partial" && !isStreaming && <span className="partial-badge">partial</span>}
         {message.status === "cancelled" && <span className="partial-badge">stopped</span>}
       </div>
       <div className="message-actions">

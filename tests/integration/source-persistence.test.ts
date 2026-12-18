@@ -1,9 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+/** The server issues a one-time setup secret into its data dir at startup. */
+function issuedSetupSecret(dataDir: string): string {
+  return readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+}
+
 
 /**
  * Source persistence integration test. Creates a source through the API,
@@ -53,7 +59,7 @@ describe("source persistence", () => {
     await startServer();
     const res = await api("/api/v1/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ setupSecret: "src-setup", password: "strong-password-123" }),
+      body: JSON.stringify({ setupSecret: issuedSetupSecret(dataDir), password: "strong-password-123" }),
     });
     expect(res.status).toBe(201);
     cookie = grabCookie(res);

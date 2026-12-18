@@ -1,9 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+/** The server issues a one-time setup secret into its data dir at startup. */
+function issuedSetupSecret(dataDir: string): string {
+  return readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+}
+
 
 let handles: ServerHandles;
 let baseUrl: string;
@@ -11,6 +17,7 @@ let cookie = "";
 
 beforeAll(async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), "noesis-adda-"));
+  const bootstrapDataDir = join(tmpDir, "data");
   const masterKeyPath = join(tmpDir, "master.key");
   writeFileSync(masterKeyPath, "addendum-a-master-key-32-characters!");
   handles = await buildServer({
@@ -27,7 +34,7 @@ beforeAll(async () => {
   const res = await fetch(`${baseUrl}/api/v1/bootstrap`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ setupSecret: "adda-setup", password: "strong-password-123" }),
+    body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "strong-password-123" }),
   });
   cookie = (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
 });
@@ -57,6 +64,8 @@ describe("A: provider presets and model catalog", () => {
     for (const expected of ["openai", "anthropic", "google", "openrouter", "ollama", "lmstudio", "vllm", "llamacpp", "custom"]) {
       expect(ids).toContain(expected);
     }
+    expect(ids.slice(0, 5)).toEqual(["freeinference-staging", "freeinference", "opencode-go", "openrouter", "nvidia-nim"]);
+    expect(new Set(ids).size).toBe(ids.length);
     const ollama = body.presets.find((p: { id: string }) => p.id === "ollama");
     expect(ollama.local).toBe(true);
     expect(ollama.requiresKey).toBe(false);

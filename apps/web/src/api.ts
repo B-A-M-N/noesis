@@ -48,7 +48,15 @@ export interface ChatDetailResponse {
   headMessageId?: string | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
-export interface TurnResponse { messageId: string; runId: string; resolution: EffortSelection; }
+export interface TurnResponse {
+  userMessageId: string;
+  messageId: string;
+  runId: string;
+  branchId: string;
+  headMessageId: string;
+  stateVersion: number;
+  resolution: EffortSelection;
+}
 export interface RunResponse { run: RunView; }
 export interface SearchResponse { results: Array<Record<string, unknown>>; }
 
@@ -60,8 +68,8 @@ export const api = {
   logout: () => request<{ ok: boolean }>("/logout", { method: "POST" }),
 
   listChats: () => request<ChatListResponse>("/chats"),
-  saveDraft: (branchId: string, text: string) =>
-    request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text }) }),
+  saveDraft: (branchId: string, text: string, attachmentIds?: string[]) =>
+    request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text, attachmentIds }) }),
   listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string }> }>("/drafts"),
   getChat: (idOrPath: string) => request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`),
   createChat: (title?: string, temporary?: boolean) =>
@@ -135,31 +143,64 @@ export const api = {
   getContext: (chatId: string) => request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context`),
 };
 
-/** Open an EventSource for a run, reconnecting with Last-Event-ID. */
+/** Open an EventSource for a run, reconnecting with Last-Event-ID.
+ * The server emits named frames (`event: <type>`) whose data is one validated
+ * event object `{ seq, type, at, payload }`. Listeners are registered for
+ * every contract event name plus the default channel; one cursor per run;
+ * replay is deduplicated by seq; the stream closes on terminal, navigation
+ * or permanent errors. */
+const RUN_EVENT_NAMES = [
+  "status", "response.delta", "tool.started", "tool.finished", "evidence.added",
+  "question.added", "claim.added", "decision.recorded", "usage", "input.required",
+  "document.revised", "activity", "terminal",
+] as const;
+
 export function openRunStream(runId: string, onEvent: (event: RunEvent) => void, onError?: () => void): () => void {
   let lastSeq = 0;
   let closed = false;
   let source: EventSource | null = null;
+  let attempts = 0;
+
+  const handleData = (data: string): void => {
+    try {
+      const frame = JSON.parse(data) as { seq?: number; type?: string; payload?: unknown };
+      const seq = typeof frame.seq === "number" ? frame.seq : NaN;
+      // Server frames nest the event body under `payload`; the frame carries
+      // seq and type. Merge so the callback sees one validated event with
+      // runId/seq/type/at and its typed payload fields at top level.
+      const body = (frame.payload ?? {}) as Record<string, unknown>;
+      const resolved = { ...body, type: frame.type, seq: Number.isNaN(seq) ? (body["seq"] as number | undefined) : seq } as unknown as RunEvent & { seq: number };
+      if (typeof resolved.seq === "number" && !Number.isNaN(resolved.seq)) {
+        if (resolved.seq <= lastSeq) return; // deduplicate replayed events
+        lastSeq = resolved.seq;
+      }
+      onEvent(resolved as RunEvent);
+    } catch {
+      // ignore malformed frames
+    }
+  };
 
   const connect = () => {
     if (closed) return;
-    const url = `${BASE}/runs/${encodeURIComponent(runId)}/events`;
+    const url = `${BASE}/runs/${encodeURIComponent(runId)}/events${lastSeq > 0 ? `?lastEventId=${lastSeq}` : ""}`;
     source = new EventSource(url);
-    source.onmessage = (e) => {
-      try {
-        const event = JSON.parse(e.data) as RunEvent;
-        if (typeof event.seq === "number") lastSeq = Math.max(lastSeq, event.seq);
-        onEvent(event);
-      } catch {
-        // ignore malformed events
-      }
-    };
+    for (const name of RUN_EVENT_NAMES) {
+      source.addEventListener(name, (e) => handleData((e as MessageEvent).data));
+    }
+    // Also accept default-message frames (no event name) for compatibility.
+    source.onmessage = (e) => handleData(e.data);
     source.onerror = () => {
       source?.close();
-      if (!closed) {
+      source = null;
+      if (closed) return;
+      attempts += 1;
+      if (attempts > 5) {
         onError?.();
-        setTimeout(connect, 1500);
+        closed = true;
+        return;
       }
+      onError?.();
+      setTimeout(connect, Math.min(1500 * attempts, 5000));
     };
   };
 
@@ -167,5 +208,6 @@ export function openRunStream(runId: string, onEvent: (event: RunEvent) => void,
   return () => {
     closed = true;
     source?.close();
+    source = null;
   };
 }

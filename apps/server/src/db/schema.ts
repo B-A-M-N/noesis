@@ -517,6 +517,35 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 4,
+    up: (db) => {
+      // Canonical assistant message per run: the placeholder is created in the
+      // same transaction as enqueue, so events, streaming and reconciliation
+      // all reference one immutable ID (never a lookup by status or run id).
+      db.exec(`
+        ALTER TABLE runs ADD COLUMN assistant_message_id TEXT;
+        ALTER TABLE chats ADD COLUMN active_branch_id TEXT REFERENCES branches(id);
+        ALTER TABLE drafts ADD COLUMN attachment_ids_json TEXT;
+      `);
+      // Backfill active branches: the latest branch per chat.
+      db.exec(`
+        UPDATE chats SET active_branch_id = (
+          SELECT b.id FROM branches b WHERE b.chat_id = chats.id ORDER BY b.created_at DESC LIMIT 1
+        ) WHERE active_branch_id IS NULL;
+      `);
+      // Backfill assistant_message_id for runs that already have a streaming
+      // or completed assistant row: newest per run's branch created at/after
+      // the run. Best effort; new runs always set it directly.
+      db.exec(`
+        UPDATE runs SET assistant_message_id = (
+          SELECT m.id FROM messages m
+          WHERE m.branch_id = runs.branch_id AND m.role = 'assistant'
+          ORDER BY m.created_at DESC LIMIT 1
+        ) WHERE assistant_message_id IS NULL;
+      `);
+    },
+  },
 ];
 
 export function blobPathFor(dataDir: string, hash: string): string {

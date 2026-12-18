@@ -1,16 +1,24 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+/** The server issues a one-time setup secret into its data dir at startup. */
+function issuedSetupSecret(dataDir: string): string {
+  return readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+}
+
 
 let handles: ServerHandles;
 let baseUrl: string;
 let cookie: string;
+let bootstrapDataDir: string;
 
 beforeAll(async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), "noesis-api-"));
+  bootstrapDataDir = join(tmpDir, "data");
   const masterKeyPath = join(tmpDir, "master.key");
   writeFileSync(masterKeyPath, "api-test-master-key-32-characters-long!!");
   handles = await buildServer({
@@ -54,7 +62,7 @@ describe("HTTP API", () => {
   it("bootstrap creates owner and session", async () => {
     const res = await api("/api/v1/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ setupSecret: "test-setup", password: "strong-password-123" }),
+      body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "strong-password-123" }),
     });
     expect(res.status).toBe(201);
     cookie = grabCookie(res);
@@ -64,7 +72,7 @@ describe("HTTP API", () => {
   it("bootstrap is rejected when already bootstrapped", async () => {
     const res = await api("/api/v1/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ setupSecret: "test-setup", password: "another-password-123" }),
+      body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "another-password-123" }),
     });
     expect(res.status).toBe(409);
   });

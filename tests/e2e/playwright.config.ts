@@ -1,4 +1,16 @@
 import { defineConfig } from "@playwright/test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+// Private per-run fixture directory: no shared /tmp state between runs.
+const e2eDataDir = mkdtempSync(join(tmpdir(), "noesis-e2e-"));
+const masterKeyPath = join(e2eDataDir, "master.key");
+writeFileSync(masterKeyPath, "e2e-master-key-32-characters-long!!", { mode: 0o600 });
+const serverEntry = join(repoRoot, "apps", "server", "dist", "main.js");
+const webRoot = join(repoRoot, "apps", "web", "dist");
 
 export default defineConfig({
   testDir: ".",
@@ -10,18 +22,18 @@ export default defineConfig({
     baseURL: "http://127.0.0.1:8787",
     trace: "on-first-retry",
   },
-  // Master key + data dir are created by the webServer command below.
+  // Master key + data dir are created fresh per run above.
   webServer: {
-    command: "sh -c 'rm -rf /tmp/noesis-e2e-data && mkdir -p /tmp/noesis-e2e-data && printf e2e-master-key-32-characters-long!! > /tmp/noesis-e2e-master.key && node --enable-source-maps /home/bamn/Noesis/apps/server/dist/main.js'",
+    command: `node --enable-source-maps "${serverEntry}"`,
     url: "http://127.0.0.1:8787/api/v1/health",
     reuseExistingServer: false,
     timeout: 30_000,
     env: {
-      NOESIS_DATA_DIR: "/tmp/noesis-e2e-data",
-      NOESIS_MASTER_KEY: "/tmp/noesis-e2e-master.key",
+      NOESIS_DATA_DIR: e2eDataDir,
+      NOESIS_MASTER_KEY: masterKeyPath,
       NOESIS_PORT: "8787",
       NOESIS_LOG_LEVEL: "error",
-      NOESIS_WEB_ROOT: "/home/bamn/Noesis/apps/web/dist",
+      NOESIS_WEB_ROOT: webRoot,
     },
   },
   projects: [

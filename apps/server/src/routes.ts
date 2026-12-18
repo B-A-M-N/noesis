@@ -61,10 +61,15 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const body = validate(BootstrapRequest, request.body, reply);
     if (!body) return;
     const storedHash = repo.getSetupSecretHash();
-    if (storedHash != null && hashSetupSecret(body.setupSecret) !== storedHash) return forbidden(reply, "Setup secret does not match");
+    // A locally issued secret is mandatory: the stored hash must exist and
+    // match. When none was issued (operator-provisioned), the request must
+    // still supply the exact stored secret.
+    if (storedHash == null || hashSetupSecret(body.setupSecret) !== storedHash) {
+      return forbidden(reply, "Setup secret does not match the one issued at first start (see the server log)");
+    }
     const { hash, salt } = hashPassword(body.password);
     const userId = repo.createUser(hash, salt);
-    repo.markBootstrapped(null);
+    repo.markBootstrapped(storedHash);
     const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
     setSessionCookie(reply, token, expiresAt);
     return reply.code(201).send({ ok: true, userId });
@@ -111,9 +116,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.post("/api/v1/chats", async (request, reply) => {
     const body = validate(CreateChatRequest, request.body ?? {}, reply);
     if (!body) return;
+    // The server owns the expiry. The repository clamps any requested TTL to
+    // the maximum and applies the default when none is given, so a temporary
+    // chat always has a bounded lifetime regardless of what the client sends.
     const expiresAt = body.temporary && body.temporaryTtlMinutes
       ? new Date(Date.now() + body.temporaryTtlMinutes * 60_000).toISOString()
-      : null;
+      : body.temporary
+        ? new Date(Date.now() + Repository.TEMPORARY_DEFAULT_TTL_MS).toISOString()
+        : null;
     const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null, {
       temporary: body.temporary,
       temporaryExpiresAt: expiresAt,
@@ -133,16 +143,19 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     if (!chat) return notFound(reply, "Chat not found");
     const branches = repo.listBranches(id);
     const query = (request.query as { branchId?: string }).branchId;
-    // When a branch is requested return exactly one ordered ancestor path;
-    // otherwise return all branches' messages (legacy view).
-    if (query) {
-      const branch = repo.getBranch(query);
-      if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
-      const path = repo.ancestorPath(query);
-      return { chat, branches, messages: path, activeBranchId: query, headMessageId: branch.head_message_id };
+    // Resolve the branch in this order: explicit query, persisted active
+    // branch, first branch. Exactly one ordered ancestor path is returned.
+    const resolvedBranchId = query ?? chat.active_branch_id ?? branches[0]?.id;
+    if (resolvedBranchId) {
+      const branch = repo.getBranch(resolvedBranchId);
+      if (branch && branch.chat_id === id) {
+        const path = repo.ancestorPath(resolvedBranchId);
+        return { chat, branches, messages: path, activeBranchId: resolvedBranchId, headMessageId: branch.head_message_id };
+      }
+      if (query) return notFound(reply, "Branch not found");
     }
     const messages = branches.flatMap((b) => repo.listMessages(b.id));
-    return { chat, branches, messages };
+    return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
   app.patch("/api/v1/chats/:id", async (request, reply) => {
@@ -173,10 +186,11 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     if (!body) return;
     // Escape FTS5 special characters and wrap as a phrase query.
     const ftsQuery = `"${body.q.replace(/"/g, '""')}"`;
+    // Temporary chats never appear in ordinary search, whatever their expiry.
     const rows = ctx.db.prepare(
       `SELECT m.id, m.chat_id, m.branch_id, m.role, m.content, m.created_at, c.title AS chat_title
        FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
-       WHERE message_fts MATCH ? ORDER BY rank LIMIT ?`
+       WHERE message_fts MATCH ? AND c.temporary = 0 ORDER BY rank LIMIT ?`
     ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
     return { results: rows.map(redactSecrets) };
   });
@@ -221,6 +235,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       }
       const newHead = idMap.get(body.fromMessageId) ?? null;
       if (newHead) repo.setBranchHead(newBranch.id, newHead);
+      repo.updateChat(newChat.id, { activeBranchId: newBranch.id });
       const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
       repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
       return reply.code(201).send(response);
@@ -229,6 +244,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     // Branch here: alternate continuation within the same chat through the
     // selected message. Empty child branch ends on the inherited ancestor.
     const branch = repo.createBranch(id, sourceBranch.id, body.fromMessageId);
+    repo.updateChat(id, { activeBranchId: branch.id });
     const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
     repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
     return reply.code(201).send(response);
@@ -349,19 +365,16 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
 
-    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
-    if (existing) {
-      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
-      return conflict(reply, "Idempotency key reused with a different payload");
-    }
-
-    const branchId = body.branchId ?? repo.listBranches(id)[0]?.id;
+    // Resolve the branch before anything else. An explicit branch wins;
+    // otherwise the chat's persisted active branch; otherwise the first.
+    const branchId = body.branchId ?? chat.active_branch_id ?? repo.listBranches(id)[0]?.id;
     if (!branchId) return notFound(reply, "No branch available");
     const branch = repo.getBranch(branchId);
     if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
 
-    // Referenced objects must exist: a turn naming missing attachments or
-    // sources would freeze a run that cannot honor its declared inputs.
+    // Referenced objects must exist before any mutation: a turn naming
+    // missing attachments or sources would freeze a run that cannot honor
+    // its declared inputs.
     for (const sourceId of body.sourceScopeIds) {
       if (!ctx.sources.getSource(sourceId)) return notFound(reply, `Source ${sourceId} not found`);
     }
@@ -370,40 +383,65 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       if (!row) return notFound(reply, `Attachment ${attachmentId} not found`);
     }
 
-    const parentMessageId = body.parentMessageId ?? branch.head_message_id;
-    // Atomically check the expected head, append, and advance the head.
-    const appended = repo.appendMessageAtHead({
-      chatId: id,
-      branchId,
-      expectedHeadMessageId: body.expectedHeadMessageId ?? parentMessageId,
-      role: "user",
-      content: body.text,
-      status: "complete",
-      settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
-    });
-    if (!appended.ok) {
-      return conflict(reply, "Branch head changed; reload and resubmit against the current head", {
-        expectedHead: body.expectedHeadMessageId ?? null,
-        actualHead: appended.actualHead,
-      });
+    // Resolve the model selection BEFORE any mutation so an invalid selection
+    // cannot append a message, change the title or create a run.
+    let connectionId: string | null = null;
+    let modelId: string | null = null;
+    if (body.modelRefId != null) {
+      // Opaque catalog row identity — no colon-splitting, no ambiguity.
+      const catalogRow = ctx.db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
+      if (!catalogRow) return unprocessable(reply, "Selected model no longer exists in the catalog; pick a model again", { modelRefId: body.modelRefId });
+      connectionId = catalogRow.connection_id;
+      modelId = catalogRow.model_id;
+    } else if (body.connectionId != null) {
+      connectionId = body.connectionId;
+      if (!repo.getConnection(connectionId)) return notFound(reply, "Connection not found");
+      modelId = body.modelId ?? (repo.getConnection(connectionId)?.["default_model_id"] as string | null) ?? null;
+    } else if (body.modelId != null) {
+      // Explicit model id without a connection: require exactly one owning
+      // connection, otherwise the request is ambiguous.
+      const owners = ctx.db.prepare("SELECT connection_id FROM models WHERE model_id = ?").all(body.modelId) as Array<{ connection_id: string }>;
+      const distinct = [...new Set(owners.map((o) => o.connection_id))];
+      if (distinct.length === 0) return unprocessable(reply, `Model "${body.modelId}" is not in any connection catalog`);
+      if (distinct.length > 1) {
+        return unprocessable(reply, `Model "${body.modelId}" exists in ${distinct.length} connections; select a specific model`, {
+          modelRefIds: ctx.db.prepare(`SELECT id FROM models WHERE model_id = ? AND connection_id IN (${distinct.map(() => "?").join(",")})`).all(...distinct).map((r) => (r as { id: string }).id),
+        });
+      }
+      connectionId = distinct[0]!;
+      modelId = body.modelId;
+    } else {
+      // Fall back to the persisted per-chat model (from the last turn) then the connection default.
+      const lastAssistant = ctx.db.prepare(
+        `SELECT settings_json FROM messages WHERE chat_id = ? AND role = 'assistant' AND settings_json IS NOT NULL ORDER BY created_at DESC LIMIT 1`,
+      ).get(id) as { settings_json: string } | undefined;
+      if (lastAssistant) {
+        const settings = JSON.parse(lastAssistant.settings_json) as { connectionId?: string | null; model?: string | null };
+        if (settings.connectionId && settings.model) {
+          connectionId = settings.connectionId;
+          modelId = settings.model;
+        }
+      }
+      if (modelId == null) {
+        const defaults = repo.listConnections(userId).filter((c) => c["default_model_id"] != null && c["enabled"] !== 0);
+        if (defaults.length === 1) {
+          connectionId = defaults[0]!["id"] as string;
+          modelId = defaults[0]!["default_model_id"] as string;
+        } else if (defaults.length > 1) {
+          return unprocessable(reply, "Multiple connections have default models; select a model for this turn");
+        }
+      }
     }
-    const userMessage = appended.message;
-    // Local automatic title from the first user message — no model call.
-    if (chat.title === "New chat" && body.text.trim()) {
-      const derived = body.text.trim().replace(/\s+/g, " ").slice(0, 60);
-      repo.updateChat(id, { title: derived.length < body.text.trim().length ? `${derived}…` : derived });
-    }
-
-    const connectionId = body.connectionId ?? (repo.listConnections(currentUser(request))[0]?.["id"] as string | undefined) ?? null;
-    const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
-    const modelId = body.modelId ?? (connection?.["default_model_id"] as string | null) ?? null;
-    // No implicit first-row routing: a connection without a default model must
-    // be chosen explicitly per turn rather than silently resolved.
+    // No implicit first-row routing: a resolvable connection without a model
+    // must be chosen explicitly per turn.
     if (connectionId != null && modelId == null) {
       return unprocessable(reply, "No default model is configured for this connection; select a model for this turn or set a default", {
         connectionId,
         models: ctx.db.prepare("SELECT model_id FROM models WHERE connection_id = ? ORDER BY model_id").all(connectionId).map((r) => (r as { model_id: string }).model_id),
       });
+    }
+    if (modelId == null) {
+      return unprocessable(reply, "No model is configured; add a connection and select a model before sending");
     }
 
     const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
@@ -416,20 +454,56 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const budget = body.budget
       ? { ...defaultBudgetFor(body.workScope), ...body.budget }
       : defaultBudgetFor(body.workScope);
-    const run = repo.createRun({
-      chatId: id, branchId, parentMessageId: userMessage.id, workScope: body.workScope,
-      connectionId: connectionId ?? null, modelId, budget,
-      frozenInput: { text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds, effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope },
-    });
-    ctx.enqueueRun(run.id);
 
-    const assistantMessage = repo.appendMessage({
-      chatId: id, branchId, parentMessageId: userMessage.id, role: "assistant", content: "", status: "streaming",
-      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId: connectionId ?? null },
+    // Omitted expectedHeadMessageId = "I accept whatever the current head is"
+    // (single-client convenience). Explicit null = "I expect an empty branch".
+    const expectedHead = body.expectedHeadMessageId === undefined ? branch.head_message_id : body.expectedHeadMessageId;
+    const appended = repo.submitTurn({
+      userId,
+      idempotencyKey: body.idempotencyKey,
+      requestDigest: digest(body),
+      chatId: id,
+      branchId,
+      expectedHeadMessageId: expectedHead,
+      text: body.text,
+      settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
+      run: {
+        workScope: body.workScope,
+        connectionId,
+        modelId,
+        budget,
+        frozenInput: {
+          text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds,
+          effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope,
+          writeFormat: body.writeFormat ?? null,
+        },
+      },
+      assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
+      deriveTitle: true,
     });
+    if (!appended.ok) {
+      if (appended.reason === "replayed") return reply.code(202).send(appended.response);
+      if (appended.reason === "idempotency_conflict") {
+        return conflict(reply, "Idempotency key reused with a different payload");
+      }
+      return conflict(reply, "Branch head changed; reload and resubmit against the current head", {
+        expectedHead: expectedHead,
+        actualHead: appended.actualHead,
+      });
+    }
 
-    const response = { messageId: assistantMessage.id, runId: run.id, resolution: toEffortSelection(resolution) };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    // The chat's persisted active branch follows the latest interaction.
+    if (chat.active_branch_id !== branchId) repo.updateChat(id, { activeBranchId: branchId });
+    ctx.enqueueRun(appended.run.id);
+    const response = {
+      userMessageId: appended.userMessage.id,
+      messageId: appended.assistantMessage.id,
+      runId: appended.run.id,
+      branchId,
+      headMessageId: appended.assistantMessage.id,
+      stateVersion: appended.run.state_version,
+      resolution: toEffortSelection(resolution),
+    };
     return reply.code(202).send(response);
   });
 
@@ -565,6 +639,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       case "select_answer":
         if (!body.selectedMessageId) return unprocessable(reply, "selectedMessageId required");
         repo.setBranchHead(run.branch_id, body.selectedMessageId);
+        repo.updateChat(run.chat_id, { activeBranchId: run.branch_id });
         break;
     }
     return { run: redactSecrets(repo.getRun(id)) };
@@ -583,10 +658,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
 
   app.get("/api/v1/provider-presets", async () => ({
     presets: [
+      { id: "freeinference-staging", label: "FreeInferenceStaging", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/staging/v1", requiresKey: false, local: true, hint: "Staging gateway on the backend host. Separate from production." },
+      { id: "freeinference", label: "FreeInference", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/v1", requiresKey: false, local: true, hint: "Production gateway on the backend host." },
+      { id: "opencode-go", label: "OpenCode Go", kind: "chat_completions", baseUrl: "https://opencode.ai/inference/go/openai/v1", requiresKey: true, local: false, hint: "Go subscription and Console API key. Manual model ID if listing is unavailable." },
+      { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
+      { id: "nvidia-nim", label: "NVIDIA NIM", kind: "chat_completions", baseUrl: "https://integrate.api.nvidia.com/v1", requiresKey: true, local: false, hint: "Hosted NVIDIA API key and full model ID." },
       { id: "openai", label: "OpenAI", kind: "responses", baseUrl: "https://api.openai.com/v1", requiresKey: true, local: false, hint: "API key from platform.openai.com" },
       { id: "anthropic", label: "Anthropic", kind: "chat_completions", baseUrl: "https://api.anthropic.com/v1", requiresKey: true, local: false, hint: "API key from console.anthropic.com" },
       { id: "google", label: "Google Gemini", kind: "chat_completions", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", requiresKey: true, local: false, hint: "API key from aistudio.google.com" },
-      { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
       { id: "ollama", label: "Ollama", kind: "chat_completions", baseUrl: "http://127.0.0.1:11434/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
       { id: "lmstudio", label: "LM Studio", kind: "chat_completions", baseUrl: "http://127.0.0.1:1234/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
       { id: "vllm", label: "vLLM", kind: "chat_completions", baseUrl: "http://127.0.0.1:8000/v1", requiresKey: false, local: true, hint: "Self-hosted endpoint; set the address if remote" },
@@ -1026,9 +1105,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.get("/api/v1/drafts", async (request) => {
     const userId = currentUser(request);
     const rows = ctx.db.prepare(
-      "SELECT d.branch_id, d.text, d.updated_at FROM drafts d WHERE d.user_id = ?",
+      "SELECT d.branch_id, d.text, d.attachment_ids_json, d.updated_at FROM drafts d WHERE d.user_id = ?",
     ).all(userId) as Array<Record<string, unknown>>;
-    return { drafts: rows.map(redactSecrets) };
+    return {
+      drafts: rows.map((r) => {
+        const safe = redactSecrets({ ...r }) as Record<string, unknown>;
+        return { ...safe, attachmentIds: r["attachment_ids_json"] ? JSON.parse(r["attachment_ids_json"] as string) : [] };
+      }),
+    };
   });
 
   app.put("/api/v1/drafts", async (request, reply) => {
@@ -1037,8 +1121,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const userId = currentUser(request);
     const now = new Date().toISOString();
     ctx.db.prepare(
-      "INSERT INTO drafts (id, user_id, branch_id, text, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at",
-    ).run(newId("draft"), userId, body.branchId, body.text, now);
+      "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
+    ).run(newId("draft"), userId, body.branchId, body.text, JSON.stringify(body.attachmentIds ?? []), now);
     return { ok: true };
   });
 

@@ -2,9 +2,11 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { McpClientManager } from "@noesis/sources";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { spawn } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(__dirname, "fixtures", "mcp-stdio-server.mjs");
+const httpFixturePath = join(__dirname, "fixtures", "mcp-http-server.mjs");
 
 describe("MCP stdio transport", () => {
   let mcp: McpClientManager;
@@ -55,5 +57,54 @@ describe("MCP stdio transport", () => {
   it("handles tool errors distinctly", async () => {
     const result = await mcp.callTool("test_stdio", "read_file", { path: "/nonexistent/file" });
     expect(result.isError).toBe(true);
+  });
+});
+
+describe("MCP Streamable HTTP transport", () => {
+  let mcp: McpClientManager;
+  let child: ReturnType<typeof spawn> | null = null;
+  let endpoint = "";
+
+  beforeAll(async () => {
+    mcp = new McpClientManager();
+    child = spawn(process.execPath, [httpFixturePath], { stdio: ["ignore", "pipe", "ignore"] });
+    const line: string = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("HTTP fixture did not start")), 10_000);
+      child!.stdout!.on("data", (chunk: Buffer) => {
+        const text = chunk.toString();
+        const match = text.match(/\{.*"port".*\}/);
+        if (match) { clearTimeout(timer); resolve(match[0]!); }
+      });
+      child!.on("exit", () => { clearTimeout(timer); reject(new Error("HTTP fixture exited")); });
+    });
+    const { port } = JSON.parse(line) as { port: number };
+    endpoint = `http://127.0.0.1:${port}/mcp`;
+  });
+
+  afterAll(async () => {
+    await mcp.disconnectAll();
+    child?.kill("SIGTERM");
+  });
+
+  it("discovers tools over Streamable HTTP", async () => {
+    mcp.registerConfig({ id: "test_http", name: "http-fixture", transport: "streamable_http", endpoint: endpoint!, args: [], cwd: undefined, bearerToken: undefined, approvedToolNames: ["echo"], disabled: false });
+    const discovery = await mcp.discover("test_http", true);
+    expect(discovery.tools.map((t) => t.name)).toContain("echo");
+    const echo = discovery.tools.find((t) => t.name === "echo")!;
+    expect(echo.approved).toBe(true);
+  });
+
+  it("executes an approved tool over Streamable HTTP", async () => {
+    const result = await mcp.callTool("test_http", "echo", { message: "ping" });
+    expect(result.ok).toBe(true);
+    expect(result.content).toContain("echo:ping");
+  });
+
+  it("denies unapproved tools over Streamable HTTP", async () => {
+    mcp.registerConfig({ id: "test_http2", name: "http-fixture-2", transport: "streamable_http", endpoint: endpoint!, args: [], cwd: undefined, bearerToken: undefined, approvedToolNames: [], disabled: false });
+    await mcp.discover("test_http2", true);
+    const result = await mcp.callTool("test_http2", "echo", { message: "x" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("not approved");
   });
 });

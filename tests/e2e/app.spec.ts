@@ -1,4 +1,27 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+// The server issues a one-time setup secret at startup and writes it into its
+// private data dir (/tmp/noesis-e2e-*). Tests must use the issued secret —
+// bootstrap rejects anything else.
+function issuedSetupSecret(): string {
+  const base = "/tmp";
+  const candidates = readdirSync(base)
+    .filter((d) => d.startsWith("noesis-e2e-"))
+    .map((d) => join(base, d))
+    .filter((d) => statSync(d).isDirectory())
+    .sort()
+    .reverse();
+  for (const dir of candidates) {
+    try {
+      return readFileSync(join(dir, "setup-secret"), "utf8").trim();
+    } catch {
+      // try the next directory
+    }
+  }
+  throw new Error("No issued setup secret found under /tmp/noesis-e2e-*");
+}
 
 async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise<void> {
   await page.goto("/");
@@ -11,7 +34,7 @@ async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise
   const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
   if (setupVisible) {
     // Fresh install: create the owner.
-    await page.fill("#setup-secret", "e2e-setup");
+    await page.fill("#setup-secret", issuedSetupSecret());
     await page.fill("#password", "e2e-password-123");
     await page.fill("#confirm", "e2e-password-123");
     await page.click("button[type=submit]");
@@ -71,13 +94,18 @@ test("setup screen shows for fresh install", async ({ page }) => {
 
 test("can bootstrap and see empty state", async ({ page }) => {
   await page.goto("/");
+  // Wait for either pre-auth form before deciding which to fill in.
+  await page
+    .locator("#setup-secret, #password")
+    .first()
+    .waitFor({ state: "visible", timeout: 10_000 });
   const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
   if (!setupVisible) {
     // Already bootstrapped by an earlier test in this run: sign in.
     await page.fill("#password", "e2e-password-123");
     await page.click("button[type=submit]");
   } else {
-    await page.fill("#setup-secret", "e2e-setup");
+    await page.fill("#setup-secret", issuedSetupSecret());
     await page.fill("#password", "e2e-password-123");
     await page.fill("#confirm", "e2e-password-123");
     await page.click("button[type=submit]");
@@ -167,4 +195,51 @@ test("composer and reasoning are reachable on mobile without horizontal scroll",
   await expect(reasoningBtn).toBeVisible();
   await reasoningBtn.click();
   await expect(page.locator(".reasoning-popover")).toBeVisible();
+});
+
+test("sends and receives a message end to end", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await expect(page.locator("h1")).toContainText("What are you working on?");
+  // Provision a controlled loopback provider and register it through the API,
+  // so the send path runs against a real endpoint without credentials.
+  const http = await import("node:http");
+  const provider = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (obj: unknown) => "data: " + JSON.stringify(obj) + "\n\n";
+      res.write(chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "E2E reply" } }] }));
+      res.write(chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  const port = await new Promise<number>((resolve) => provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)));
+  await page.request.post("/api/v1/connections", { data: { name: "e2e-provider", kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: ["e2e-model"], defaultModelId: "e2e-model" } });
+  await page.reload();
+  await expect(page.locator("h1")).toContainText("What are you working on?");
+  // Select THIS test's model explicitly: earlier tests in the run may have
+  // left connections behind whose providers are already closed.
+  const picker = page.locator("select.model-picker");
+  if (await picker.isVisible().catch(() => false)) {
+    const own = picker.locator("option", { hasText: "e2e-model" }).first();
+    if (await own.count()) {
+      await picker.selectOption({ label: "e2e-model" });
+    }
+  }
+  // Create a chat so the composer is enabled (no implicit chat). On narrow
+  // viewports the sidebar is a drawer that must be opened first.
+  await openSidebarIfNeeded(page);
+  await page.getByRole("button", { name: "+ New chat" }).click();
+  await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
+  const input = page.locator("textarea[aria-label='Message input']");
+  await input.scrollIntoViewIfNeeded().catch(() => {});
+  await input.tap().catch(() => input.click());
+  await input.fill("E2E round trip marker");
+  await input.press("Enter");
+  // The user message appears, then the streamed reply arrives through the
+  // SSE pipeline and is rendered in the transcript.
+  await expect(page.locator("article.message", { hasText: "E2E round trip marker" }).first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("article.message", { hasText: "E2E reply" }).first()).toBeVisible({ timeout: 30_000 });
+  provider.close();
 });

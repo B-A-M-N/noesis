@@ -1,11 +1,18 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+
+/** The server issues a one-time setup secret into its data dir at startup. */
+function issuedSetupSecret(dataDir: string): string {
+  return readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+}
+let bootstrapDataDir = "";
+
 
 /**
  * Investigation loop integration test. A controlled provider endpoint returns
@@ -72,6 +79,7 @@ beforeAll(async () => {
   });
 
   const tmpDir = mkdtempSync(join(tmpdir(), "noesis-investigate-"));
+  bootstrapDataDir = join(tmpDir, "data");
   const masterKeyPath = join(tmpDir, "master.key");
   writeFileSync(masterKeyPath, "investigate-test-master-key-32-chars!!");
   handles = await buildServer({
@@ -110,7 +118,7 @@ describe("investigation loop", () => {
   it("bootstrap and add a connection to the controlled provider", async () => {
     const res = await api("/api/v1/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ setupSecret: "inv-setup", password: "strong-password-123" }),
+      body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "strong-password-123" }),
     });
     expect(res.status).toBe(201);
     cookie = grabCookie(res);

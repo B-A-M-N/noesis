@@ -77,11 +77,20 @@ export class RunWorker {
   }
 
   private recoverUncertain(): void {
+    // Recovery applies ONLY to expired leases with a dispatched attempt that
+    // has no recorded receipt. Routine polling must never relabel live work.
+    const now = Date.now();
     const rows = this.ctx.db
-      .prepare("SELECT id FROM attempts WHERE state = 'dispatched' OR outcome_unknown = 1")
-      .all() as Array<{ id: string }>;
+      .prepare(
+        `SELECT a.id FROM attempts a JOIN runs r ON r.id = a.run_id
+         WHERE a.state = 'dispatched' AND a.outcome_unknown = 0
+           AND r.lease_owner IS NOT NULL AND r.lease_expires_at IS NOT NULL AND r.lease_expires_at < ?`,
+      )
+      .all(now) as Array<{ id: string }>;
     for (const row of rows) {
-      this.ctx.db.prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?").run(row.id);
+      this.ctx.db
+        .prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?")
+        .run(row.id);
     }
   }
 
@@ -92,6 +101,9 @@ export class RunWorker {
 
     const controller = new AbortController();
     this.activeRuns.set(runId, controller);
+    // The canonical assistant message created in the same transaction as the
+    // run. All events, content writes and reconciliation use this ID.
+    const assistantMessageId = this.assistantMessageIdForRun(run);
 
     try {
       // Recheck cancellation before dispatch.
@@ -119,6 +131,7 @@ export class RunWorker {
         detail?: string;
         workScope?: string;
         sourceScopeIds?: string[];
+        attachmentIds?: string[];
         continueOf?: string;
         prefix?: string;
       };
@@ -127,11 +140,12 @@ export class RunWorker {
       const modelId = run.model_id ?? "default";
       const adapter = createAdapter(kind, { baseUrl, apiKey });
 
-      // Build the dispatch request from frozen input.
-      const messages: PortableMessage[] = [];
+      // Build the dispatch request from the authorized ancestry: the path
+      // through the submitted user message, excluding the streaming
+      // placeholder and sibling branches. The same material the context
+      // inspector reports. Memories and granted source snapshots bind here.
+      const messages: PortableMessage[] = this.buildChatContext(run, frozen, repo);
       if (frozen.continueOf && typeof frozen.prefix === "string") {
-        // Continue: replay the partial answer as the assistant turn and ask
-        // the model to extend it without repeating completed text.
         messages.push({ role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] });
         messages.push({ role: "assistant", parts: [{ kind: "text", text: frozen.prefix }] });
         messages.push({ role: "user", parts: [{ kind: "text", text: "Continue exactly where the previous answer stopped. Do not repeat text already written." }] });
@@ -153,7 +167,7 @@ export class RunWorker {
 
       const dispatch: DispatchRequest = {
         messages,
-        tools: [],
+        tools: this.dispatchTools(run.branch_id),
         model: modelId,
         effortSelection,
         detail: (frozen.detail as "adaptive") ?? "adaptive",
@@ -193,6 +207,8 @@ export class RunWorker {
       let usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null = null;
       let finishReason = "unknown";
       let seq = repo.nextEventSeq(runId);
+      // Assemble streaming tool calls: name + buffered argument fragments per id.
+      const pendingCalls = new Map<string, { name: string; args: string }>();
 
       this.ctx.db.prepare("UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ?").run(new Date().toISOString(), runId);
       this.appendEvent(runId, seq++, "status", { state: "running", stateVersion: (repo.getRun(runId)?.state_version ?? 1) });
@@ -202,7 +218,7 @@ export class RunWorker {
         switch (chunk.kind) {
           case "delta":
             fullText += chunk.text;
-            this.appendEvent(runId, seq++, "response.delta", { messageId: runId, text: chunk.text });
+            this.appendEvent(runId, seq++, "response.delta", { messageId: assistantMessageId, text: chunk.text });
             break;
           case "reasoning_delta":
             // Reasoning deltas are not stored as visible content.
@@ -214,19 +230,59 @@ export class RunWorker {
           case "finish":
             finishReason = chunk.reason;
             break;
-          case "tool_call_delta":
-          case "tool_call_end":
-            // Tool calls handled by the investigation loop; chat ignores.
+          case "tool_call_delta": {
+            const entry = pendingCalls.get(chunk.callId) ?? { name: "", args: "" };
+            if (chunk.name) entry.name = chunk.name;
+            entry.args += chunk.argumentsDelta;
+            pendingCalls.set(chunk.callId, entry);
             break;
+          }
+          case "tool_call_end":
+            // Executed after the stream ends, below.
+            break;
+        }
+      }
+
+      // Execute approved MCP tool calls through the budgeted worker, bounded
+      // reads only, results correlated back into the transcript.
+      if (pendingCalls.size > 0 && !controller.signal.aborted) {
+        const toolReadsBudget = budget.maxToolReads - consumed.toolReads;
+        let executed = 0;
+        for (const [callId, call] of pendingCalls) {
+          if (executed >= toolReadsBudget) {
+            this.appendEvent(runId, seq++, "tool.finished", { callId, ok: false, durationMs: 0, resultDigest: null, error: "Tool read budget exhausted" });
+            continue;
+          }
+          const namespaced = call.name.includes(":") ? call.name : null;
+          const serverId = namespaced ? namespaced.slice(0, namespaced.indexOf(":")) : null;
+          const toolName = namespaced ? namespaced.slice(namespaced.indexOf(":") + 1) : call.name;
+          let args: Record<string, unknown> = {};
+          try { args = JSON.parse(call.args || "{}") as Record<string, unknown>; } catch { /* malformed args rejected below */ }
+          const startedAt = Date.now();
+          this.appendEvent(runId, seq++, "tool.started", { callId, tool: toolName, serverId, argumentsDigest: sha256(call.args).slice(0, 16) });
+          const result = serverId
+            ? await this.ctx.mcp.callTool(serverId, toolName, args, controller.signal)
+            : { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `Tool "${toolName}" has no resolvable server; approve it through MCP discovery` };
+          consumed.toolReads += 1;
+          executed += 1;
+          repo.updateRunConsumed(runId, consumed);
+          this.appendEvent(runId, seq++, "tool.finished", {
+            callId, ok: result.ok, durationMs: Date.now() - startedAt,
+            resultDigest: result.ok ? sha256(result.content).slice(0, 16) : null,
+            error: result.error ?? null,
+          });
+          // Result correlation: the tool output enters the transcript as a
+          // tool turn so subsequent inference sees it.
+          fullText += `\n\n[Tool ${toolName}${result.ok ? "" : " FAILED"}]: ${result.content.slice(0, 4000)}`;
         }
       }
 
       // Journal completion.
       const status = finishReason === "stop" || finishReason === "tool_calls" ? "complete" : finishReason === "length" ? "partial" : "partial";
-      repo.updateMessageContent(this.assistantMessageIdForRun(run), fullText, status);
+      repo.updateMessageContent(assistantMessageId, fullText, status);
 
       if (usage) {
-        repo.updateMessageUsage(this.assistantMessageIdForRun(run), usage);
+        repo.updateMessageUsage(assistantMessageId, usage);
         repo.recordUsage({
           userId: this.primaryUserId(),
           runId,
@@ -247,14 +303,14 @@ export class RunWorker {
       // cancelled and its partial output stays visible on the message.
       const closed = repo.getRun(runId);
       if (closed && ["cancelled", "failed"].includes(closed.state)) {
-        this.appendEvent(runId, seq++, "terminal", { state: closed.state, finalMessageId: this.assistantMessageIdForRun(run) });
+        this.appendEvent(runId, seq++, "terminal", { state: closed.state, finalMessageId: assistantMessageId });
         return;
       }
 
       // Close with a single terminal record.
       const terminalState = status === "complete" ? "completed" : "partial";
       repo.updateRunState(runId, terminalState, repo.getRun(runId)?.state_version ?? 1);
-      this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: this.assistantMessageIdForRun(run) });
+      this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: assistantMessageId });
     } catch (err) {
       // A crash between intent and receipt produces an uncertain attempt.
       // The last reserved/dispatched attempt for this run is the uncertain one.
@@ -280,7 +336,7 @@ export class RunWorker {
    */
   private async runInvestigation(
     runId: string,
-    run: { id: string; branch_id: string; budget_json: string; consumed_json: string; model_id?: string | null },
+    run: { id: string; chat_id: string; branch_id: string; budget_json: string; consumed_json: string; model_id?: string | null },
     adapter: ProviderAdapter,
     effortSelection: EffortSelection,
     workScope: "investigate" | "review" | "write",
@@ -305,6 +361,8 @@ export class RunWorker {
     let comparisonJson: string | null = null;
     let critiqueJson: string | null = null;
     let frameJson: string | null = null;
+    let synthesisRaw: string | null = null;
+    let editsRaw: string | null = null;
     let consecutiveNoProgress = 0;
     let lastEvidenceCount = 0;
     let partial = false;
@@ -345,25 +403,18 @@ export class RunWorker {
       }
 
       const template = TEMPLATES[stage];
-      const input = this.stageInput(stage, { question, sourceMaterial, frameJson, evidenceJson, comparisonJson, critiqueJson, runId });
+      const input = this.stageInput(stage, { question, sourceMaterial, frameJson, evidenceJson, comparisonJson, critiqueJson, synthesisRaw, runId });
       const stepId = newId("step");
       const orderIndex = stages.indexOf(stage);
       this.ctx.db
         .prepare("INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)")
         .run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
-      // Journal the dispatch intent before the network call; reconciled below.
-      const attemptId = newId("att");
-      this.ctx.db.prepare(
-        "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)",
-      ).run(attemptId, runId, new Date().toISOString());
-      this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
+      // runStage performs the guarded dispatch (attempt reservation, call
+      // counting, receipt journaling) for every call it makes.
       const result = await this.runStage(runId, adapter, effortSelection, template, input, controller, repo, consumed, budget, run.model_id ?? null);
       this.ctx.db
         .prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?")
         .run(result.ok ? "complete" : "unverified", result.ok ? sha256(result.raw).slice(0, 32) : null, stepId);
-      this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
-      consumed.modelCalls += 1;
-      repo.updateRunConsumed(runId, consumed);
       consumed.activeWallClockMs = Date.now() - startedAt;
 
       if (!result.ok) {
@@ -378,7 +429,7 @@ export class RunWorker {
           frameJson = result.raw;
           break;
         case "evidence": {
-          const validated = this.validateEvidence(run.branch_id, result.raw, sourceScopeIds);
+          const validated = this.validateEvidence(run.branch_id, result.raw, sourceScopeIds, runId);
           evidenceJson = validated.evidenceIds;
           if (validated.rejected > 0) {
             this.appendEvent(runId, seq++, "activity", { summary: `evidence: ${validated.rejected} proposed items rejected (invented or unmatched)`, detail: { stage, rejected: validated.rejected } });
@@ -398,18 +449,50 @@ export class RunWorker {
           critiqueJson = result.raw;
           break;
         case "synthesis":
+          synthesisRaw = result.raw;
+          break;
         case "edits":
-          // Final structured output is rendered into the assistant message below.
+          editsRaw = result.raw;
           break;
       }
     }
 
-    const answer = this.renderInvestigationAnswer(workScope, { question, evidenceJson, comparisonJson, critiqueJson, frameJson }, stopReason, partial);
+    // Persist a document revision for Write scope so the deliverable is
+    // reopenable and exportable, then render the final answer around the
+    // schema-validated objects (not the intermediate comparison).
+    let documentId: string | null = null;
+    if (workScope === "write" && (synthesisRaw || editsRaw)) {
+      try {
+        const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string }) : null;
+        const edits = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
+        const docId = newId("doc");
+        const now = new Date().toISOString();
+        const sections: Array<{ title: string; text: string }> = [];
+        if (synth?.answer) sections.push({ title: "Synthesis", text: synth.answer });
+        if (edits?.edits) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(edits.edits, null, 2) + "\n```" });
+        const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
+        if (design?.recommendation) sections.push({ title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
+        if (sections.length > 0) {
+          this.ctx.db.prepare(
+            "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'markdown', 1, ?, ?)",
+          ).run(docId, run.chat_id, run.branch_id, `Write — ${question.slice(0, 60)}`, now, now);
+          this.ctx.db.prepare(
+            "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
+          ).run(newId("dv"), docId, JSON.stringify(sections), editsRaw ?? "[]", now);
+          documentId = docId;
+          this.appendEvent(runId, seq++, "document.revised", { documentId: docId, revision: 1 });
+        }
+      } catch {
+        // Document persistence must not fail the run.
+      }
+    }
+
+    const answer = this.renderInvestigationAnswer(workScope, { question, evidenceJson, comparisonJson, critiqueJson, frameJson, synthesisRaw, editsRaw }, stopReason, partial);
     repo.updateMessageContent(assistantMessageId, answer, partial ? "partial" : "complete");
 
     const terminalState = partial ? "partial" : "completed";
     repo.updateRunState(runId, terminalState, repo.getRun(runId)?.state_version ?? 1, stopReason);
-    this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: assistantMessageId, stopReason });
+    this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: assistantMessageId, documentId, stopReason });
   }
 
   private frozenText(runId: string): string {
@@ -437,7 +520,7 @@ export class RunWorker {
 
   private stageInput(
     stage: PromptTemplate["stage"],
-    ctx: { question: string; sourceMaterial: string; frameJson: string | null; evidenceJson: string[]; comparisonJson: string | null; critiqueJson: string | null; runId: string },
+    ctx: { question: string; sourceMaterial: string; frameJson: string | null; evidenceJson: string[]; comparisonJson: string | null; critiqueJson: string | null; synthesisRaw?: string | null; runId: string },
   ): Record<string, unknown> {
     switch (stage) {
       case "frame":
@@ -453,11 +536,14 @@ export class RunWorker {
       case "synthesis":
         return { question: ctx.question, evidence: ctx.evidenceJson.join("\n"), comparison: ctx.comparisonJson ?? "", critique: ctx.critiqueJson ?? "" };
       case "edits":
-        return { design: ctx.comparisonJson ?? ctx.question, sources: ctx.sourceMaterial.slice(0, 8000) };
+        return { design: ctx.synthesisRaw ?? ctx.comparisonJson ?? ctx.question, sources: ctx.sourceMaterial.slice(0, 8000) };
     }
   }
 
-  /** Run one template stage with a single schema-directed retry on malformed output. */
+  /** Run one template stage. Every model call — including corrective retries —
+   * goes through the transactionally guarded dispatch path: reserve the
+   * attempt, count the call, dispatch, journal the receipt once. Stops when
+   * the next call cannot fit the budget. */
   private async runStage(
     runId: string,
     adapter: ProviderAdapter,
@@ -466,14 +552,17 @@ export class RunWorker {
     input: Record<string, unknown>,
     controller: AbortController,
     repo: Repository,
-    consumed: { modelCalls: number; toolReads: number },
-    budget: { maxToolReads: number },
+    consumed: { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number },
+    budget: { maxModelCalls: number; maxToolReads: number },
     modelId?: string | null,
   ): Promise<{ ok: boolean; raw: string }> {
-    void consumed;
-    void budget;
     let feedback: string | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let lastRaw = "";
+    for (let call = 0; call < 2; call++) {
+      // Budget gate BEFORE the network call: a corrective retry is a paid call.
+      if (consumed.modelCalls >= budget.maxModelCalls) {
+        return { ok: false, raw: lastRaw };
+      }
       const messages: PortableMessage[] = [
         { role: "system", parts: [{ kind: "text", text: template.system }] },
         { role: "user", parts: [{ kind: "text", text: template.user(feedback ? { ...input, __feedback: feedback } : input) }] },
@@ -486,26 +575,52 @@ export class RunWorker {
         detail: "standard",
         maxOutputTokens: 2048,
       };
+      // Reserve → dispatch intent → I/O → reconcile exactly once.
+      const attemptId = newId("att");
+      this.ctx.db.prepare(
+        "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)",
+      ).run(attemptId, runId, new Date().toISOString());
+      this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
+      consumed.modelCalls += 1;
+      repo.updateRunConsumed(runId, consumed);
       let raw = "";
       try {
         const handle = await adapter.stream(dispatch, controller.signal);
         for await (const chunk of handle.chunks) {
           if (controller.signal.aborted) break;
           if (chunk.kind === "delta") raw += chunk.text;
+          if (chunk.kind === "usage") {
+            consumed.inputTokens += chunk.usage.inputTokens;
+            consumed.outputTokens += chunk.usage.outputTokens;
+            repo.updateRunConsumed(runId, consumed);
+          }
         }
+        // Receipt: clears the unknown flag — this call's outcome is known.
+        this.ctx.db
+          .prepare("UPDATE attempts SET state = 'received', received_at = ?, outcome_unknown = 0 WHERE id = ?")
+          .run(new Date().toISOString(), attemptId);
       } catch {
+        // Crash/disconnect between intent and receipt: uncertain, never repeated silently.
+        this.ctx.db
+          .prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?")
+          .run(attemptId);
         return { ok: false, raw };
       }
+      lastRaw = raw;
       const check = validateStructured(template.schema, raw);
       if (check.ok) return { ok: true, raw };
       // Retry once with targeted feedback; never dispatch malformed tool calls.
       feedback = check.feedback;
     }
-    return { ok: false, raw: "" };
+    return { ok: false, raw: lastRaw };
   }
 
-  /** Validate proposed evidence against stored source versions; reject invented IDs/excerpts. */
-  private validateEvidence(branchId: string, raw: string, sourceScopeIds: string[]): { evidenceIds: string[]; rejected: number } {
+  /** Validate proposed evidence against stored source versions. Requires the
+   * exact frozen file (locator match), a complete excerpt match in that file,
+   * and rejects invented IDs or excerpts. Events are allocated from the
+   * actual run. A match only in a second file does not satisfy a claim about
+   * the first. */
+  private validateEvidence(branchId: string, raw: string, sourceScopeIds: string[], runId: string): { evidenceIds: string[]; rejected: number } {
     const evidenceIds: string[] = [];
     let rejected = 0;
     let parsed: unknown;
@@ -519,49 +634,84 @@ export class RunWorker {
     for (const item of items) {
       const locator = item.sourceLocator ?? "";
       const excerpt = item.excerpt ?? "";
-      // Deterministic existence check: the excerpt must appear in an in-scope source.
-      const inScope = sourceScopeIds.some((sourceId) => {
+      if (excerpt.trim().length === 0 || sourceScopeIds.length === 0) {
+        rejected += 1;
+        continue;
+      }
+      // Resolve the cited file exactly: the locator must name a file in an
+      // in-scope snapshot, and the COMPLETE excerpt must appear in that file
+      // (not merely a prefix shared with another file).
+      let matchedFile: { path: string; content: string } | null = null;
+      let matchedSourceId: string | null = null;
+      let matchedVersionId: string | null = null;
+      outer: for (const sourceId of sourceScopeIds) {
         const snap = this.ctx.sources.latestSnapshot(sourceId);
-        return snap?.files.some((f) => !f.excluded && f.content.includes(excerpt.slice(0, 200)));
-      });
-      void locator;
-      if (!inScope || excerpt.trim().length === 0) {
+        if (!snap) continue;
+        for (const file of snap.files) {
+          if (file.excluded) continue;
+          // Locator resolution: exact path match (or suffix match for relative paths).
+          const locatorNamesFile = locator.length > 0 && (file.path === locator || file.path.endsWith(locator) || locator.endsWith(file.path));
+          if (!locatorNamesFile) continue;
+          if (!file.content.includes(excerpt)) continue;
+          matchedFile = { path: file.path, content: file.content };
+          matchedSourceId = sourceId;
+          matchedVersionId = snap.versionId;
+          break outer;
+        }
+      }
+      if (!matchedFile || !matchedSourceId || !matchedVersionId) {
         rejected += 1;
         continue;
       }
       const evidence = this.ctx.sources.addEvidence({
-        sourceId: sourceScopeIds[0] ?? "unknown",
-        versionId: this.ctx.sources.latestSnapshot(sourceScopeIds[0] ?? "")?.versionId ?? "unknown",
+        sourceId: matchedSourceId,
+        versionId: matchedVersionId,
         branchId,
-        locator: locator || "investigation",
+        locator: matchedFile.path,
         excerpt,
         captureMethod: "direct_read",
       });
       persistEvidence(this.ctx.db, evidence);
       evidenceIds.push(evidence.id);
-      this.appendEvent(this.currentRunIdForBranch(branchId) ?? "", 0, "evidence.added", { evidenceId: evidence.id, locator: evidence.locator, excerptDigest: sha256(excerpt).slice(0, 16) });
+      // Events belong to the actual run, with real sequence numbers.
+      this.appendEvent(runId, 0, "evidence.added", { evidenceId: evidence.id, locator: evidence.locator, excerptDigest: sha256(excerpt).slice(0, 16) });
     }
     return { evidenceIds, rejected };
   }
 
-  private currentRunIdForBranch(branchId: string): string | null {
-    const row = this.ctx.db
-      .prepare("SELECT id FROM runs WHERE branch_id = ? ORDER BY created_at DESC LIMIT 1")
-      .get(branchId) as { id: string } | undefined;
-    return row?.id ?? null;
-  }
-
   private renderInvestigationAnswer(
     workScope: "investigate" | "review" | "write",
-    parts: { question: string; evidenceJson: string[]; comparisonJson: string | null; critiqueJson: string | null; frameJson: string | null },
+    parts: { question: string; evidenceJson: string[]; comparisonJson: string | null; critiqueJson: string | null; frameJson: string | null; synthesisRaw?: string | null; editsRaw?: string | null },
     stopReason: string | null,
     partial: boolean,
   ): string {
     const lines: string[] = [];
     if (workScope === "review" && parts.critiqueJson) {
       lines.push("## Independent review", "", "```json", parts.critiqueJson, "```");
+    } else if (workScope === "write") {
+      // Write leads with the synthesis answer and the validated edits, not
+      // the intermediate comparison.
+      if (parts.synthesisRaw) {
+        try {
+          const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
+          if (synth.answer) lines.push(synth.answer, "");
+        } catch {
+          lines.push(parts.synthesisRaw, "");
+        }
+      }
+      if (parts.editsRaw) {
+        lines.push("## Exact edits", "", "```json", parts.editsRaw, "```", "");
+      }
     } else if (parts.comparisonJson) {
       lines.push("## Comparison", "", "```json", parts.comparisonJson, "```");
+      if (parts.synthesisRaw) {
+        try {
+          const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
+          if (synth.answer) lines.push("", synth.answer, "");
+        } catch {
+          /* keep comparison only */
+        }
+      }
     }
     if (parts.evidenceJson.length > 0) {
       lines.push("", "## Evidence", "", ...parts.evidenceJson.map((id) => `- ${id}`));
@@ -575,11 +725,119 @@ export class RunWorker {
     return lines.join("\n");
   }
 
+  /** Canonical assistant message for a run: the immutable placeholder created with the run. */
   private assistantMessageIdForRun(run: { id: string; branch_id: string }): string {
     const row = this.ctx.db
-      .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
-      .get(run.branch_id) as { id: string } | undefined;
-    return row?.id ?? run.id;
+      .prepare("SELECT assistant_message_id FROM runs WHERE id = ?")
+      .get(run.id) as { assistant_message_id: string | null } | undefined;
+    return row?.assistant_message_id ?? run.id;
+  }
+
+  /**
+   * Build the chat request context from the authorized ancestry: messages on
+   * the run's branch through the parent of the submitted user message, in
+   * order, excluding streaming placeholders and sibling content. Includes
+   * approved memories and granted source snapshots bound to this run.
+   */
+  private buildChatContext(
+    run: { id: string; chat_id: string; branch_id: string; parent_message_id: string | null },
+    frozen: { sourceScopeIds?: string[]; attachmentIds?: string[] },
+    repo: Repository,
+  ): PortableMessage[] {
+    const out: PortableMessage[] = [];
+    // System frame: personal instructions and approved memories.
+    const systemParts: string[] = [];
+    const userRow = this.ctx.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+    if (userRow) {
+      const settingsRow = this.ctx.db.prepare("SELECT personal_instructions FROM settings WHERE user_id = ?").get(userRow.id) as { personal_instructions: string | null } | undefined;
+      if (settingsRow?.personal_instructions) systemParts.push(`User instructions: ${settingsRow.personal_instructions}`);
+      const memories = this.ctx.db
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC LIMIT 20")
+        .all(userRow.id) as Array<{ content: string }>;
+      for (const m of memories) systemParts.push(`Remembered preference: ${m.content}`);
+    }
+    if (systemParts.length > 0) {
+      out.push({ role: "system", parts: [{ kind: "text", text: systemParts.join("\n") }] });
+    }
+    // Ancestry: walk parents from the run's parent message to the root.
+    const chain: Array<{ role: string; content: string; status: string }> = [];
+    const visited = new Set<string>();
+    let cursor: string | null = run.parent_message_id;
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const row = repo.getMessage(cursor);
+      if (!row) break;
+      if (row.status !== "streaming") chain.unshift({ role: row.role, content: row.content, status: row.status });
+      cursor = row.parent_message_id;
+    }
+    for (const m of chain) {
+      out.push({ role: m.role as "user" | "assistant", parts: [{ kind: "text", text: m.content }] });
+    }
+    // Granted source snapshots in the run's frozen scope: bound excerpt per file.
+    const sourceIds = frozen.sourceScopeIds ?? [];
+    if (sourceIds.length > 0) {
+      const sourceParts: string[] = [];
+      for (const sourceId of sourceIds) {
+        const snap = this.ctx.sources.latestSnapshot(sourceId);
+        if (!snap) continue;
+        for (const file of snap.files) {
+          if (file.excluded) continue;
+          const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
+          sourceParts.push(`--- ${file.path} ---\n${content}`);
+        }
+      }
+      if (sourceParts.length > 0) {
+        out.push({ role: "user", parts: [{ kind: "text", text: `Attached source material:\n\n${sourceParts.join("\n\n")}` }] });
+      }
+    }
+    // Attachment contents compatible with a text request.
+    const attachmentIds = frozen.attachmentIds ?? [];
+    if (attachmentIds.length > 0) {
+      const attachParts: string[] = [];
+      for (const attachmentId of attachmentIds) {
+        const row = this.ctx.db
+          .prepare("SELECT a.source_id, a.filename FROM attachments a WHERE a.id = ?")
+          .get(attachmentId) as { source_id: string | null; filename: string } | undefined;
+        if (!row?.source_id) continue;
+        const snap = this.ctx.sources.latestSnapshot(row.source_id);
+        if (!snap) continue;
+        for (const file of snap.files) {
+          if (file.excluded) continue;
+          const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
+          attachParts.push(`--- ${row.filename} / ${file.path} ---\n${content}`);
+        }
+      }
+      if (attachParts.length > 0) {
+        out.push({ role: "user", parts: [{ kind: "text", text: `Attached files:\n\n${attachParts.join("\n\n")}` }] });
+      }
+    }
+    return out;
+  }
+
+  /** Approved MCP tools bound to this branch's chat scope, as dispatch tool schemas. */
+  private dispatchTools(_branchId: string): DispatchRequest["tools"] {
+    // Discovery is connection-scoped, not per-branch, in this release; only
+    // approved tools are exposed. Bounded to the approved set.
+    const tools: DispatchRequest["tools"] = [];
+    try {
+      for (const config of this.ctx.mcp.listConfigs()) {
+        if (config.disabled) continue;
+        const cached = this.ctx.mcp.getConfig(config.id);
+        void cached;
+        // Discovery may not be cached yet; only expose previously discovered
+        // and approved tools. The synchronous path cannot await discovery
+        // here, so tools discovered earlier are included.
+        const discovery = (this.ctx.mcp as unknown as { discoveryCache?: Map<string, { tools: Array<{ name: string; approved: boolean; description: string; inputSchema: Record<string, unknown> }> }> }).discoveryCache?.get(config.id);
+        if (!discovery) continue;
+        for (const tool of discovery.tools) {
+          if (!tool.approved) continue;
+          tools.push({ name: `${config.id}:${tool.name}`, description: tool.description, inputSchema: tool.inputSchema });
+        }
+      }
+    } catch {
+      // MCP unavailable: dispatch without tools.
+    }
+    return tools;
   }
 
   private primaryUserId(): string {

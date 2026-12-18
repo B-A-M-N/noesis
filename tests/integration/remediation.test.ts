@@ -1,9 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+/** The server issues a one-time setup secret into its data dir at startup. */
+function issuedSetupSecret(dataDir: string): string {
+  return readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+}
+
 
 /**
  * Regression tests for failures found during the spec-vs-implementation audit.
@@ -17,6 +23,7 @@ let cookie = "";
 
 beforeAll(async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), "noesis-remediation-"));
+  const bootstrapDataDir = join(tmpDir, "data");
   const masterKeyPath = join(tmpDir, "master.key");
   writeFileSync(masterKeyPath, "remediation-test-master-key-32-char!!");
   handles = await buildServer({
@@ -33,7 +40,7 @@ beforeAll(async () => {
   const res = await fetch(`${baseUrl}/api/v1/bootstrap`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ setupSecret: "rem-setup", password: "strong-password-123" }),
+    body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "strong-password-123" }),
   });
   const setCookie = res.headers.get("set-cookie") ?? "";
   cookie = setCookie.split(";")[0] ?? "";

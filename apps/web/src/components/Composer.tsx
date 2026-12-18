@@ -24,13 +24,13 @@ const SCOPE_OPTIONS = [
 ];
 
 interface ComposerProps {
-  onSubmit: (text: string, effort: string, detail: string, workScope: string) => void;
+  onSubmit: (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[]) => void;
   onStop: () => void;
   isStreaming: boolean;
   disabled: boolean;
   chatId?: string | null;
   branchId?: string | null;
-  onAttach?: (file: File) => Promise<void>;
+  onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>;
 }
 
 const draftTimers = new Map<string, number>();
@@ -43,6 +43,7 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
   const [showReasoning, setShowReasoning] = useState(false);
   const [showScope, setShowScope] = useState(false);
   const [attached, setAttached] = useState<File | null>(null);
+  const [attachedId, setAttachedId] = useState<string | null>(null);
   const [attachError, setAttachError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +58,7 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
         if (!cancelled) {
           const mine = res.drafts.find((d) => d.branch_id === branchId);
           setText(mine?.text ?? "");
+          setAttachedId((mine as { attachmentIds?: string[] })?.attachmentIds?.[0] ?? null);
         }
       })
       .catch(() => {});
@@ -71,18 +73,20 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
     const prev = timers.get(branchId);
     if (prev) window.clearTimeout(prev);
     timers.set(branchId, window.setTimeout(() => {
-      void api.saveDraft(branchId, value).catch(() => {});
+      void api.saveDraft(branchId, value, attachedId ? [attachedId] : undefined).catch(() => {});
     }, 500));
-  }, [branchId]);
+  }, [branchId, attachedId]);
 
   const submit = useCallback(() => {
     const trimmed = text.trim();
     if (!trimmed || isStreaming || disabled) return;
-    onSubmit(trimmed, effort, detail, workScope);
+    onSubmit(trimmed, effort, detail, workScope, attachedId ? [attachedId] : []);
     setText("");
+    setAttached(null);
+    setAttachedId(null);
     if (branchId) void api.saveDraft(branchId, "").catch(() => {});
     if (textareaRef.current) textareaRef.current.style.height = "auto";
-  }, [text, effort, detail, workScope, isStreaming, disabled, onSubmit, branchId]);
+  }, [text, effort, detail, workScope, isStreaming, disabled, onSubmit, branchId, attachedId]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -214,7 +218,8 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
                 setAttachError(null);
                 setAttached(file);
                 try {
-                  await onAttach(file);
+                  const result = await onAttach(file);
+                  if (result?.attachmentId) setAttachedId(result.attachmentId);
                 } catch (err) {
                   setAttachError(err instanceof Error ? err.message : String(err));
                   setAttached(null);

@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { newId } from "@noesis/sources";
 import type { Budget, WorkScope } from "@noesis/contracts";
+import { hashSetupSecret } from "../auth/password.js";
 
 export interface ChatRow {
   id: string;
@@ -8,6 +9,9 @@ export interface ChatRow {
   title: string;
   archived: number;
   pinned: number;
+  temporary?: number;
+  temporary_expires_at?: string | null;
+  active_branch_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -46,6 +50,7 @@ export interface RunRow {
   budget_json: string;
   frozen_input_json: string | null;
   consumed_json: string;
+  assistant_message_id?: string | null;
   lease_owner: string | null;
   lease_expires_at: number | null;
   fencing_generation: number;
@@ -78,6 +83,25 @@ export class Repository {
     ).run(setupSecretHash, now);
   }
 
+  /**
+   * Ensure a locally issued setup secret exists on a fresh install. The
+   * secret is generated server-side, only its hash is stored, and the plain
+   * value is printed once to the server log. Bootstrap requires it.
+   */
+  ensureSetupSecretIssued(): string | null {
+    if (this.isBootstrapped()) return null;
+    const existing = this.getSetupSecretHash();
+    if (existing != null) return null;
+    const secret = `noesis-setup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 18)}${Math.random().toString(36).slice(2, 18)}`;
+    const hash = hashSetupSecret(secret);
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO setup_state (id, setup_secret_hash, bootstrapped, created_at) VALUES (1, ?, 0, ?)
+       ON CONFLICT(id) DO UPDATE SET setup_secret_hash = excluded.setup_secret_hash`,
+    ).run(hash, now);
+    return secret;
+  }
+
   createUser(passwordHash: string, passwordSalt: string): string {
     const id = newId("user");
     const now = new Date().toISOString();
@@ -99,16 +123,32 @@ export class Repository {
 
   // --- Chats ---
 
+  /** Server-enforced temporary chat lifetime. Default and maximum are server policy. */
+  static readonly TEMPORARY_DEFAULT_TTL_MS = 60 * 60 * 1000; // 1 hour
+  static readonly TEMPORARY_MAX_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
   createChat(title: string, projectId: string | null, opts: { temporary?: boolean; temporaryExpiresAt?: string | null } = {}): ChatRow {
     const id = newId("chat");
     const now = new Date().toISOString();
+    // The server owns the expiry: a client-provided value is clamped to the
+    // maximum; when temporary is set without one the default applies. A
+    // temporary chat always has a bounded lifetime.
+    let expiresAt = opts.temporaryExpiresAt ?? null;
+    if (opts.temporary) {
+      const requested = expiresAt ? Date.parse(expiresAt) : Date.now() + Repository.TEMPORARY_DEFAULT_TTL_MS;
+      const clamped = Math.min(requested, Date.now() + Repository.TEMPORARY_MAX_TTL_MS);
+      expiresAt = new Date(clamped).toISOString();
+    } else {
+      expiresAt = null;
+    }
     this.db.prepare(
       "INSERT INTO chats (id, project_id, title, archived, pinned, temporary, temporary_expires_at, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?)",
-    ).run(id, projectId, title, opts.temporary ? 1 : 0, opts.temporaryExpiresAt ?? null, now, now);
+    ).run(id, projectId, title, opts.temporary ? 1 : 0, expiresAt, now, now);
     const branchId = newId("branch");
     this.db.prepare(
       "INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)",
     ).run(branchId, id, now);
+    this.db.prepare("UPDATE chats SET active_branch_id = ? WHERE id = ?").run(branchId, id);
     return this.db.prepare("SELECT * FROM chats WHERE id = ?").get(id) as ChatRow;
   }
 
@@ -127,15 +167,25 @@ export class Repository {
     return this.db.prepare("SELECT * FROM chats WHERE temporary = 1 ORDER BY created_at DESC").all() as ChatRow[];
   }
 
-  /** Delete temporary chats past their expiry. */
+  /** Delete temporary chats past their expiry (or expired-unknown rows) and all dependents. */
   purgeExpiredTemporaryChats(nowIso: string): number {
-    const result = this.db
-      .prepare("DELETE FROM chats WHERE temporary = 1 AND temporary_expires_at IS NOT NULL AND temporary_expires_at <= ?")
-      .run(nowIso);
-    return result.changes;
+    // SQLite cascades via foreign keys for rows with FK references to chats.
+    // Full-text rows and other non-FK dependents are cleaned explicitly.
+    const expired = this.db
+      .prepare(
+        "SELECT id FROM chats WHERE temporary = 1 AND (temporary_expires_at IS NULL OR temporary_expires_at <= ?)",
+      )
+      .all(nowIso) as Array<{ id: string }>;
+    // Legacy rows with null expiry are quarantined from search immediately
+    // (they are already out of listChats) and deleted here: a temporary chat
+    // never has an unbounded lifetime.
+    for (const { id } of expired) {
+      this.deleteChat(id);
+    }
+    return expired.length;
   }
 
-  updateChat(id: string, patch: { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null }): void {
+  updateChat(id: string, patch: { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null; activeBranchId?: string | null }): void {
     const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"];
     const values: unknown[] = [now];
@@ -154,6 +204,10 @@ export class Repository {
     if (patch.projectId !== undefined) {
       fields.push("project_id = ?");
       values.push(patch.projectId);
+    }
+    if (patch.activeBranchId !== undefined) {
+      fields.push("active_branch_id = ?");
+      values.push(patch.activeBranchId);
     }
     values.push(id);
     this.db.prepare(`UPDATE chats SET ${fields.join(", ")} WHERE id = ?`).run(...values);
@@ -315,6 +369,100 @@ export class Repository {
       .run(newId("idem"), userId, key, digest, JSON.stringify(response), new Date().toISOString());
   }
 
+  /**
+   * One transaction for a whole turn submission: idempotency replay, branch
+   * head check, user message append, title derivation, run insert, canonical
+   * streaming assistant placeholder and idempotency record. Either everything
+   * lands or nothing does — a failed selection can never leave a changed
+   * title, head or message behind.
+   */
+  submitTurn(input: {
+    userId: string;
+    idempotencyKey: string;
+    requestDigest: string;
+    chatId: string;
+    branchId: string;
+    expectedHeadMessageId: string | null;
+    text: string;
+    settings: unknown;
+    run: {
+      workScope: string;
+      connectionId: string | null;
+      modelId: string | null;
+      budget: unknown;
+      frozenInput: unknown;
+    };
+    assistantSettings: unknown;
+    deriveTitle: boolean;
+  }): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow } | { ok: false; reason: "conflict" | "idempotency_conflict"; actualHead: string | null } | { ok: false; reason: "replayed"; response: unknown } {
+    const tx = this.db.transaction(() => {
+      const existing = this.findByIdempotency(input.userId, input.idempotencyKey);
+      if (existing) {
+        if (existing.request_digest === input.requestDigest) {
+          return { ok: true as const, replayed: true, response: JSON.parse(existing.response_json) };
+        }
+        return { ok: false as const, reason: "idempotency_conflict" as const, actualHead: null };
+      }
+      const appended = this.appendMessageAtHead({
+        chatId: input.chatId,
+        branchId: input.branchId,
+        expectedHeadMessageId: input.expectedHeadMessageId,
+        role: "user",
+        content: input.text,
+        status: "complete",
+        settings: input.settings,
+      });
+      if (!appended.ok) {
+        return { ok: false as const, reason: "conflict" as const, actualHead: appended.actualHead };
+      }
+      const userMessage = appended.message;
+      if (input.deriveTitle) {
+        const chat = this.getChat(input.chatId);
+        if (chat && chat.title === "New chat" && input.text.trim().length > 0) {
+          const derived = input.text.trim().replace(/\s+/g, " ").slice(0, 60);
+          this.updateChat(input.chatId, { title: derived.length < input.text.trim().length ? `${derived}…` : derived });
+        }
+      }
+      const run = this.createRun({
+        chatId: input.chatId,
+        branchId: input.branchId,
+        parentMessageId: userMessage.id,
+        workScope: input.run.workScope as WorkScope,
+        connectionId: input.run.connectionId,
+        modelId: input.run.modelId,
+        budget: input.run.budget as Budget,
+        frozenInput: input.run.frozenInput,
+      });
+      const assistantMessage = this.appendMessage({
+        chatId: input.chatId,
+        branchId: input.branchId,
+        parentMessageId: userMessage.id,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        settings: input.assistantSettings,
+      });
+      // Canonical run → assistant link, written before any dispatch.
+      this.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
+      this.setBranchHead(input.branchId, assistantMessage.id);
+      const response = {
+        userMessageId: userMessage.id,
+        messageId: assistantMessage.id,
+        runId: run.id,
+        branchId: input.branchId,
+        headMessageId: assistantMessage.id,
+        stateVersion: run.state_version,
+      };
+      this.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, response);
+      return { ok: true as const, replayed: false, response, userMessage, assistantMessage, run };
+    });
+    const result = tx();
+    if ("replayed" in result && result.replayed) {
+      return { ok: false, reason: "replayed", response: (result as { response: unknown }).response };
+    }
+    return result as { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow } | { ok: false; reason: "conflict"; actualHead: string | null };
+  }
+
   // --- Runs ---
 
   createRun(input: {
@@ -440,6 +588,16 @@ export class Repository {
       `INSERT INTO connections (id, name, kind, base_url, secret_ref, model_ids_json, default_model_id, enabled, owner_user_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     ).run(id, input.name, input.kind, input.baseUrl, input.secretRef, JSON.stringify(input.modelIds), input.defaultModelId, input.ownerUserId ?? null, now, now);
+    // Seed the model catalog: the picker and turn resolution read the models
+    // table, so declared model IDs are usable immediately.
+    for (const modelId of input.modelIds) {
+      this.db
+        .prepare(
+          `INSERT INTO models (id, connection_id, model_id) VALUES (?, ?, ?)
+           ON CONFLICT(connection_id, model_id) DO NOTHING`,
+        )
+        .run(newId("mdl"), id, modelId);
+    }
     return id;
   }
 

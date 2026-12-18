@@ -18,6 +18,9 @@ export const MemoryRequest = z.object({
 export const DraftRequest = z.object({
   branchId: ID,
   text: z.string().max(100_000),
+  // Attachment IDs selected with this draft; restored with it and submitted
+  // with the turn so an upload is never silently dropped.
+  attachmentIds: z.array(ID).max(20).optional(),
 });
 
 export const TurnRequest = z.object({
@@ -29,6 +32,9 @@ export const TurnRequest = z.object({
   sourceScopeIds: z.array(ID).default([]),
   connectionId: ID.nullable().optional(),
   modelId: z.string().nullable().optional(),
+  // Opaque model catalog row ID — the preferred selection identity. Takes
+  // precedence over connectionId/modelId when present.
+  modelRefId: ID.nullable().optional(),
   effort: EffortRequest.optional(),
   detail: Detail.optional(),
   workScope: WorkScope.default("chat"),

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ChatCompletionsAdapter, ResponsesAdapter } from "@noesis/providers";
+import { createAdapter, ChatCompletionsAdapter, ResponsesAdapter } from "@noesis/providers";
 import type { DispatchRequest, EffortSelection } from "@noesis/contracts";
 
 const effortSelection: EffortSelection = {
@@ -145,7 +145,7 @@ describe("ChatCompletionsAdapter", () => {
     const handle = await adapter.stream(makeRequest(), new AbortController().signal);
     for await (const _ of handle.chunks) { /* drain */ }
     expect(capturedBody).not.toBeNull();
-    expect(capturedBody!["reasoning.effort"]).toBe("high");
+    expect(capturedBody!["reasoning_effort"]).toBe("high");
   });
 
   it("never switches providers on error", async () => {
@@ -186,4 +186,24 @@ describe("ResponsesAdapter", () => {
     expect(capturedBody).not.toBeNull();
     expect(capturedBody!["reasoning"]).toEqual({ effort: "high" });
   });
+});
+
+it("scopes Noesis identity to both gateway paths for discovery and inference", async () => {
+  for (const path of ["v1", "staging/v1", "other/v1"]) {
+    const baseUrl = "http://127.0.0.1:18769/" + path;
+    const seen: string[] = [];
+    const adapter = createAdapter("chat_completions", { baseUrl, fetchImpl: async (input, init) => {
+      seen.push(String(input));
+      const local = path !== "other/v1";
+      expect(new Headers(init?.headers).get("X-Locus-Local-Client")).toBe(local ? "noesis" : null);
+      if (local) expect(init?.redirect).toBe("error");
+      return init?.method === "POST"
+        ? new Response("data: [DONE]\\n\\n", { headers: { "content-type": "text/event-stream" } })
+        : Response.json({ data: [{ id: "local:8b" }] });
+    } });
+    expect(await adapter.listModels?.()).toEqual(["local:8b"]);
+    const stream = await adapter.stream(makeRequest({ model: "local:8b" }), new AbortController().signal);
+    for await (const chunk of stream.chunks) void chunk;
+    expect(seen).toEqual([baseUrl + "/models", baseUrl + "/chat/completions"]);
+  }
 });
