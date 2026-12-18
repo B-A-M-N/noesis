@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError, openRunStream } from "./api.js";
-import type { Chat, Message, RunEvent } from "@noesis/contracts";
+import { api, ApiError } from "./api.js";
+import type { Chat, Message } from "@noesis/contracts";
 import { Composer } from "./components/Composer.js";
 import { MessageView } from "./components/MessageView.js";
+import { useRunStream } from "./hooks/useRunStream.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
@@ -47,6 +48,10 @@ export default function App() {
     theme: (localStorage.getItem(THEME_KEY) as AppState["theme"]) ?? "system",
   });
 
+  // Read-only mirror for callbacks that need current state without a dep.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const [connected, setConnected] = useState<boolean | null>(null);
   const [connectionsLoaded, setConnectionsLoaded] = useState(false);
   const [hasConnection, setHasConnection] = useState(false);
@@ -57,7 +62,6 @@ export default function App() {
   );
   // Connection id → name, for provider-disambiguated model labels.
   const [connectionNameById, setConnectionNameById] = useState<Map<string, string>>(new Map());
-  const streamCleanup = useRef<(() => void) | null>(null);
 
   const loadModelPicker = useCallback(async () => {
     try {
@@ -140,73 +144,14 @@ export default function App() {
       .catch(() => setConnected(false));
   }, [refreshChats, loadModelPicker]);
 
-  const subscribeToRun = useCallback((runId: string, messageId: string, stateVersion = 0) => {
-    streamCleanup.current?.();
-    setState((s) => ({
-      ...s,
-      activeRunId: runId,
-      streamingMessageId: messageId,
-      streamingText: "",
-      runState: "running",
-      runStateVersion: stateVersion,
-      // Show the assistant placeholder immediately; deltas append to it.
-      messages: s.messages.some((m) => m.id === messageId)
-        ? s.messages
-        : [
-            ...s.messages,
-            {
-              id: messageId,
-              chatId: s.activeChatId ?? "",
-              branchId: s.activeBranchId ?? "",
-              parentId: null,
-              role: "assistant",
-              content: "",
-              status: "streaming",
-              createdAt: new Date().toISOString(),
-            } as Message,
-          ],
-    }));
-
-    const cleanup = openRunStream(
-      runId,
-      (event: RunEvent) => {
-        setState((s) => {
-          switch (event.type) {
-            case "response.delta":
-              return { ...s, streamingText: s.streamingText + (event as { text: string }).text };
-            case "status":
-              return { ...s, runState: (event as { state: string }).state, runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0) };
-            case "terminal": {
-              const terminal = event as { state: string; finalMessageId?: string | null };
-              // Reconcile the final content: the persisted message wins even
-              // when no or partial deltas arrived. Then close the stream.
-              const finalId = terminal.finalMessageId ?? s.streamingMessageId;
-              const finalText = finalId === s.streamingMessageId ? s.streamingText : null;
-              streamCleanup.current?.();
-              streamCleanup.current = null;
-              return {
-                ...s,
-                messages: s.messages.map((m) =>
-                  m.id === finalId && finalText != null && finalText.length > 0
-                    ? { ...m, content: finalText, status: terminal.state === "completed" ? "complete" : terminal.state === "cancelled" ? "cancelled" : "partial" }
-                    : m,
-                ),
-                runState: terminal.state,
-                activeRunId: null,
-              };
-            }
-            default:
-              return s;
-          }
-        });
-      },
-      () => {
-        // Reconnect is attempted internally; a permanent failure surfaces a
-        // soft error without clearing the partial answer.
-      },
-    );
-    streamCleanup.current = cleanup;
-  }, []);
+  const stream = useRunStream({
+    patch: (updater) => setState((s) => ({ ...s, ...updater(s) })),
+    setMessages: (fn) => setState((s) => ({ ...s, messages: fn(s.messages) })),
+    getChatId: () => stateRef.current.activeChatId,
+    getBranchId: () => stateRef.current.activeBranchId,
+  });
+  const { subscribeToRun } = stream;
+  const streamCleanup = stream.cleanupRef;
 
   // Flush streaming text into the message list when a run ends. When no
   // streamed text arrived (deltas missed, stream closed early), reload the
