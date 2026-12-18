@@ -18,7 +18,7 @@ function collectSourceFiles(dir: string, acc: string[] = []): string[] {
     if (statSync(full).isDirectory()) {
       if (["node_modules", "dist", ".git"].includes(entry)) continue;
       collectSourceFiles(full, acc);
-    } else if (/\.(ts|tsx)$/.test(entry) && !/\.test\.tsx?$/.test(entry) && !/\.d\.ts$/.test(entry)) {
+    } else if (/\.(ts|tsx)$/.test(entry) && !/\.test\.tsx?$/.test(entry) && !entry.endsWith(".d.ts")) {
       acc.push(full);
     }
   }
@@ -158,7 +158,7 @@ describe("architecture boundaries", () => {
       }
       for (const next of adj.get(node) ?? []) visit(next, [...path, node]);
     };
-    for (const node of [...adj.keys()]) visit(node, []);
+    for (const node of adj.keys()) visit(node, []);
     expect(cyclic, "workspace cycles").toEqual([]);
   });
 });
