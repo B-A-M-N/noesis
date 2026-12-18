@@ -68,10 +68,13 @@ export function registerSourcesAndMcpRoutes(
       ? (ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(uploadChatId) as { project_id: string | null } | undefined)
       : undefined;
 
-    // Detect validated PNG/JPEG images by magic bytes + mime/extension.
-    // Store raw binary bytes directly in the blob store without UTF-8 text extraction.
-    const detectedImageMime = detectImageMime(bytes, data.mimetype ?? null, filename);
-    if (detectedImageMime) {
+    // Validate claimed or magic-byte PNG/JPEG images structurally before storing.
+    // Truncated or malformed images are rejected with 422 without creating any blob or attachment.
+    const imageCheck = validateImageUpload(bytes, data.mimetype ?? null, filename);
+    if (imageCheck.kind === "invalid_image") {
+      return unprocessable(reply, imageCheck.message);
+    }
+    if (imageCheck.kind === "valid_image") {
       const blobHash = ctx.blobs.put(bytes);
       const attachmentId = newId("att");
       ctx.db
@@ -84,7 +87,7 @@ export function registerSourcesAndMcpRoutes(
           uploadChat?.project_id ?? null,
           currentUser(request),
           filename,
-          detectedImageMime,
+          imageCheck.mimeType,
           bytes.length,
           blobHash,
           new Date().toISOString(),
@@ -94,7 +97,9 @@ export function registerSourcesAndMcpRoutes(
         extractionStatus: "binary_image",
         issues: [],
         attachmentId,
-        mimeType: detectedImageMime,
+        mimeType: imageCheck.mimeType,
+        width: imageCheck.width,
+        height: imageCheck.height,
       });
     }
 
@@ -365,8 +370,21 @@ export function registerSourcesAndMcpRoutes(
   });
 }
 
-/** Validate PNG or JPEG by magic bytes (prevents spoofed binary uploads). */
-function detectImageMime(bytes: Uint8Array, mimeType: string | null, filename: string): "image/png" | "image/jpeg" | null {
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_DIM = 8192;
+const MAX_IMAGE_PIXELS = 32_000_000;
+
+type ImageValidation =
+  | { kind: "not_image" }
+  | { kind: "valid_image"; mimeType: "image/png" | "image/jpeg"; width: number; height: number }
+  | { kind: "invalid_image"; message: string };
+
+/**
+ * Structurally validate PNG/JPEG uploads (headers, chunks/markers, dimensions,
+ * completeness). Rejects truncated signatures and malformed claimed images
+ * rather than falling through to text extraction.
+ */
+function validateImageUpload(bytes: Uint8Array, mimeType: string | null, filename: string): ImageValidation {
   const isPngMagic =
     bytes.length >= 8 &&
     bytes[0] === 0x89 &&
@@ -377,13 +395,148 @@ function detectImageMime(bytes: Uint8Array, mimeType: string | null, filename: s
     bytes[5] === 0x0a &&
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a;
-  if (isPngMagic) return "image/png";
-
   const isJpegMagic = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  if (isJpegMagic) return "image/jpeg";
+  const claimedImage =
+    Boolean(mimeType && mimeType.toLowerCase().startsWith("image/")) ||
+    /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(filename);
 
-  // Reject non-matching magic bytes even if extension/mime claims image.
-  void mimeType;
-  void filename;
-  return null;
+  if (!isPngMagic && !isJpegMagic && !claimedImage) {
+    return { kind: "not_image" };
+  }
+  if (bytes.length > MAX_IMAGE_BYTES) {
+    return { kind: "invalid_image", message: `Image exceeds maximum size of ${MAX_IMAGE_BYTES} bytes` };
+  }
+
+  if (isPngMagic) {
+    return parsePng(bytes);
+  }
+  if (isJpegMagic) {
+    return parseJpeg(bytes);
+  }
+  return { kind: "invalid_image", message: `Unsupported or malformed image upload (${mimeType ?? filename}); only valid PNG and JPEG images are supported` };
+}
+
+function readUint32BE(b: Uint8Array, offset: number): number {
+  return ((b[offset]! << 24) | (b[offset + 1]! << 16) | (b[offset + 2]! << 8) | b[offset + 3]!) >>> 0;
+}
+
+function parsePng(bytes: Uint8Array): ImageValidation {
+  // Minimum valid PNG: 8-byte sig + IHDR(25) + IDAT(>=12) + IEND(12)
+  if (bytes.length < 33) {
+    return { kind: "invalid_image", message: "Truncated or malformed PNG image" };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+  let chunks = 0;
+
+  while (offset + 12 <= bytes.length && chunks < 2048) {
+    chunks++;
+    const length = readUint32BE(bytes, offset);
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    const dataStart = offset + 8;
+    const nextOffset = dataStart + length + 4; // +4 CRC
+    if (nextOffset > bytes.length) {
+      return { kind: "invalid_image", message: `Truncated PNG chunk "${type}"` };
+    }
+    if (!sawIhdr) {
+      if (type !== "IHDR" || length !== 13) {
+        return { kind: "invalid_image", message: "Invalid PNG header (missing IHDR)" };
+      }
+      width = view.getUint32(dataStart, false);
+      height = view.getUint32(dataStart + 4, false);
+      if (width === 0 || height === 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
+        return { kind: "invalid_image", message: `PNG dimensions out of bounds (${width}x${height})` };
+      }
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      sawIdat = true;
+    } else if (type === "IEND") {
+      if (length !== 0) return { kind: "invalid_image", message: "Malformed PNG IEND chunk" };
+      sawIend = true;
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  if (!sawIhdr || !sawIdat || !sawIend) {
+    return { kind: "invalid_image", message: "Incomplete PNG image (missing IHDR, IDAT, or IEND)" };
+  }
+  return { kind: "valid_image", mimeType: "image/png", width, height };
+}
+
+function parseJpeg(bytes: Uint8Array): ImageValidation {
+  if (bytes.length < 16) {
+    return { kind: "invalid_image", message: "Truncated or malformed JPEG image" };
+  }
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawEoi = false;
+  let segments = 0;
+
+  while (offset + 1 < bytes.length && segments < 4096) {
+    segments++;
+    if (bytes[offset] !== 0xff) {
+      // Inside entropy-coded scan data after SOS: scan forward for EOI (0xFF 0xD9).
+      while (offset + 1 < bytes.length) {
+        if (bytes[offset] === 0xff && bytes[offset + 1] === 0xd9) {
+          sawEoi = true;
+          break;
+        }
+        offset++;
+      }
+      break;
+    }
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++]!;
+    if (marker === 0xd9) {
+      sawEoi = true;
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > bytes.length) {
+      return { kind: "invalid_image", message: "Truncated JPEG marker segment" };
+    }
+    const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
+    if (segLen < 2 || offset + segLen > bytes.length) {
+      return { kind: "invalid_image", message: "Invalid JPEG segment length" };
+    }
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && segLen >= 7) {
+      height = (bytes[offset + 3]! << 8) | bytes[offset + 4]!;
+      width = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+      if (width === 0 || height === 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
+        return { kind: "invalid_image", message: `JPEG dimensions out of bounds (${width}x${height})` };
+      }
+      sawSof = true;
+    }
+    offset += segLen;
+    if (marker === 0xda) {
+      // SOS: scan forward for EOI marker 0xFF 0xD9.
+      while (offset + 1 < bytes.length) {
+        if (bytes[offset] === 0xff && bytes[offset + 1] === 0xd9) {
+          sawEoi = true;
+          break;
+        }
+        offset++;
+      }
+      break;
+    }
+  }
+
+  if (!sawSof || !sawEoi) {
+    return { kind: "invalid_image", message: "Incomplete JPEG image (missing SOF or EOI)" };
+  }
+  return { kind: "valid_image", mimeType: "image/jpeg", width, height };
 }

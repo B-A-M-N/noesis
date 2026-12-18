@@ -114,6 +114,7 @@ export function Composer({
   } = useBranchAttachments(branchId, onAttach);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const composing = useRef(false);
@@ -430,6 +431,15 @@ export function Composer({
         <div style={{ position: "relative" }}>
           <button
             className="selector"
+            onMouseDown={() => {
+              const el = textareaRef.current;
+              if (el) {
+                selectionRef.current = {
+                  start: el.selectionStart ?? text.length,
+                  end: el.selectionEnd ?? text.length,
+                };
+              }
+            }}
             onClick={() => {
               const next = !showPresets;
               setShowPresets(next);
@@ -467,9 +477,21 @@ export function Composer({
                     className="btn ghost"
                     style={{ width: "100%", justifyContent: "flex-start" }}
                     onClick={() => {
-                      setText((prev) => (prev.trim() ? `${prev}\n${p.content}` : p.content));
+                      const { start, end } = selectionRef.current;
+                      setText((prev) => {
+                        const s = Math.max(0, Math.min(start, prev.length));
+                        const e = Math.max(s, Math.min(end, prev.length));
+                        return prev.slice(0, s) + p.content + prev.slice(e);
+                      });
+                      const nextCaret = start + p.content.length;
                       setShowPresets(false);
-                      textareaRef.current?.focus();
+                      requestAnimationFrame(() => {
+                        const el = textareaRef.current;
+                        if (el) {
+                          el.focus();
+                          el.setSelectionRange(nextCaret, nextCaret);
+                        }
+                      });
                     }}
                   >
                     {p.name}

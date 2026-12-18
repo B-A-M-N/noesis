@@ -339,7 +339,8 @@ export function assembleTurnContext(
     }
   }
   const effectiveOutputReserve = input.maxOutputTokens ?? modelMaxOutput ?? 4096;
-  const overheadReserve = 1024;
+  // Account for binary image context overhead (~1,000 tokens per image) in addition to protocol framing.
+  const overheadReserve = 1024 + imageParts.length * 1000;
 
   const assembled = assembleRequest({
     history: history.map((h) => ({ role: h.role, content: h.content, messageId: h.messageId })),
