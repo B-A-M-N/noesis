@@ -79,6 +79,18 @@ export const ProviderError = z.object({
 });
 export type ProviderError = z.infer<typeof ProviderError>;
 
+/** Explicit per-model image capability declaration (defaults to unavailable). */
+export const ImageCapabilities = z.object({
+  input: z.boolean().default(false),
+  generate: z.boolean().default(false),
+  edit: z.boolean().default(false),
+  maskedEdit: z.boolean().default(false),
+  allowedSizes: z.array(z.string()).default(["1024x1024"]),
+  allowedFormats: z.array(z.enum(["png", "jpeg"])).default(["png"]),
+  maxReferences: z.number().int().nonnegative().default(0),
+});
+export type ImageCapabilities = z.infer<typeof ImageCapabilities>;
+
 
 export interface AdapterConfig {
   baseUrl: string;

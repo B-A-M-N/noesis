@@ -838,6 +838,7 @@ export class Repository {
         tools?: boolean | null;
         structuredOutput?: boolean | null;
         pricing?: Record<string, unknown> | null;
+        imageCapabilities?: Record<string, unknown> | null;
       }>;
     } = {},
   ): { defaultModelId: string | null; models: Array<Record<string, unknown>> } {
@@ -918,6 +919,7 @@ export class Repository {
         if (cap.tools !== undefined) { sets.push("tools = ?"); vals.push(cap.tools == null ? null : cap.tools ? 1 : 0); }
         if (cap.structuredOutput !== undefined) { sets.push("structured_output = ?"); vals.push(cap.structuredOutput == null ? null : cap.structuredOutput ? 1 : 0); }
         if (cap.pricing !== undefined) { sets.push("pricing_json = ?"); vals.push(cap.pricing ? JSON.stringify(cap.pricing) : null); }
+        if (cap.imageCapabilities !== undefined) { sets.push("image_capabilities_json = ?"); vals.push(cap.imageCapabilities ? JSON.stringify(cap.imageCapabilities) : null); }
         vals.push(id, cap.modelId);
         this.db.prepare(`UPDATE models SET ${sets.join(", ")} WHERE connection_id = ? AND model_id = ?`).run(...vals);
       }

@@ -20,6 +20,7 @@ import { registerConnectionRoutes } from "./routes/connections.js";
 import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
 import { registerDocumentRoutes } from "./routes/documents.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
+import { registerImageRoutes } from "./routes/images.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
@@ -70,6 +71,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerSourcesAndMcpRoutes(app, ctx);
   registerDocumentRoutes(app, ctx);
   registerProjectAndMemoryRoutes(app, ctx);
+  registerImageRoutes(app, ctx, repo, currentUser);
 
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
 

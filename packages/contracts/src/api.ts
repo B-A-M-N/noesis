@@ -23,6 +23,13 @@ export const DraftRequest = z.object({
   attachmentIds: z.array(ID).max(20).optional(),
 });
 
+export const TurnImageSelectionRef = z.object({
+  selectionId: ID,
+  revisionId: ID.optional(),
+  delivery: z.enum(["crop", "crop_and_overview", "full"]).default("crop"),
+});
+export type TurnImageSelectionRef = z.infer<typeof TurnImageSelectionRef>;
+
 export const TurnRequest = z.object({
   parentMessageId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
@@ -32,6 +39,7 @@ export const TurnRequest = z.object({
   editMessageId: ID.optional(),
   text: z.string().min(1).max(100_000),
   attachmentIds: z.array(ID).default([]),
+  imageSelections: z.array(TurnImageSelectionRef).max(12).default([]),
   sourceScopeIds: z.array(ID).default([]),
   connectionId: ID.nullable().optional(),
   modelId: z.string().nullable().optional(),
@@ -147,6 +155,18 @@ export const SaveModelCatalogRequest = z.object({
         tools: z.boolean().nullable().optional(),
         structuredOutput: z.boolean().nullable().optional(),
         pricing: z.record(z.string(), z.unknown()).nullable().optional(),
+        imageCapabilities: z
+          .object({
+            input: z.boolean().optional(),
+            generate: z.boolean().optional(),
+            edit: z.boolean().optional(),
+            maskedEdit: z.boolean().optional(),
+            allowedSizes: z.array(z.string()).optional(),
+            allowedFormats: z.array(z.enum(["png", "jpeg"])).optional(),
+            maxReferences: z.number().int().nonnegative().optional(),
+          })
+          .nullable()
+          .optional(),
       }),
     )
     .max(500)

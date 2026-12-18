@@ -1,12 +1,13 @@
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
-import type { DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
+import type { ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
 import { Repository } from "../db/repository.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } from "../context/assemble-turn.js";
+import { cropRegionPng } from "../storage/images.js";
 import { dispatchModelStream, type LeaseToken, type AttemptUsage } from "./dispatch-attempt.js";
 import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
 import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
@@ -31,6 +32,18 @@ interface FrozenTurnInput {
   sourceVersionIds?: string[];
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
+  imageSelections?: Array<{
+    selectionId: string;
+    revisionId: string;
+    assetId: string;
+    label: string;
+    note: string;
+    kind: string;
+    bbox: { x: number; y: number; width: number; height: number };
+    blobRef: string;
+    maskBlobRef: string | null;
+    delivery: "crop" | "crop_and_overview" | "full";
+  }>;
   continueOf?: string;
   prefix?: string;
   temperature?: number | null;
@@ -199,6 +212,49 @@ export async function executeClaimedRun(
       },
     );
     initialMessages = assembled.messages;
+  }
+
+  // Materialize frozen Stage 2 image region selections: crop strictly to the
+  // authorized pixel bounding box (and mask out unselected pixels for irregular
+  // shapes) so pixels outside the selection never leak on crop-only requests.
+  if (Array.isArray(frozen.imageSelections) && frozen.imageSelections.length > 0 && deps.blobs) {
+    const selectionParts: ContentPart[] = [];
+    const emittedOverviews = new Set<string>();
+    for (const sel of frozen.imageSelections) {
+      const srcBytes = deps.blobs.get(sel.blobRef);
+      if (!srcBytes) continue;
+      if (sel.delivery === "full" || sel.delivery === "crop_and_overview") {
+        if (!emittedOverviews.has(sel.revisionId)) {
+          emittedOverviews.add(sel.revisionId);
+          selectionParts.push({ kind: "text", text: `[Image overview · revision ${sel.revisionId}]` });
+          selectionParts.push({ kind: "image", data: Buffer.from(srcBytes).toString("base64"), mediaType: "image/png" });
+        }
+      }
+      if (sel.delivery !== "full") {
+        const maskBytes = sel.maskBlobRef ? deps.blobs.get(sel.maskBlobRef) : null;
+        const cropped = await cropRegionPng(srcBytes, sel.bbox, maskBytes);
+        const labelText = sel.note
+          ? `[Selected region ${sel.label} (${cropped.box.x},${cropped.box.y} ${cropped.box.width}x${cropped.box.height}): ${sel.note}]`
+          : `[Selected region ${sel.label} (${cropped.box.x},${cropped.box.y} ${cropped.box.width}x${cropped.box.height})]`;
+        selectionParts.push({ kind: "text", text: labelText });
+        selectionParts.push({ kind: "image", data: cropped.png.toString("base64"), mediaType: "image/png" });
+      }
+    }
+    if (selectionParts.length > 0) {
+      let lastUserIdx = -1;
+      for (let i = initialMessages.length - 1; i >= 0; i--) {
+        if (initialMessages[i]!.role === "user") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0) {
+        const target = initialMessages[lastUserIdx]!;
+        initialMessages[lastUserIdx] = { ...target, parts: [...target.parts, ...selectionParts] };
+      } else {
+        initialMessages.push({ role: "user", parts: selectionParts });
+      }
+    }
   }
 
   const chatRow = deps.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(run.chat_id) as { project_id: string | null } | undefined;

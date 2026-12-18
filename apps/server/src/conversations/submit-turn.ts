@@ -234,12 +234,74 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "No model is configured; add a connection and select a model before sending" };
   }
 
+  // Validate and freeze optional Stage 2 image region selections (ordered, tied
+  // to immutable image_revisions, owner-scoped). When delivery === 'crop', the
+  // full parent image attachment is NOT appended automatically so pixels outside
+  // the selection stay private.
+  const frozenImageSelections: Array<{
+    selectionId: string;
+    revisionId: string;
+    assetId: string;
+    label: string;
+    note: string;
+    kind: string;
+    bbox: { x: number; y: number; width: number; height: number };
+    blobRef: string;
+    maskBlobRef: string | null;
+    delivery: "crop" | "crop_and_overview" | "full";
+  }> = [];
+  for (const ref of body.imageSelections ?? []) {
+    const sel = ctx.db
+      .prepare(
+        `SELECT s.id, s.revision_id, s.label, s.note, s.kind, s.bbox_json, s.mask_blob_ref,
+                r.asset_id, r.blob_ref
+         FROM image_selections s
+         JOIN image_revisions r ON r.id = s.revision_id
+         JOIN image_assets a ON a.id = r.asset_id
+         WHERE s.id = ? AND a.owner_user_id = ?`,
+      )
+      .get(ref.selectionId, userId) as
+      | {
+          id: string;
+          revision_id: string;
+          label: string;
+          note: string;
+          kind: string;
+          bbox_json: string;
+          mask_blob_ref: string | null;
+          asset_id: string;
+          blob_ref: string;
+        }
+      | undefined;
+    if (!sel) {
+      return { outcome: "not_found", message: `Image selection ${ref.selectionId} not found` };
+    }
+    if (ref.revisionId && ref.revisionId !== sel.revision_id) {
+      return {
+        outcome: "conflict",
+        message: `Image selection ${ref.selectionId} does not match revision ${ref.revisionId}`,
+      };
+    }
+    const parsedBox = JSON.parse(sel.bbox_json) as { x: number; y: number; width: number; height: number };
+    frozenImageSelections.push({
+      selectionId: sel.id,
+      revisionId: sel.revision_id,
+      assetId: sel.asset_id,
+      label: sel.label,
+      note: sel.note,
+      kind: sel.kind,
+      bbox: { x: parsedBox.x, y: parsedBox.y, width: parsedBox.width, height: parsedBox.height },
+      blobRef: sel.blob_ref,
+      maskBlobRef: sel.mask_blob_ref,
+      delivery: ref.delivery ?? "crop",
+    });
+  }
+
   // Enforce explicit vision capability when image attachments or selections are included.
   // Models with vision = 0 reject before mutation so the user's draft is preserved.
   const hasImageInput =
     frozenAttachmentRefs.some((a) => a.mimeType === "image/png" || a.mimeType === "image/jpeg") ||
-    (Array.isArray((body as Record<string, unknown>)["imageSelectionIds"]) &&
-      ((body as Record<string, unknown>)["imageSelectionIds"] as unknown[]).length > 0);
+    frozenImageSelections.length > 0;
   if (hasImageInput && connectionId) {
     const visionRow = ctx.db
       .prepare("SELECT vision FROM models WHERE connection_id = ? AND model_id = ?")
@@ -333,6 +395,7 @@ export async function acceptTurn(
         text: body.text,
         attachmentIds: dedupedAttachmentIds,
         attachmentRefs: frozenAttachmentRefs,
+        imageSelections: frozenImageSelections,
         sourceScopeIds: dedupedSourceIds,
         // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.
         sourceRefs: frozenSourceRefs,
