@@ -99,12 +99,12 @@ export class Repository {
 
   // --- Chats ---
 
-  createChat(title: string, projectId: string | null): ChatRow {
+  createChat(title: string, projectId: string | null, opts: { temporary?: boolean; temporaryExpiresAt?: string | null } = {}): ChatRow {
     const id = newId("chat");
     const now = new Date().toISOString();
     this.db.prepare(
-      "INSERT INTO chats (id, project_id, title, archived, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
-    ).run(id, projectId, title, now, now);
+      "INSERT INTO chats (id, project_id, title, archived, pinned, temporary, temporary_expires_at, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?)",
+    ).run(id, projectId, title, opts.temporary ? 1 : 0, opts.temporaryExpiresAt ?? null, now, now);
     const branchId = newId("branch");
     this.db.prepare(
       "INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)",
@@ -118,9 +118,21 @@ export class Repository {
 
   listChats(includeArchived = false): ChatRow[] {
     const sql = includeArchived
-      ? "SELECT * FROM chats ORDER BY updated_at DESC"
-      : "SELECT * FROM chats WHERE archived = 0 ORDER BY updated_at DESC";
+      ? "SELECT * FROM chats WHERE temporary = 0 ORDER BY updated_at DESC"
+      : "SELECT * FROM chats WHERE archived = 0 AND temporary = 0 ORDER BY updated_at DESC";
     return this.db.prepare(sql).all() as ChatRow[];
+  }
+
+  listTemporaryChats(): ChatRow[] {
+    return this.db.prepare("SELECT * FROM chats WHERE temporary = 1 ORDER BY created_at DESC").all() as ChatRow[];
+  }
+
+  /** Delete temporary chats past their expiry. */
+  purgeExpiredTemporaryChats(nowIso: string): number {
+    const result = this.db
+      .prepare("DELETE FROM chats WHERE temporary = 1 AND temporary_expires_at IS NOT NULL AND temporary_expires_at <= ?")
+      .run(nowIso);
+    return result.changes;
   }
 
   updateChat(id: string, patch: { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null }): void {

@@ -494,6 +494,29 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 3,
+    up: (db) => {
+      // Temporary chats are excluded from history, search, memory and backups.
+      // They keep a creation timestamp and expire via the cleanup path.
+      db.exec(`
+        ALTER TABLE chats ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE chats ADD COLUMN temporary_expires_at TEXT;
+
+        CREATE TABLE IF NOT EXISTS memories (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          content TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'global',
+          scope_id TEXT,
+          source TEXT NOT NULL DEFAULT 'user',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
+      `);
+    },
+  },
 ];
 
 export function blobPathFor(dataDir: string, hash: string): string {

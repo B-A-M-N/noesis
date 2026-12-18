@@ -6,7 +6,7 @@ interface SidebarProps {
   activeChatId: string | null;
   open: boolean;
   onSelect: (chatId: string) => void;
-  onNew: () => void;
+  onNew: (temporary?: boolean) => void;
   onDelete: (chatId: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
@@ -61,8 +61,11 @@ export function Sidebar({ chats, activeChatId, open, onSelect, onNew, onDelete, 
         <button className="icon-btn" onClick={onOpenSettings} aria-label="Settings">⚙</button>
       </div>
       <div className="sidebar-body">
-        <button className="btn primary" style={{ width: "100%", marginBottom: 12 }} onClick={onNew}>
+        <button className="btn primary" style={{ width: "100%", marginBottom: 12 }} onClick={() => onNew(false)}>
           + New chat
+        </button>
+        <button className="btn ghost" style={{ width: "100%", marginBottom: 12 }} onClick={() => onNew(true)} title="Not saved to history, search, memory or backups; expires automatically">
+          ⏱ Temporary chat
         </button>
         {groups.map((group) => (
           <div key={group.label}>

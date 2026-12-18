@@ -60,8 +60,12 @@ export const api = {
   logout: () => request<{ ok: boolean }>("/logout", { method: "POST" }),
 
   listChats: () => request<ChatListResponse>("/chats"),
+  saveDraft: (branchId: string, text: string) =>
+    request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text }) }),
+  listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string }> }>("/drafts"),
   getChat: (idOrPath: string) => request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`),
-  createChat: (title?: string) => request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title }) }),
+  createChat: (title?: string, temporary?: boolean) =>
+    request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title, temporary: temporary ?? false }) }),
   updateChat: (id: string, patch: Record<string, unknown>) =>
     request<{ chat: Chat }>(`/chats/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteChat: (id: string) => request<{ ok: boolean }>(`/chats/${encodeURIComponent(id)}`, { method: "DELETE" }),

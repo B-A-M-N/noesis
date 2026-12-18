@@ -5,6 +5,19 @@ import { IdempotencyKey } from "./enums.js";
 export const CreateChatRequest = z.object({
   title: z.string().max(200).optional(),
   projectId: ID.nullable().optional(),
+  temporary: z.boolean().default(false),
+  temporaryTtlMinutes: z.number().int().positive().max(60 * 24 * 7).optional(),
+});
+
+export const MemoryRequest = z.object({
+  content: z.string().min(1).max(5000),
+  scope: z.enum(["global", "chat", "project"]).default("global"),
+  scopeId: ID.nullable().optional(),
+});
+
+export const DraftRequest = z.object({
+  branchId: ID,
+  text: z.string().max(100_000),
 });
 
 export const TurnRequest = z.object({

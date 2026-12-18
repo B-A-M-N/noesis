@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../api.js";
 
 const EFFORT_OPTIONS = [
   { value: "auto", label: "Auto" },
@@ -28,10 +29,13 @@ interface ComposerProps {
   isStreaming: boolean;
   disabled: boolean;
   chatId?: string | null;
+  branchId?: string | null;
   onAttach?: (file: File) => Promise<void>;
 }
 
-export function Composer({ onSubmit, onStop, isStreaming, disabled, onAttach }: ComposerProps) {
+const draftTimers = new Map<string, number>();
+
+export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach }: ComposerProps) {
   const [text, setText] = useState("");
   const [effort, setEffort] = useState("auto");
   const [detail, setDetail] = useState("adaptive");
@@ -44,13 +48,41 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, onAttach }: 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
 
+  // Restore the saved draft when the branch changes.
+  useEffect(() => {
+    let cancelled = false;
+    if (!branchId) return;
+    api.listDrafts()
+      .then((res) => {
+        if (!cancelled) {
+          const mine = res.drafts.find((d) => d.branch_id === branchId);
+          setText(mine?.text ?? "");
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [branchId]);
+
+  // Debounced draft save per branch.
+  const setTextWithDraft = useCallback((value: string) => {
+    setText(value);
+    if (!branchId) return;
+    const timers = draftTimers;
+    const prev = timers.get(branchId);
+    if (prev) window.clearTimeout(prev);
+    timers.set(branchId, window.setTimeout(() => {
+      void api.saveDraft(branchId, value).catch(() => {});
+    }, 500));
+  }, [branchId]);
+
   const submit = useCallback(() => {
     const trimmed = text.trim();
     if (!trimmed || isStreaming || disabled) return;
     onSubmit(trimmed, effort, detail, workScope);
     setText("");
+    if (branchId) void api.saveDraft(branchId, "").catch(() => {});
     if (textareaRef.current) textareaRef.current.style.height = "auto";
-  }, [text, effort, detail, workScope, isStreaming, disabled, onSubmit]);
+  }, [text, effort, detail, workScope, isStreaming, disabled, onSubmit, branchId]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -91,7 +123,7 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, onAttach }: 
       <textarea
         ref={textareaRef}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => setTextWithDraft(e.target.value)}
         onKeyDown={handleKeyDown}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}

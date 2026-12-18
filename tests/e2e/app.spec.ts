@@ -16,6 +16,17 @@ async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise
     await page.fill("#confirm", "e2e-password-123");
     await page.click("button[type=submit]");
     await page.waitForLoadState("networkidle");
+    // Post-setup "Connect a model" screen: wait for either screen, then skip.
+    await page
+      .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 })
+      .catch(() => {});
+    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+    if (connectVisible) {
+      await page.getByRole("button", { name: "Skip for now" }).click();
+      await page.waitForLoadState("networkidle");
+    }
     return;
   }
   // Already bootstrapped but this context has no session: sign in.
@@ -23,6 +34,18 @@ async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise
   if (signInVisible) {
     await page.fill("#password", "e2e-password-123");
     await page.click("button[type=submit]");
+    await page.waitForLoadState("networkidle");
+  }
+  // Either path may land on "Connect a model" (no connections yet in a fresh
+  // browser context); skip it so tests reach the main app.
+  await page
+    .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
+    .first()
+    .waitFor({ state: "visible", timeout: 10_000 })
+    .catch(() => {});
+  const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+  if (connectVisible) {
+    await page.getByRole("button", { name: "Skip for now" }).click();
     await page.waitForLoadState("networkidle");
   }
 }
@@ -50,7 +73,7 @@ test("can bootstrap and see empty state", async ({ page }) => {
   await page.goto("/");
   const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
   if (!setupVisible) {
-    // Already bootstrapped by an earlier test in this run; verify we reach the app.
+    // Already bootstrapped by an earlier test in this run: sign in.
     await page.fill("#password", "e2e-password-123");
     await page.click("button[type=submit]");
   } else {
@@ -58,6 +81,17 @@ test("can bootstrap and see empty state", async ({ page }) => {
     await page.fill("#password", "e2e-password-123");
     await page.fill("#confirm", "e2e-password-123");
     await page.click("button[type=submit]");
+  }
+  // Either path may land on "Connect a model" (fresh context, no connections);
+  // wait for either screen and skip the connect flow if it appears.
+  await page
+    .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
+    .first()
+    .waitFor({ state: "visible", timeout: 10_000 })
+    .catch(() => {});
+  const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+  if (connectVisible) {
+    await page.getByRole("button", { name: "Skip for now" }).click();
   }
   await expect(page.locator("h1")).toContainText("What are you working on?");
 });

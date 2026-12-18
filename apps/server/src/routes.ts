@@ -8,6 +8,7 @@ import {
   ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
   GrantRequest, CreateProjectRequest,
   EffortRequest, Detail, SaveModelCatalogRequest, RegenerateRequest, ContinueRequest,
+  MemoryRequest, DraftRequest,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
 import { createAdapter } from "@noesis/providers";
@@ -110,11 +111,21 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.post("/api/v1/chats", async (request, reply) => {
     const body = validate(CreateChatRequest, request.body ?? {}, reply);
     if (!body) return;
-    const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null);
+    const expiresAt = body.temporary && body.temporaryTtlMinutes
+      ? new Date(Date.now() + body.temporaryTtlMinutes * 60_000).toISOString()
+      : null;
+    const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null, {
+      temporary: body.temporary,
+      temporaryExpiresAt: expiresAt,
+    });
     return reply.code(201).send({ chat });
   });
 
-  app.get("/api/v1/chats", async () => ({ chats: repo.listChats() }));
+  app.get("/api/v1/chats", async () => {
+    // Temporary chats past their TTL are removed lazily on listing.
+    repo.purgeExpiredTemporaryChats(new Date().toISOString());
+    return { chats: repo.listChats() };
+  });
 
   app.get("/api/v1/chats/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -377,6 +388,11 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       });
     }
     const userMessage = appended.message;
+    // Local automatic title from the first user message — no model call.
+    if (chat.title === "New chat" && body.text.trim()) {
+      const derived = body.text.trim().replace(/\s+/g, " ").slice(0, 60);
+      repo.updateChat(id, { title: derived.length < body.text.trim().length ? `${derived}…` : derived });
+    }
 
     const connectionId = body.connectionId ?? (repo.listConnections(currentUser(request))[0]?.["id"] as string | undefined) ?? null;
     const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
@@ -970,13 +986,60 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   });
 
   app.get("/api/v1/projects", async () => ({ projects: (ctx.db.prepare("SELECT * FROM projects ORDER BY created_at").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
-
   app.post("/api/v1/projects", async (request, reply) => {
     const body = validate(CreateProjectRequest, request.body, reply);
     if (!body) return;
     const id = newId("proj"); const now = new Date().toISOString();
     ctx.db.prepare("INSERT INTO projects (id, name, instructions, allowed_connection_ids, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)").run(id, body.name, body.instructions ?? "", now, now);
     return reply.code(201).send({ project: { id, name: body.name } });
+  });
+
+  // --- Memories (user-approved, inspectable, editable) ---
+
+  app.get("/api/v1/memories", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db.prepare("SELECT * FROM memories WHERE user_id = ? ORDER BY updated_at DESC").all(userId) as Array<Record<string, unknown>>;
+    return { memories: rows.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/memories", async (request, reply) => {
+    const body = validate(MemoryRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const now = new Date().toISOString();
+    const id = newId("mem");
+    ctx.db.prepare("INSERT INTO memories (id, user_id, content, scope, scope_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', ?, ?)")
+      .run(id, userId, body.content, body.scope, body.scopeId ?? null, now, now);
+    return reply.code(201).send({ memory: { id, content: body.content, scope: body.scope, scopeId: body.scopeId ?? null } });
+  });
+
+  app.delete("/api/v1/memories/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const result = ctx.db.prepare("DELETE FROM memories WHERE id = ? AND user_id = ?").run(id, userId);
+    if (result.changes === 0) return notFound(reply, "Memory not found");
+    return { ok: true };
+  });
+
+  // --- Composer drafts (per branch, survives reload) ---
+
+  app.get("/api/v1/drafts", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db.prepare(
+      "SELECT d.branch_id, d.text, d.updated_at FROM drafts d WHERE d.user_id = ?",
+    ).all(userId) as Array<Record<string, unknown>>;
+    return { drafts: rows.map(redactSecrets) };
+  });
+
+  app.put("/api/v1/drafts", async (request, reply) => {
+    const body = validate(DraftRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const now = new Date().toISOString();
+    ctx.db.prepare(
+      "INSERT INTO drafts (id, user_id, branch_id, text, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at",
+    ).run(newId("draft"), userId, body.branchId, body.text, now);
+    return { ok: true };
   });
 
   app.get("/api/v1/chats/:id/context", async (request, reply) => {

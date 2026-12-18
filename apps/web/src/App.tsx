@@ -50,7 +50,9 @@ export default function App() {
   const [hasConnection, setHasConnection] = useState(false);
   const [models, setModels] = useState<Array<Record<string, unknown>>>([]);
   const [selectedModel, setSelectedModel] = useState<string>("");
-  const [connectDismissed, setConnectDismissed] = useState(false);
+  const [connectDismissed, setConnectDismissed] = useState(
+    () => localStorage.getItem("noesis-connect-dismissed") === "1",
+  );
   const streamCleanup = useRef<(() => void) | null>(null);
 
   const loadModelPicker = useCallback(async () => {
@@ -240,11 +242,15 @@ export default function App() {
     }
   }, [state.activeRunId]);
 
-  const handleNewChat = useCallback(async () => {
+  const handleNewChat = useCallback(async (temporary = false) => {
     try {
-      const res = await api.createChat("New chat");
+      const res = await api.createChat("New chat", temporary);
       await refreshChats();
-      await loadChat(res.chat.id);
+      if (!temporary) await loadChat(res.chat.id);
+      else {
+        // Temporary chats are not in the sidebar list; still load and use it.
+        await loadChat(res.chat.id);
+      }
     } catch (err) {
       setState((s) => ({ ...s, error: String(err) }));
     }
@@ -280,7 +286,8 @@ export default function App() {
     return <SetupScreen onDone={() => window.location.reload()} loginOnly />;
   }
 
-  // After owner setup: offer "Connect a model" before first use.
+  // After owner setup: offer "Connect a model" before first use. The skip
+  // choice persists so a reload does not force the screen again.
   if (connectionsLoaded && !hasConnection && !connectDismissed) {
     return (
       <ConnectModelScreen
@@ -289,7 +296,10 @@ export default function App() {
           void loadModelPicker();
           void refreshChats();
         }}
-        onSkip={() => setConnectDismissed(true)}
+        onSkip={() => {
+          setConnectDismissed(true);
+          localStorage.setItem("noesis-connect-dismissed", "1");
+        }}
       />
     );
   }
@@ -416,6 +426,7 @@ export default function App() {
               isStreaming={state.runState === "running"}
               disabled={!state.activeChatId}
               chatId={state.activeChatId}
+              branchId={state.activeBranchId}
               onAttach={handleAttach}
             />
           </div>
