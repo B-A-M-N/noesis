@@ -38,6 +38,7 @@ export const DispatchRequest = z.object({
   detail: Detail,
   maxOutputTokens: z.number().int().positive(),
   temperature: z.number().min(0).max(2).nullable().optional(),
+  topP: z.number().min(0).max(1).nullable().optional(),
 });
 export type DispatchRequest = z.infer<typeof DispatchRequest>;
 

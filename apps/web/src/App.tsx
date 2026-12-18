@@ -649,8 +649,13 @@ function MessageView({ message, isStreaming, streamingText, onBranch, onFork, on
             <button className="icon-btn" aria-label="Fork into a new chat" onClick={() => onFork(message.id)} title="Fork to new chat">
               ⎇
             </button>
-            {message.status === "partial" && (
-              <button className="icon-btn" aria-label="Continue this answer" onClick={() => onContinue(message.id)} title="Continue">
+            {(message.status === "partial" || settings?.finishReason === "length") && (
+              <button
+                className={"icon-btn" + (settings?.finishReason === "length" ? " continue-hint" : "")}
+                aria-label="Continue this answer"
+                onClick={() => onContinue(message.id)}
+                title={settings?.finishReason === "length" ? "Response hit the length limit — continue" : "Continue"}
+              >
                 ▸
               </button>
             )}

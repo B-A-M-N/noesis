@@ -316,3 +316,37 @@ describe("Chat Completions interleaved tool-call assembly", () => {
     expect(seen.some((c) => c.kind === "tool_call_delta" && c.callId === "call_first")).toBe(true);
   });
 });
+
+describe("advanced sampling controls reach the wire", () => {
+  it("chat completions transmits temperature, top_p and max_tokens", async () => {
+    let captured: Record<string, unknown> | null = null;
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async (_input, init) => {
+        captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      },
+    } as never);
+    const handle = await adapter.stream(
+      makeRequest({ temperature: 0.3, topP: 0.9, maxOutputTokens: 777, effortSelection: { ...effortSelection, wire: null } }),
+      new AbortController().signal,
+    );
+    for await (const chunk of handle.chunks) void chunk;
+    expect(captured).toMatchObject({ temperature: 0.3, top_p: 0.9, max_tokens: 777 });
+  });
+
+  it("omitted sampling controls stay off the wire (provider default)", async () => {
+    let captured: Record<string, unknown> | null = null;
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async (_input, init) => {
+        captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      },
+    } as never);
+    const handle = await adapter.stream(makeRequest(), new AbortController().signal);
+    for await (const chunk of handle.chunks) void chunk;
+    expect(captured && "temperature" in captured).toBe(false);
+    expect(captured && "top_p" in captured).toBe(false);
+  });
+});

@@ -134,6 +134,9 @@ export class RunWorker {
         attachmentIds?: string[];
         continueOf?: string;
         prefix?: string;
+        temperature?: number | null;
+        topP?: number | null;
+        maxOutputTokens?: number | null;
       };
       const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
 
@@ -179,7 +182,9 @@ export class RunWorker {
         model: modelId,
         effortSelection,
         detail: (frozen.detail as "adaptive") ?? "adaptive",
-        maxOutputTokens: 4096,
+        maxOutputTokens: frozen.maxOutputTokens ?? 4096,
+        temperature: frozen.temperature ?? undefined,
+        topP: frozen.topP ?? undefined,
       };
 
       // Non-chat scopes run the persisted investigation loop; chat is a single call.

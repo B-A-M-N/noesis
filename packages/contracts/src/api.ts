@@ -39,6 +39,12 @@ export const TurnRequest = z.object({
   detail: Detail.optional(),
   workScope: WorkScope.default("chat"),
   writeFormat: WriteFormat.optional(),
+  // Advanced sampling controls. Nullable distinguishes "provider default"
+  // (omit the field on the wire) from an explicit value. Unsupported values
+  // fail validation at the trust boundary.
+  temperature: z.number().min(0).max(2).nullable().optional(),
+  topP: z.number().min(0).max(1).nullable().optional(),
+  maxOutputTokens: z.number().int().min(256).max(128_000).nullable().optional(),
   budget: z
     .object({
       maxModelCalls: z.number().int().positive().optional(),

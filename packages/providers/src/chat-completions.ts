@@ -75,6 +75,7 @@ function buildBody(request: DispatchRequest): Record<string, unknown> {
     body[field] = wire.value;
   }
   if (request.temperature != null) body["temperature"] = request.temperature;
+  if (request.topP != null) body["top_p"] = request.topP;
   return body;
 }
 

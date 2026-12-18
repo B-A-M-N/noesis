@@ -594,3 +594,4 @@ button {
 .details-grid { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 0.78em; color: var(--muted, #666); margin: 4px 0 0; }
 .details-grid dt { font-weight: 500; }
 .details-grid dd { margin: 0; }
+.continue-hint { outline: 1px solid var(--accent, #4a7dff); border-radius: 4px; }
