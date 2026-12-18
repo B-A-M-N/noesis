@@ -324,3 +324,110 @@ test("multi-file attachment intake, removal and failed-send retention", async ({
     closeProvider();
   }
 });
+
+test("§1 A & B: toggle Subagents as last action after typing and retry preserves idempotency key", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await expect(page.locator("h1")).toContainText("What are you working on?");
+  const http = await import("node:http");
+  const providerBodies: string[] = [];
+  const provider = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      providerBodies.push(body);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (obj: unknown) => "data: " + JSON.stringify(obj) + "\n\n";
+      res.write(chunk({ choices: [{ index: 0, delta: { content: "TOGGLE_OK_REPLY" } }] }));
+      res.write(chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  const port = await new Promise<number>((resolve) =>
+    provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)),
+  );
+  const modelId = `toggle-model-${process.pid}-${Date.now()}`;
+  let closed = false;
+  const closeProvider = () => {
+    if (!closed) {
+      closed = true;
+      provider.close();
+      provider.closeAllConnections?.();
+    }
+  };
+  try {
+    await page.request.post("/api/v1/connections", {
+      data: {
+        name: `toggle-${modelId}`,
+        kind: "chat_completions",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        modelIds: [modelId],
+        defaultModelId: modelId,
+      },
+    });
+    await page.reload();
+    await openSidebarIfNeeded(page);
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {});
+    if (await picker.isVisible().catch(() => false)) {
+      const own = picker.locator("option", { hasText: modelId }).first();
+      if (await own.count()) {
+        const label = (await own.textContent())?.trim();
+        if (label) await picker.selectOption({ label });
+      }
+    }
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    const input = page.locator("textarea[aria-label='Message input']");
+    await expect(input).toBeEnabled({ timeout: 10_000 });
+
+    // Record submitted /turns payloads
+    const submittedPayloads: Array<Record<string, unknown>> = [];
+    let dropFirstOnce = true;
+    await page.route("**/api/v1/chats/*/turns", async (route) => {
+      const postData = route.request().postDataJSON() as Record<string, unknown>;
+      submittedPayloads.push(postData);
+      if (dropFirstOnce && postData["text"] === "RETRY_IDEM_MARKER") {
+        dropFirstOnce = false;
+        // Simulate network error (uncertain outcome) before retry
+        await route.abort("failed");
+        return;
+      }
+      await route.continue();
+    });
+
+    // §1 A part 1: Type first, THEN toggle Subagents On as the LAST action, send via button.
+    await input.fill("TOGGLE_ON_LAST_ACTION");
+    await page.getByRole("button", { name: "Subagents: off" }).click();
+    await expect(page.getByRole("button", { name: "Subagents: on" })).toBeVisible();
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.locator("article.message", { hasText: "TOGGLE_OK_REPLY" }).first()).toBeVisible({ timeout: 30_000 });
+
+    const firstPayload = submittedPayloads.find((p) => p["text"] === "TOGGLE_ON_LAST_ACTION");
+    expect((firstPayload?.["subagents"] as { enabled?: boolean } | undefined)?.enabled).toBe(true);
+    const firstProviderBody = providerBodies.find((b) => b.includes("TOGGLE_ON_LAST_ACTION"));
+    expect(firstProviderBody).toContain("noesis_spawn_investigation");
+
+    // §1 A part 2: Type first, THEN toggle Subagents Off as the LAST action, send via keyboard Enter.
+    await input.fill("TOGGLE_OFF_LAST_ACTION");
+    await page.getByRole("button", { name: "Subagents: on" }).click();
+    await expect(page.getByRole("button", { name: "Subagents: off" })).toBeVisible();
+    await input.press("Enter");
+    await expect(page.locator("article.message", { hasText: "TOGGLE_OFF_LAST_ACTION" }).first()).toBeVisible({ timeout: 15_000 });
+    const secondPayload = submittedPayloads.find((p) => p["text"] === "TOGGLE_OFF_LAST_ACTION");
+    expect((secondPayload?.["subagents"] as { enabled?: boolean } | undefined)?.enabled).toBe(false);
+
+    // §1 B: Network failure on first attempt retains draft and reuses identical idempotencyKey on retry.
+    await expect(page.getByRole("button", { name: "Send message" })).toBeVisible({ timeout: 15_000 });
+    await input.fill("RETRY_IDEM_MARKER");
+    await page.getByRole("button", { name: "Send message" }).click();
+    // Draft stays in composer after network failure
+    await expect(input).toHaveValue("RETRY_IDEM_MARKER", { timeout: 10_000 });
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.locator("article.message", { hasText: "RETRY_IDEM_MARKER" }).first()).toBeVisible({ timeout: 15_000 });
+
+    const retries = submittedPayloads.filter((p) => p["text"] === "RETRY_IDEM_MARKER");
+    expect(retries.length).toBe(2);
+    expect(retries[0]!["idempotencyKey"]).toBe(retries[1]!["idempotencyKey"]);
+  } finally {
+    closeProvider();
+  }
+});

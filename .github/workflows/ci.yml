@@ -23,11 +23,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint
-        run: pnpm lint
-
       - name: Typecheck
         run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
 
       - name: Build
         run: pnpm build
@@ -39,29 +39,42 @@ jobs:
         run: pnpm test:integration
 
       - name: Performance tests
-        run: npx vitest run tests/performance/performance.test.ts
+        run: pnpm test:performance
 
       - name: Restore test
-        run: node --import tsx scripts/restore-test.ts
+        run: pnpm test:restore
 
       - name: Reasoning eval dry-run
-        run: node --import tsx scripts/eval-reasoning.ts
+        run: pnpm eval:reasoning
 
       - name: E2E (browser)
         run: |
           pnpm exec playwright install --with-deps chromium
           pnpm test:e2e
-          pnpm test:e2e
 
       - name: Container smoke test
         run: |
+          set -euo pipefail
+          KEY_DIR=$(mktemp -d)
+          CONTAINER="noesis-smoke-${GITHUB_RUN_ID:-local}-$$"
+          cleanup() {
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+            rm -rf "$KEY_DIR"
+          }
+          trap cleanup EXIT
+          head -c 32 /dev/urandom | base64 | tr -d '\n' > "$KEY_DIR/master.key"
+          chmod 0444 "$KEY_DIR/master.key"
           docker build -t noesis:ci .
-          docker run -d --rm --name noesis-smoke -p 18787:8787 noesis:ci
+          docker run -d --name "$CONTAINER" \
+            -p 127.0.0.1:18787:8787 \
+            -v "$KEY_DIR/master.key:/run/secrets/noesis-master-key:ro" \
+            -e NOESIS_MASTER_KEY=/run/secrets/noesis-master-key \
+            noesis:ci
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:18787/api/v1/health > /dev/null; then break; fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:18787/api/v1/health
-          docker stop noesis-smoke
+          curl -sf http://127.0.0.1:18787/api/v1/health | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:18787/ | grep -qi '<html'
 
       # pnpm test:live — opt-in, requires real provider credentials; never run in CI.

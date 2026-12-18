@@ -111,3 +111,27 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
 - **§7 subagents**: TurnRequest.subagents {enabled, maxChildren≤2} default Off, frozen with the turn; composer toggle; worker exposes one internal noesis_spawn_investigation tool only when enabled. Child = one isolated model call (task text only) through the parent's adapter/signal/budget. Migration 7: runs.parent_run_id/root_run_id/objective. Child events resync the parent seq; child rows excluded from chat history. Tests: off, on-but-unused, child-context isolation (no parent leak), shared budget (3 model calls charged), cap refusal with explanatory tool result, history isolation.
 - **Verification**: Noesis-443a0f4-check.mjs absent — recorded as not run; nine-check equivalents live in remediation/round3 suites (26 pass) and Noesis-227e2694-check.mjs exits 0.
 - **Live/external**: local gateway probes for qwen4-35b-a3b returned model_not_routed (gateway-side); no local-gateway use in tests or claims per owner instruction.
+
+## Refactoring, §1 A–J remediation, subagents & Anthropic Messages (2026-12-18)
+
+- **§2.3 Architectural boundaries**: hardened `tests/unit/arch-boundaries.test.ts` to parse side-effect imports, type imports, re-exports, dynamic `import()`, and `require()` while ignoring comments, mapping `.js`→`.ts/.tsx`, strictly enforcing `package.json` `exports` (no fallback to `.`), blocking cross-app imports (including aliases), runtime heavy-sources imports, and contract→implementation imports.
+- **§2.2 / §3 Worker decomposition & unified accounting**:
+  - `apps/server/src/worker.ts` reduced from 1,183 → 203 lines (bounded concurrency, periodic `renewLease` with fencing check, tracked task drain on shutdown, root + child expired-lease recovery).
+  - `apps/server/src/runs/dispatch-attempt.ts`: single atomic reservation/dispatch/receipt/usage path + independent `reserveToolRead` (eliminates local `executed` double-count and guarantees `reserveMargin: 1` for parent synthesis).
+  - `apps/server/src/runs/execute-turn.ts`, `runs/subagents.ts`, `runs/investigation.ts`, `runs/tools.ts`, `context/assemble-turn.ts`, `routes/connections.ts`, `routes/sources-mcp.ts`.
+  - Removed `ServerContext.worker` and unwritten `pendingPreviewScope`.
+  - **Migration 8**: `attempts.{root_run_id,finish_reason,error,cost_status}`, partial unique index `idx_events_one_terminal`, `runs.{result_excerpt,subagent_call_id}`, `attachments.{owner_user_id,project_id,source_version_id}`, `settings.subagents_json`, `projects.{icon,color,default_model_ref_id,archived}`, `prompt_presets`, `mcpservers.{oauth_json,oauth_secret_ref}`.
+- **§1 A–J reproduced & fixed**:
+  - **A**: Fixed stale `subagents`/`subagentsAvailable` in `Composer.tsx` and `pickedSourceIds` in `App.tsx`; verified in Playwright E2E (desktop + mobile).
+  - **B**: Snapshot-keyed `idempotencyKey` in `Composer.tsx` reused across uncertain network retries; verified in Playwright E2E.
+  - **C**: `reserveToolRead` separated from `noesis_spawn_investigation` so `maxToolReads=0` never blocks tool-free children and `maxToolReads=2` executes exactly 2.
+  - **D**: Subagent cap matrix (1, 2, 3, 4 with 2 parallel children) verified with durable child attempt rows, usage, and synthesis reservation.
+  - **E**: Added typed `subagent.*` events to `@noesis/contracts` (`RUN_EVENT_TYPES`), derived `apps/web/src/api.ts` `RUN_EVENT_NAMES` directly from contract, added collapsed Activity panel with per-child Cancel in `App.tsx` + Subagents tab in `SettingsPanel.tsx`.
+  - **F**: Explicit `(sourceId, versionId)` pairs (`sourceRefs`) and frozen `attachmentRefs` at acceptance; `investigation.ts` uses frozen snapshots instead of `latestSnapshot`.
+  - **G**: Replaced `GET /api/v1/chats/:id/context` with `assembleTurnContext` and added read-only `POST /api/v1/chats/:id/context/preview` supporting non-default branches and unsent drafts.
+  - **H**: Fencing-checked `renewLease` and `finalizeRunFenced` + atomic `appendEventAuto` & `cancelRunAtomic`.
+  - **I**: Attachment owner/chat/project scope enforced at acceptance & dispatch; `resolveTurnTools` reserves `noesis_*` namespace and disambiguates duplicate aliases deterministically.
+  - **J**: Verified Fastify `preHandler` protects `/api/v1/runs/*` (401 unauthenticated); added CSRF `Origin` validation (403 on cross-origin state-changing requests); fixed `.github/workflows/ci.yml` (single E2E pass, package scripts, loopback-only container smoke with mounted read-only master key and `trap` cleanup).
+- **§4 MCP OAuth/PKCE**: Added `POST /api/v1/mcp/servers/:id/oauth/start`, `POST .../oauth/callback`, `DELETE .../oauth` with PKCE S256 verifier binding, state/redirect validation, and vault-only token storage; verified against local mock issuer (live OAuth withheld).
+- **§6 Frontend split**: Extracted `useModelPicker` (opaque `models.id`), `useChatFiles`, `useBranchAttachments`; `Composer.tsx` passes single immutable `ComposerSubmitPayload`.
+- **§7 Provider work**: Added native `AnthropicMessagesAdapter` (`packages/providers/src/anthropic-messages.ts`), exhaustive factory switch, fixed Chat Completions trailing usage-only frames, wired Anthropic preset & SettingsPanel option. Live provider inference and voice/image/realtime modalities remain withheld/unavailable (declared honestly in UI).
