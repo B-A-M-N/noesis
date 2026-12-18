@@ -64,6 +64,13 @@ export interface RunRow {
   objective?: string | null;
 }
 
+export class FencedRollbackError extends Error {
+  constructor(public readonly reason: "lease_lost" | "lease_expired" | "already_terminal" | "aborted") {
+    super(`Fenced transaction rolled back: ${reason}`);
+    this.name = "FencedRollbackError";
+  }
+}
+
 export class Repository {
   constructor(private readonly db: Database.Database) {}
 
@@ -609,25 +616,39 @@ export class Repository {
     error?: string | null;
     leaseOwner?: string;
     fencingGeneration?: number;
+    nowMs?: number;
     assistantMessageId?: string;
     finalContent?: string;
     messageStatus?: string;
     settingsPatch?: Record<string, unknown>;
     usage?: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null;
     terminalPayload?: Record<string, unknown>;
-  }): { ok: true; seq: number | null } | { ok: false; reason: "not_found" | "already_terminal" | "lease_lost" } {
+    /**
+     * Optional atomic publication hook executed inside the same SQLite write
+     * transaction AFTER ownership/fencing/active guards pass and BEFORE the
+     * guarded terminal UPDATE. Throwing rolls back all writes in the transaction.
+     */
+    onAuthorized?: () => void;
+  }): { ok: true; seq: number | null } | { ok: false; reason: "not_found" | "already_terminal" | "lease_lost" | "lease_expired" | "aborted" } {
     const tx = this.db.transaction(() => {
       const run = this.getRun(input.runId);
       if (!run) return { ok: false as const, reason: "not_found" as const };
       if (["completed", "partial", "failed", "cancelled"].includes(run.state)) {
         return { ok: false as const, reason: "already_terminal" as const };
       }
-      if (input.leaseOwner !== undefined && input.fencingGeneration !== undefined) {
+      const isFenced = input.leaseOwner !== undefined && input.fencingGeneration !== undefined;
+      if (isFenced) {
         if (run.lease_owner !== input.leaseOwner || run.fencing_generation !== input.fencingGeneration) {
           return { ok: false as const, reason: "lease_lost" as const };
         }
+        if (input.nowMs !== undefined && run.lease_expires_at !== null && run.lease_expires_at < input.nowMs) {
+          return { ok: false as const, reason: "lease_expired" as const };
+        }
       }
-      const now = new Date().toISOString();
+      const now = new Date(input.nowMs ?? Date.now()).toISOString();
+      if (input.onAuthorized) {
+        input.onAuthorized();
+      }
       if (input.assistantMessageId && input.finalContent !== undefined && input.messageStatus) {
         this.updateMessageContent(input.assistantMessageId, input.finalContent, input.messageStatus);
       }
@@ -637,13 +658,26 @@ export class Repository {
       if (input.assistantMessageId && input.usage) {
         this.updateMessageUsage(input.assistantMessageId, input.usage);
       }
-      this.db
-        .prepare(
-          `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = ?,
-           lease_owner = NULL, lease_expires_at = NULL
-           WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')`,
-        )
-        .run(input.state, input.error ?? null, now, input.runId);
+      const upd = isFenced
+        ? this.db
+            .prepare(
+              `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = ?,
+               lease_owner = NULL, lease_expires_at = NULL
+               WHERE id = ? AND lease_owner = ? AND fencing_generation = ?
+                 AND state NOT IN ('completed','partial','failed','cancelled')`,
+            )
+            .run(input.state, input.error ?? null, now, input.runId, input.leaseOwner, input.fencingGeneration)
+        : this.db
+            .prepare(
+              `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = ?,
+               lease_owner = NULL, lease_expires_at = NULL
+               WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')`,
+            )
+            .run(input.state, input.error ?? null, now, input.runId);
+
+      if (upd.changes !== 1) {
+        throw new FencedRollbackError("lease_lost");
+      }
 
       const seq = this.appendEventAuto(input.runId, "terminal", {
         state: input.state,
@@ -653,7 +687,14 @@ export class Repository {
       });
       return { ok: true as const, seq };
     });
-    return tx();
+    try {
+      return tx();
+    } catch (err) {
+      if (err instanceof FencedRollbackError) {
+        return { ok: false as const, reason: err.reason };
+      }
+      throw err;
+    }
   }
 
   /**

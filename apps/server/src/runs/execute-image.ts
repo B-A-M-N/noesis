@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { OpenAiImagesAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
-import { Repository } from "../db/repository.js";
+import { FencedRollbackError, Repository } from "../db/repository.js";
 import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import {
@@ -23,57 +23,174 @@ export interface ImageRunOutcome {
   response: Record<string, unknown>;
 }
 
-const settledOutcomes = new Map<string, ImageRunOutcome>();
-const waiters = new Map<string, Array<(outcome: ImageRunOutcome) => void>>();
+const waiters = new Map<string, Set<(outcome: ImageRunOutcome) => void>>();
 
-function resolveWaiters(runId: string, outcome: ImageRunOutcome): void {
-  settledOutcomes.set(runId, outcome);
-  // Keep bounded cache of recent settled outcomes for late joiners.
-  if (settledOutcomes.size > 500) {
-    const oldest = settledOutcomes.keys().next().value;
-    if (oldest) settledOutcomes.delete(oldest);
-  }
-  const list = waiters.get(runId);
-  if (list) {
-    waiters.delete(runId);
-    for (const fn of list) fn(outcome);
-  }
+function notifyWaiters(runId: string, outcome: ImageRunOutcome): void {
+  const set = waiters.get(runId);
+  if (!set) return;
+  waiters.delete(runId);
+  for (const fn of set) fn(outcome);
 }
 
-/** Await settlement of an enqueued image run (shared by initial request and overlapping same-key retries). */
-export function waitForImageRun(runId: string, db: Database.Database): Promise<ImageRunOutcome> {
-  const cached = settledOutcomes.get(runId);
-  if (cached) return Promise.resolve(cached);
-
+/** Read the authoritative terminal outcome from durable SQLite state, or null if still in-flight. */
+export function readDurableImageOutcome(runId: string, db: Database.Database): ImageRunOutcome | null {
   const row = db
     .prepare("SELECT state, error, frozen_input_json FROM runs WHERE id = ?")
     .get(runId) as { state: string; error: string | null; frozen_input_json: string | null } | undefined;
-  if (row && ["completed", "failed", "cancelled", "partial"].includes(row.state)) {
+  if (!row) {
+    return {
+      ok: false,
+      statusCode: 404,
+      response: { error: { code: "not_found", message: "Image run not found" } },
+    };
+  }
+  if (row.state === "completed") {
     const frozen = row.frozen_input_json ? (JSON.parse(row.frozen_input_json) as Record<string, unknown>) : {};
     const idemKey = typeof frozen["idempotencyKey"] === "string" ? frozen["idempotencyKey"] : null;
     const userId = typeof frozen["userId"] === "string" ? frozen["userId"] : null;
-    if (row.state === "completed" && idemKey && userId) {
+    if (idemKey && userId) {
       const idem = db
         .prepare("SELECT response_json FROM idempotency WHERE user_id = ? AND key = ?")
         .get(userId, idemKey) as { response_json: string } | undefined;
       if (idem) {
         const parsed = JSON.parse(idem.response_json) as Record<string, unknown>;
         if (!parsed["pending"]) {
-          return Promise.resolve({ ok: true, statusCode: 201, response: parsed });
+          return { ok: true, statusCode: 201, response: parsed };
         }
       }
     }
-    return Promise.resolve({
+    return {
+      ok: false,
+      statusCode: 422,
+      response: { error: { code: "image_failed", message: "Image run completed without a committed response" } },
+    };
+  }
+  if (row.state === "cancelled") {
+    return {
+      ok: false,
+      statusCode: 409,
+      response: { error: { code: "cancelled", message: row.error ?? "Image operation was cancelled" } },
+    };
+  }
+  if (row.state === "failed" || row.state === "partial") {
+    return {
       ok: false,
       statusCode: 422,
       response: { error: { code: "image_failed", message: row.error ?? "Image operation did not complete" } },
-    });
+    };
   }
+  return null;
+}
+
+/**
+ * Await durable settlement of an enqueued image run (shared by initial request
+ * and overlapping same-key retries). Follows SQLite state across cancellation,
+ * recovery, failure, restart, and ownership transfer. Removing a listener on
+ * caller disconnect or timeout never cancels the shared run.
+ */
+export function waitForImageRun(
+  runId: string,
+  db: Database.Database,
+  opts?: { timeoutMs?: number; signal?: AbortSignal; pollMs?: number },
+): Promise<ImageRunOutcome> {
+  const immediate = readDurableImageOutcome(runId, db);
+  if (immediate) return Promise.resolve(immediate);
+
+  const timeoutMs = opts?.timeoutMs ?? 120_000;
+  const pollMs = opts?.pollMs ?? 120;
 
   return new Promise<ImageRunOutcome>((resolve) => {
-    const list = waiters.get(runId) ?? [];
-    list.push(resolve);
-    waiters.set(runId, list);
+    let settled = false;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      const set = waiters.get(runId);
+      if (set) {
+        set.delete(onNotify);
+        if (set.size === 0) waiters.delete(runId);
+      }
+      opts?.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (outcome: ImageRunOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const onNotify = (outcome: ImageRunOutcome) => {
+      // Confirm durable state rather than trusting an unverified notification.
+      const durable = readDurableImageOutcome(runId, db);
+      if (durable) finish(durable);
+      else if (outcome.ok) {
+        // Never emit a positive result unless committed in SQLite.
+        return;
+      }
+    };
+
+    const onAbort = () => {
+      const durable = readDurableImageOutcome(runId, db);
+      if (durable) {
+        finish(durable);
+        return;
+      }
+      finish({
+        ok: false,
+        statusCode: 202,
+        response: { pending: true, runId, status: "running" },
+      });
+    };
+
+    const set = waiters.get(runId) ?? new Set();
+    set.add(onNotify);
+    waiters.set(runId, set);
+
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    pollTimer = setInterval(() => {
+      try {
+        const durable = readDurableImageOutcome(runId, db);
+        if (durable) finish(durable);
+      } catch {
+        // DB closed during teardown; stop polling cleanly.
+        finish({
+          ok: false,
+          statusCode: 503,
+          response: { error: { code: "unavailable", message: "Server shutting down" } },
+        });
+      }
+    }, pollMs);
+    pollTimer.unref?.();
+
+    timeoutTimer = setTimeout(() => {
+      const durable = readDurableImageOutcome(runId, db);
+      if (durable) {
+        finish(durable);
+        return;
+      }
+      finish({
+        ok: false,
+        statusCode: 202,
+        response: { pending: true, runId, status: "running" },
+      });
+    }, timeoutMs);
+    timeoutTimer.unref?.();
   });
 }
 
@@ -81,6 +198,7 @@ export interface ExecuteImageDeps {
   db: Database.Database;
   vault: SecretVault;
   blobs: BlobStore;
+  now?: () => number;
 }
 
 interface FrozenImageJob {
@@ -106,11 +224,30 @@ interface FrozenImageJob {
   maskBlobRef?: string | null;
 }
 
+function assertPendingIdempotency(
+  db: Database.Database,
+  userId: string,
+  idempotencyKey: string,
+  requestDigest: string,
+  runId: string,
+): void {
+  const row = db
+    .prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?")
+    .get(userId, idempotencyKey) as { request_digest: string; response_json: string } | undefined;
+  if (!row || row.request_digest !== requestDigest) {
+    throw new FencedRollbackError("lease_lost");
+  }
+  const parsed = JSON.parse(row.response_json) as Record<string, unknown>;
+  if (!parsed["pending"] || parsed["runId"] !== runId) {
+    throw new FencedRollbackError("already_terminal");
+  }
+}
+
 /**
  * Single durable execution owner for image generation and regional/whole-image
  * edits. Invoked strictly by RunWorker under its lease, reusing
  * reserveModelAttempt, markAttemptDispatched, settleAttemptReceipt, and
- * finalizeRunFenced.
+ * transactional fenced publication via finalizeRunFenced.
  */
 export async function executeImageRun(
   deps: ExecuteImageDeps,
@@ -119,21 +256,27 @@ export async function executeImageRun(
   lease: LeaseToken,
 ): Promise<void> {
   const repo = new Repository(deps.db);
+  const nowFn = deps.now ?? (() => Date.now());
   const run = repo.getRun(runId);
   if (!run) return;
   const frozen = (run.frozen_input_json ? JSON.parse(run.frozen_input_json) : {}) as FrozenImageJob;
 
   const fail = (message: string, statusCode = 422): void => {
-    repo.finalizeRunFenced({
+    const fin = repo.finalizeRunFenced({
       runId,
       state: signal.aborted ? "cancelled" : "failed",
       error: message,
       leaseOwner: lease.owner,
       fencingGeneration: lease.fencingGeneration,
+      nowMs: nowFn(),
     });
-    resolveWaiters(runId, {
+    if (!fin.ok) {
+      // Lost lease or already terminal: never emit a stale failure to waiters.
+      return;
+    }
+    notifyWaiters(runId, {
       ok: false,
-      statusCode,
+      statusCode: signal.aborted ? 409 : statusCode,
       response: { error: { code: signal.aborted ? "cancelled" : "unprocessable", message } },
     });
   };
@@ -186,93 +329,8 @@ export async function executeImageRun(
       return;
     }
 
-    const blobHash = deps.blobs.put(decoded.storedBytes);
-    const normHash = decoded.orientationApplied
-      ? blobHash
-      : decoded.hasMetadata
-        ? deps.blobs.put(decoded.normalizedPng)
-        : blobHash;
-    const attachmentId = newId("att");
-    const assetId = newId("img");
-    const revisionId = newId("irev");
-    const now = new Date().toISOString();
-    const title = frozen.title?.trim() || frozen.prompt.trim().slice(0, 60) || "Generated image";
-
-    const response: Record<string, unknown> = {
-      assetId,
-      revisionId,
-      attachmentId,
-      runId,
-      width: decoded.width,
-      height: decoded.height,
-      mimeType: decoded.storedMimeType,
-      pixelHash: decoded.pixelHash,
-      requestId: providerOut.requestId,
-      revisedPrompt: providerOut.revisedPrompt,
-    };
-
-    const tx = deps.db.transaction(() => {
-      deps.db
-        .prepare(
-          `INSERT INTO attachments (
-             id, chat_id, project_id, owner_user_id, branch_id, message_id,
-             filename, mime_type, byte_size, blob_ref, source_id, source_version_id,
-             width, height, pixel_hash, normalized_blob_ref, created_at
-           ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          attachmentId,
-          frozen.chatId,
-          frozen.projectId,
-          frozen.userId,
-          frozen.branchId,
-          `${title}.png`,
-          decoded.storedMimeType,
-          decoded.storedBytes.byteLength,
-          blobHash,
-          decoded.width,
-          decoded.height,
-          decoded.pixelHash,
-          normHash,
-          now,
-        );
-      deps.db
-        .prepare(
-          `INSERT INTO image_assets (
-             id, owner_user_id, chat_id, project_id, branch_id, attachment_id,
-             head_revision_id, title, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(assetId, frozen.userId, frozen.chatId, frozen.projectId, frozen.branchId, attachmentId, revisionId, title, now, now);
-      deps.db
-        .prepare(
-          `INSERT INTO image_revisions (
-             id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
-             mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
-             metadata_json, created_at
-           ) VALUES (?, ?, NULL, 'generate', 'accepted', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          revisionId,
-          assetId,
-          blobHash,
-          decoded.storedMimeType,
-          decoded.width,
-          decoded.height,
-          decoded.pixelHash,
-          frozen.prompt,
-          frozen.modelId,
-          frozen.connectionId,
-          runId,
-          JSON.stringify({ size: frozen.size, requestId: providerOut.requestId, revisedPrompt: providerOut.revisedPrompt }),
-          now,
-        );
-      deps.db
-        .prepare("UPDATE idempotency SET response_json = ? WHERE user_id = ? AND key = ?")
-        .run(JSON.stringify(response), frozen.userId, frozen.idempotencyKey);
-    });
-    tx();
-
+    // Settle confirmed provider usage BEFORE fenced publication so real cost is
+    // preserved even if a stale/superseded worker is blocked from publishing.
     settleAttemptReceipt(deps.db, {
       attemptId,
       rootRunId: runId,
@@ -289,13 +347,119 @@ export async function executeImageRun(
           }
         : null,
     });
-    repo.finalizeRunFenced({
+
+    if (signal.aborted) {
+      fail("Image generation was cancelled before publication", 409);
+      return;
+    }
+
+    // Stage immutable blobs outside the SQLite write transaction.
+    const blobHash = deps.blobs.put(decoded.storedBytes);
+    const normHash = decoded.orientationApplied
+      ? blobHash
+      : decoded.hasMetadata
+        ? deps.blobs.put(decoded.normalizedPng)
+        : blobHash;
+    const attachmentId = newId("att");
+    const assetId = newId("img");
+    const revisionId = newId("irev");
+    const nowMs = nowFn();
+    const now = new Date(nowMs).toISOString();
+    const title = frozen.title?.trim() || frozen.prompt.trim().slice(0, 60) || "Generated image";
+
+    const response: Record<string, unknown> = {
+      assetId,
+      revisionId,
+      attachmentId,
+      runId,
+      chatId: frozen.chatId,
+      branchId: frozen.branchId,
+      projectId: frozen.projectId,
+      width: decoded.width,
+      height: decoded.height,
+      mimeType: decoded.storedMimeType,
+      pixelHash: decoded.pixelHash,
+      requestId: providerOut.requestId,
+      revisedPrompt: providerOut.revisedPrompt,
+    };
+
+    const fin = repo.finalizeRunFenced({
       runId,
       state: "completed",
       leaseOwner: lease.owner,
       fencingGeneration: lease.fencingGeneration,
+      nowMs,
+      onAuthorized: () => {
+        if (signal.aborted) throw new FencedRollbackError("aborted");
+        assertPendingIdempotency(deps.db, frozen.userId, frozen.idempotencyKey, frozen.requestDigest, runId);
+        deps.db
+          .prepare(
+            `INSERT INTO attachments (
+               id, chat_id, project_id, owner_user_id, branch_id, message_id,
+               filename, mime_type, byte_size, blob_ref, source_id, source_version_id,
+               width, height, pixel_hash, normalized_blob_ref, created_at
+             ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            attachmentId,
+            frozen.chatId,
+            frozen.projectId,
+            frozen.userId,
+            frozen.branchId,
+            `${title}.png`,
+            decoded.storedMimeType,
+            decoded.storedBytes.byteLength,
+            blobHash,
+            decoded.width,
+            decoded.height,
+            decoded.pixelHash,
+            normHash,
+            now,
+          );
+        deps.db
+          .prepare(
+            `INSERT INTO image_assets (
+               id, owner_user_id, chat_id, project_id, branch_id, attachment_id,
+               head_revision_id, title, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(assetId, frozen.userId, frozen.chatId, frozen.projectId, frozen.branchId, attachmentId, revisionId, title, now, now);
+        deps.db
+          .prepare(
+            `INSERT INTO image_revisions (
+               id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
+               mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
+               metadata_json, created_at
+             ) VALUES (?, ?, NULL, 'generate', 'accepted', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            revisionId,
+            assetId,
+            blobHash,
+            decoded.storedMimeType,
+            decoded.width,
+            decoded.height,
+            decoded.pixelHash,
+            frozen.prompt,
+            frozen.modelId,
+            frozen.connectionId,
+            runId,
+            JSON.stringify({ size: frozen.size, requestId: providerOut.requestId, revisedPrompt: providerOut.revisedPrompt }),
+            now,
+          );
+        const upd = deps.db
+          .prepare("UPDATE idempotency SET response_json = ? WHERE user_id = ? AND key = ? AND request_digest = ?")
+          .run(JSON.stringify(response), frozen.userId, frozen.idempotencyKey, frozen.requestDigest);
+        if (upd.changes !== 1) throw new FencedRollbackError("lease_lost");
+      },
     });
-    resolveWaiters(runId, { ok: true, statusCode: 201, response });
+
+    if (!fin.ok) {
+      // Stale/superseded worker: every publication write was rolled back.
+      // Do NOT emit success or notify waiters with stale data.
+      return;
+    }
+    notifyWaiters(runId, { ok: true, statusCode: 201, response });
     return;
   }
 
@@ -370,60 +534,7 @@ export async function executeImageRun(
     changedInsideMask = finalPixelHash !== frozen.sourcePixelHash;
   }
 
-  const blobHash = deps.blobs.put(finalPng);
-  const revisionId = newId("irev");
-  const now = new Date().toISOString();
-  const response: Record<string, unknown> = {
-    assetId: frozen.assetId,
-    revisionId,
-    parentRevisionId: frozen.sourceRevisionId,
-    runId,
-    status: "candidate",
-    width: finalWidth,
-    height: finalHeight,
-    pixelHash: finalPixelHash,
-    changedInsideMask,
-    protectedPixelsVerified,
-    requestId: providerOut.requestId,
-  };
-
-  const tx = deps.db.transaction(() => {
-    deps.db
-      .prepare(
-        `INSERT INTO image_revisions (
-           id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
-           mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
-           metadata_json, created_at
-         ) VALUES (?, ?, ?, 'edit', 'candidate', ?, ?, 'image/png', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        revisionId,
-        frozen.assetId,
-        frozen.sourceRevisionId,
-        blobHash,
-        frozen.maskBlobRef ?? null,
-        finalWidth,
-        finalHeight,
-        finalPixelHash,
-        frozen.prompt,
-        frozen.modelId,
-        frozen.connectionId,
-        runId,
-        JSON.stringify({
-          isMasked: Boolean(frozen.isMasked),
-          changedInsideMask,
-          protectedPixelsVerified,
-          requestId: providerOut.requestId,
-        }),
-        now,
-      );
-    deps.db.prepare("UPDATE image_assets SET updated_at = ? WHERE id = ?").run(now, frozen.assetId);
-    deps.db
-      .prepare("UPDATE idempotency SET response_json = ? WHERE user_id = ? AND key = ?")
-      .run(JSON.stringify(response), frozen.userId, frozen.idempotencyKey);
-  });
-  tx();
-
+  // Settle confirmed provider usage BEFORE fenced publication.
   settleAttemptReceipt(deps.db, {
     attemptId,
     rootRunId: runId,
@@ -440,11 +551,78 @@ export async function executeImageRun(
         }
       : null,
   });
-  repo.finalizeRunFenced({
+
+  if (signal.aborted) {
+    fail("Image edit was cancelled before publication", 409);
+    return;
+  }
+
+  const blobHash = deps.blobs.put(finalPng);
+  const revisionId = newId("irev");
+  const nowMs = nowFn();
+  const now = new Date(nowMs).toISOString();
+  const response: Record<string, unknown> = {
+    assetId: frozen.assetId,
+    revisionId,
+    parentRevisionId: frozen.sourceRevisionId,
+    runId,
+    status: "candidate",
+    width: finalWidth,
+    height: finalHeight,
+    pixelHash: finalPixelHash,
+    changedInsideMask,
+    protectedPixelsVerified,
+    requestId: providerOut.requestId,
+  };
+
+  const fin = repo.finalizeRunFenced({
     runId,
     state: "completed",
     leaseOwner: lease.owner,
     fencingGeneration: lease.fencingGeneration,
+    nowMs,
+    onAuthorized: () => {
+      if (signal.aborted) throw new FencedRollbackError("aborted");
+      assertPendingIdempotency(deps.db, frozen.userId, frozen.idempotencyKey, frozen.requestDigest, runId);
+      deps.db
+        .prepare(
+          `INSERT INTO image_revisions (
+             id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
+             mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
+             metadata_json, created_at
+           ) VALUES (?, ?, ?, 'edit', 'candidate', ?, ?, 'image/png', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          revisionId,
+          frozen.assetId,
+          frozen.sourceRevisionId,
+          blobHash,
+          frozen.maskBlobRef ?? null,
+          finalWidth,
+          finalHeight,
+          finalPixelHash,
+          frozen.prompt,
+          frozen.modelId,
+          frozen.connectionId,
+          runId,
+          JSON.stringify({
+            isMasked: Boolean(frozen.isMasked),
+            changedInsideMask,
+            protectedPixelsVerified,
+            requestId: providerOut.requestId,
+          }),
+          now,
+        );
+      deps.db.prepare("UPDATE image_assets SET updated_at = ? WHERE id = ?").run(now, frozen.assetId);
+      const upd = deps.db
+        .prepare("UPDATE idempotency SET response_json = ? WHERE user_id = ? AND key = ? AND request_digest = ?")
+        .run(JSON.stringify(response), frozen.userId, frozen.idempotencyKey, frozen.requestDigest);
+      if (upd.changes !== 1) throw new FencedRollbackError("lease_lost");
+    },
   });
-  resolveWaiters(runId, { ok: true, statusCode: 201, response });
+
+  if (!fin.ok) {
+    return;
+  }
+  notifyWaiters(runId, { ok: true, statusCode: 201, response });
 }

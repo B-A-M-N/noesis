@@ -168,6 +168,33 @@ export class RunWorker {
         )
         .run(new Date(nowMs).toISOString(), child.id);
     }
+
+    // 3. Recover expired image runs whose lease lapsed without renewal so waiters
+    // observe durable recovery instead of hanging, while preserving uncertain attempts.
+    const expiredImageRuns = this.ctx.db
+      .prepare(
+        `SELECT id, frozen_input_json FROM runs
+         WHERE state = 'running'
+           AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+      )
+      .all(nowMs) as Array<{ id: string; frozen_input_json: string | null }>;
+    const repo = new Repository(this.ctx.db);
+    for (const row of expiredImageRuns) {
+      if (!row.frozen_input_json) continue;
+      try {
+        const frozen = JSON.parse(row.frozen_input_json) as { operation?: string };
+        if (frozen.operation === "image_generate" || frozen.operation === "image_edit") {
+          repo.finalizeRunFenced({
+            runId: row.id,
+            state: "failed",
+            error: "Worker lease expired during image operation; outcome unknown",
+            nowMs,
+          });
+        }
+      } catch {
+        // Ignore malformed JSON
+      }
+    }
   }
 
   private async runWithLease(runId: string, fencingGeneration: number): Promise<void> {
@@ -198,7 +225,7 @@ export class RunWorker {
         : null;
       if (frozenOp === "image_generate" || frozenOp === "image_edit") {
         await executeImageRun(
-          { db: this.ctx.db, vault: this.ctx.vault, blobs: this.ctx.blobs },
+          { db: this.ctx.db, vault: this.ctx.vault, blobs: this.ctx.blobs, now: this.now },
           runId,
           controller.signal,
           lease,
