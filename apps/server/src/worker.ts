@@ -183,85 +183,144 @@ export class RunWorker {
       // Reserve budget atomically.
       const budget = JSON.parse(run.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
       const consumed = JSON.parse(run.consumed_json) as { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number };
-      if (consumed.modelCalls >= budget.maxModelCalls) {
-        this.failRun(runId, "Model call budget exhausted");
-        return;
-      }
 
-      // Insert attempt and mark dispatch intent before external I/O.
-      const attemptId = newId("att");
-      this.ctx.db.prepare(
-        "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)"
-      ).run(attemptId, runId, new Date().toISOString());
-
-      // Mark dispatched (intent) before network call.
-      this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
-
-      // Update consumed counters.
-      consumed.modelCalls += 1;
-      repo.updateRunConsumed(runId, consumed);
-
-      // Stream the response.
-      const handle = await adapter.stream(dispatch, controller.signal);
+      let seq = repo.nextEventSeq(runId);
       let fullText = "";
       let usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null = null;
-      let finishReason = "unknown";
-      let seq = repo.nextEventSeq(runId);
-      // Assemble streaming tool calls: name + buffered argument fragments per id.
-      const pendingCalls = new Map<string, { name: string; args: string }>();
+      let status = "partial";
+      let cancelledAfterToolCall = false;
 
-      this.ctx.db.prepare("UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ?").run(new Date().toISOString(), runId);
-      this.appendEvent(runId, seq++, "status", { state: "running", stateVersion: (repo.getRun(runId)?.state_version ?? 1) });
-
-      for await (const chunk of handle.chunks) {
-        if (controller.signal.aborted) break;
-        switch (chunk.kind) {
-          case "delta":
-            fullText += chunk.text;
-            this.appendEvent(runId, seq++, "response.delta", { messageId: assistantMessageId, text: chunk.text });
-            break;
-          case "reasoning_delta":
-            // Reasoning deltas are not stored as visible content.
-            break;
-          case "usage":
-            usage = chunk.usage;
-            this.appendEvent(runId, seq++, "usage", { usage, attemptId });
-            break;
-          case "finish":
-            finishReason = chunk.reason;
-            break;
-          case "tool_call_delta": {
-            const entry = pendingCalls.get(chunk.callId) ?? { name: "", args: "" };
-            if (chunk.name) entry.name = chunk.name;
-            entry.args += chunk.argumentsDelta;
-            pendingCalls.set(chunk.callId, entry);
-            break;
-          }
-          case "tool_call_end":
-            // Executed after the stream ends, below.
-            break;
+      // Model-call loop: dispatch, execute approved tool calls, re-enter the
+      // guarded dispatch with correlated tool results until a final response,
+      // cancellation or budget stop. Each iteration is one attempt with its
+      // own reservation; no SQL transaction is held across network I/O.
+      const convo: PortableMessage[] = [...messages];
+      for (;;) {
+        if (consumed.modelCalls >= budget.maxModelCalls) {
+          // Out of budget with a pending answer: stop with what exists.
+          status = fullText ? "complete" : "partial";
+          break;
         }
-      }
 
-      // Execute approved MCP tool calls through the budgeted worker, bounded
-      // reads only, results correlated back into the transcript.
-      if (pendingCalls.size > 0 && !controller.signal.aborted) {
-        const toolReadsBudget = budget.maxToolReads - consumed.toolReads;
+        const attemptId = newId("att");
+        this.ctx.db.prepare(
+          "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)"
+        ).run(attemptId, runId, new Date().toISOString());
+        this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
+        consumed.modelCalls += 1;
+        repo.updateRunConsumed(runId, consumed);
+
+        const dispatchRound: DispatchRequest = { ...dispatch, messages: convo };
+        const handle = await adapter.stream(dispatchRound, controller.signal);
+        let roundText = "";
+        let roundFinish = "unknown";
+        const pendingCalls = new Map<string, { name: string; args: string }>();
+
+        this.ctx.db.prepare("UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ?").run(new Date().toISOString(), runId);
+        this.appendEvent(runId, seq++, "status", { state: "running", stateVersion: (repo.getRun(runId)?.state_version ?? 1) });
+
+        for await (const chunk of handle.chunks) {
+          if (controller.signal.aborted) break;
+          switch (chunk.kind) {
+            case "delta":
+              roundText += chunk.text;
+              fullText += chunk.text;
+              this.appendEvent(runId, seq++, "response.delta", { messageId: assistantMessageId, text: chunk.text });
+              break;
+            case "reasoning_delta":
+              // Reasoning deltas are not stored as visible content.
+              break;
+            case "usage":
+              usage = chunk.usage;
+              this.appendEvent(runId, seq++, "usage", { usage, attemptId });
+              break;
+            case "finish":
+              roundFinish = chunk.reason;
+              break;
+            case "tool_call_delta": {
+              const entry = pendingCalls.get(chunk.callId) ?? { name: "", args: "" };
+              if (chunk.name) entry.name = chunk.name;
+              entry.args += chunk.argumentsDelta;
+              pendingCalls.set(chunk.callId, entry);
+              break;
+            }
+            case "tool_call_end":
+              break;
+          }
+        }
+
+        this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ?, usage_json = ? WHERE id = ?").run(new Date().toISOString(), JSON.stringify(usage), attemptId);
+
+        // A user cancellation wins over a provider completion: keep the
+        // partial output visible and schedule nothing further.
+        const closed = repo.getRun(runId);
+        if (controller.signal.aborted || (closed && ["cancelled", "failed"].includes(closed.state))) {
+          cancelledAfterToolCall = true;
+          status = roundText ? "complete" : "partial";
+          break;
+        }
+
+        if (pendingCalls.size === 0) {
+          status = roundFinish === "stop" ? "complete" : "partial";
+          break;
+        }
+
+        // Persist the assistant tool-call turn before execution so results
+        // correlate by ID across restarts.
+        convo.push({
+          role: "assistant",
+          parts: [
+            ...(roundText ? [{ kind: "text" as const, text: roundText }] : []),
+            ...[...pendingCalls].map(([callId, call]) => ({
+              kind: "tool_call" as const,
+              id: callId,
+              name: call.name,
+              arguments: this.safeParseArgs(call.args),
+            })),
+          ],
+        });
+
+        // Execute approved tool calls; grant recheck happens inside callTool.
         let executed = 0;
+        const toolResults: PortableMessage[] = [];
+        let malformedArgs = false;
         for (const [callId, call] of pendingCalls) {
+          const toolReadsBudget = budget.maxToolReads - consumed.toolReads;
           if (executed >= toolReadsBudget) {
             this.appendEvent(runId, seq++, "tool.finished", { callId, ok: false, durationMs: 0, resultDigest: null, error: "Tool read budget exhausted" });
+            toolResults.push({
+              role: "tool",
+              parts: [{ kind: "tool_result", callId, content: "Tool read budget exhausted", isError: true }],
+            });
             continue;
           }
           const namespaced = call.name.includes(":") ? call.name : null;
           const serverId = namespaced ? namespaced.slice(0, namespaced.indexOf(":")) : null;
           const toolName = namespaced ? namespaced.slice(namespaced.indexOf(":") + 1) : call.name;
-          let args: Record<string, unknown> = {};
-          try { args = JSON.parse(call.args || "{}") as Record<string, unknown>; } catch { /* malformed args rejected below */ }
+          // Malformed arguments are rejected, never executed with empty
+          // arguments. The model sees the rejection as the tool result.
+          let parsed: Record<string, unknown> | null = null;
+          try {
+            const candidate = JSON.parse(call.args || "{}") as unknown;
+            if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+              parsed = candidate as Record<string, unknown>;
+            }
+          } catch {
+            parsed = null;
+          }
+          if (parsed === null) {
+            malformedArgs = true;
+            this.appendEvent(runId, seq++, "tool.finished", { callId, ok: false, durationMs: 0, resultDigest: null, error: "Malformed tool arguments (invalid JSON)" });
+            toolResults.push({
+              role: "tool",
+              parts: [{ kind: "tool_result", callId, content: "Error: malformed tool arguments (invalid JSON). Reissue the call with valid JSON arguments.", isError: true }],
+            });
+            continue;
+          }
           const startedAt = Date.now();
           this.appendEvent(runId, seq++, "tool.started", { callId, tool: toolName, serverId, argumentsDigest: sha256(call.args).slice(0, 16) });
           const result = serverId
-            ? await this.ctx.mcp.callTool(serverId, toolName, args, controller.signal)
+            ? await this.ctx.mcp.callTool(serverId, toolName, parsed, controller.signal)
             : { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `Tool "${toolName}" has no resolvable server; approve it through MCP discovery` };
           consumed.toolReads += 1;
           executed += 1;
@@ -271,14 +330,22 @@ export class RunWorker {
             resultDigest: result.ok ? sha256(result.content).slice(0, 16) : null,
             error: result.error ?? null,
           });
-          // Result correlation: the tool output enters the transcript as a
-          // tool turn so subsequent inference sees it.
-          fullText += `\n\n[Tool ${toolName}${result.ok ? "" : " FAILED"}]: ${result.content.slice(0, 4000)}`;
+          toolResults.push({
+            role: "tool",
+            parts: [{ kind: "tool_result", callId, content: result.content.slice(0, 32_000), isError: !result.ok }],
+          });
+        }
+        convo.push(...toolResults);
+        // Invalid JSON can poison provider protocol state; re-dispatch only
+        // if every call was either valid or budget-blocked (both carry a
+        // usable tool result), and there is budget left for synthesis.
+        if (malformedArgs && consumed.modelCalls >= budget.maxModelCalls) {
+          status = "partial";
+          break;
         }
       }
 
       // Journal completion.
-      const status = finishReason === "stop" || finishReason === "tool_calls" ? "complete" : finishReason === "length" ? "partial" : "partial";
       repo.updateMessageContent(assistantMessageId, fullText, status);
 
       if (usage) {
@@ -297,17 +364,12 @@ export class RunWorker {
         });
       }
 
-      this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ?, usage_json = ? WHERE id = ?").run(new Date().toISOString(), JSON.stringify(usage), attemptId);
-
-      // A user cancellation wins over a provider completion: the run closes as
-      // cancelled and its partial output stays visible on the message.
-      const closed = repo.getRun(runId);
-      if (closed && ["cancelled", "failed"].includes(closed.state)) {
-        this.appendEvent(runId, seq++, "terminal", { state: closed.state, finalMessageId: assistantMessageId });
+      // Close with a single terminal record.
+      if (cancelledAfterToolCall) {
+        const closed = repo.getRun(runId);
+        this.appendEvent(runId, seq++, "terminal", { state: closed?.state ?? "cancelled", finalMessageId: assistantMessageId });
         return;
       }
-
-      // Close with a single terminal record.
       const terminalState = status === "complete" ? "completed" : "partial";
       repo.updateRunState(runId, terminalState, repo.getRun(runId)?.state_version ?? 1);
       this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: assistantMessageId });
@@ -759,10 +821,15 @@ export class RunWorker {
     if (systemParts.length > 0) {
       out.push({ role: "system", parts: [{ kind: "text", text: systemParts.join("\n") }] });
     }
-    // Ancestry: walk parents from the run's parent message to the root.
+    // Ancestry: walk parents from ABOVE the run's parent message to the root.
+    // The run's parent is the submitted user message; processRun appends its
+    // text as the final user turn, so including it here would duplicate it.
     const chain: Array<{ role: string; content: string; status: string }> = [];
     const visited = new Set<string>();
-    let cursor: string | null = run.parent_message_id;
+    const parentRow = run.parent_message_id
+      ? repo.getMessage(run.parent_message_id)
+      : undefined;
+    let cursor: string | null = parentRow?.parent_message_id ?? null;
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
       const row = repo.getMessage(cursor);
@@ -812,6 +879,17 @@ export class RunWorker {
       }
     }
     return out;
+  }
+
+  /** Parse tool arguments; invalid JSON or non-object JSON becomes null so the call is rejected, never executed with empty arguments. */
+  private safeParseArgs(raw: string): Record<string, unknown> {
+    try {
+      const parsed = JSON.parse(raw || "{}") as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      // fallthrough
+    }
+    return {};
   }
 
   /** Approved MCP tools bound to this branch's chat scope, as dispatch tool schemas. */

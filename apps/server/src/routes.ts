@@ -787,6 +787,25 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues, attachmentId });
   });
 
+  // Remove an attachment: drops the row and its dedicated source so the
+  // content can never reach a later inference request.
+  app.delete("/api/v1/attachments/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const row = ctx.db.prepare("SELECT id, source_id FROM attachments WHERE id = ?").get(id) as
+      | { id: string; source_id: string | null }
+      | undefined;
+    if (!row) return notFound(reply, "Attachment not found");
+    const remove = ctx.db.transaction(() => {
+      ctx.db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
+      if (row.source_id) {
+        // CASCADE removes source_versions and excerpts.
+        ctx.db.prepare("DELETE FROM sources WHERE id = ?").run(row.source_id);
+      }
+    });
+    remove();
+    return { ok: true };
+  });
+
   app.post("/api/v1/sources/:id/refresh", async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = validate(RefreshSourceRequest, request.body ?? {}, reply);

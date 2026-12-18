@@ -3,7 +3,13 @@ dist/
 .noesis/
 *.tsbuildinfo
 .env
+.env.*
+!.env.example
 noesis-master.key
+*.key
+setup-secret
+data/
+backups/
 *.log
 .DS_Store
 coverage/

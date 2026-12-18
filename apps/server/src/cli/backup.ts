@@ -4,15 +4,17 @@
  *
  * Usage: pnpm backup --path /path/to/backup
  *
- * Captures a consistent database snapshot (via SQLite backup) and copies the
- * blob store using its content-addressed layout. Credentials are stored
- * encrypted in the database; the master key is NOT copied (keep it separate).
+ * Uses the same unified backup service as the HTTP API: a consistent,
+ * sanitized snapshot (temporary chats and dependents removed), retained
+ * blobs copied into the sharded layout, hashes and integrity verified,
+ * published atomically. Credentials stay encrypted in the database; the
+ * master key is NOT copied (keep it separate).
  */
 
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { openDatabase } from "../db/schema.js";
-import { BlobStore } from "../storage/blobs.js";
+import { createBackup } from "../db/backup-service.js";
 import { loadConfig } from "../config.js";
 
 function arg(name: string): string | null {
@@ -33,38 +35,15 @@ if (!existsSync(dbPath)) {
   process.exit(1);
 }
 
-// Consistent snapshot of the database.
-mkdirSync(backupPath, { recursive: true });
 const { db } = openDatabase(dbPath);
-await db.backup(join(backupPath, "noesis.db"));
-db.close();
-
-// Blob store in content-addressed layout (blobs/<2-char-prefix>/<hash>).
-const blobs = new BlobStore(join(config.dataDir, "storage"));
-let blobCount = 0;
-for (const hash of blobs.list()) {
-  const data = blobs.get(hash);
-  if (!data) continue;
-  const dir = join(backupPath, "blobs", hash.slice(0, 2));
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, hash), data);
-  blobCount++;
+try {
+  const result = await createBackup(db, config.dataDir, backupPath);
+  if (!result.ok) {
+    console.error(`[noesis] backup FAILED: ${result.message}`);
+    process.exit(1);
+  }
+  console.log(`[noesis] backup written to ${backupPath}`);
+  console.log(`[noesis] blobs: ${result.blobs ?? 0}, messages: ${result.messages ?? 0}`);
+} finally {
+  db.close();
 }
-
-// Record a manifest so restore can verify.
-writeFileSync(
-  join(backupPath, "manifest.json"),
-  JSON.stringify(
-    {
-      createdAt: new Date().toISOString(),
-      database: "noesis.db",
-      blobs: blobCount,
-      note: "Master key is not included. Keep it separate to restore encrypted secrets.",
-    },
-    null,
-    2,
-  ),
-);
-
-console.log(`[noesis] backup written to ${backupPath}`);
-console.log(`[noesis] blobs: ${blobCount}`);

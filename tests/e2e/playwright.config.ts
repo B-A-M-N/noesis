@@ -1,14 +1,21 @@
-import { defineConfig } from "@playwright/test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { defineConfig, type PlaywrightTestOptions } from "@playwright/test";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-// Private per-run fixture directory: no shared /tmp state between runs.
-const e2eDataDir = mkdtempSync(join(tmpdir(), "noesis-e2e-"));
-const masterKeyPath = join(e2eDataDir, "master.key");
-writeFileSync(masterKeyPath, "e2e-master-key-32-characters-long!!", { mode: 0o600 });
+// ONE private fixture directory for the whole run, created by the launcher
+// (scripts/e2e-launch.mjs) and handed to every process via the environment:
+//   NOESIS_E2E_DATA_DIR      — server data dir; holds the issued setup-secret
+//   NOESIS_E2E_MASTER_KEY    — master key path (outside the data volume)
+//   NOESIS_E2E_PORT          — deterministic per-run port
+// Workers read the secret path from use.e2eDataDir (project config), which
+// IS propagated; webServer.env is not.
+const e2eDataDir = process.env.NOESIS_E2E_DATA_DIR;
+const masterKeyPath = process.env.NOESIS_E2E_MASTER_KEY;
+const e2ePort = Number(process.env.NOESIS_E2E_PORT ?? "8787");
+if (!e2eDataDir || !masterKeyPath) {
+  throw new Error("Run e2e tests through scripts/e2e-launch.mjs so the fixture directory and port are shared across webServer and workers");
+}
 const serverEntry = join(repoRoot, "apps", "server", "dist", "main.js");
 const webRoot = join(repoRoot, "apps", "web", "dist");
 
@@ -19,19 +26,20 @@ export default defineConfig({
   workers: 1,
   fullyParallel: false,
   use: {
-    baseURL: "http://127.0.0.1:8787",
+    baseURL: `http://127.0.0.1:${e2ePort}`,
     trace: "on-first-retry",
-  },
-  // Master key + data dir are created fresh per run above.
+    // Custom key: workers read it via test.info().project.use.
+    e2eDataDir: e2eDataDir,
+  } as unknown as PlaywrightTestOptions,
   webServer: {
     command: `node --enable-source-maps "${serverEntry}"`,
-    url: "http://127.0.0.1:8787/api/v1/health",
+    url: `http://127.0.0.1:${e2ePort}/api/v1/health`,
     reuseExistingServer: false,
     timeout: 30_000,
     env: {
       NOESIS_DATA_DIR: e2eDataDir,
       NOESIS_MASTER_KEY: masterKeyPath,
-      NOESIS_PORT: "8787",
+      NOESIS_PORT: String(e2ePort),
       NOESIS_LOG_LEVEL: "error",
       NOESIS_WEB_ROOT: webRoot,
     },

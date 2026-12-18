@@ -47,6 +47,21 @@ jobs:
       - name: Reasoning eval dry-run
         run: node --import tsx scripts/eval-reasoning.ts
 
-      # Live tests and e2e require external resources and are not run in CI.
-      # pnpm test:live  — opt-in, requires real provider credentials
-      # pnpm test:e2e   — requires Playwright browsers
+      - name: E2E (browser)
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e
+          pnpm test:e2e
+
+      - name: Container smoke test
+        run: |
+          docker build -t noesis:ci .
+          docker run -d --rm --name noesis-smoke -p 18787:8787 noesis:ci
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18787/api/v1/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:18787/api/v1/health
+          docker stop noesis-smoke
+
+      # pnpm test:live — opt-in, requires real provider credentials; never run in CI.

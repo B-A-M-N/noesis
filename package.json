@@ -16,7 +16,7 @@
     "start": "node --enable-source-maps apps/server/dist/main.js",
     "test": "vitest run --config vitest.unit.config.ts",
     "test:integration": "vitest run --config vitest.integration.config.ts",
-    "test:e2e": "playwright test --config tests/e2e/playwright.config.ts",
+    "test:e2e": "node scripts/e2e-launch.mjs",
     "test:performance": "node --import tsx scripts/performance.ts",
     "test:restore": "node --import tsx scripts/restore-test.ts",
     "test:live": "node --import tsx scripts/live.ts",

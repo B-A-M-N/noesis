@@ -1,0 +1,36 @@
+# Allow only verified build inputs; everything else is excluded by default.
+*
+!Dockerfile
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!tsconfig.json
+!vitest.unit.config.ts
+!vitest.integration.config.ts
+!scripts/performance.ts
+!apps/
+!packages/
+
+# After the allow rules, prune runtime/secret/output content that must never
+# enter a build context.
+**/node_modules/
+**/dist/
+**/coverage/
+**/test-results/
+**/playwright-report/
+**/blob-report/
+**/*.tsbuildinfo
+**/.env
+**/.env.*
+!**/.env.example
+**/setup-secret
+**/master.key
+**/noesis-master.key
+**/*.key
+**/data/
+**/.noesis/
+**/backups/
+**/*.log
+**/.git/
+.gitignore

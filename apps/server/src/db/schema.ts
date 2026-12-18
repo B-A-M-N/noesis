@@ -2,8 +2,6 @@ import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export const SCHEMA_VERSION = 1;
-
 export interface DbHandle {
   db: Database.Database;
   path: string;
@@ -547,6 +545,9 @@ export const MIGRATIONS: Migration[] = [
     },
   },
 ];
+
+/** Latest applied migration version; restore compatibility checks use this. */
+export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 
 export function blobPathFor(dataDir: string, hash: string): string {
   return join(dataDir, "blobs", hash.slice(0, 2), hash);

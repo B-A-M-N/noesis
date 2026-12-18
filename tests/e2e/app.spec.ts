@@ -1,26 +1,20 @@
 import { test, expect } from "@playwright/test";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-// The server issues a one-time setup secret at startup and writes it into its
-// private data dir (/tmp/noesis-e2e-*). Tests must use the issued secret —
-// bootstrap rejects anything else.
+// The playwright config creates ONE private fixture directory per run and
+// passes its path to workers via the project's use.e2eDataDir. Tests read
+// the issued secret from THAT directory — never scan shared /tmp state,
+// whose random directory names have no relationship to the current run.
+// Shared across tests because bootstrap happens once per server run.
+let cachedSecret: string | null = null;
 function issuedSetupSecret(): string {
-  const base = "/tmp";
-  const candidates = readdirSync(base)
-    .filter((d) => d.startsWith("noesis-e2e-"))
-    .map((d) => join(base, d))
-    .filter((d) => statSync(d).isDirectory())
-    .sort()
-    .reverse();
-  for (const dir of candidates) {
-    try {
-      return readFileSync(join(dir, "setup-secret"), "utf8").trim();
-    } catch {
-      // try the next directory
-    }
-  }
-  throw new Error("No issued setup secret found under /tmp/noesis-e2e-*");
+  if (cachedSecret) return cachedSecret;
+  const info = test.info();
+  const dir = (info.project.use as { e2eDataDir?: string }).e2eDataDir;
+  if (!dir) throw new Error("use.e2eDataDir is not configured; cannot locate the issued setup secret");
+  cachedSecret = readFileSync(join(dir, "setup-secret"), "utf8").trim();
+  return cachedSecret;
 }
 
 async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise<void> {
@@ -215,31 +209,48 @@ test("sends and receives a message end to end", async ({ page }) => {
     });
   });
   const port = await new Promise<number>((resolve) => provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)));
-  await page.request.post("/api/v1/connections", { data: { name: "e2e-provider", kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: ["e2e-model"], defaultModelId: "e2e-model" } });
-  await page.reload();
-  await expect(page.locator("h1")).toContainText("What are you working on?");
-  // Select THIS test's model explicitly: earlier tests in the run may have
-  // left connections behind whose providers are already closed.
-  const picker = page.locator("select.model-picker");
-  if (await picker.isVisible().catch(() => false)) {
-    const own = picker.locator("option", { hasText: "e2e-model" }).first();
-    if (await own.count()) {
-      await picker.selectOption({ label: "e2e-model" });
+  // Unique model ID per run: two projects execute the same spec, and shared
+  // labels collide once the first project's provider closes.
+  const modelId = `e2e-model-${process.pid}-${Date.now()}`;
+  let providerClosed = false;
+  const closeProvider = () => {
+    if (!providerClosed) {
+      providerClosed = true;
+      provider.close();
+      provider.closeAllConnections?.();
     }
+  };
+  try {
+    await page.request.post("/api/v1/connections", { data: { name: `e2e-provider-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId } });
+    await page.reload();
+    await expect(page.locator("h1")).toContainText("What are you working on?");
+    // Select THIS run's model explicitly; it is unique in the picker.
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {});
+    if (await picker.isVisible().catch(() => false)) {
+      // Picker labels are "model — provider"; select the option whose label
+      // starts with this run's unique model ID.
+      const own = picker.locator("option", { hasText: modelId }).first();
+      if (await own.count()) {
+        const label = (await own.textContent())?.trim();
+        if (label) await picker.selectOption({ label });
+      }
+    }
+    // Create a chat so the composer is enabled (no implicit chat). On narrow
+    // viewports the sidebar is a drawer that must be opened first.
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
+    const input = page.locator("textarea[aria-label='Message input']");
+    await input.scrollIntoViewIfNeeded().catch(() => {});
+    await input.tap().catch(() => input.click());
+    await input.fill("E2E round trip marker");
+    await input.press("Enter");
+    // The user message appears, then the streamed reply arrives through the
+    // SSE pipeline and is rendered in the transcript.
+    await expect(page.locator("article.message", { hasText: "E2E round trip marker" }).first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator("article.message", { hasText: "E2E reply" }).first()).toBeVisible({ timeout: 30_000 });
+  } finally {
+    closeProvider();
   }
-  // Create a chat so the composer is enabled (no implicit chat). On narrow
-  // viewports the sidebar is a drawer that must be opened first.
-  await openSidebarIfNeeded(page);
-  await page.getByRole("button", { name: "+ New chat" }).click();
-  await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
-  const input = page.locator("textarea[aria-label='Message input']");
-  await input.scrollIntoViewIfNeeded().catch(() => {});
-  await input.tap().catch(() => input.click());
-  await input.fill("E2E round trip marker");
-  await input.press("Enter");
-  // The user message appears, then the streamed reply arrives through the
-  // SSE pipeline and is rendered in the transcript.
-  await expect(page.locator("article.message", { hasText: "E2E round trip marker" }).first()).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator("article.message", { hasText: "E2E reply" }).first()).toBeVisible({ timeout: 30_000 });
-  provider.close();
 });

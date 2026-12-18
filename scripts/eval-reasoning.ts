@@ -121,9 +121,11 @@ if (mismatches === 0) {
 
 console.log("");
 if (process.env["NOESIS_EVAL_CONFIRM"] === "YES" && process.env["NOESIS_LIVE_BASE_URL"] && process.env["NOESIS_LIVE_API_KEY"] && process.env["NOESIS_LIVE_MODEL"]) {
-  console.log("Live evaluation requested. Running blinded protocol...");
-  console.log("NOTE: This makes real, potentially billable calls.");
-  console.log("Implement the full blinded protocol in a follow-up; this dry-run confirms inventory.");
+  console.error("ERROR: The live blinded evaluation protocol is not implemented in this build.");
+  console.error("Requested: NOESIS_EVAL_CONFIRM=YES with live provider config.");
+  console.error("Refusing to claim live coverage from fixtures. Nothing was run; no calls were made.");
+  console.error("Track implementation of the blinded 24-task protocol before enabling live mode.");
+  process.exit(1);
 } else {
   console.log("Dry-run complete. Set NOESIS_EVAL_CONFIRM=YES and provide live provider config to run.");
   console.log("No model calls were made.");

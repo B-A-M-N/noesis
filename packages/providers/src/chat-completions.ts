@@ -204,6 +204,8 @@ export class ChatCompletionsAdapter extends BaseAdapter {
     };
   }
 
+  private lastToolCallId = "";
+
   private translateEvent(evt: { data: string }): StreamChunk | null {
     if (evt.data.trim() === "") return null;
     let obj: unknown;
@@ -248,7 +250,15 @@ export class ChatCompletionsAdapter extends BaseAdapter {
         const id = typeof t["id"] === "string" ? t["id"] : "";
         const name = fn && typeof fn["name"] === "string" ? fn["name"] : null;
         const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
-        if (id || name) out.push({ kind: "tool_call_delta", callId: id, name, argumentsDelta: args });
+        // Continuation fragments omit id/name; they belong to the most
+        // recently seen call in this delta stream. Falling back to that id
+        // keeps argument assembly on one call instead of spawning an empty
+        // second call.
+        const effectiveId = id || this.lastToolCallId;
+        if (effectiveId) this.lastToolCallId = effectiveId;
+        if (effectiveId || name || args) {
+          out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
+        }
       }
     }
 

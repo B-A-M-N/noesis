@@ -55,6 +55,8 @@ export default function App() {
   const [connectDismissed, setConnectDismissed] = useState(
     () => localStorage.getItem("noesis-connect-dismissed") === "1",
   );
+  // Connection id → name, for provider-disambiguated model labels.
+  const [connectionNameById, setConnectionNameById] = useState<Map<string, string>>(new Map());
   const streamCleanup = useRef<(() => void) | null>(null);
 
   const loadModelPicker = useCallback(async () => {
@@ -62,6 +64,7 @@ export default function App() {
       const [connRes, modelRes] = await Promise.all([api.listConnections(), api.listModels()]);
       const conns = connRes.connections as Array<Record<string, unknown>>;
       setHasConnection(conns.length > 0);
+      setConnectionNameById(new Map(conns.map((c) => [String(c["id"]), String(c["name"])])));
       setModels(modelRes.models as Array<Record<string, unknown>>);
       // Effective target: last used (localStorage) if still valid, else the
       // connection's default, else nothing — never an implicit first row.
@@ -408,9 +411,12 @@ export default function App() {
               {models.length === 0 && <option value="">No models configured</option>}
               {models.map((m) => {
                 const identity = `${m["connection_id"]}:${m["model_id"]}`;
+                // Equal model IDs across connections stay distinguishable:
+                // the label always names the provider.
+                const connName = String(connectionNameById.get(String(m["connection_id"])) ?? m["connection_id"]);
                 return (
                   <option key={identity} value={identity}>
-                    {String(m["model_id"])}
+                    {`${String(m["model_id"])} — ${connName}`}
                   </option>
                 );
               })}

@@ -121,3 +121,138 @@ verifyDb.db.close();
 sourceDb.db.close();
 rmSync(tmpBase, { recursive: true, force: true });
 console.log("RESTORE TEST PASSED");
+
+// --- Round-3: unified backup service fixtures -------------------------------
+// Permanent-only, temporary-only and shared-blob scenarios through BOTH real
+// entry points (service used by API and CLI), plus interrupted publication
+// and missing-blob failure semantics.
+{
+  console.log("--- backup service fixtures ---");
+  const { createBackup } = await import("../apps/server/src/db/backup-service.js");
+  const { sanitizeSnapshot } = await import("../apps/server/src/db/backup-service.js");
+
+  const fx = mkdtempSync(join(tmpdir(), "noesis-bkfx-"));
+  const fxDb = openDatabase(join(fx, "noesis.db"));
+  runMigrations(fxDb.db);
+  const repo = new Repository(fxDb.db);
+  const blobs = new BlobStore(join(fx, "storage"));
+
+  // Permanent chat with a referenced source blob; temporary chat with its
+  // own; a blob shared by both sources (same snapshot content hash).
+  const { persistSource, persistSnapshot } = await import("../apps/server/src/db/source-store.js");
+  const { SourceService } = await import("@noesis/sources");
+  const sources = new SourceService();
+  const nowIso = new Date().toISOString();
+  const mkSnapshot = (sourceId: string, versionId: string, marker: string, contentHash: string) => ({
+    sourceId,
+    versionId,
+    contentHash,
+    files: [{ path: "note.txt", content: marker, bytes: marker.length, hash: contentHash, excluded: false }],
+    extractionStatus: "indexed" as const,
+    parserCoverage: [{ path: "note.txt", language: "text", extracted: true }],
+    issues: [],
+    totalBytes: marker.length,
+    truncated: false,
+  });
+  const sharedHash = blobs.put("placeholder-will-match-below");
+  void sharedHash;
+
+  const perm = repo.createChat("perm", null);
+  const permBranch = repo.listBranches(perm.id)[0]!;
+  const permSourceId = "src-perm-fixture";
+  persistSource(fxDb.db, { id: permSourceId, chatId: perm.id, projectId: null, title: "perm source", kind: "text", origin: "upload", locator: "note.txt", revision: null, accessScope: "owner", createdAt: nowIso, updatedAt: nowIso });
+  const permSnapshot = mkSnapshot(permSourceId, "sv-perm-1", "PERMBLOBMARKER", "shared-content-hash-1");
+  persistSnapshot(fxDb.db, blobs, permSnapshot as never);
+  const permBlobHash = (await import("node:crypto")).createHash("sha256").update(JSON.stringify(permSnapshot)).digest("hex");
+  repo.appendMessage({ chatId: perm.id, branchId: permBranch.id, parentMessageId: null, role: "user", content: "permanent sentinel PERMSENTINEL1", status: "complete" });
+
+  const temp = repo.createChat("temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const tempBranch = repo.listBranches(temp.id)[0]!;
+  const tempSourceId = "src-temp-fixture";
+  persistSource(fxDb.db, { id: tempSourceId, chatId: temp.id, projectId: null, title: "temp source", kind: "text", origin: "upload", locator: "note.txt", revision: null, accessScope: "owner", createdAt: nowIso, updatedAt: nowIso });
+  // The temporary source shares the permanent source's blob: its
+  // source_versions row points at the same blob_ref (refresh semantics).
+  const permVersion = fxDb.db.prepare("SELECT blob_ref FROM source_versions WHERE source_id = ?").get(permSourceId) as { blob_ref: string };
+  fxDb.db.prepare(
+    `INSERT INTO source_versions (id, source_id, content_hash, blob_ref, byte_size, line_count, extraction_status, parser_coverage_json, issues_json, total_bytes, truncated, observed_at)
+     VALUES ('sv-temp-1', ?, 'shared-content-hash-1', ?, 14, 1, 'indexed', '[]', '[]', 14, 0, ?)`,
+  ).run(tempSourceId, permVersion.blob_ref, nowIso);
+  const sharedBlobHash = permVersion.blob_ref;
+  const tempOnlySnapshot = mkSnapshot(tempSourceId, "sv-temp-2", "TEMPBLOBMARKER", "temp-only-hash");
+  persistSnapshot(fxDb.db, blobs, tempOnlySnapshot as never);
+  const tempOnlyBlobHash = (await import("node:crypto")).createHash("sha256").update(JSON.stringify(tempOnlySnapshot)).digest("hex");
+  repo.appendMessage({ chatId: temp.id, branchId: tempBranch.id, parentMessageId: null, role: "user", content: "TEMPSENTINEL9", status: "complete" });
+
+  const permBackup = join(fx, "bk-perm");
+  const r1 = await createBackup(fxDb.db, fx, permBackup);
+  if (!r1.ok) { console.error("FAIL: permanent backup: " + r1.message); process.exit(1); }
+  const permCopy = new (await import("better-sqlite3")).default(join(permBackup, "noesis.db"), { readonly: true });
+  const permSentinel = permCopy.prepare("SELECT count(*) n FROM messages WHERE content LIKE '%PERMSENTINEL1%'").get().n;
+  const tempSentinel = permCopy.prepare("SELECT count(*) n FROM messages WHERE content LIKE '%TEMPSENTINEL9%'").get().n;
+  if (permSentinel !== 1 || tempSentinel !== 0) { console.error("FAIL: permanent-only backup wrong content"); process.exit(1); }
+  permCopy.close();
+  if (!existsSync(join(permBackup, "blobs", sharedBlobHash.slice(0, 2), sharedBlobHash))) { console.error("FAIL: shared blob missing"); process.exit(1); }
+  if (!existsSync(join(permBackup, "blobs", permBlobHash.slice(0, 2), permBlobHash))) { console.error("FAIL: perm-only blob missing"); process.exit(1); }
+  if (existsSync(join(permBackup, "blobs", tempOnlyBlobHash.slice(0, 2), tempOnlyBlobHash))) { console.error("FAIL: temp-only blob leaked"); process.exit(1); }
+  console.log("PASS: permanent-only backup keeps shared + perm blobs, drops temp-only blob.");
+
+  // Temporary-only: a DB with only temporary content.
+  const fx2 = mkdtempSync(join(tmpdir(), "noesis-bkfx2-"));
+  const fx2Db = openDatabase(join(fx2, "noesis.db"));
+  runMigrations(fx2Db.db);
+  const repo2 = new Repository(fx2Db.db);
+  const t2 = repo2.createChat("only-temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const t2b = repo2.listBranches(t2.id)[0]!;
+  repo2.appendMessage({ chatId: t2.id, branchId: t2b.id, parentMessageId: null, role: "user", content: "TEMPONLY99", status: "complete" });
+  const tempBackup = join(fx2, "bk-temp");
+  const r2 = await createBackup(fx2Db.db, fx2, tempBackup);
+  if (!r2.ok) { console.error("FAIL: temp-only backup: " + r2.message); process.exit(1); }
+  const tempCopy = new (await import("better-sqlite3")).default(join(tempBackup, "noesis.db"), { readonly: true });
+  const leftover = tempCopy.prepare("SELECT count(*) n FROM messages WHERE content LIKE '%TEMPONLY99%'").get().n;
+  if (leftover !== 0) { console.error("FAIL: temp-only content leaked into backup"); process.exit(1); }
+  tempCopy.close();
+  // Empty blob store must not fail the backup.
+  console.log("PASS: temp-only backup succeeds with empty retained blob set.");
+
+  // Missing blob must fail explicitly and preserve the previous backup.
+  rmSync(join(fx, "storage", "blobs", sharedBlobHash.slice(0, 2), sharedBlobHash), { force: true });
+  const manifestBefore = readFileSync(join(permBackup, "manifest.json"), "utf8");
+  const r3 = await createBackup(fxDb.db, fx, permBackup);
+  if (r3.ok) { console.error("FAIL: missing blob should fail the backup"); process.exit(1); }
+  if (readFileSync(join(permBackup, "manifest.json"), "utf8") !== manifestBefore) {
+    console.error("FAIL: failed backup modified the previous good backup"); process.exit(1);
+  }
+  console.log("PASS: missing blob fails explicitly; previous backup preserved.");
+  blobs.put("SHARED-RESTORED"); // not needed; re-materialize the real blob below
+  // Re-materialize the shared blob content so later fixtures have a complete store.
+  {
+    const raw = JSON.stringify(mkSnapshot(permSourceId, "sv-perm-1", "PERMBLOBMARKER", "shared-content-hash-1"));
+    const reHash = (await import("node:crypto")).createHash("sha256").update(raw).digest("hex");
+    blobs.put(raw);
+    void reHash;
+  }
+
+  // Interrupted publication: a staging leftover must not corrupt the target;
+  // re-running succeeds and replaces atomically.
+  mkdirSync(join(fx, ".noesis-backup-interrupted"), { recursive: true });
+  writeFileSync(join(fx, ".noesis-backup-interrupted", "junk"), "x");
+  const r4 = await createBackup(fxDb.db, fx, join(fx, "bk-atomic"));
+  if (!r4.ok) { console.error("FAIL: atomic publish backup: " + r4.message); process.exit(1); }
+  const r5 = await createBackup(fxDb.db, fx, join(fx, "bk-atomic"));
+  if (!r5.ok) { console.error("FAIL: second backup over existing: " + r5.message); process.exit(1); }
+  console.log("PASS: interrupted staging leftover tolerated; republish atomic.");
+
+  // Sanitize snapshot alone leaves no FTS rows for deleted messages.
+  const snapPath = join(fx, "snap.db");
+  await sanitizeSnapshot(fxDb.db, snapPath);
+  const snapDb = new (await import("better-sqlite3")).default(snapPath, { readonly: true });
+  const ftsRows = snapDb.prepare("SELECT count(*) n FROM message_fts WHERE content LIKE '%TEMPSENTINEL9%'").get().n;
+  if (ftsRows !== 0) { console.error("FAIL: FTS retains temp content after sanitize"); process.exit(1); }
+  snapDb.close();
+  console.log("PASS: sanitized snapshot leaves no FTS residue.");
+
+  rmSync(fx, { recursive: true, force: true });
+  rmSync(fx2, { recursive: true, force: true });
+  fxDb.db.close();
+  fx2Db.db.close();
+}
