@@ -576,6 +576,69 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    up: (db) => {
+      // §3/§4/§5/§6 schema additions:
+      // - attempts: root attribution, finish_reason, error, cost_status
+      // - events: enforce at most one terminal event per run (deduplicate first)
+      // - runs: bounded private result_excerpt & subagent_call_id for child runs
+      // - attachments: owner/project/source_version scoping
+      // - settings: owner-scoped subagent defaults
+      // - projects: icon, color, default_model_ref_id, archived
+      // - prompt_presets: reusable prompt presets
+      // - mcpservers: oauth metadata & vault secret ref for OAuth tokens
+      db.exec(`
+        ALTER TABLE attempts ADD COLUMN root_run_id TEXT REFERENCES runs(id) ON DELETE CASCADE;
+        ALTER TABLE attempts ADD COLUMN finish_reason TEXT;
+        ALTER TABLE attempts ADD COLUMN error TEXT;
+        ALTER TABLE attempts ADD COLUMN cost_status TEXT NOT NULL DEFAULT 'unknown';
+        UPDATE attempts SET root_run_id = COALESCE(
+          (SELECT COALESCE(r.root_run_id, r.id) FROM runs r WHERE r.id = attempts.run_id),
+          run_id
+        ) WHERE root_run_id IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_attempts_root ON attempts(root_run_id);
+
+        DELETE FROM events
+        WHERE type = 'terminal'
+          AND id NOT IN (
+            SELECT MIN(id) FROM events WHERE type = 'terminal' GROUP BY run_id
+          );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_events_one_terminal ON events(run_id) WHERE type = 'terminal';
+
+        ALTER TABLE runs ADD COLUMN result_excerpt TEXT;
+        ALTER TABLE runs ADD COLUMN subagent_call_id TEXT;
+
+        ALTER TABLE attachments ADD COLUMN owner_user_id TEXT REFERENCES users(id);
+        ALTER TABLE attachments ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;
+        ALTER TABLE attachments ADD COLUMN source_version_id TEXT REFERENCES source_versions(id) ON DELETE SET NULL;
+        UPDATE attachments SET owner_user_id = (SELECT id FROM users ORDER BY created_at ASC LIMIT 1)
+          WHERE owner_user_id IS NULL;
+        UPDATE attachments SET project_id = (SELECT c.project_id FROM chats c WHERE c.id = attachments.chat_id)
+          WHERE project_id IS NULL AND chat_id IS NOT NULL;
+
+        ALTER TABLE settings ADD COLUMN subagents_json TEXT;
+
+        ALTER TABLE projects ADD COLUMN icon TEXT;
+        ALTER TABLE projects ADD COLUMN color TEXT;
+        ALTER TABLE projects ADD COLUMN default_model_ref_id TEXT;
+        ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+
+        CREATE TABLE IF NOT EXISTS prompt_presets (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_prompt_presets_user ON prompt_presets(user_id);
+
+        ALTER TABLE mcpservers ADD COLUMN oauth_json TEXT;
+        ALTER TABLE mcpservers ADD COLUMN oauth_secret_ref TEXT;
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

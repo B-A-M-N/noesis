@@ -45,6 +45,10 @@ export const TurnRequest = z.object({
     .object({
       enabled: z.boolean().default(false),
       maxChildren: z.number().int().min(1).max(2).default(2),
+      modelRefId: ID.nullable().optional(),
+      effort: EffortRequest.optional(),
+      allowedReadTools: z.array(z.string()).max(20).optional(),
+      crossProviderConsent: z.boolean().optional(),
     })
     .optional(),
   // Advanced sampling controls. Nullable distinguishes "provider default"
@@ -101,7 +105,7 @@ export type RunActionRequest = z.infer<typeof RunActionRequest>;
 
 export const CreateConnectionRequest = z.object({
   name: z.string().min(1).max(100),
-  kind: z.enum(["responses", "chat_completions"]),
+  kind: z.enum(["responses", "chat_completions", "anthropic_messages"]),
   baseUrl: z.string().url(),
   apiKey: z.string().min(1).optional(),
   modelIds: z.array(z.string()).default([]),
@@ -112,7 +116,7 @@ export const CreateConnectionRequest = z.object({
 export const ProviderPreset = z.object({
   id: z.string(),
   label: z.string(),
-  kind: z.enum(["responses", "chat_completions"]),
+  kind: z.enum(["responses", "chat_completions", "anthropic_messages"]),
   baseUrl: z.string(),
   requiresKey: z.boolean(),
   local: z.boolean(),
@@ -139,7 +143,7 @@ export const SaveModelCatalogRequest = z.object({
 
 export const TestConnectionRequest = z.object({
   connectionId: ID.optional(),
-  kind: z.enum(["responses", "chat_completions"]).optional(),
+  kind: z.enum(["responses", "chat_completions", "anthropic_messages"]).optional(),
   baseUrl: z.string().url().optional(),
   apiKey: z.string().optional(),
   modelId: z.string().optional(),
@@ -261,7 +265,42 @@ export const GrantRequest = z.object({
 export const CreateProjectRequest = z.object({
   name: z.string().min(1).max(200),
   instructions: z.string().max(50_000).optional(),
+  icon: z.string().max(32).nullable().optional(),
+  color: z.string().max(32).nullable().optional(),
+  defaultModelRefId: ID.nullable().optional(),
 });
+
+export const SubagentPreferences = z.object({
+  enabledByDefault: z.boolean().default(false),
+  modelRefId: ID.nullable().default(null),
+  effort: EffortRequest.nullable().default(null),
+  maxChildren: z.number().int().min(1).max(2).default(2),
+  allowedReadTools: z.array(z.string()).max(20).default([]),
+  crossProviderConsent: z.boolean().default(false),
+});
+export type SubagentPreferences = z.infer<typeof SubagentPreferences>;
+
+export const ContextPreviewRequest = z.object({
+  branchId: ID.nullable().optional(),
+  expectedHeadMessageId: ID.nullable().optional(),
+  text: z.string().max(100_000).default(""),
+  attachmentIds: z.array(ID).default([]),
+  sourceScopeIds: z.array(ID).default([]),
+  modelRefId: ID.nullable().optional(),
+  connectionId: ID.nullable().optional(),
+  modelId: z.string().nullable().optional(),
+  effort: EffortRequest.optional(),
+  detail: Detail.optional(),
+  workScope: WorkScope.default("chat"),
+  maxOutputTokens: z.number().int().min(256).max(128_000).nullable().optional(),
+});
+export type ContextPreviewRequest = z.infer<typeof ContextPreviewRequest>;
+
+export const PromptPresetRequest = z.object({
+  name: z.string().min(1).max(100),
+  content: z.string().min(1).max(50_000),
+});
+export type PromptPresetRequest = z.infer<typeof PromptPresetRequest>;
 
 export const BootstrapRequest = z.object({
   setupSecret: z.string().min(1),

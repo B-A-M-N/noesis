@@ -1,0 +1,439 @@
+import type {
+  AdapterConfig,
+  DispatchRequest,
+  ProviderError,
+  StreamChunk,
+  StreamHandle,
+} from "@noesis/contracts";
+import { BaseAdapter, SseParser, truncateForLog } from "./sse.js";
+
+const ANTHROPIC_VERSION = "2023-06-01";
+
+interface AnthropicMessage {
+  role: "user" | "assistant";
+  content: Array<Record<string, unknown>>;
+}
+
+function toAnthropicPayload(request: DispatchRequest): {
+  system?: string;
+  messages: AnthropicMessage[];
+} {
+  const systemParts: string[] = [];
+  const messages: AnthropicMessage[] = [];
+
+  const pushBlocks = (role: "user" | "assistant", blocks: Array<Record<string, unknown>>) => {
+    if (blocks.length === 0) return;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
+
+  for (const m of request.messages) {
+    if (m.role === "system") {
+      const text = m.parts
+        .filter((p) => p.kind === "text")
+        .map((p) => (p as { kind: "text"; text: string }).text)
+        .join("\n")
+        .trim();
+      if (text) systemParts.push(text);
+      continue;
+    }
+
+    if (m.role === "tool") {
+      const blocks: Array<Record<string, unknown>> = [];
+      for (const p of m.parts) {
+        if (p.kind === "tool_result") {
+          blocks.push({
+            type: "tool_result",
+            tool_use_id: p.callId,
+            content: p.content,
+            ...(p.isError ? { is_error: true } : {}),
+          });
+        }
+      }
+      // Anthropic Messages requires tool_result blocks inside a user message.
+      pushBlocks("user", blocks);
+      continue;
+    }
+
+    const blocks: Array<Record<string, unknown>> = [];
+    for (const p of m.parts) {
+      if (p.kind === "text") {
+        if (p.text.length > 0) blocks.push({ type: "text", text: p.text });
+      } else if (p.kind === "image") {
+        blocks.push({
+          type: "image",
+          source: { type: "base64", media_type: p.mediaType, data: p.data },
+        });
+      } else if (p.kind === "tool_call") {
+        blocks.push({
+          type: "tool_use",
+          id: p.id,
+          name: p.name,
+          input: p.arguments,
+        });
+      }
+    }
+    pushBlocks(m.role as "user" | "assistant", blocks);
+  }
+
+  return {
+    ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
+    messages,
+  };
+}
+
+function buildAnthropicBody(request: DispatchRequest): Record<string, unknown> {
+  const { system, messages } = toAnthropicPayload(request);
+  let maxTokens = request.maxOutputTokens || 4096;
+
+  const body: Record<string, unknown> = {
+    model: request.model,
+    stream: true,
+    messages,
+    max_tokens: maxTokens,
+  };
+  if (system) body["system"] = system;
+
+  if (request.tools.length > 0) {
+    body["tools"] = request.tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.inputSchema ?? { type: "object", properties: {} },
+    }));
+  }
+
+  // Thinking budget mapping: reserve answer capacity alongside numeric thinking budget.
+  const eff = request.effortSelection.effective;
+  const wire = request.effortSelection.wire;
+  if (wire && eff && eff !== "off") {
+    const budgetMap: Record<string, number> = {
+      low: 1024,
+      medium: 2048,
+      high: 4096,
+      max: 8192,
+    };
+    const budgetTokens = typeof wire.value === "number" ? wire.value : budgetMap[eff];
+    if (budgetTokens && budgetTokens >= 1024) {
+      // Ensure max_tokens strictly exceeds budget_tokens so visible answer tokens are reserved.
+      const answerReserve = Math.max(1024, request.maxOutputTokens || 2048);
+      maxTokens = Math.max(maxTokens, budgetTokens + answerReserve);
+      body["max_tokens"] = maxTokens;
+      body["thinking"] = { type: "enabled", budget_tokens: budgetTokens };
+    }
+  }
+
+  // Anthropic forbids setting temperature when thinking is enabled.
+  if (!body["thinking"]) {
+    if (request.temperature != null) body["temperature"] = request.temperature;
+    if (request.topP != null) body["top_p"] = request.topP;
+  }
+
+  return body;
+}
+
+function mapStopReason(reason: string | null | undefined): "stop" | "length" | "tool_calls" | "content_filter" | "unknown" {
+  switch (reason) {
+    case "end_turn":
+    case "stop_sequence":
+      return "stop";
+    case "max_tokens":
+      return "length";
+    case "tool_use":
+      return "tool_calls";
+    case "refusal":
+      return "content_filter";
+    default:
+      return "unknown";
+  }
+}
+
+function mapHttpError(status: number, bodyText: string): ProviderError {
+  if (status === 401 || status === 403) {
+    return {
+      code: "auth_failed",
+      message: "Anthropic rejected the API key. Check the connection's x-api-key credential.",
+      retryable: false,
+      httpStatus: status,
+    };
+  }
+  if (status === 429) {
+    return {
+      code: "rate_limited",
+      message: "Anthropic rate-limited this request. Wait and retry.",
+      retryable: true,
+      httpStatus: status,
+    };
+  }
+  if (status === 400 || status === 422) {
+    const lower = bodyText.toLowerCase();
+    if (lower.includes("context") || lower.includes("too many tokens") || lower.includes("prompt is too long")) {
+      return {
+        code: "context_overflow",
+        message: "The request exceeded the model's context window.",
+        retryable: false,
+        httpStatus: status,
+      };
+    }
+    if (lower.includes("thinking") || lower.includes("budget_tokens") || lower.includes("effort")) {
+      return {
+        code: "unsupported_setting",
+        message: "The model rejected the thinking/effort parameter.",
+        retryable: false,
+        httpStatus: status,
+      };
+    }
+    return {
+      code: "malformed_response",
+      message: `Anthropic rejected the request (${status}): ${truncateForLog(bodyText, 240)}`,
+      retryable: false,
+      httpStatus: status,
+    };
+  }
+  if (status >= 500 || status === 529) {
+    return {
+      code: "server_error",
+      message: `Anthropic returned ${status}.`,
+      retryable: true,
+      httpStatus: status,
+    };
+  }
+  return {
+    code: "unknown",
+    message: `Unexpected Anthropic status ${status}: ${truncateForLog(bodyText, 240)}`,
+    retryable: false,
+    httpStatus: status,
+  };
+}
+
+export class AnthropicMessagesAdapter extends BaseAdapter {
+  readonly id = "anthropic_messages";
+  readonly kind = "anthropic_messages" as const;
+
+  constructor(config: AdapterConfig) {
+    super(config);
+  }
+
+  private url(path: string): string {
+    return `${this.config.baseUrl.replace(/[/]+$/, "")}${path}`;
+  }
+
+  private anthropicHeaders(): Record<string, string> {
+    const h: Record<string, string> = {
+      "content-type": "application/json",
+      "anthropic-version": ANTHROPIC_VERSION,
+      ...this.config.headers,
+    };
+    if (this.config.apiKey) {
+      h["x-api-key"] = this.config.apiKey;
+    }
+    return h;
+  }
+
+  async listModels(): Promise<string[]> {
+    const res = await this.fetchImpl()(this.url("/models"), {
+      method: "GET",
+      headers: this.anthropicHeaders(),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw mapHttpError(res.status, text);
+    }
+    const json = (await res.json()) as { data?: Array<{ id?: string }> };
+    return (json.data ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string");
+  }
+
+  async testConnection(signal: AbortSignal): Promise<{ ok: boolean; models?: string[]; error?: ProviderError }> {
+    try {
+      const res = await this.fetchImpl()(this.url("/models"), {
+        method: "GET",
+        headers: this.anthropicHeaders(),
+        signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return { ok: false, error: mapHttpError(res.status, text) };
+      }
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = (json.data ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string");
+      return { ok: true, models };
+    } catch (err) {
+      return {
+        ok: false,
+        error: { code: "connection_failed", message: `Anthropic connection check failed: ${String(err)}`, retryable: true },
+      };
+    }
+  }
+
+  async stream(request: DispatchRequest, signal: AbortSignal): Promise<StreamHandle> {
+    const body = buildAnthropicBody(request);
+    const res = await this.fetchImpl()(this.url("/messages"), {
+      method: "POST",
+      headers: this.anthropicHeaders(),
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw mapHttpError(res.status, text);
+    }
+    if (!res.body) {
+      throw { code: "premature_eof", message: "Anthropic response had no body", retryable: false } satisfies ProviderError;
+    }
+
+    const reader = res.body.getReader();
+    const parser = new SseParser();
+
+    async function* generate(): AsyncGenerator<StreamChunk> {
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let sawUsage = false;
+      let finishReason: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" = "unknown";
+      let finishEmitted = false;
+
+      // Indexed content block tracker (supports sequential & interleaved text/thinking/tool_use blocks).
+      const blocks = new Map<
+        number,
+        { type: string; id?: string; name?: string; started?: boolean; closed?: boolean }
+      >();
+
+      try {
+        while (true) {
+          if (signal.aborted) break;
+          const { done, value } = await reader.read();
+          if (done) break;
+          const events = parser.push(value);
+          for (const ev of events) {
+            if (!ev.data || ev.data === "[DONE]") continue;
+            let parsed: Record<string, unknown>;
+            try {
+              parsed = JSON.parse(ev.data) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            const eventType = (parsed["type"] as string | undefined) ?? ev.event ?? "";
+
+            switch (eventType) {
+              case "message_start": {
+                const msg = parsed["message"] as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
+                if (msg?.usage) {
+                  sawUsage = true;
+                  inputTokens = msg.usage.input_tokens ?? 0;
+                  if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
+                }
+                break;
+              }
+              case "content_block_start": {
+                const index = Number(parsed["index"] ?? 0);
+                const block = parsed["content_block"] as { type?: string; id?: string; name?: string; text?: string; thinking?: string } | undefined;
+                if (!block?.type) break;
+                blocks.set(index, { type: block.type, id: block.id, name: block.name, started: true });
+                if (block.type === "text" && block.text) {
+                  yield { kind: "delta", text: block.text };
+                } else if (block.type === "thinking" && block.thinking) {
+                  yield { kind: "reasoning_delta", text: block.thinking };
+                } else if (block.type === "tool_use" && block.id && block.name) {
+                  yield { kind: "tool_call_delta", callId: block.id, name: block.name, argumentsDelta: "" };
+                }
+                break;
+              }
+              case "content_block_delta": {
+                const index = Number(parsed["index"] ?? 0);
+                const delta = parsed["delta"] as { type?: string; text?: string; thinking?: string; partial_json?: string } | undefined;
+                const entry = blocks.get(index);
+                if (!delta?.type) break;
+                if (delta.type === "text_delta" && typeof delta.text === "string") {
+                  yield { kind: "delta", text: delta.text };
+                } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+                  yield { kind: "reasoning_delta", text: delta.thinking };
+                } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string" && entry?.id) {
+                  yield {
+                    kind: "tool_call_delta",
+                    callId: entry.id,
+                    name: entry.name,
+                    argumentsDelta: delta.partial_json,
+                  };
+                }
+                break;
+              }
+              case "content_block_stop": {
+                const index = Number(parsed["index"] ?? 0);
+                const entry = blocks.get(index);
+                if (entry && entry.type === "tool_use" && entry.id && !entry.closed) {
+                  entry.closed = true;
+                  yield { kind: "tool_call_end", callId: entry.id };
+                }
+                break;
+              }
+              case "message_delta": {
+                const delta = parsed["delta"] as { stop_reason?: string | null } | undefined;
+                if (delta?.stop_reason) {
+                  finishReason = mapStopReason(delta.stop_reason);
+                }
+                const usage = parsed["usage"] as { output_tokens?: number; input_tokens?: number } | undefined;
+                if (usage) {
+                  sawUsage = true;
+                  if (usage.output_tokens != null) outputTokens = usage.output_tokens;
+                  if (usage.input_tokens != null) inputTokens = usage.input_tokens;
+                }
+                break;
+              }
+              case "message_stop": {
+                if (sawUsage) {
+                  yield {
+                    kind: "usage",
+                    usage: {
+                      inputTokens,
+                      outputTokens,
+                    },
+                  };
+                  sawUsage = false;
+                }
+                if (!finishEmitted) {
+                  finishEmitted = true;
+                  yield { kind: "finish", reason: finishReason };
+                }
+                break;
+              }
+              case "error": {
+                const errObj = parsed["error"] as { type?: string; message?: string } | undefined;
+                throw {
+                  code: errObj?.type === "overloaded_error" ? "server_error" : "premature_eof",
+                  message: errObj?.message ?? "Anthropic stream error",
+                  retryable: errObj?.type === "overloaded_error",
+                } satisfies ProviderError;
+              }
+            }
+          }
+        }
+
+        // Flush trailing usage/finish if stream closed after message_delta without message_stop.
+        if (sawUsage) {
+          yield {
+            kind: "usage",
+            usage: {
+              inputTokens,
+              outputTokens,
+            },
+          };
+        }
+        if (!finishEmitted && !signal.aborted) {
+          yield { kind: "finish", reason: finishReason };
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    return {
+      chunks: generate(),
+      cancel: () => {
+        void reader.cancel().catch(() => {});
+      },
+    };
+  }
+}

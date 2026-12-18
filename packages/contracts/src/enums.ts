@@ -76,7 +76,7 @@ export type ClaimType = z.infer<typeof ClaimType>;
 export const ClaimStatus = z.enum(["supported", "disputed", "unverified", "stale", "superseded"]);
 export type ClaimStatus = z.infer<typeof ClaimStatus>;
 
-export const ConnectionKind = z.enum(["responses", "chat_completions"]);
+export const ConnectionKind = z.enum(["responses", "chat_completions", "anthropic_messages"]);
 export type ConnectionKind = z.infer<typeof ConnectionKind>;
 
 export const AttemptState = z.enum([

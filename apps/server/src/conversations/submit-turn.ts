@@ -41,25 +41,89 @@ export async function acceptTurn(
   const branch = repo.getBranch(branchId);
   if (!branch || branch.chat_id !== chatId) return { outcome: "not_found", message: "Branch not found" };
 
-  // Referenced objects must exist before any mutation: a turn naming
-  // missing attachments or sources would freeze a run that cannot honor
-  // its declared inputs.
-  for (const sourceId of body.sourceScopeIds) {
+  // Referenced sources must exist, be in scope, AND have a resolvable snapshot
+  // version before any mutation. Deduplicate preserving selection order and
+  // freeze explicit (sourceId, versionId) pairs — never a parallel list that
+  // can shift when a snapshot is missing (§1 F, §4).
+  const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+  const dedupedSourceIds = [...new Set(body.sourceScopeIds)];
+  const frozenSourceRefs: Array<{ sourceId: string; versionId: string }> = [];
+  for (const sourceId of dedupedSourceIds) {
     const record = ctx.sources.getSource(sourceId);
     if (!record) return { outcome: "not_found", message: `Source ${sourceId} not found` };
-    // Scope ownership: a source is eligible for this chat only if it is
-    // chat-owned, owner-library scope, or project-scoped to the chat's
-    // project. A matching ID alone never grants access.
-    const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
     const eligible =
       record.chatId === chatId ||
       record.accessScope === "owner" ||
       (record.accessScope === "project" && record.projectId != null && record.projectId === chatRow?.project_id);
     if (!eligible) return { outcome: "not_found", message: `Source ${sourceId} is not in scope for this chat` };
+    const verRow = ctx.db
+      .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
+      .get(sourceId) as { id: string } | undefined;
+    if (!verRow) {
+      return {
+        outcome: "unprocessable",
+        message: `Source ${sourceId} has no indexed snapshot version and cannot be frozen for this turn`,
+        details: { sourceId },
+      };
+    }
+    frozenSourceRefs.push({ sourceId, versionId: verRow.id });
   }
-  for (const attachmentId of body.attachmentIds) {
-    const row = ctx.db.prepare("SELECT id FROM attachments WHERE id = ?").get(attachmentId);
+
+  // Validate attachment existence AND scope (owner / chat / project) before any
+  // mutation, and freeze immutable version/blob references (§1 I, §4).
+  const dedupedAttachmentIds = [...new Set(body.attachmentIds)];
+  const frozenAttachmentRefs: Array<{
+    attachmentId: string;
+    sourceId: string | null;
+    sourceVersionId: string | null;
+    blobRef: string | null;
+    filename: string;
+    mimeType: string | null;
+  }> = [];
+  for (const attachmentId of dedupedAttachmentIds) {
+    const row = ctx.db
+      .prepare(
+        "SELECT id, chat_id, project_id, owner_user_id, source_id, source_version_id, blob_ref, filename, mime_type FROM attachments WHERE id = ?",
+      )
+      .get(attachmentId) as
+      | {
+          id: string;
+          chat_id: string | null;
+          project_id: string | null;
+          owner_user_id: string | null;
+          source_id: string | null;
+          source_version_id: string | null;
+          blob_ref: string | null;
+          filename: string;
+          mime_type: string | null;
+        }
+      | undefined;
     if (!row) return { outcome: "not_found", message: `Attachment ${attachmentId} not found` };
+    if (row.owner_user_id != null && row.owner_user_id !== userId) {
+      return { outcome: "not_found", message: `Attachment ${attachmentId} is not owned by this user` };
+    }
+    const attEligible =
+      row.chat_id === chatId ||
+      (row.chat_id === null && row.project_id === null) ||
+      (row.project_id != null && row.project_id === chatRow?.project_id);
+    if (!attEligible) {
+      return { outcome: "not_found", message: `Attachment ${attachmentId} is not in scope for this chat` };
+    }
+    let resolvedAttVersionId = row.source_version_id;
+    if (!resolvedAttVersionId && row.source_id) {
+      const ver = ctx.db
+        .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
+        .get(row.source_id) as { id: string } | undefined;
+      resolvedAttVersionId = ver?.id ?? null;
+    }
+    frozenAttachmentRefs.push({
+      attachmentId: row.id,
+      sourceId: row.source_id,
+      sourceVersionId: resolvedAttVersionId,
+      blobRef: row.blob_ref,
+      filename: row.filename,
+      mimeType: row.mime_type,
+    });
   }
 
   // Resolve the model selection BEFORE any mutation so an invalid selection
@@ -129,16 +193,35 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "No model is configured; add a connection and select a model before sending" };
   }
 
-  const latestVersionId = (sourceId: string): string | null => {
-    const row = ctx.db.prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1").get(sourceId) as { id: string } | undefined;
-    return row?.id ?? null;
+  // Merge owner-scoped Subagents defaults with explicit per-turn selection.
+  const ownerSettings = ctx.db
+    .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+    .get(userId) as { subagents_json: string | null } | undefined;
+  const ownerSub = ownerSettings?.subagents_json
+    ? (JSON.parse(ownerSettings.subagents_json) as {
+        enabledByDefault?: boolean;
+        modelRefId?: string | null;
+        effort?: string | null;
+        maxChildren?: number;
+        allowedReadTools?: string[];
+        crossProviderConsent?: boolean;
+      })
+    : {};
+
+  const effectiveSubagents = {
+    enabled: body.subagents?.enabled ?? ownerSub.enabledByDefault ?? false,
+    maxChildren: Math.min(2, Math.max(1, body.subagents?.maxChildren ?? ownerSub.maxChildren ?? 2)),
+    modelRefId: body.subagents?.modelRefId !== undefined ? body.subagents.modelRefId : (ownerSub.modelRefId ?? null),
+    effort: body.subagents?.effort !== undefined ? body.subagents.effort : (ownerSub.effort ?? null),
+    allowedReadTools: body.subagents?.allowedReadTools ?? ownerSub.allowedReadTools ?? [],
+    crossProviderConsent: body.subagents?.crossProviderConsent ?? ownerSub.crossProviderConsent ?? false,
   };
 
   const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
   const resolution = resolveReasoning({
     capability, turnOverride: body.effort, workScope: body.workScope, detail: body.detail ?? "adaptive",
-    task: { extraction: false, explanation: false, complex: body.workScope !== "chat", explicitDeep: false, evidenceInScope: body.sourceScopeIds.length > 0 },
-    responseAllowance: 4096,
+    task: { extraction: false, explanation: false, complex: body.workScope !== "chat", explicitDeep: false, evidenceInScope: dedupedSourceIds.length > 0 },
+    responseAllowance: body.maxOutputTokens ?? 4096,
   });
 
   const budget = body.budget
@@ -163,19 +246,19 @@ export async function acceptTurn(
       modelId,
       budget,
       frozenInput: {
-        text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds,
-        // Version freeze: the exact snapshots this run is authorized to see.
-        // A later refresh creates a new version; this run never switches.
-        sourceVersionIds: body.sourceScopeIds.map((sid) => latestVersionId(sid)).filter((v): v is string => v != null),
+        text: body.text,
+        attachmentIds: dedupedAttachmentIds,
+        attachmentRefs: frozenAttachmentRefs,
+        sourceScopeIds: dedupedSourceIds,
+        // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.
+        sourceRefs: frozenSourceRefs,
+        sourceVersionIds: frozenSourceRefs.map((r) => r.versionId),
         effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope,
         writeFormat: body.writeFormat ?? null,
         temperature: body.temperature ?? null,
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
-        // Bounded delegation is frozen with the turn (§7.1): the composer
-        // opt-in is the authorization; the parent still decides whether to
-        // spawn. Children inherit this run as root.
-        subagents: body.subagents ?? { enabled: false, maxChildren: 2 },
+        subagents: effectiveSubagents,
       },
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },

@@ -3,19 +3,19 @@ import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   BootstrapRequest, LoginRequest, TurnRequest, BranchRequest,
-  CreateConnectionRequest, TestConnectionRequest, CreateSourceRequest, RefreshSourceRequest,
-  McpAddServerRequest, McpToolCallRequest, CreateDocumentRequest, ReviseDocumentRequest,
+  CreateDocumentRequest, ReviseDocumentRequest,
   ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
   GrantRequest, CreateProjectRequest,
-  EffortRequest, Detail, SaveModelCatalogRequest, RegenerateRequest, ContinueRequest,
-  MemoryRequest, DraftRequest,
+  EffortRequest, Detail, RegenerateRequest, ContinueRequest,
+  MemoryRequest, DraftRequest, SubagentPreferences, ContextPreviewRequest, PromptPresetRequest,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/runtime";
-import { createAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
-import { persistSource, persistSnapshot, listScopedSources } from "./db/source-store.js";
 import { acceptTurn } from "./conversations/submit-turn.js";
+import { assembleTurnContext } from "./context/assemble-turn.js";
 import { registerRunRoutes } from "./routes/runs.js";
+import { registerConnectionRoutes } from "./routes/connections.js";
+import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
@@ -60,10 +60,10 @@ export function toMessageDTO(row: RawMessageRow): Record<string, unknown> {
 
 export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
   const repo = new Repository(ctx.db);
-  const sources = ctx.sources;
-  const mcp = ctx.mcp;
 
   registerRunRoutes(app, ctx, repo);
+  registerConnectionRoutes(app, ctx, repo);
+  registerSourcesAndMcpRoutes(app, ctx);
 
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
 
@@ -107,6 +107,23 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.addHook("preHandler", async (request, reply) => {
     const url = request.url.split("?")[0] ?? "";
     if (url === "/api/v1/health" || url === "/api/v1/bootstrap" || url === "/api/v1/login" || url === "/api/v1/logout") return;
+    // CSRF guard for state-changing requests: if Origin (or Referer) is present,
+    // its host must match the request Host header.
+    const method = request.method.toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      const origin = request.headers["origin"];
+      const host = request.headers["host"];
+      if (typeof origin === "string" && origin.length > 0 && typeof host === "string" && host.length > 0) {
+        try {
+          const parsedOrigin = new URL(origin);
+          if (parsedOrigin.host !== host) {
+            return forbidden(reply, "Cross-origin state-changing request rejected");
+          }
+        } catch {
+          return forbidden(reply, "Malformed Origin header");
+        }
+      }
+    }
     const token = getSessionToken(request);
     if (!token) return unauthorized(reply);
     const session = resolveSession(ctx.db, token);
@@ -410,245 +427,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     });
   });
 
-  app.get("/api/v1/connections", async (request) => ({ connections: repo.listConnections(currentUser(request)).map(redactSecrets) }));
-
-  app.post("/api/v1/connections", async (request, reply) => {
-    const body = validate(CreateConnectionRequest, request.body, reply);
-    if (!body) return;
-    let secretRef: string | null = null;
-    if (body.apiKey) secretRef = ctx.vault.encrypt(body.apiKey);
-    const id = repo.createConnection({ name: body.name, kind: body.kind, baseUrl: body.baseUrl, secretRef, modelIds: body.modelIds, defaultModelId: body.defaultModelId ?? null, ownerUserId: currentUser(request) });
-    return reply.code(201).send({ connection: redactSecrets(repo.getConnection(id)) });
-  });
-
-  app.get("/api/v1/provider-presets", async () => ({
-    presets: [
-      { id: "freeinference-staging", label: "FreeInferenceStaging", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/staging/v1", requiresKey: false, local: true, hint: "Staging gateway on the backend host. Separate from production." },
-      { id: "freeinference", label: "FreeInference", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/v1", requiresKey: false, local: true, hint: "Production gateway on the backend host." },
-      { id: "opencode-go", label: "OpenCode Go", kind: "chat_completions", baseUrl: "https://opencode.ai/inference/go/openai/v1", requiresKey: true, local: false, hint: "Go subscription and Console API key. Manual model ID if listing is unavailable." },
-      { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
-      { id: "nvidia-nim", label: "NVIDIA NIM", kind: "chat_completions", baseUrl: "https://integrate.api.nvidia.com/v1", requiresKey: true, local: false, hint: "Hosted NVIDIA API key and full model ID." },
-      { id: "openai", label: "OpenAI", kind: "responses", baseUrl: "https://api.openai.com/v1", requiresKey: true, local: false, hint: "API key from platform.openai.com" },
-      { id: "anthropic", label: "Anthropic", kind: "chat_completions", baseUrl: "https://api.anthropic.com/v1", requiresKey: true, local: false, hint: "API key from console.anthropic.com" },
-      { id: "google", label: "Google Gemini", kind: "chat_completions", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", requiresKey: true, local: false, hint: "API key from aistudio.google.com" },
-      { id: "ollama", label: "Ollama", kind: "chat_completions", baseUrl: "http://127.0.0.1:11434/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
-      { id: "lmstudio", label: "LM Studio", kind: "chat_completions", baseUrl: "http://127.0.0.1:1234/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
-      { id: "vllm", label: "vLLM", kind: "chat_completions", baseUrl: "http://127.0.0.1:8000/v1", requiresKey: false, local: true, hint: "Self-hosted endpoint; set the address if remote" },
-      { id: "llamacpp", label: "llama.cpp", kind: "chat_completions", baseUrl: "http://127.0.0.1:8080/v1", requiresKey: false, local: true, hint: "Self-hosted endpoint; set the address if remote" },
-      { id: "custom", label: "Custom compatible endpoint", kind: "chat_completions", baseUrl: "", requiresKey: false, local: false, hint: "Any OpenAI-compatible /v1 endpoint" },
-    ],
-  }));
-
-  app.post("/api/v1/connections/test", async (request, reply) => {
-    const body = validate(TestConnectionRequest, request.body, reply);
-    if (!body) return;
-    let baseUrl: string; let apiKey: string | undefined; let kind: "responses" | "chat_completions";
-    if (body.connectionId) {
-      const conn = repo.getConnection(body.connectionId) as Record<string, unknown> | null;
-      if (!conn) return notFound(reply, "Connection not found");
-      baseUrl = conn["base_url"] as string; kind = conn["kind"] as "responses" | "chat_completions";
-      if (conn["secret_ref"]) apiKey = ctx.vault.decrypt(conn["secret_ref"] as string);
-    } else {
-      if (!body.baseUrl) return badRequest(reply, "baseUrl required when not using connectionId");
-      baseUrl = body.baseUrl; kind = body.kind ?? "chat_completions"; apiKey = body.apiKey;
-    }
-    const adapter = createAdapter(kind, { baseUrl, apiKey });
-    try {
-      const models = adapter.listModels ? await adapter.listModels() : [];
-      // Populate the model catalog; a discovered list is not a generation test.
-      if (body.connectionId) {
-        const now = new Date().toISOString();
-        for (const modelId of models) {
-          ctx.db.prepare(
-            `INSERT INTO models (id, connection_id, model_id, verified_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT(connection_id, model_id) DO UPDATE SET verified_at = excluded.verified_at`,
-          ).run(newId("mdl"), body.connectionId, modelId, now);
-        }
-        if (models.length > 0) {
-          ctx.db.prepare("UPDATE connections SET verified_features_json = ?, updated_at = ? WHERE id = ?")
-            .run(JSON.stringify({ modelsListed: models.length, listedAt: now }), now, body.connectionId);
-        }
-      }
-      return { ok: true, models, disclosed: body.discloseBillable, inferenceTested: false };
-    } catch (err) {
-      return { ok: false, error: String(err), inferenceTested: false };
-    }
-  });
-
-  app.post("/api/v1/connections/:id/models", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const body = validate(SaveModelCatalogRequest, request.body, reply);
-    if (!body) return;
-    const conn = repo.getConnection(id) as Record<string, unknown> | null;
-    if (!conn) return notFound(reply, "Connection not found");
-    if (body.defaultModelId != null && !body.modelIds.includes(body.defaultModelId)) {
-      return badRequest(reply, "Default model must be in the model catalog");
-    }
-    repo.setConnectionModels(id, body.modelIds, body.defaultModelId ?? null);
-    const now = new Date().toISOString();
-    for (const cap of body.capabilities ?? []) {
-      const existing = ctx.db.prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?").get(id, cap.modelId) as { id: string } | undefined;
-      const rowId = existing?.id ?? newId("mdl");
-      ctx.db.prepare(
-        `INSERT INTO models (id, connection_id, model_id, context_tokens, max_output_tokens, vision, tools, structured_output, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(connection_id, model_id) DO UPDATE SET context_tokens = excluded.context_tokens, max_output_tokens = excluded.max_output_tokens,
-         vision = excluded.vision, tools = excluded.tools, structured_output = excluded.structured_output, verified_at = excluded.verified_at`,
-      ).run(rowId, id, cap.modelId, cap.contextTokens ?? null, cap.maxOutputTokens ?? null, cap.vision == null ? null : cap.vision ? 1 : 0, cap.tools == null ? null : cap.tools ? 1 : 0, cap.structuredOutput == null ? null : cap.structuredOutput ? 1 : 0, now);
-    }
-    return { ok: true, defaultModelId: body.defaultModelId ?? (conn["default_model_id"] as string | null) };
-  });
-
-  app.get("/api/v1/models", async () => ({ models: (ctx.db.prepare("SELECT * FROM models ORDER BY connection_id, model_id").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
-
-  app.post("/api/v1/sources", async (request, reply) => {
-    const body = validate(CreateSourceRequest, request.body, reply);
-    if (!body) return;
-    const record = sources.createSource({ chatId: body.chatId ?? null, projectId: body.projectId ?? null, title: body.title ?? body.path ?? "Untitled source", kind: body.kind, origin: "upload", locator: body.path ?? "upload" });
-    persistSource(ctx.db, record);
-    if (body.text != null) {
-      const snapshot = await sources.ingest({ sourceId: record.id, text: body.text });
-      persistSnapshot(ctx.db, ctx.blobs, snapshot);
-    }
-    return reply.code(201).send({ source: record });
-  });
-
-  /**
-   * File upload. Accepts a single multipart file, ingests it as a versioned
-   * source, and returns the source record. Bounds are enforced by the
-   * multipart plugin and the source ingest limits. Never executes content.
-   */
-  app.post("/api/v1/sources/upload", async (request, reply) => {
-    const data = await request.file();
-    if (!data) return badRequest(reply, "No file uploaded");
-    const chunks: Buffer[] = [];
-    for await (const chunk of data.file) chunks.push(chunk);
-    const bytes = new Uint8Array(Buffer.concat(chunks));
-    const filename = data.filename ?? "upload";
-    const record = sources.createSource({
-      chatId: (request.query as { chatId?: string }).chatId ?? null,
-      projectId: null,
-      title: filename,
-      kind: filename.toLowerCase().endsWith(".zip") ? "zip" : "text",
-      origin: "upload",
-      locator: filename,
-    });
-    persistSource(ctx.db, record);
-    const snapshot = await sources.ingest({ sourceId: record.id, bytes });
-    persistSnapshot(ctx.db, ctx.blobs, snapshot);
-    // Register the upload as a first-class attachment so turns can reference it.
-    const attachmentId = newId("att");
-    ctx.db.prepare(
-      "INSERT INTO attachments (id, chat_id, branch_id, message_id, filename, mime_type, byte_size, blob_ref, source_id, created_at) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
-    ).run(
-      attachmentId,
-      (request.query as { chatId?: string }).chatId ?? null,
-      filename,
-      data.mimetype ?? null,
-      bytes.length,
-      snapshot.contentHash,
-      record.id,
-      new Date().toISOString(),
-    );
-    return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues, attachmentId });
-  });
-
-  // Remove an attachment: drops the row and its dedicated source so the
-  // content can never reach a later inference request.
-  app.delete("/api/v1/attachments/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const row = ctx.db.prepare("SELECT id, source_id FROM attachments WHERE id = ?").get(id) as
-      | { id: string; source_id: string | null }
-      | undefined;
-    if (!row) return notFound(reply, "Attachment not found");
-    const remove = ctx.db.transaction(() => {
-      ctx.db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
-      if (row.source_id) {
-        // CASCADE removes source_versions and excerpts.
-        ctx.db.prepare("DELETE FROM sources WHERE id = ?").run(row.source_id);
-      }
-    });
-    remove();
-    return { ok: true };
-  });
-
-  app.post("/api/v1/sources/:id/refresh", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const body = validate(RefreshSourceRequest, request.body ?? {}, reply);
-    if (!body) return;
-    const record = sources.getSource(id);
-    if (!record) return notFound(reply, "Source not found");
-    const before = sources.latestSnapshot(id);
-    try {
-      const after = await sources.refresh(id, undefined, body.text ?? undefined, body.revision ?? null);
-      persistSnapshot(ctx.db, ctx.blobs, after);
-      const changed = !before || before.contentHash !== after.contentHash;
-      const versions = ctx.db.prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at").all(id) as Array<Record<string, unknown>>;
-      return {
-        source: { ...record, versions },
-        changed,
-        contentChanged: changed,
-        previousHash: before?.contentHash ?? null,
-        newHash: after.contentHash,
-      };
-    } catch (err) {
-      return unprocessable(reply, `Refresh failed: ${String(err)}`);
-    }
-  });
-
-  // Scoped listing for the file picker: chat-owned, owner-library and
-  // project-scoped sources for the chat's project. The unfiltered
-  // listSources() service method stays internal (hydration, backup).
-  app.get("/api/v1/sources", async (request) => {
-    const chatId = (request.query as { chatId?: string }).chatId ?? null;
-    const rows = listScopedSources(ctx.db, chatId);
-    return { sources: rows };
-  });
-
-  app.get("/api/v1/sources/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const record = sources.getSource(id);
-    if (!record) return notFound(reply, "Source not found");
-    const versions = ctx.db.prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at").all(id) as Array<Record<string, unknown>>;
-    return { source: { ...record, versions } };
-  });
-
-  app.get("/api/v1/evidence/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const evidence = sources.getEvidence(id);
-    if (!evidence) return notFound(reply, "Evidence not found");
-    return { evidence };
-  });
-
-  app.get("/api/v1/mcp/servers", async () => ({ servers: mcp.listConfigs().map(redactSecrets) }));
-
-  app.post("/api/v1/mcp/servers", async (request, reply) => {
-    const body = validate(McpAddServerRequest, request.body, reply);
-    if (!body) return;
-    const id = newId("mcp");
-    let secretRef: string | null = null;
-    if (body.bearerToken) secretRef = ctx.vault.encrypt(body.bearerToken);
-    mcp.registerConfig({ id, name: body.name, transport: body.transport, endpoint: body.endpoint, command: body.command, args: body.args, cwd: body.cwd, bearerToken: body.bearerToken, approvedToolNames: body.approvedToolNames });
-    ctx.db.prepare("INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)")
-      .run(id, body.name, body.transport, body.endpoint ?? null, body.command ?? null, JSON.stringify(body.args ?? []), body.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), new Date().toISOString(), new Date().toISOString());
-    return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport }) });
-  });
-
-  app.post("/api/v1/mcp/servers/:id/discover", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    try {
-      const discovery = await mcp.discover(id, true);
-      ctx.db.prepare("UPDATE mcpservers SET discovery_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(discovery), new Date().toISOString(), id);
-      return { discovery };
-    } catch (err) { return unprocessable(reply, `Discovery failed: ${String(err)}`); }
-  });
-
-  app.post("/api/v1/mcp/tools/call", async (request, reply) => {
-    const body = validate(McpToolCallRequest, request.body, reply);
-    if (!body) return;
-    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>);
-    return { result };
-  });
-
   app.post("/api/v1/documents", async (request, reply) => {
     const body = validate(CreateDocumentRequest, request.body, reply);
     if (!body) return;
@@ -818,6 +596,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     defaultDetail: Detail.optional(),
     sendOnEnter: z.boolean().optional(),
     usageCapTokensPerDay: z.number().int().nonnegative().nullable().optional(),
+    subagents: SubagentPreferences.optional(),
   });
 
   app.put("/api/v1/settings", async (request, reply) => {
@@ -832,8 +611,36 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
+    if (body.subagents !== undefined) { fields.push("subagents_json = ?"); values.push(JSON.stringify(body.subagents)); }
     values.push(userId);
     ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
+    return { ok: true };
+  });
+
+  // --- Prompt presets (owner-scoped reusable prompts) ---
+
+  app.get("/api/v1/prompt-presets", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db.prepare("SELECT id, name, content, created_at, updated_at FROM prompt_presets WHERE user_id = ? ORDER BY updated_at DESC").all(userId);
+    return { presets: rows };
+  });
+
+  app.post("/api/v1/prompt-presets", async (request, reply) => {
+    const body = validate(PromptPresetRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const id = newId("preset");
+    const now = new Date().toISOString();
+    ctx.db.prepare("INSERT INTO prompt_presets (id, user_id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, userId, body.name, body.content, now, now);
+    return reply.code(201).send({ preset: { id, name: body.name, content: body.content, created_at: now, updated_at: now } });
+  });
+
+  app.delete("/api/v1/prompt-presets/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const res = ctx.db.prepare("DELETE FROM prompt_presets WHERE id = ? AND user_id = ?").run(id, userId);
+    if (res.changes === 0) return notFound(reply, "Preset not found");
     return { ok: true };
   });
 
@@ -934,18 +741,112 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { id } = request.params as { id: string };
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    // The preview resolves the SAME fields the dispatcher resolves: active
-    // branch head, ancestry, granted sources, attachments — through the
-    // worker's authoritative assembly. Read-only; zero inference calls.
-    const branchId = chat["active_branch_id"] ?? repo.listBranches(id)[0]?.id;
+    const qBranchId = (request.query as { branchId?: string }).branchId;
+    const branchId = qBranchId ?? chat["active_branch_id"] ?? repo.listBranches(id)[0]?.id;
     if (!branchId) return notFound(reply, "No branch");
-    // The head user message stands in for a run's parent so the preview
-    // shows what the NEXT turn would include.
-    const head = repo.listMessages(branchId).filter((m) => m.role === "user").at(-1);
-    const pseudoRun = { id: "preview", chat_id: id, branch_id: branchId, parent_message_id: head?.id ?? null };
-    const pendingScope = ctx.pendingPreviewScope.get(id) ?? { sourceScopeIds: [] as string[], attachmentIds: [] as string[] };
-    const assembled = ctx.worker.assembleChatRequest(pseudoRun, { ...pendingScope, text: "" }, repo);
-    return { breakdown: { report: assembled.report, messageCount: assembled.messages.length } };
+    const branch = repo.getBranch(branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+    // Read-only summary through the independent authoritative assembler (zero
+    // worker coupling, zero inference calls). Includes the full saved branch
+    // ancestry through its current head (including the latest assistant answer).
+    const assembled = assembleTurnContext(
+      { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
+      {
+        chatId: id,
+        branchId,
+        includeHeadMessageId: branch.head_message_id ?? null,
+        text: "",
+        userId: currentUser(request),
+      },
+    );
+    return {
+      breakdown: {
+        branchId,
+        headMessageId: branch.head_message_id ?? null,
+        report: assembled.report,
+        messageCount: assembled.messages.length,
+        roles: assembled.messages.map((m) => m.role),
+        modelContextTokens: assembled.modelContextTokens,
+        effectiveOutputReserve: assembled.effectiveOutputReserve,
+      },
+    };
+  });
+
+  // Validated read-only unsent-draft preview (§1 G, §4): accepts explicit
+  // branch/head, draft text, picked sources/attachments and model without
+  // writing state, leaking private drafts in URLs, or calling inference.
+  app.post("/api/v1/chats/:id/context/preview", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ContextPreviewRequest, request.body, reply);
+    if (!body) return;
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branchId = body.branchId ?? chat["active_branch_id"] ?? repo.listBranches(id)[0]?.id;
+    if (!branchId) return notFound(reply, "No branch");
+    const branch = repo.getBranch(branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+    if (body.expectedHeadMessageId !== undefined && body.expectedHeadMessageId !== branch.head_message_id) {
+      return conflict(reply, "Branch head changed; reload before previewing", {
+        expectedHead: body.expectedHeadMessageId,
+        actualHead: branch.head_message_id,
+      });
+    }
+    const userId = currentUser(request);
+    // Validate source & attachment scope exactly as turn acceptance does (read-only).
+    const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(id) as { project_id: string | null } | undefined;
+    for (const sourceId of body.sourceScopeIds) {
+      const record = ctx.sources.getSource(sourceId);
+      if (!record) return notFound(reply, `Source ${sourceId} not found`);
+      const eligible =
+        record.chatId === id ||
+        record.accessScope === "owner" ||
+        (record.accessScope === "project" && record.projectId != null && record.projectId === chatRow?.project_id);
+      if (!eligible) return notFound(reply, `Source ${sourceId} is not in scope for this chat`);
+    }
+    let connectionId = body.connectionId ?? null;
+    let modelId = body.modelId ?? null;
+    if (body.modelRefId) {
+      const row = ctx.db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
+      if (row) {
+        connectionId = row.connection_id;
+        modelId = row.model_id;
+      }
+    }
+    try {
+      const assembled = assembleTurnContext(
+        { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
+        {
+          chatId: id,
+          branchId,
+          includeHeadMessageId: branch.head_message_id ?? null,
+          text: body.text,
+          sourceScopeIds: body.sourceScopeIds,
+          attachmentIds: body.attachmentIds,
+          connectionId,
+          modelId,
+          maxOutputTokens: body.maxOutputTokens ?? null,
+          userId,
+        },
+      );
+      return {
+        preview: {
+          branchId,
+          headMessageId: branch.head_message_id ?? null,
+          report: assembled.report,
+          messageCount: assembled.messages.length,
+          messages: assembled.messages.map((m) => ({
+            role: m.role,
+            preview: m.parts.map((p) => (p.kind === "text" ? p.text.slice(0, 200) : `[${p.kind}]`)).join(" "),
+          })),
+          modelContextTokens: assembled.modelContextTokens,
+          effectiveOutputReserve: assembled.effectiveOutputReserve,
+          sourceTruncations: assembled.sourceTruncations,
+          attachmentWarnings: assembled.attachmentWarnings,
+        },
+      };
+    } catch (err) {
+      return unprocessable(reply, String(err));
+    }
   });
 
   app.post("/api/v1/operator/backup", async (request, reply) => {

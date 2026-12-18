@@ -109,21 +109,25 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
       break;
     case "steer":
       if (!body.steerText) return unprocessable(reply, "steerText required");
-      repo.appendEvent(id, repo.nextEventSeq(id), "activity", { summary: `Steering: ${body.steerText}` });
+      repo.appendEventAuto(id, "activity", { summary: `Steering: ${body.steerText}` });
       ctx.db.prepare("UPDATE steps SET status = 'invalidated' WHERE run_id = ? AND status = 'pending'").run(id);
       break;
     case "cancel": {
-      repo.updateRunState(id, "cancelled", run.state_version, "cancelled by user");
-      // Abort any in-flight provider stream the worker holds for this run.
-      ctx.cancelRun(id);
-      // Preserve partial output: mark the streaming assistant message.
-      const assistant = ctx.db
-        .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
-        .get(run.branch_id) as { id: string } | undefined;
-      if (assistant) {
-        ctx.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+      const res = repo.cancelRunAtomic(id, run.state_version, "cancelled by user");
+      if (!res.ok) {
+        if (res.reason === "already_terminal") {
+          return conflict(reply, "Run already reached a terminal state", { actual: run.state });
+        }
+        return conflict(reply, "State version mismatch");
       }
-      repo.appendEvent(id, repo.nextEventSeq(id), "terminal", { state: "cancelled", reason: "cancelled by user" });
+      // Abort any in-flight provider stream the worker holds for this run or its children.
+      ctx.cancelRun(id);
+      const childIds = ctx.db
+        .prepare("SELECT id FROM runs WHERE parent_run_id = ? OR root_run_id = ?")
+        .all(id, id) as Array<{ id: string }>;
+      for (const c of childIds) {
+        if (c.id !== id) ctx.cancelRun(c.id);
+      }
       break;
     }
     case "extend_budget": {

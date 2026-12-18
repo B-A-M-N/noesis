@@ -1,0 +1,421 @@
+import type Database from "better-sqlite3";
+import type { SourceService } from "@noesis/sources";
+import type { PortableMessage, ContentPart } from "@noesis/contracts";
+import { assembleRequest } from "@noesis/runtime";
+import { Repository } from "../db/repository.js";
+import type { BlobStore } from "../storage/blobs.js";
+
+export interface FrozenSourceRef {
+  sourceId: string;
+  versionId: string;
+}
+
+export interface FrozenAttachmentRef {
+  attachmentId: string;
+  sourceId: string | null;
+  sourceVersionId: string | null;
+  blobRef: string | null;
+  filename: string;
+  mimeType: string | null;
+}
+
+export interface AssembleTurnInput {
+  chatId: string;
+  branchId: string;
+  /**
+   * For dispatch: the submitted user message ID (ancestry walks strictly ABOVE it).
+   * For unsent preview: pass `includeHeadMessageId` instead so the latest assistant
+   * message IS included as history before the unsent draft.
+   */
+  parentMessageId?: string | null;
+  /** For unsent preview: the current branch head message ID to include as the last history message. */
+  includeHeadMessageId?: string | null;
+  text: string;
+  sourceRefs?: FrozenSourceRef[];
+  /** Legacy parallel arrays — converted only when unambiguous. */
+  sourceScopeIds?: string[];
+  sourceVersionIds?: string[];
+  attachmentRefs?: FrozenAttachmentRef[];
+  attachmentIds?: string[];
+  connectionId?: string | null;
+  modelId?: string | null;
+  maxOutputTokens?: number | null;
+  userId?: string | null;
+}
+
+export interface AssembleTurnResult extends ReturnType<typeof assembleRequest> {
+  modelContextTokens: number | null;
+  effectiveOutputReserve: number;
+  sourceTruncations: Array<{ sourceId: string; path: string; originalChars: number; keptChars: number }>;
+  attachmentWarnings: Array<{ attachmentId: string; filename: string; reason: string }>;
+}
+
+const MAX_EXCERPT_CHARS = 8_000;
+
+/**
+ * Normalize frozen source references into explicit (sourceId, versionId) pairs.
+ * Never shifts a parallel list when a version is missing.
+ */
+export function resolveFrozenSourceRefs(
+  db: Database.Database,
+  input: { sourceRefs?: FrozenSourceRef[]; sourceScopeIds?: string[]; sourceVersionIds?: string[] },
+): FrozenSourceRef[] {
+  if (input.sourceRefs && input.sourceRefs.length > 0) {
+    return input.sourceRefs;
+  }
+  const scopeIds = input.sourceScopeIds ?? [];
+  if (scopeIds.length === 0) return [];
+  const versionIds = input.sourceVersionIds ?? [];
+  if (versionIds.length === 0) {
+    // Legacy record with no frozen versions: look up each source's version individually.
+    const refs: FrozenSourceRef[] = [];
+    for (const sourceId of scopeIds) {
+      const row = db
+        .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
+        .get(sourceId) as { id: string } | undefined;
+      if (!row) {
+        throw new Error(`Source ${sourceId} has no available snapshot version`);
+      }
+      refs.push({ sourceId, versionId: row.id });
+    }
+    return refs;
+  }
+  if (versionIds.length !== scopeIds.length) {
+    throw new Error(
+      `Frozen source version list (${versionIds.length}) does not match source scope list (${scopeIds.length}); refusing ambiguous assignment`,
+    );
+  }
+  return scopeIds.map((sourceId, idx) => ({
+    sourceId,
+    versionId: versionIds[idx]!,
+  }));
+}
+
+/**
+ * Authoritative request assembly shared by BOTH dispatch and read-only preview.
+ * Takes explicitly resolved dependencies (db, sources, optional blobs) — no
+ * worker instance, no preview singleton, zero side effects.
+ */
+export function assembleTurnContext(
+  deps: { db: Database.Database; sources: SourceService; blobs?: BlobStore },
+  input: AssembleTurnInput,
+): AssembleTurnResult {
+  const { db, sources, blobs } = deps;
+  const repo = new Repository(db);
+
+  const systemParts: string[] = [];
+  const userId =
+    input.userId ??
+    ((db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined)?.id ?? null);
+
+  const chatRow = db
+    .prepare("SELECT project_id, temporary FROM chats WHERE id = ?")
+    .get(input.chatId) as { project_id: string | null; temporary: number } | undefined;
+
+  if (userId) {
+    const settingsRow = db
+      .prepare("SELECT personal_instructions FROM settings WHERE user_id = ?")
+      .get(userId) as { personal_instructions: string | null } | undefined;
+    if (settingsRow?.personal_instructions) {
+      systemParts.push(`User instructions: ${settingsRow.personal_instructions}`);
+    }
+    // Project instructions if chat belongs to a project
+    if (chatRow?.project_id) {
+      const proj = db
+        .prepare("SELECT instructions FROM projects WHERE id = ?")
+        .get(chatRow.project_id) as { instructions: string | null } | undefined;
+      if (proj?.instructions) {
+        systemParts.push(`Project instructions: ${proj.instructions}`);
+      }
+    }
+    // Temporary chats never inject unrelated global/project memories
+    if (!chatRow?.temporary) {
+      const memories = db
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC LIMIT 20")
+        .all(userId) as Array<{ content: string }>;
+      for (const m of memories) systemParts.push(`Remembered preference: ${m.content}`);
+
+      if (chatRow?.project_id) {
+        const projMemories = db
+          .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC LIMIT 10")
+          .all(userId, chatRow.project_id) as Array<{ content: string }>;
+        for (const m of projMemories) systemParts.push(`Project memory: ${m.content}`);
+      }
+    }
+  }
+
+  // Ancestry walk:
+  // - Dispatch mode (parentMessageId set): start strictly ABOVE the submitted user message.
+  // - Preview mode (includeHeadMessageId set): include head message itself (e.g. last assistant answer).
+  const chain: Array<{
+    role: string;
+    content: string;
+    status: string;
+    id: string;
+    context_excluded: number;
+    parts_json: string | null;
+  }> = [];
+  const visited = new Set<string>();
+  let cursor: string | null = null;
+  if (input.includeHeadMessageId !== undefined) {
+    cursor = input.includeHeadMessageId;
+  } else if (input.parentMessageId) {
+    const parentRow = repo.getMessage(input.parentMessageId);
+    cursor = parentRow?.parent_message_id ?? null;
+  }
+
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const row = repo.getMessage(cursor);
+    if (!row) break;
+    if (row.status !== "streaming") {
+      chain.unshift({
+        role: row.role,
+        content: row.content,
+        status: row.status,
+        id: row.id,
+        context_excluded: (row as { context_excluded?: number }).context_excluded ?? 0,
+        parts_json: (row as { parts_json?: string | null }).parts_json ?? null,
+      });
+    }
+    cursor = row.parent_message_id;
+  }
+
+  const history = chain
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .map((m) => ({
+      role: m.role as "user" | "assistant",
+      content: m.content,
+      messageId: m.id,
+      parts: parseValidParts(m.parts_json),
+    }));
+
+  const excludedMessageIds = chain.filter((m) => m.context_excluded === 1).map((m) => m.id);
+
+  // Branch-scoped pins
+  const pinnedItems = db
+    .prepare("SELECT id, text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC LIMIT 10")
+    .all(input.branchId) as Array<{ id: string; text: string }>;
+
+  // Frozen source snapshots — strictly by explicit (sourceId, versionId) pair.
+  const sourceBlocks: string[] = [];
+  const sourceTruncations: Array<{ sourceId: string; path: string; originalChars: number; keptChars: number }> = [];
+  const sourceRefs = resolveFrozenSourceRefs(db, input);
+
+  for (const ref of sourceRefs) {
+    // Verify the snapshot actually belongs to this sourceId
+    const verRow = db
+      .prepare("SELECT source_id FROM source_versions WHERE id = ?")
+      .get(ref.versionId) as { source_id: string } | undefined;
+    if (verRow && verRow.source_id !== ref.sourceId) {
+      throw new Error(`Frozen version ${ref.versionId} does not belong to source ${ref.sourceId}`);
+    }
+    const snap = sources.getSnapshot(ref.versionId);
+    if (!snap) {
+      throw new Error(
+        `Frozen source version ${ref.versionId} for ${ref.sourceId} is unavailable; the run cannot proceed with silently different content`,
+      );
+    }
+    for (const file of snap.files) {
+      if (file.excluded) continue;
+      if (file.content.length > MAX_EXCERPT_CHARS) {
+        sourceTruncations.push({
+          sourceId: ref.sourceId,
+          path: file.path,
+          originalChars: file.content.length,
+          keptChars: MAX_EXCERPT_CHARS,
+        });
+        sourceBlocks.push(`--- ${file.path} ---\n${file.content.slice(0, MAX_EXCERPT_CHARS)}\n[truncated]`);
+      } else {
+        sourceBlocks.push(`--- ${file.path} ---\n${file.content}`);
+      }
+    }
+  }
+
+  // Attachments — use frozen refs or resolve from DB with scope recheck, never silently dropping plain files.
+  const attachmentBlocks: string[] = [];
+  const attachmentWarnings: Array<{ attachmentId: string; filename: string; reason: string }> = [];
+  const attRefs: FrozenAttachmentRef[] =
+    input.attachmentRefs && input.attachmentRefs.length > 0
+      ? input.attachmentRefs
+      : (input.attachmentIds ?? []).map((attachmentId) => {
+          const row = db
+            .prepare(
+              "SELECT id, source_id, source_version_id, blob_ref, filename, mime_type, chat_id, project_id FROM attachments WHERE id = ?",
+            )
+            .get(attachmentId) as
+            | {
+                id: string;
+                source_id: string | null;
+                source_version_id: string | null;
+                blob_ref: string | null;
+                filename: string;
+                mime_type: string | null;
+                chat_id: string | null;
+                project_id: string | null;
+              }
+            | undefined;
+          if (!row) {
+            throw new Error(`Attachment ${attachmentId} is unavailable or revoked`);
+          }
+          // Scope recheck at dispatch time (revocation between selection and dispatch).
+          const inScope =
+            row.chat_id === input.chatId ||
+            (row.chat_id === null && row.project_id === null) ||
+            (row.project_id !== null && row.project_id === chatRow?.project_id);
+          if (!inScope) {
+            throw new Error(`Attachment ${attachmentId} is no longer in scope for this chat`);
+          }
+          return {
+            attachmentId: row.id,
+            sourceId: row.source_id,
+            sourceVersionId: row.source_version_id,
+            blobRef: row.blob_ref,
+            filename: row.filename,
+            mimeType: row.mime_type,
+          };
+        });
+
+  for (const att of attRefs) {
+    if (att.sourceId) {
+      const snap = att.sourceVersionId
+        ? sources.getSnapshot(att.sourceVersionId)
+        : sources.latestSnapshot(att.sourceId);
+      if (!snap) {
+        if (att.sourceVersionId) {
+          throw new Error(`Frozen attachment version ${att.sourceVersionId} for ${att.filename} is unavailable`);
+        }
+        attachmentWarnings.push({ attachmentId: att.attachmentId, filename: att.filename, reason: "No indexed content" });
+        continue;
+      }
+      for (const file of snap.files) {
+        if (file.excluded) continue;
+        const content =
+          file.content.length > MAX_EXCERPT_CHARS
+            ? `${file.content.slice(0, MAX_EXCERPT_CHARS)}\n[truncated]`
+            : file.content;
+        attachmentBlocks.push(`--- ${att.filename} / ${file.path} ---\n${content}`);
+      }
+    } else if (att.blobRef && blobs && isTextLikeMime(att.mimeType, att.filename)) {
+      const text = blobs.getText(att.blobRef);
+      if (text != null) {
+        const content =
+          text.length > MAX_EXCERPT_CHARS ? `${text.slice(0, MAX_EXCERPT_CHARS)}\n[truncated]` : text;
+        attachmentBlocks.push(`--- ${att.filename} ---\n${content}`);
+      } else {
+        attachmentWarnings.push({ attachmentId: att.attachmentId, filename: att.filename, reason: "Attachment blob missing" });
+      }
+    } else {
+      attachmentWarnings.push({
+        attachmentId: att.attachmentId,
+        filename: att.filename,
+        reason: `Unsupported attachment format (${att.mimeType ?? "unknown"}) for plain text extraction`,
+      });
+    }
+  }
+
+  // Look up real model capability limits instead of hardcoded null/4096/2000.
+  let modelContextTokens: number | null = null;
+  let modelMaxOutput: number | null = null;
+  if (input.connectionId && input.modelId) {
+    const modelRow = db
+      .prepare("SELECT context_tokens, max_output_tokens FROM models WHERE connection_id = ? AND model_id = ?")
+      .get(input.connectionId, input.modelId) as { context_tokens: number | null; max_output_tokens: number | null } | undefined;
+    if (modelRow) {
+      modelContextTokens = modelRow.context_tokens;
+      modelMaxOutput = modelRow.max_output_tokens;
+    }
+  }
+  const effectiveOutputReserve = input.maxOutputTokens ?? modelMaxOutput ?? 4096;
+  const overheadReserve = 1024;
+
+  const assembled = assembleRequest({
+    history: history.map((h) => ({ role: h.role, content: h.content, messageId: h.messageId })),
+    excludedMessageIds,
+    pinnedItems,
+    currentRequest: input.text,
+    systemParts,
+    sourceBlocks,
+    attachmentBlocks,
+    contextTokens: modelContextTokens,
+    outputReserve: effectiveOutputReserve,
+    overheadReserve,
+  });
+
+  // Preserve correlated tool_call/tool_result pairs from persisted parts_json on included assistant turns.
+  const enrichedMessages: PortableMessage[] = [];
+  const excludedSet = new Set(excludedMessageIds);
+  const partsByContent = new Map<string, ContentPart[]>();
+  for (const h of history) {
+    if (!excludedSet.has(h.messageId) && h.role === "assistant" && h.parts && h.parts.length > 0) {
+      partsByContent.set(h.content, h.parts);
+    }
+  }
+  for (const msg of assembled.messages) {
+    const firstPart = msg.parts[0];
+    if (msg.role === "assistant" && msg.parts.length === 1 && firstPart?.kind === "text") {
+      const savedParts = partsByContent.get(firstPart.text);
+      if (savedParts && hasBalancedToolPairs(savedParts)) {
+        const toolCalls = savedParts.filter((p) => p.kind === "tool_call");
+        const toolResults = savedParts.filter((p) => p.kind === "tool_result");
+        const textParts = savedParts.filter((p) => p.kind === "text");
+        if (toolCalls.length > 0 && toolResults.length > 0) {
+          enrichedMessages.push({ role: "assistant", parts: [...textParts, ...toolCalls] });
+          for (const tr of toolResults) {
+            enrichedMessages.push({ role: "tool", parts: [tr] });
+          }
+          // If the final assistant answer text wasn't in textParts, emit it as the concluding assistant turn
+          if (firstPart.text && !textParts.some((tp) => tp.kind === "text" && tp.text === firstPart.text)) {
+            enrichedMessages.push(msg);
+          }
+          continue;
+        }
+      }
+    }
+    enrichedMessages.push(msg);
+  }
+
+  return {
+    ...assembled,
+    messages: enrichedMessages,
+    modelContextTokens,
+    effectiveOutputReserve,
+    sourceTruncations,
+    attachmentWarnings,
+  };
+}
+
+function parseValidParts(raw: string | null): ContentPart[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    return parsed as ContentPart[];
+  } catch {
+    return null;
+  }
+}
+
+/** Ensure we never emit an orphan tool_call without its matching tool_result. */
+function hasBalancedToolPairs(parts: ContentPart[]): boolean {
+  const callIds = new Set<string>();
+  const resultIds = new Set<string>();
+  for (const p of parts) {
+    if (p.kind === "tool_call") callIds.add(p.id);
+    if (p.kind === "tool_result") resultIds.add(p.callId);
+  }
+  if (callIds.size === 0) return false;
+  for (const id of callIds) {
+    if (!resultIds.has(id)) return false;
+  }
+  return true;
+}
+
+function isTextLikeMime(mimeType: string | null, filename: string): boolean {
+  if (mimeType) {
+    if (mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "application/xml") {
+      return true;
+    }
+  }
+  return /\.(txt|md|json|csv|ts|tsx|js|jsx|py|go|rs|java|c|cpp|h|yaml|yml|toml|xml|html|css|sql|sh)$/i.test(filename);
+}

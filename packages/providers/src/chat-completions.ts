@@ -221,6 +221,22 @@ export class ChatCompletionsAdapter extends BaseAdapter {
     const o = { ...(obj as Record<string, unknown>) };
     const choices = o["choices"];
     if (!Array.isArray(choices) || choices.length === 0) {
+      // Usage-only trailing frame (OpenAI stream_options: include_usage).
+      const u = o["usage"];
+      if (u && typeof u === "object" && !Array.isArray(u)) {
+        const usage = u as Record<string, unknown>;
+        const details = typeof usage["completion_tokens_details"] === "object" && usage["completion_tokens_details"] !== null
+          ? (usage["completion_tokens_details"] as Record<string, unknown>)
+          : undefined;
+        return {
+          kind: "usage",
+          usage: {
+            inputTokens: Number(usage["prompt_tokens"] ?? 0),
+            outputTokens: Number(usage["completion_tokens"] ?? 0),
+            reasoningTokens: details && typeof details["reasoning_tokens"] === "number" ? details["reasoning_tokens"] : null,
+          },
+        };
+      }
       // Some endpoints surface errors inside a 200 stream.
       const err = o["error"];
       if (err && typeof err === "object" && !Array.isArray(err)) {

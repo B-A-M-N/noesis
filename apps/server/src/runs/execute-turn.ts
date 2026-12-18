@@ -1,0 +1,521 @@
+import type Database from "better-sqlite3";
+import { createAdapter } from "@noesis/providers";
+import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
+import type { SourceService, McpClientManager } from "@noesis/sources";
+import { resolveReasoning, toEffortSelection } from "@noesis/runtime";
+import { Repository } from "../db/repository.js";
+import type { SecretVault } from "../storage/vault.js";
+import type { BlobStore } from "../storage/blobs.js";
+import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } from "../context/assemble-turn.js";
+import { dispatchModelStream, type LeaseToken, type AttemptUsage } from "./dispatch-attempt.js";
+import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
+import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
+import { runInvestigation } from "./investigation.js";
+
+export interface ExecuteTurnDeps {
+  db: Database.Database;
+  sources: SourceService;
+  mcp: McpClientManager;
+  vault: SecretVault;
+  blobs: BlobStore;
+  registerChildAbort?: (childRunId: string, controller: AbortController) => () => void;
+}
+
+interface FrozenTurnInput {
+  text?: string;
+  effortSelection?: unknown;
+  detail?: string;
+  workScope?: string;
+  sourceRefs?: FrozenSourceRef[];
+  sourceScopeIds?: string[];
+  sourceVersionIds?: string[];
+  attachmentRefs?: FrozenAttachmentRef[];
+  attachmentIds?: string[];
+  continueOf?: string;
+  prefix?: string;
+  temperature?: number | null;
+  topP?: number | null;
+  maxOutputTokens?: number | null;
+  subagents?: {
+    enabled?: boolean;
+    maxChildren?: number;
+    modelRefId?: string | null;
+    effort?: string | null;
+    allowedReadTools?: string[];
+    crossProviderConsent?: boolean;
+  };
+}
+
+/**
+ * Execute one claimed run (chat or investigation/review/write).
+ * Single owner of the parent round loop: consumes frozen input, assembles
+ * context, dispatches via `dispatchModelStream`, executes validated subagent
+ * and MCP tool calls, persists correlated parts, and finalizes once through
+ * `repo.finalizeRunFenced`.
+ */
+export async function executeClaimedRun(
+  deps: ExecuteTurnDeps,
+  runId: string,
+  signal: AbortSignal,
+  lease: LeaseToken,
+): Promise<void> {
+  const repo = new Repository(deps.db);
+  const run = repo.getRun(runId);
+  if (!run) return;
+  if (["completed", "partial", "failed", "cancelled"].includes(run.state)) return;
+
+  const assistantMessageId = run.assistant_message_id ?? run.id;
+  const userRow = deps.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+  const userId = userRow?.id ?? "unknown";
+
+  const connectionId = run.connection_id;
+  const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+  if (!connection) {
+    repo.finalizeRunFenced({
+      runId,
+      state: "failed",
+      error: "No connection configured for this run",
+      leaseOwner: lease.owner,
+      fencingGeneration: lease.fencingGeneration,
+      assistantMessageId,
+    });
+    return;
+  }
+
+  const baseUrl = String(connection["base_url"]);
+  const kind = connection["kind"] as ConnectionKind;
+  const apiKey = connection["secret_ref"] ? deps.vault.decrypt(String(connection["secret_ref"])) : undefined;
+  const adapter = createAdapter(kind, { baseUrl, apiKey });
+
+  const frozen = JSON.parse(run.frozen_input_json ?? "{}") as FrozenTurnInput;
+  const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
+  const modelId = run.model_id ?? "default";
+
+  const effortSelection: EffortSelection = frozen.effortSelection
+    ? (frozen.effortSelection as EffortSelection)
+    : toEffortSelection(
+        resolveReasoning({
+          capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
+          workScope,
+          detail: (frozen.detail as "adaptive") ?? "adaptive",
+          task: { complex: workScope !== "chat" },
+          responseAllowance: frozen.maxOutputTokens ?? 4096,
+        }),
+      );
+
+  // Delegate non-chat scopes to the persisted investigation pipeline.
+  if (workScope !== "chat") {
+    await runInvestigation({
+      db: deps.db,
+      sources: deps.sources,
+      runId,
+      chatId: run.chat_id,
+      branchId: run.branch_id,
+      assistantMessageId,
+      userId,
+      connectionId,
+      modelId,
+      adapter,
+      effortSelection,
+      workScope,
+      frozen,
+      signal,
+      lease,
+    });
+    return;
+  }
+
+  // Assemble authoritative chat context (shared with preview).
+  let initialMessages: PortableMessage[];
+  if (frozen.continueOf && typeof frozen.prefix === "string") {
+    const assembled = assembleTurnContext(
+      { db: deps.db, sources: deps.sources, blobs: deps.blobs },
+      {
+        chatId: run.chat_id,
+        branchId: run.branch_id,
+        parentMessageId: run.parent_message_id,
+        text: "",
+        sourceRefs: frozen.sourceRefs,
+        sourceScopeIds: frozen.sourceScopeIds,
+        sourceVersionIds: frozen.sourceVersionIds,
+        attachmentRefs: frozen.attachmentRefs,
+        attachmentIds: frozen.attachmentIds,
+        connectionId,
+        modelId,
+        maxOutputTokens: frozen.maxOutputTokens,
+        userId,
+      },
+    );
+    initialMessages = [
+      ...assembled.messages,
+      { role: "assistant", parts: [{ kind: "text", text: frozen.prefix }] },
+      { role: "user", parts: [{ kind: "text", text: "Continue exactly where the previous answer stopped. Do not repeat text already written." }] },
+    ];
+  } else {
+    const assembled = assembleTurnContext(
+      { db: deps.db, sources: deps.sources, blobs: deps.blobs },
+      {
+        chatId: run.chat_id,
+        branchId: run.branch_id,
+        parentMessageId: run.parent_message_id,
+        text: frozen.text ?? "",
+        sourceRefs: frozen.sourceRefs,
+        sourceScopeIds: frozen.sourceScopeIds,
+        sourceVersionIds: frozen.sourceVersionIds,
+        attachmentRefs: frozen.attachmentRefs,
+        attachmentIds: frozen.attachmentIds,
+        connectionId,
+        modelId,
+        maxOutputTokens: frozen.maxOutputTokens,
+        userId,
+      },
+    );
+    initialMessages = assembled.messages;
+  }
+
+  const chatRow = deps.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(run.chat_id) as { project_id: string | null } | undefined;
+  const projectId = chatRow?.project_id ?? null;
+  const budget = JSON.parse(run.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
+
+  // Delegation policy: off by default; never advertise when maxModelCalls <= 1 (unaffordable).
+  const delegationRequested = frozen.subagents?.enabled === true;
+  const delegationAffordable = budget.maxModelCalls >= 2;
+  const delegationEnabled = delegationRequested && delegationAffordable;
+  const maxChildren = Math.min(2, Math.max(1, frozen.subagents?.maxChildren ?? 2));
+
+  // Resolve optional child model/adapter (respecting cross-provider consent).
+  const subagentConfig = resolveSubagentConfig({
+    deps,
+    repo,
+    parentAdapter: adapter,
+    parentConnectionId: connectionId,
+    parentModelId: modelId,
+    parentEffort: effortSelection,
+    detail: (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive") ?? "adaptive",
+    maxOutputTokens: frozen.maxOutputTokens ?? 4096,
+    frozenSubagents: frozen.subagents,
+    delegationEnabled,
+    maxChildren,
+  });
+
+  // Single authorized tool enumeration for this turn.
+  const turnTools = resolveTurnTools(
+    { db: deps.db, mcp: deps.mcp },
+    {
+      chatId: run.chat_id,
+      projectId,
+      includeDelegation: delegationEnabled,
+    },
+  );
+
+  // Mark run running and emit status once before the loop.
+  deps.db
+    .prepare(
+      "UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')",
+    )
+    .run(new Date().toISOString(), runId);
+  repo.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.getRun(runId)?.state_version ?? 1 });
+
+  const convo: PortableMessage[] = [...initialMessages];
+  let fullText = "";
+  let totalUsage: AttemptUsage | null = null;
+  let lastFinishReason: string | null = null;
+  let finalStatus: "complete" | "partial" | "cancelled" | "failed" = "partial";
+  let runError: string | null = null;
+  let childCount = 0;
+
+  for (;;) {
+    const currentRun = repo.getRun(runId);
+    if (!currentRun || ["cancelled", "failed", "completed", "partial"].includes(currentRun.state) || signal.aborted) {
+      finalStatus = "cancelled";
+      break;
+    }
+
+    const roundReq: DispatchRequest = {
+      messages: convo,
+      tools: turnTools.tools,
+      model: modelId,
+      effortSelection,
+      detail: (frozen.detail as "adaptive") ?? "adaptive",
+      maxOutputTokens: frozen.maxOutputTokens ?? 4096,
+      temperature: frozen.temperature ?? undefined,
+      topP: frozen.topP ?? undefined,
+    };
+
+    const round = await dispatchModelStream({
+      db: deps.db,
+      executingRunId: runId,
+      userId,
+      connectionId,
+      modelId,
+      adapter,
+      request: roundReq,
+      signal,
+      lease,
+      onDelta: (delta) => {
+        fullText += delta;
+        repo.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
+      },
+    });
+
+    if (round.leaseLost) {
+      // Lost lease: abort immediately without touching terminal state or message.
+      return;
+    }
+
+    if (round.usage) {
+      totalUsage = totalUsage
+        ? {
+            inputTokens: totalUsage.inputTokens + round.usage.inputTokens,
+            outputTokens: totalUsage.outputTokens + round.usage.outputTokens,
+            reasoningTokens: (totalUsage.reasoningTokens ?? 0) + (round.usage.reasoningTokens ?? 0),
+            cachedInputTokens: (totalUsage.cachedInputTokens ?? 0) + (round.usage.cachedInputTokens ?? 0),
+            cost: round.usage.cost ?? totalUsage.cost ?? null,
+          }
+        : round.usage;
+    }
+
+    if (round.finishReason && round.finishReason !== "unknown") {
+      lastFinishReason = round.finishReason;
+    }
+
+    if (round.budgetExhausted) {
+      // Budget exhausted before completing another round: partial, never falsely complete.
+      finalStatus = "partial";
+      runError = round.error ?? "Budget exhausted";
+      break;
+    }
+
+    const afterRun = repo.getRun(runId);
+    if (round.aborted || signal.aborted || !afterRun || afterRun.state === "cancelled") {
+      finalStatus = "cancelled";
+      break;
+    }
+
+    if (!round.ok) {
+      finalStatus = "failed";
+      runError = round.error ?? "Provider dispatch failed";
+      break;
+    }
+
+    // No tool calls -> final answer round!
+    if (round.toolCalls.length === 0) {
+      finalStatus = round.finishReason === "stop" ? "complete" : "partial";
+      break;
+    }
+
+    // Persist assistant tool-call parts before executing tools.
+    const assistantParts: Array<Record<string, unknown>> = [
+      ...(round.text ? [{ kind: "text", text: round.text }] : []),
+      ...round.toolCalls.map((tc) => {
+        const parsed = parseToolArguments(tc.args);
+        return {
+          kind: "tool_call",
+          id: tc.callId,
+          name: tc.name,
+          arguments: parsed.ok ? parsed.value : { __malformed_raw: tc.args.slice(0, 500) },
+        };
+      }),
+    ];
+    convo.push({
+      role: "assistant",
+      parts: assistantParts as PortableMessage["parts"],
+    });
+    persistMessageParts(deps.db, assistantMessageId, assistantParts);
+
+    // Partition calls: internal subagent spawns vs external MCP tool calls.
+    // Internal subagent calls are governed by model-call & child limits, NOT `maxToolReads`!
+    const subagentCalls = round.toolCalls.filter((tc) => tc.name === SPAWN_SUBAGENT_TOOL);
+    const externalCalls = round.toolCalls.filter((tc) => tc.name !== SPAWN_SUBAGENT_TOOL);
+    const resultByCallId = new Map<string, { content: string; isError: boolean }>();
+
+    // Execute subagent calls (up to 2 concurrently when independent calls arrive in one round).
+    if (subagentCalls.length > 0) {
+      const toRun: typeof subagentCalls = [];
+      for (const sc of subagentCalls) {
+        if (!delegationEnabled) {
+          resultByCallId.set(sc.callId, {
+            content: "Subagent delegation is disabled or unaffordable for this turn.",
+            isError: true,
+          });
+          continue;
+        }
+        if (childCount >= maxChildren) {
+          resultByCallId.set(sc.callId, {
+            content: `Subagent limit reached for this turn (max ${maxChildren}). Reconcile the findings you already have and produce the final answer.`,
+            isError: true,
+          });
+          continue;
+        }
+        childCount += 1;
+        toRun.push(sc);
+      }
+
+      if (toRun.length > 0) {
+        const settled = await Promise.all(
+          toRun.map((sc) =>
+            executeSubagentCall({
+              db: deps.db,
+              mcp: deps.mcp,
+              parentRunId: runId,
+              rootRunId: run.root_run_id ?? runId,
+              chatId: run.chat_id,
+              branchId: run.branch_id,
+              projectId,
+              userId,
+              callId: sc.callId,
+              rawArgs: sc.args,
+              config: subagentConfig,
+              parentSignal: signal,
+              lease,
+              registerChildAbort: deps.registerChildAbort,
+            }),
+          ),
+        );
+        for (const r of settled) {
+          resultByCallId.set(r.callId, { content: r.content, isError: r.isError });
+        }
+      }
+    }
+
+    // Execute external MCP tool calls sequentially with atomic `reserveToolRead`.
+    let hadMalformed = false;
+    for (const ec of externalCalls) {
+      if (signal.aborted) break;
+      const tr = await executeExternalToolCall({
+        db: deps.db,
+        mcp: deps.mcp,
+        rootRunId: run.root_run_id ?? runId,
+        callId: ec.callId,
+        rawName: ec.name,
+        rawArgs: ec.args,
+        aliasMap: turnTools.aliasMap,
+        signal,
+        lease,
+      });
+      if (tr.malformedArgs) hadMalformed = true;
+      resultByCallId.set(ec.callId, { content: tr.content, isError: tr.isError });
+    }
+
+    // Preserve exact original tool call order when appending tool results.
+    const toolResultMessages: PortableMessage[] = [];
+    for (const tc of round.toolCalls) {
+      const res = resultByCallId.get(tc.callId) ?? { content: "Tool call cancelled", isError: true };
+      toolResultMessages.push({
+        role: "tool",
+        parts: [{ kind: "tool_result", callId: tc.callId, content: res.content, isError: res.isError }],
+      });
+    }
+    convo.push(...toolResultMessages);
+    appendMessageParts(
+      deps.db,
+      assistantMessageId,
+      toolResultMessages.flatMap((m) => m.parts as unknown as Array<Record<string, unknown>>),
+    );
+
+    if (signal.aborted) {
+      finalStatus = "cancelled";
+      break;
+    }
+
+    // Check if budget is already exhausted after tool cycle (cannot synthesize -> partial, never complete).
+    const postToolRun = repo.getRun(runId);
+    if (postToolRun) {
+      const postConsumed = JSON.parse(postToolRun.consumed_json) as { modelCalls: number };
+      if (postConsumed.modelCalls >= budget.maxModelCalls) {
+        finalStatus = "partial";
+        runError = hadMalformed ? "Malformed tool arguments and model-call budget exhausted" : "Model-call budget exhausted before synthesis";
+        break;
+      }
+    }
+  }
+
+  const terminalState: "completed" | "partial" | "failed" | "cancelled" =
+    finalStatus === "complete"
+      ? "completed"
+      : finalStatus === "cancelled"
+        ? "cancelled"
+        : finalStatus === "failed"
+          ? "failed"
+          : "partial";
+
+  repo.finalizeRunFenced({
+    runId,
+    state: terminalState,
+    error: runError,
+    leaseOwner: lease.owner,
+    fencingGeneration: lease.fencingGeneration,
+    assistantMessageId,
+    finalContent: fullText,
+    messageStatus: finalStatus,
+    settingsPatch: {
+      finishReason: lastFinishReason ?? null,
+      model: modelId,
+      connectionId: connectionId ?? null,
+      workScope,
+      effort: effortSelection.effective ?? null,
+    },
+    usage: totalUsage,
+  });
+}
+
+function resolveSubagentConfig(params: {
+  deps: ExecuteTurnDeps;
+  repo: Repository;
+  parentAdapter: ProviderAdapter;
+  parentConnectionId: string | null;
+  parentModelId: string;
+  parentEffort: EffortSelection;
+  detail: "adaptive" | "brief" | "standard" | "comprehensive";
+  maxOutputTokens: number;
+  frozenSubagents?: FrozenTurnInput["subagents"];
+  delegationEnabled: boolean;
+  maxChildren: number;
+}): SubagentConfig {
+  let adapter = params.parentAdapter;
+  let connectionId = params.parentConnectionId;
+  let modelId = params.parentModelId;
+
+  const modelRefId = params.frozenSubagents?.modelRefId;
+  if (params.delegationEnabled && modelRefId) {
+    const row = params.deps.db
+      .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+      .get(modelRefId) as { connection_id: string; model_id: string } | undefined;
+    if (row) {
+      const sameConnection = row.connection_id === params.parentConnectionId;
+      if (sameConnection || params.frozenSubagents?.crossProviderConsent === true) {
+        const childConn = params.repo.getConnection(row.connection_id) as Record<string, unknown> | null;
+        if (childConn && childConn["enabled"] !== 0) {
+          const childKind = childConn["kind"] as ConnectionKind;
+          const childKey = childConn["secret_ref"] ? params.deps.vault.decrypt(String(childConn["secret_ref"])) : undefined;
+          adapter = createAdapter(childKind, { baseUrl: String(childConn["base_url"]), apiKey: childKey });
+          connectionId = row.connection_id;
+          modelId = row.model_id;
+        }
+      }
+    }
+  }
+
+  return {
+    enabled: params.delegationEnabled,
+    maxChildren: params.maxChildren,
+    adapter,
+    connectionId,
+    modelId,
+    effortSelection: params.parentEffort,
+    detail: params.detail,
+    maxOutputTokens: params.maxOutputTokens,
+    allowedReadTools: params.frozenSubagents?.allowedReadTools ?? [],
+  };
+}
+
+function persistMessageParts(db: Database.Database, messageId: string, parts: Array<Record<string, unknown>>): void {
+  db.prepare("UPDATE messages SET parts_json = ? WHERE id = ?").run(JSON.stringify(parts), messageId);
+}
+
+function appendMessageParts(db: Database.Database, messageId: string, extra: Array<Record<string, unknown>>): void {
+  if (extra.length === 0) return;
+  const row = db.prepare("SELECT parts_json FROM messages WHERE id = ?").get(messageId) as { parts_json: string | null } | undefined;
+  const existing = row?.parts_json ? (JSON.parse(row.parts_json) as Array<Record<string, unknown>>) : [];
+  persistMessageParts(db, messageId, [...existing, ...extra]);
+}

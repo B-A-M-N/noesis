@@ -538,25 +538,149 @@ export class Repository {
     return result.changes > 0;
   }
 
-  claimRun(id: string, owner: string, leaseMs: number): boolean {
-    const now = Date.now();
+  claimRun(id: string, owner: string, leaseMs: number, nowMs = Date.now()): boolean {
     const result = this.db
       .prepare(
         `UPDATE runs SET lease_owner = ?, lease_expires_at = ?, fencing_generation = fencing_generation + 1,
          state = CASE WHEN state = 'queued' THEN 'running' ELSE state END,
          state_version = state_version + CASE WHEN state = 'queued' THEN 1 ELSE 0 END,
          started_at = CASE WHEN started_at IS NULL THEN ? ELSE started_at END
-         WHERE id = ? AND (lease_owner IS NULL OR lease_expires_at < ? OR lease_owner = ?)`,
+         WHERE id = ?
+           AND state NOT IN ('completed','partial','failed','cancelled')
+           AND (lease_owner IS NULL OR lease_expires_at < ? OR lease_owner = ?)`,
       )
-      .run(owner, now + leaseMs, new Date().toISOString(), id, now, owner);
+      .run(owner, nowMs + leaseMs, new Date(nowMs).toISOString(), id, nowMs, owner);
     return result.changes > 0;
   }
 
-  renewLease(id: string, owner: string, leaseMs: number): boolean {
+  renewLease(id: string, owner: string, leaseMs: number, expectedFencing?: number, nowMs = Date.now()): boolean {
+    if (expectedFencing !== undefined) {
+      const result = this.db
+        .prepare(
+          `UPDATE runs SET lease_expires_at = ?
+           WHERE id = ? AND lease_owner = ? AND fencing_generation = ?
+             AND state NOT IN ('completed','partial','failed','cancelled')`,
+        )
+        .run(nowMs + leaseMs, id, owner, expectedFencing);
+      return result.changes > 0;
+    }
     const result = this.db
-      .prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ? AND lease_owner = ?")
-      .run(Date.now() + leaseMs, id, owner);
+      .prepare(
+        `UPDATE runs SET lease_expires_at = ?
+         WHERE id = ? AND lease_owner = ?
+           AND state NOT IN ('completed','partial','failed','cancelled')`,
+      )
+      .run(nowMs + leaseMs, id, owner);
     return result.changes > 0;
+  }
+
+  /**
+   * Atomically finalize a run with optional lease+fencing verification.
+   * Updates message content/settings, transitions the run to terminal state,
+   * clears lease ownership, and appends the single terminal event in ONE
+   * synchronous SQLite transaction. A lost owner or already-terminal run
+   * cannot overwrite state or emit a second terminal event.
+   */
+  finalizeRunFenced(input: {
+    runId: string;
+    state: "completed" | "partial" | "failed" | "cancelled";
+    error?: string | null;
+    leaseOwner?: string;
+    fencingGeneration?: number;
+    assistantMessageId?: string;
+    finalContent?: string;
+    messageStatus?: string;
+    settingsPatch?: Record<string, unknown>;
+    usage?: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null;
+    terminalPayload?: Record<string, unknown>;
+  }): { ok: true; seq: number | null } | { ok: false; reason: "not_found" | "already_terminal" | "lease_lost" } {
+    const tx = this.db.transaction(() => {
+      const run = this.getRun(input.runId);
+      if (!run) return { ok: false as const, reason: "not_found" as const };
+      if (["completed", "partial", "failed", "cancelled"].includes(run.state)) {
+        return { ok: false as const, reason: "already_terminal" as const };
+      }
+      if (input.leaseOwner !== undefined && input.fencingGeneration !== undefined) {
+        if (run.lease_owner !== input.leaseOwner || run.fencing_generation !== input.fencingGeneration) {
+          return { ok: false as const, reason: "lease_lost" as const };
+        }
+      }
+      const now = new Date().toISOString();
+      if (input.assistantMessageId && input.finalContent !== undefined && input.messageStatus) {
+        this.updateMessageContent(input.assistantMessageId, input.finalContent, input.messageStatus);
+      }
+      if (input.assistantMessageId && input.settingsPatch) {
+        this.appendMessageSettings(input.assistantMessageId, input.settingsPatch);
+      }
+      if (input.assistantMessageId && input.usage) {
+        this.updateMessageUsage(input.assistantMessageId, input.usage);
+      }
+      this.db
+        .prepare(
+          `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')`,
+        )
+        .run(input.state, input.error ?? null, now, input.runId);
+
+      const seq = this.appendEventAuto(input.runId, "terminal", {
+        state: input.state,
+        ...(input.error ? { reason: input.error } : {}),
+        ...(input.assistantMessageId ? { finalMessageId: input.assistantMessageId } : {}),
+        ...input.terminalPayload,
+      });
+      return { ok: true as const, seq };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomically cancel a run (and any non-terminal children), mark its streaming
+   * assistant message partial, and emit the single terminal event.
+   */
+  cancelRunAtomic(runId: string, expectedStateVersion: number, reason = "cancelled by user"): { ok: true } | { ok: false; reason: "not_found" | "version_mismatch" | "already_terminal" } {
+    const tx = this.db.transaction(() => {
+      const run = this.getRun(runId);
+      if (!run) return { ok: false as const, reason: "not_found" as const };
+      if (run.state_version !== expectedStateVersion) return { ok: false as const, reason: "version_mismatch" as const };
+      if (["completed", "partial", "failed", "cancelled"].includes(run.state)) {
+        return { ok: false as const, reason: "already_terminal" as const };
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE runs SET state = 'cancelled', state_version = state_version + 1, error = ?, finished_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state_version = ?`,
+        )
+        .run(reason, now, runId, expectedStateVersion);
+
+      // Settle any active child runs under this root.
+      this.db
+        .prepare(
+          `UPDATE runs SET state = 'cancelled', state_version = state_version + 1, error = ?, finished_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+           WHERE (parent_run_id = ? OR root_run_id = ?) AND id != ?
+             AND state NOT IN ('completed','partial','failed','cancelled')`,
+        )
+        .run(reason, now, runId, runId, runId);
+
+      // Preserve partial output on the streaming assistant message.
+      const assistantId = (run as { assistant_message_id?: string | null }).assistant_message_id;
+      if (assistantId) {
+        this.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ? AND status = 'streaming'").run(assistantId);
+      } else {
+        const assistant = this.db
+          .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
+          .get(run.branch_id) as { id: string } | undefined;
+        if (assistant) {
+          this.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+        }
+      }
+      this.appendEventAuto(runId, "terminal", { state: "cancelled", reason });
+      return { ok: true as const };
+    });
+    return tx();
   }
 
   updateRunConsumed(id: string, consumed: unknown): void {
@@ -565,7 +689,37 @@ export class Repository {
 
   // --- Events ---
 
+  /**
+   * Authoritative DB-allocated event append. Allocates the next monotonic seq
+   * inside one synchronous transaction and enforces at-most-one terminal event
+   * per run. Returns the allocated seq, or null if a duplicate terminal event
+   * was suppressed.
+   */
+  appendEventAuto(runId: string, type: string, payload: unknown): number | null {
+    const tx = this.db.transaction(() => {
+      if (type === "terminal") {
+        const existing = this.db
+          .prepare("SELECT seq FROM events WHERE run_id = ? AND type = 'terminal' LIMIT 1")
+          .get(runId) as { seq: number } | undefined;
+        if (existing) return null;
+      }
+      const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM events WHERE run_id = ?").get(runId) as { m: number };
+      const seq = row.m + 1;
+      this.db
+        .prepare("INSERT INTO events (run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?)")
+        .run(runId, seq, type, new Date().toISOString(), JSON.stringify(payload));
+      return seq;
+    });
+    return tx();
+  }
+
   appendEvent(runId: string, seq: number, type: string, payload: unknown): void {
+    if (type === "terminal") {
+      const existing = this.db
+        .prepare("SELECT seq FROM events WHERE run_id = ? AND type = 'terminal' LIMIT 1")
+        .get(runId) as { seq: number } | undefined;
+      if (existing) return;
+    }
     this.db
       .prepare("INSERT INTO events (run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?)")
       .run(runId, seq, type, new Date().toISOString(), JSON.stringify(payload));

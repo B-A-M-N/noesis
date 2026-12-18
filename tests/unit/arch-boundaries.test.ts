@@ -1,14 +1,21 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, relative, dirname, resolve } from "node:path";
 
 /**
- * Architectural boundary check (§2A): production imports only.
- * - workspace packages never import apps/*
- * - packages never import another package's src/ directly
- * - web never imports server source
- * - no new workspace cycles among packages
- * Resolves relative imports and @noesis/* aliases; node: and npm imports are out of scope.
+ * Architectural boundary check (§2.3): production imports only.
+ * - Parses import, import type, export ... from, side-effect import "x",
+ *   literal import("x"), and require("x") while ignoring comments.
+ * - Resolves .js/.jsx specifiers to .ts/.tsx targets and validates package.json
+ *   exports strictly (no fallback to "." for missing subpaths).
+ * - Enforces:
+ *   1. No unexported workspace subpaths.
+ *   2. Workspace packages never import apps/* (relative or alias).
+ *   3. No cross-app imports (web <-> server, relative or alias).
+ *   4. Contracts never import implementations or other workspace packages.
+ *   5. Packages never traverse another package's src/ via relative paths.
+ *   6. Runtime imports @noesis/sources/util (lightweight), never @noesis/sources root.
+ *   7. Workspace dependency graph stays acyclic and within allowed edges.
  */
 const ROOT = resolve(import.meta.dirname, "../..");
 
@@ -25,140 +32,348 @@ function collectSourceFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-interface Resolved {
-  from: string; // file doing the import
-  target: string; // resolved absolute path or package name
-  kind: "relative" | "alias";
-}
-
-function resolveImport(fromFile: string, spec: string): Resolved | null {
-  if (spec.startsWith("@noesis/")) {
-    // Resolve workspace alias through the package.json exports map, using src.
-    const pkgName = spec.split("/").slice(0, 2).join("/");
-    const sub = spec.slice(pkgName.length + 1); // "" | "util" | ...
-    const pkgDir = join(ROOT, pkgName.replace("@noesis/", "packages/"));
-    let pkgJson: { exports?: Record<string, unknown>; main?: string };
-    try {
-      pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
-    } catch {
-      return { from: fromFile, target: pkgName, kind: "alias" };
-    }
-    const key = sub === "" || sub === undefined ? "." : `./${sub}`;
-    const entry = (pkgJson.exports?.[key] ?? pkgJson.exports?.["."]) as { types?: string } | undefined;
-    const typesPath = entry?.types;
-    if (!typesPath) return { from: fromFile, target: spec, kind: "alias" };
-    const srcPath = typesPath.replace(/^\.\/dist\//, "./src/").replace(/\.d\.ts$/, ".ts");
-    return { from: fromFile, target: resolve(pkgDir, srcPath), kind: "alias" };
-  }
-  if (spec.startsWith(".")) {
-    const base = resolve(dirname(fromFile), spec);
-    for (const cand of [base + ".ts", base + ".tsx", join(base, "index.ts"), base]) {
-      try {
-        statSync(cand);
-        return { from: fromFile, target: cand, kind: "relative" };
-      } catch {
-        // try next
+/** Strip line and block comments while preserving string literals so specifiers inside comments are ignored. */
+function stripComments(src: string): string {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    // String or template literal: copy verbatim
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < src.length) {
+        const c = src[i]!;
+        out += c;
+        if (c === "\\" && i + 1 < src.length) {
+          out += src[i + 1]!;
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === quote) break;
       }
+      continue;
     }
-    return null;
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i++;
   }
-  return null; // node:, npm packages: out of scope
+  return out;
 }
 
-function importSpecs(src: string): string[] {
+/** Extract all module specifiers from TS/TSX source (imports, type imports, re-exports, side-effect imports, literal import(), require()). */
+export function extractImportSpecifiers(rawSrc: string): string[] {
+  const src = stripComments(rawSrc);
   const specs: string[] = [];
-  const re = /(?:import|export)[^'"]*from\s*['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)|require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src))) specs.push(m[1] ?? m[2] ?? m[3]!);
+  const patterns = [
+    // import ... from "spec" | import type ... from "spec" | export ... from "spec" | export type ... from "spec"
+    /(?:^|[;\n\r])\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?)\s+from\s*['"]([^'"]+)['"]/g,
+    // Side-effect import: import "spec"
+    /(?:^|[;\n\r])\s*import\s*['"]([^'"]+)['"]/g,
+    // Dynamic literal import("spec")
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    // CommonJS require("spec")
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src))) {
+      if (m[1]) specs.push(m[1]);
+    }
+  }
   return specs;
 }
 
-const pkgFiles = ["contracts", "runtime", "providers", "sources"].flatMap((p) =>
-  collectSourceFiles(join(ROOT, "packages", p, "src")).map((f) => ({ file: f, pkg: p })),
-);
-const serverFiles = collectSourceFiles(join(ROOT, "apps/server/src")).map((f) => ({ file: f, pkg: "server" }));
-const webFiles = collectSourceFiles(join(ROOT, "apps/web/src")).map((f) => ({ file: f, pkg: "web" }));
-const all = [...pkgFiles, ...serverFiles, ...webFiles];
+type WorkspaceUnit =
+  | { kind: "package"; name: string }
+  | { kind: "app"; name: string };
 
-const edges: Array<{ fromPkg: string; toPkg: string; from: string; to: string }> = [];
-for (const { file, pkg } of all) {
-  const src = readFileSync(file, "utf8");
-  for (const spec of importSpecs(src)) {
-    const r = resolveImport(file, spec);
-    if (!r || r.kind !== "alias") continue;
-    // Alias targets another workspace package.
-    const rel = relative(ROOT, r.target);
-    if (!rel.startsWith("packages/")) continue;
-    const toPkg = rel.split("/")[1]!;
-    if (toPkg !== pkg) edges.push({ fromPkg: pkg, toPkg, from: rel, to: spec });
+function unitForPath(absPath: string): WorkspaceUnit | null {
+  const rel = relative(ROOT, absPath).replace(/\\/g, "/");
+  if (rel.startsWith("packages/")) {
+    const name = rel.split("/")[1];
+    return name ? { kind: "package", name } : null;
   }
+  if (rel.startsWith("apps/")) {
+    const name = rel.split("/")[1];
+    return name ? { kind: "app", name } : null;
+  }
+  return null;
 }
 
-describe("architecture boundaries", () => {
-  it("workspace packages never import apps/*", () => {
-    const violations = pkgFiles.flatMap(({ file, pkg }) => {
-      const src = readFileSync(file, "utf8");
-      return importSpecs(src)
-        .filter((s) => /apps\//.test(s) || s.includes("../apps/"))
-        .map((s) => `${pkg}: ${relative(ROOT, file)} -> ${s}`);
-    });
-    expect(violations, violations.join("\n")).toEqual([]);
-  });
+interface ResolvedEdge {
+  from: string;
+  spec: string;
+  targetPath: string | null;
+  targetUnit: WorkspaceUnit | null;
+  kind: "relative" | "alias" | "unexported";
+  subpath?: string;
+}
 
-  it("packages never import another package's src/ directly", () => {
-    const violations = pkgFiles.flatMap(({ file, pkg }) => {
-      const src = readFileSync(file, "utf8");
-      return importSpecs(src)
-        .filter((s) => s.includes("/packages/") && s.includes("/src/"))
-        .map((s) => `${pkg}: ${relative(ROOT, file)} -> ${s}`);
-    });
-    expect(violations, violations.join("\n")).toEqual([]);
-  });
+function resolveRelativeTarget(fromFile: string, spec: string): string | null {
+  const raw = resolve(dirname(fromFile), spec);
+  const candidates: string[] = [];
+  if (raw.endsWith(".js")) {
+    const stem = raw.slice(0, -3);
+    candidates.push(stem + ".ts", stem + ".tsx", raw);
+  } else if (raw.endsWith(".jsx")) {
+    const stem = raw.slice(0, -4);
+    candidates.push(stem + ".tsx", stem + ".ts", raw);
+  } else if (raw.endsWith(".mjs")) {
+    const stem = raw.slice(0, -4);
+    candidates.push(stem + ".mts", stem + ".ts", raw);
+  } else {
+    candidates.push(raw + ".ts", raw + ".tsx", join(raw, "index.ts"), join(raw, "index.tsx"), raw);
+  }
+  for (const cand of candidates) {
+    if (existsSync(cand) && statSync(cand).isFile()) return cand;
+  }
+  // Even if file doesn't exist (e.g. synthetic test), return normalized path for boundary checks.
+  return raw;
+}
 
-  it("web never imports server source or provider/db internals", () => {
-    const violations = webFiles.flatMap(({ file }) => {
-      const src = readFileSync(file, "utf8");
-      return importSpecs(src)
-        .filter((s) => /apps\/server|\/db\/|storage\/|vault/.test(s))
-        .map((s) => `web: ${relative(ROOT, file)} -> ${s}`);
-    });
-    expect(violations, violations.join("\n")).toEqual([]);
-  });
-
-  it("workspace dependency graph stays acyclic", () => {
-    // Allowed direction: sources -> contracts; runtime -> contracts, sources(util);
-    // providers -> contracts; server/web -> packages.
-    const allowed = new Set([
-      "sources>contracts",
-      "runtime>contracts",
-      "runtime>sources",
-      "providers>contracts",
-      "server>contracts",
-      "server>runtime",
-      "server>providers",
-      "server>sources",
-      "web>contracts",
-    ]);
-    const violations = edges.filter((e) => !allowed.has(`${e.fromPkg}>${e.toPkg}`));
-    expect(
-      violations.map((v) => `${v.fromPkg} -> ${v.toPkg} (${v.from} via ${v.to})`),
-      "unexpected cross-package dependency",
-    ).toEqual([]);
-    // Cycle check on the observed edge set.
-    const adj = new Map<string, Set<string>>();
-    for (const e of edges) {
-      if (!adj.has(e.fromPkg)) adj.set(e.fromPkg, new Set());
-      adj.get(e.fromPkg)!.add(e.toPkg);
+export function resolveSpecifier(fromFile: string, spec: string): ResolvedEdge | null {
+  if (spec.startsWith("@noesis/")) {
+    const parts = spec.split("/");
+    const pkgShort = parts[1]!;
+    const sub = parts.slice(2).join("/");
+    // Check both packages/<name> and apps/<name>
+    const pkgDir = existsSync(join(ROOT, "packages", pkgShort, "package.json"))
+      ? join(ROOT, "packages", pkgShort)
+      : existsSync(join(ROOT, "apps", pkgShort, "package.json"))
+        ? join(ROOT, "apps", pkgShort)
+        : null;
+    if (!pkgDir) {
+      return { from: fromFile, spec, targetPath: null, targetUnit: null, kind: "unexported", subpath: sub };
     }
-    const cyclic: string[] = [];
-    const visit = (node: string, path: string[]) => {
-      if (path.includes(node)) {
-        cyclic.push([...path.slice(path.indexOf(node)), node].join("->"));
-        return;
-      }
-      for (const next of adj.get(node) ?? []) visit(next, [...path, node]);
+    const targetUnit = unitForPath(join(pkgDir, "src", "index.ts"));
+    const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+      exports?: Record<string, unknown>;
+      main?: string;
     };
-    for (const node of adj.keys()) visit(node, []);
-    expect(cyclic, "workspace cycles").toEqual([]);
+    const key = sub === "" ? "." : `./${sub}`;
+    // Strict exports check: NEVER fall back to "." for a missing subpath.
+    if (pkgJson.exports) {
+      const entry = pkgJson.exports[key] as { types?: string; default?: string } | string | undefined;
+      if (!entry) {
+        return { from: fromFile, spec, targetPath: null, targetUnit, kind: "unexported", subpath: sub };
+      }
+      const rawTarget = typeof entry === "string" ? entry : (entry.types ?? entry.default);
+      const srcPath = rawTarget
+        ? resolve(pkgDir, rawTarget.replace(/^\.\/dist\//, "./src/").replace(/\.d\.ts$/, ".ts").replace(/\.js$/, ".ts"))
+        : null;
+      return { from: fromFile, spec, targetPath: srcPath, targetUnit, kind: "alias", subpath: sub };
+    }
+    if (sub !== "") {
+      return { from: fromFile, spec, targetPath: null, targetUnit, kind: "unexported", subpath: sub };
+    }
+    return { from: fromFile, spec, targetPath: join(pkgDir, "src", "index.ts"), targetUnit, kind: "alias", subpath: "" };
+  }
+
+  if (spec.startsWith(".")) {
+    const targetPath = resolveRelativeTarget(fromFile, spec);
+    const targetUnit = targetPath ? unitForPath(targetPath) : null;
+    return { from: fromFile, spec, targetPath, targetUnit, kind: "relative" };
+  }
+
+  return null; // node:* or external npm package
+}
+
+const ALLOWED_WORKSPACE_EDGES = new Set([
+  "package:sources>package:contracts",
+  "package:runtime>package:contracts",
+  "package:runtime>package:sources",
+  "package:providers>package:contracts",
+  "app:server>package:contracts",
+  "app:server>package:runtime",
+  "app:server>package:providers",
+  "app:server>package:sources",
+  "app:web>package:contracts",
+]);
+
+/** Validate all architectural boundary rules on a set of virtual or real files. */
+export function checkBoundaries(files: Array<{ file: string; src: string }>): string[] {
+  const violations: string[] = [];
+  const graphEdges: Array<{ fromId: string; toId: string }> = [];
+
+  for (const { file, src } of files) {
+    const fromUnit = unitForPath(file);
+    if (!fromUnit) continue;
+    const fromId = `${fromUnit.kind}:${fromUnit.name}`;
+    const relFrom = relative(ROOT, file).replace(/\\/g, "/");
+
+    for (const spec of extractImportSpecifiers(src)) {
+      const resolved = resolveSpecifier(file, spec);
+      if (!resolved) continue;
+
+      if (resolved.kind === "unexported") {
+        violations.push(`unexported subpath: ${relFrom} -> ${spec}`);
+        continue;
+      }
+
+      const toUnit = resolved.targetUnit;
+      if (!toUnit) continue;
+      const toId = `${toUnit.kind}:${toUnit.name}`;
+
+      if (fromId === toId) continue; // intra-unit import
+
+      // 1. Packages may never import apps/*
+      if (fromUnit.kind === "package" && toUnit.kind === "app") {
+        violations.push(`package-imports-app: ${relFrom} -> ${spec}`);
+        continue;
+      }
+
+      // 2. Cross-app imports are forbidden (web <-> server)
+      if (fromUnit.kind === "app" && toUnit.kind === "app") {
+        violations.push(`cross-app: ${relFrom} -> ${spec}`);
+        continue;
+      }
+
+      // 3. Relative traversal across workspace units is forbidden
+      if (resolved.kind === "relative") {
+        violations.push(`relative-cross-unit: ${relFrom} -> ${spec} (${toId})`);
+        continue;
+      }
+
+      // 4. Contracts may never import any other workspace package
+      if (fromId === "package:contracts") {
+        violations.push(`contract-imports-impl: ${relFrom} -> ${spec}`);
+        continue;
+      }
+
+      // 5. Runtime may only import @noesis/sources/util, never full @noesis/sources
+      if (fromId === "package:runtime" && toId === "package:sources" && resolved.subpath !== "util") {
+        violations.push(`runtime-imports-heavy-sources: ${relFrom} -> ${spec}`);
+        continue;
+      }
+
+      // 6. Allowed direction table
+      if (!ALLOWED_WORKSPACE_EDGES.has(`${fromId}>${toId}`)) {
+        violations.push(`disallowed-edge: ${relFrom} (${fromId}) -> ${toId} via ${spec}`);
+        continue;
+      }
+
+      graphEdges.push({ fromId, toId });
+    }
+  }
+
+  // 7. Acyclicity check
+  const adj = new Map<string, Set<string>>();
+  for (const e of graphEdges) {
+    if (!adj.has(e.fromId)) adj.set(e.fromId, new Set());
+    adj.get(e.fromId)!.add(e.toId);
+  }
+  const visit = (node: string, path: string[]) => {
+    if (path.includes(node)) {
+      violations.push(`cycle: ${[...path.slice(path.indexOf(node)), node].join(" -> ")}`);
+      return;
+    }
+    for (const next of adj.get(node) ?? []) visit(next, [...path, node]);
+  };
+  for (const node of adj.keys()) visit(node, []);
+
+  return violations;
+}
+
+describe("architecture boundaries (§2.3)", () => {
+  it("production workspace satisfies all boundary and acyclicity rules", () => {
+    const pkgFiles = ["contracts", "runtime", "providers", "sources"].flatMap((p) =>
+      collectSourceFiles(join(ROOT, "packages", p, "src")),
+    );
+    const serverFiles = collectSourceFiles(join(ROOT, "apps/server/src"));
+    const webFiles = collectSourceFiles(join(ROOT, "apps/web/src"));
+    const all = [...pkgFiles, ...serverFiles, ...webFiles].map((file) => ({
+      file,
+      src: readFileSync(file, "utf8"),
+    }));
+    const violations = checkBoundaries(all);
+    expect(violations, violations.join("\n")).toEqual([]);
+  });
+
+  it("extracts side-effect imports, type imports, re-exports, dynamic import(), require(), and ignores comments", () => {
+    const sample = `
+      // import "@noesis/server";
+      /* export * from "../apps/server/src/main.js"; */
+      import "@noesis/sources/util";
+      import type { RunView } from "@noesis/contracts";
+      export { foo } from "./bar.js";
+      const x = await import("@noesis/providers");
+      const y = require("./baz.js");
+    `;
+    const specs = extractImportSpecifiers(sample);
+    expect(specs).toContain("@noesis/sources/util");
+    expect(specs).toContain("@noesis/contracts");
+    expect(specs).toContain("./bar.js");
+    expect(specs).toContain("@noesis/providers");
+    expect(specs).toContain("./baz.js");
+    expect(specs).not.toContain("@noesis/server");
+    expect(specs).not.toContain("../apps/server/src/main.js");
+  });
+
+  it("allows valid public edges including @noesis/sources/util from runtime", () => {
+    const valid = checkBoundaries([
+      {
+        file: join(ROOT, "packages/runtime/src/virtual.ts"),
+        src: `import { estimateTokens } from "@noesis/sources/util";\nimport type { RunView } from "@noesis/contracts";`,
+      },
+      {
+        file: join(ROOT, "apps/web/src/virtual.ts"),
+        src: `import type { Chat } from "@noesis/contracts";`,
+      },
+    ]);
+    expect(valid).toEqual([]);
+  });
+
+  it("rejects unexported subpaths, cross-app imports, side-effect leaks, relative src traversal and contract->impl imports", () => {
+    // Unexported subpath (previously fell back to ".")
+    expect(
+      checkBoundaries([{ file: join(ROOT, "apps/server/src/v.ts"), src: `import "@noesis/sources/private";` }]),
+    ).toEqual([expect.stringContaining("unexported subpath")]);
+
+    // Web importing server via alias
+    expect(
+      checkBoundaries([{ file: join(ROOT, "apps/web/src/v.ts"), src: `import "@noesis/server";` }]),
+    ).toEqual([expect.stringContaining("cross-app")]);
+
+    // Web importing server via relative .js path
+    expect(
+      checkBoundaries([{ file: join(ROOT, "apps/web/src/v.ts"), src: `import "../../server/src/db/repository.js";` }]),
+    ).toEqual([expect.stringContaining("cross-app")]);
+
+    // Runtime importing full @noesis/sources instead of @noesis/sources/util
+    expect(
+      checkBoundaries([{ file: join(ROOT, "packages/runtime/src/v.ts"), src: `import { SourceService } from "@noesis/sources";` }]),
+    ).toEqual([expect.stringContaining("runtime-imports-heavy-sources")]);
+
+    // Contracts importing implementation
+    expect(
+      checkBoundaries([{ file: join(ROOT, "packages/contracts/src/v.ts"), src: `import { resolveReasoning } from "@noesis/runtime";` }]),
+    ).toEqual([expect.stringContaining("contract-imports-impl")]);
+
+    // Package importing app
+    expect(
+      checkBoundaries([{ file: join(ROOT, "packages/providers/src/v.ts"), src: `const s = require("../../../apps/server/src/main.js");` }]),
+    ).toEqual([expect.stringContaining("package-imports-app")]);
+
+    // Relative cross-package traversal
+    expect(
+      checkBoundaries([{ file: join(ROOT, "packages/providers/src/v.ts"), src: `export * from "../../sources/src/util.js";` }]),
+    ).toEqual([expect.stringContaining("relative-cross-unit")]);
   });
 });

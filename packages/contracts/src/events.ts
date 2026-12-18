@@ -6,6 +6,10 @@ export const RunEventType = z.enum([
   "response.delta",
   "tool.started",
   "tool.finished",
+  "subagent.started",
+  "subagent.child_run",
+  "subagent.result",
+  "subagent.finished",
   "evidence.added",
   "question.added",
   "claim.added",
@@ -17,6 +21,7 @@ export const RunEventType = z.enum([
   "terminal",
 ]);
 export type RunEventType = z.infer<typeof RunEventType>;
+export const RUN_EVENT_TYPES = RunEventType.options;
 
 const EventBase = z.object({
   runId: ID,
@@ -51,6 +56,36 @@ export const RunEvent = z.discriminatedUnion("type", [
     durationMs: z.number().int().nonnegative(),
     resultDigest: z.string().nullable(),
     error: z.string().nullable().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("subagent.started"),
+    callId: ID,
+    objective: z.string(),
+    modelId: z.string().nullable().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("subagent.child_run"),
+    callId: ID.optional(),
+    childRunId: ID,
+    modelId: z.string().nullable().optional(),
+    objective: z.string().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("subagent.result"),
+    callId: ID.optional(),
+    childRunId: ID,
+    ok: z.boolean(),
+    outcome: z.enum(["completed", "declined", "interrupted", "timed_out", "truncated", "failed", "cancelled"]).optional(),
+    excerpt: z.string().nullable(),
+    usage: Usage.nullable().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("subagent.finished"),
+    callId: ID,
+    childRunId: ID.optional(),
+    durationMs: z.number().int().nonnegative(),
+    ok: z.boolean(),
+    outcome: z.enum(["completed", "declined", "interrupted", "timed_out", "truncated", "failed", "cancelled"]).optional(),
   }),
   EventBase.extend({
     type: z.literal("evidence.added"),
