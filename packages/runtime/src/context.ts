@@ -103,6 +103,10 @@ export function buildContext(input: BuildContextInput): BuiltContext {
 export interface RequestAssemblyInput {
   /** Chronological eligible history: role + content, ancestor order, no placeholders. */
   history: Array<{ role: "user" | "assistant"; content: string; messageId: string }>;
+  /** Message IDs the user explicitly excluded from future context. */
+  excludedMessageIds?: string[];
+  /** Pinned material: always included ahead of history (never silently dropped). */
+  pinnedItems?: Array<{ id: string; text: string }>;
   /** The current user request (always included and last). */
   currentRequest: string;
   /** System frame parts: personal instructions, approved memories, policy. */
@@ -125,6 +129,7 @@ export interface AssembledRequest {
   report: {
     systemParts: number;
     historyMessages: number;
+    pinnedCount: number;
     sourceFiles: number;
     attachments: number;
     includedMessageIds: string[];
@@ -155,6 +160,13 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
     used += estimateTokens(text);
   }
 
+  // Pinned requirements are mandatory context, emitted right after system.
+  const pinned = input.pinnedItems ?? [];
+  for (const p of pinned) {
+    messages.push({ role: "user", parts: [{ kind: "text", text: `Pinned: ${p.text}` }] });
+    used += estimateTokens(p.text);
+  }
+
   const sourceText = input.sourceBlocks.join("\n\n");
   const attachText = input.attachmentBlocks.join("\n\n");
   const fixedCost =
@@ -163,8 +175,16 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
 
   // History is mandatory unless the window is known and cannot fit it: drop
   // whole oldest messages first, never silently truncate pinned material
-  // (the current request is never droppable).
-  const history = input.history;
+  // (the current request is never droppable). Excluded IDs leave history
+  // entirely: an explicit user choice, reported in the omission list.
+  const excluded = new Set(input.excludedMessageIds ?? []);
+  const history = input.history.filter((m) => {
+    if (excluded.has(m.messageId)) {
+      omitted.push({ messageId: m.messageId, reason: "excluded by user" });
+      return false;
+    }
+    return true;
+  });
   if (input.contextTokens != null) {
     const available = input.contextTokens - input.overheadReserve - input.outputReserve;
     let budget = Math.max(0, available - fixedCost - estimateTokens(input.currentRequest));
@@ -211,6 +231,7 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
     report: {
       systemParts: input.systemParts.length,
       historyMessages: includedMessageIds.length,
+      pinnedCount: pinned.length,
       sourceFiles: input.sourceBlocks.length,
       attachments: input.attachmentBlocks.length,
       includedMessageIds,

@@ -553,6 +553,14 @@ export const MIGRATIONS: Migration[] = [
       db.exec(`ALTER TABLE messages ADD COLUMN parts_json TEXT;`);
     },
   },
+  {
+    version: 6,
+    up: (db) => {
+      // Context controls: a user may exclude a specific message from future
+      // inference context (explicit user choice, reversible, not deletion).
+      db.exec(`ALTER TABLE messages ADD COLUMN context_excluded INTEGER NOT NULL DEFAULT 0;`);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

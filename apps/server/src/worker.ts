@@ -131,6 +131,7 @@ export class RunWorker {
         detail?: string;
         workScope?: string;
         sourceScopeIds?: string[];
+        sourceVersionIds?: string[];
         attachmentIds?: string[];
         continueOf?: string;
         prefix?: string;
@@ -842,7 +843,7 @@ export class RunWorker {
    */
   assembleChatRequest(
     run: { id: string; chat_id: string; branch_id: string; parent_message_id: string | null },
-    frozen: { sourceScopeIds?: string[]; attachmentIds?: string[]; text?: string },
+    frozen: { sourceScopeIds?: string[]; sourceVersionIds?: string[]; attachmentIds?: string[]; text?: string },
     repo: Repository,
   ): ReturnType<typeof assembleRequest> {
     const systemParts: string[] = [];
@@ -858,7 +859,7 @@ export class RunWorker {
     // Ancestry: walk parents from ABOVE the run's parent message to the root.
     // The run's parent is the submitted user message; the caller appends its
     // text as the final user turn, so including it here would duplicate it.
-    const chain: Array<{ role: string; content: string; status: string; id: string }> = [];
+    const chain: Array<{ role: string; content: string; status: string; id: string; context_excluded: number }> = [];
     const visited = new Set<string>();
     const parentRow = run.parent_message_id ? repo.getMessage(run.parent_message_id) : undefined;
     let cursor: string | null = parentRow?.parent_message_id ?? null;
@@ -866,17 +867,33 @@ export class RunWorker {
       visited.add(cursor);
       const row = repo.getMessage(cursor);
       if (!row) break;
-      if (row.status !== "streaming") chain.unshift({ role: row.role, content: row.content, status: row.status, id: row.id });
+      if (row.status !== "streaming") chain.unshift({ role: row.role, content: row.content, status: row.status, id: row.id, context_excluded: (row as { context_excluded?: number }).context_excluded ?? 0 });
       cursor = row.parent_message_id;
     }
     const history = chain
-      .filter((m) => m.role === "user" || m.role === "assistant")
+      .filter((m) => (m.role === "user" || m.role === "assistant"))
       .map((m) => ({ role: m.role as "user" | "assistant", content: m.content, messageId: m.id }));
-    // Granted source snapshots in the run's frozen scope: bound excerpt per file.
+    // Context controls resolved by the authoritative assembler: explicit user
+    // exclusions and branch-scoped pins. A pin keyed to this branch applies
+    // here; pins of other scopes never leak in.
+    const excludedMessageIds = chain
+      .filter((m) => m.context_excluded === 1)
+      .map((m) => m.id);
+    const pinnedItems = this.ctx.db
+      .prepare("SELECT id, text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC LIMIT 10")
+      .all(run.branch_id) as Array<{ id: string; text: string }>;
+    // Granted source snapshots at the FROZEN versions: a later refresh never
+    // substitutes content into a running conversation. A vanished required
+    // version fails visibly instead of silently degrading.
     const sourceBlocks: string[] = [];
+    const frozenVersionIds = frozen.sourceVersionIds ?? [];
     for (const sourceId of frozen.sourceScopeIds ?? []) {
-      const snap = this.ctx.sources.latestSnapshot(sourceId);
-      if (!snap) continue;
+      const frozenVersionId = frozenVersionIds[(frozen.sourceScopeIds ?? []).indexOf(sourceId)];
+      const snap = frozenVersionId ? this.ctx.sources.getSnapshot(frozenVersionId) : this.ctx.sources.latestSnapshot(sourceId);
+      if (!snap) {
+        if (frozenVersionId) throw new Error(`Frozen source version ${frozenVersionId} for ${sourceId} is unavailable; the run cannot proceed with silently different content`);
+        continue;
+      }
       for (const file of snap.files) {
         if (file.excluded) continue;
         const content = file.content.length > 8_000 ? `${file.content.slice(0, 8_000)}\n[truncated]` : file.content;
@@ -900,6 +917,8 @@ export class RunWorker {
     }
     return assembleRequest({
       history,
+      excludedMessageIds,
+      pinnedItems,
       currentRequest: frozen.text ?? "",
       systemParts,
       sourceBlocks,

@@ -81,6 +81,11 @@ export function toMessageDTO(row: RawMessageRow): Record<string, unknown> {
 }
 
 export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
+  /** Latest immutable version for a source, from the persisted store. */
+  const latestVersionId = (sourceId: string): string | null => {
+    const row = ctx.db.prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1").get(sourceId) as { id: string } | undefined;
+    return row?.id ?? null;
+  };
   const repo = new Repository(ctx.db);
   const sources = ctx.sources;
   const mcp = ctx.mcp;
@@ -515,6 +520,9 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         budget,
         frozenInput: {
           text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds,
+          // Version freeze: the exact snapshots this run is authorized to see.
+          // A later refresh creates a new version; this run never switches.
+          sourceVersionIds: body.sourceScopeIds.map((sid) => latestVersionId(sid)).filter((v): v is string => v != null),
           effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope,
           writeFormat: body.writeFormat ?? null,
           temperature: body.temperature ?? null,
@@ -1061,6 +1069,19 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const response = { runs, resolution: effortSelection, liveTools: body.liveTools };
     repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
     return reply.code(200).send(response);
+  });
+
+  // Context exclusion: the user removes one prior message from FUTURE
+  // inference context. Originals stay in the transcript; nothing is deleted.
+  app.patch("/api/v1/messages/:id/context-exclusion", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = request.body as { excluded?: boolean };
+    const row = ctx.db.prepare("SELECT id, branch_id FROM messages WHERE id = ?").get(id) as { id: string; branch_id: string } | undefined;
+    if (!row) return notFound(reply, "Message not found");
+    const branch = ctx.db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(row.branch_id) as { chat_id: string } | undefined;
+    if (!branch || !repo.getChat(branch.chat_id)) return notFound(reply, "Message not found");
+    ctx.db.prepare("UPDATE messages SET context_excluded = ? WHERE id = ?").run(body.excluded ? 1 : 0, id);
+    return { ok: true, messageId: id, excluded: Boolean(body.excluded) };
   });
 
   app.post("/api/v1/pins", async (request, reply) => {

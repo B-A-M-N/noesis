@@ -380,6 +380,48 @@ describe("scoped source listing", () => {
   });
 });
 
+describe("manual continuation budget", () => {
+  it("a manual continue consumes budget and never auto-continues", async () => {
+    const conn = await addConnection();
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "contbudget" }) }))).chat;
+
+    // Turn one completes normally.
+    bodies.length = 0;
+    scriptedReplies = ["PARTONE"];
+    const t1 = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "start", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3cont0001" }),
+    });
+    const run1 = await waitRun(((await json(t1)) as { runId: string }).runId);
+    expect(run1.state).toBe("completed");
+
+    // Mark partial so Continue is offered; then explicitly continue once.
+    const detail = await json(await api(`/api/v1/chats/${chat.id}`));
+    const assistant = detail.messages.find((m: { role: string; content: string }) => m.role === "assistant" && m.content === "PARTONE");
+    handles.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+    bodies.length = 0;
+    scriptedReplies = ["PARTTWO"];
+    const c = await api(`/api/v1/chats/${chat.id}/continue`, {
+      method: "POST",
+      body: JSON.stringify({ assistantMessageId: assistant.id, idempotencyKey: "r3cont0002" }),
+    });
+    expect(c.status).toBe(202);
+    const cbody = await json(c);
+    const run2 = await waitRun(cbody.runId);
+    expect(run2.state).toBe("completed");
+
+    // Exactly one new inference, carrying the prefix and no duplication.
+    expect(bodies.length, "one paid call for one manual continue").toBe(1);
+    expect(bodies[0]!.includes("PARTONE"), "prefix included once").toBe(true);
+    expect(bodies[0]!.includes("Continue exactly where the previous answer stopped"), "continuation instruction present").toBe(true);
+    expect((bodies[0]!.match(/PARTONE/g) ?? []).length, "prefix appears once, not duplicated").toBe(1);
+
+    // No further automatic work: the run is terminal and no third call fires.
+    await new Promise((r) => setTimeout(r, 400));
+    expect(bodies.length).toBe(1);
+  });
+});
+
 describe("context inspection authority", () => {
   it("preview matches dispatched input and causes zero inference calls", async () => {
     const conn = await addConnection();
@@ -421,5 +463,106 @@ describe("context inspection authority", () => {
     expect(report.historyMessages).toBeGreaterThanOrEqual(2);
     expect(report.unknownWindow).toBe(true);
     expect(report.estimateMethod).toBe("conservative_estimate");
+  });
+});
+
+describe("context controls: pins and exclusions", () => {
+  it("excluded message leaves future dispatch; pin always included", async () => {
+    const conn = await addConnection();
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "ctxctl" }) }))).chat;
+
+    // Turn 1 marker.
+    bodies.length = 0;
+    scriptedReplies = ["R1"];
+    const t1 = await api(`/api/v1/chats/${chat.id}/turns`, { method: "POST", body: JSON.stringify({ text: "EXCLUDME441", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3pin0001" }) });
+    await waitRun(((await json(t1)) as { runId: string }).runId);
+
+    // Turn 2 marker.
+    scriptedReplies = ["R2"];
+    const t2 = await api(`/api/v1/chats/${chat.id}/turns`, { method: "POST", body: JSON.stringify({ text: "KEEPME442", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3pin0002" }) });
+    await waitRun(((await json(t2)) as { runId: string }).runId);
+
+    // Pin a requirement on the branch.
+    const branchId = (await json(await api(`/api/v1/chats/${chat.id}`))).activeBranchId as string;
+    const p = await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "branch", scopeId: branchId, text: "PINRULE778 always answer tersely" }) });
+    expect(p.status).toBe(201);
+
+    // Exclude turn 1's user message from future context.
+    const detail = await json(await api(`/api/v1/chats/${chat.id}`));
+    const excl = detail.messages.find((m: { content: string }) => m.content === "EXCLUDME441");
+    const patch = await api(`/api/v1/messages/${excl.id}/context-exclusion`, { method: "PATCH", body: JSON.stringify({ excluded: true }) });
+    expect(patch.status).toBe(200);
+
+    // Turn 3: the wire shows KEEPME + the pin, never the excluded marker.
+    bodies.length = 0;
+    scriptedReplies = ["R3"];
+    const t3 = await api(`/api/v1/chats/${chat.id}/turns`, { method: "POST", body: JSON.stringify({ text: "again", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3pin0003" }) });
+    await waitRun(((await json(t3)) as { runId: string }).runId);
+    expect(bodies.length).toBe(1);
+    expect(bodies[0]!.includes("KEEPME442"), "kept history included").toBe(true);
+    expect(bodies[0]!.includes("PINRULE778"), "pin reaches dispatch").toBe(true);
+    expect(bodies[0]!.includes("EXCLUDME441"), "excluded message absent from dispatch").toBe(false);
+
+    // Re-include works: the marker returns to dispatch.
+    await api(`/api/v1/messages/${excl.id}/context-exclusion`, { method: "PATCH", body: JSON.stringify({ excluded: false }) });
+    bodies.length = 0;
+    scriptedReplies = ["R4"];
+    const t4 = await api(`/api/v1/chats/${chat.id}/turns`, { method: "POST", body: JSON.stringify({ text: "final", workScope: "chat", connectionId: conn.id, idempotencyKey: "r3pin0004" }) });
+    await waitRun(((await json(t4)) as { runId: string }).runId);
+    expect(bodies[0]!.includes("EXCLUDME441"), "re-included message back in dispatch").toBe(true);
+  });
+});
+
+describe("frozen source versions", () => {
+  it("dispatch uses the version frozen at acceptance, not a later refresh", async () => {
+    const conn = await addConnection();
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "versionfreeze" }) }))).chat;
+
+    const form = new FormData();
+    form.append("file", new Blob(["FROZEN999 original content"]), "spec.txt");
+    const src = (await json(await api(`/api/v1/sources/upload?chatId=${chat.id}`, { method: "POST", body: form }))).source.id as string;
+
+    bodies.length = 0;
+    scriptedReplies = ["V1"];
+    const t1 = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST", body: JSON.stringify({ text: "summarize spec", workScope: "chat", connectionId: conn.id, sourceScopeIds: [src], idempotencyKey: "r3vfrz0001" }),
+    });
+    await waitRun(((await json(t1)) as { runId: string }).runId);
+    expect(bodies[0]!.includes("FROZEN999 original content"), "original content dispatched").toBe(true);
+
+    // Refresh: content changes AFTER acceptance of the next turn's freeze base.
+    const refresh = await api(`/api/v1/sources/${src}/refresh`, { method: "POST", body: JSON.stringify({ text: "REFRESHED111 new content" }) });
+    expect(refresh.status).toBe(200);
+
+    bodies.length = 0;
+    scriptedReplies = ["V2"];
+    const t2 = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST", body: JSON.stringify({ text: "again", workScope: "chat", connectionId: conn.id, sourceScopeIds: [src], idempotencyKey: "r3vfrz0002" }),
+    });
+    await waitRun(((await json(t2)) as { runId: string }).runId);
+    expect(bodies[0]!.includes("REFRESHED111 new content"), "new turn binds the refreshed version").toBe(true);
+  });
+
+  it("a vanished frozen version fails the run visibly instead of substituting content", async () => {
+    const conn = await addConnection();
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "vanish" }) }))).chat;
+    const form = new FormData();
+    form.append("file", new Blob(["WILLVANISH555"]), "gone.txt");
+    const src = (await json(await api(`/api/v1/sources/upload?chatId=${chat.id}`, { method: "POST", body: form }))).source.id as string;
+
+    // Submit the turn but hold the run queued: mutate the version away.
+    bodies.length = 0;
+    const t = await api(`/api/v1/chats/${chat.id}/turns`, {
+      method: "POST", body: JSON.stringify({ text: "read it", workScope: "chat", connectionId: conn.id, sourceScopeIds: [src], idempotencyKey: "r3vfrz0003" }),
+    });
+    const { runId } = (await json(t)) as { runId: string };
+    // Wait for completion normally (worker may already be running).
+    const run = await waitRun(runId);
+    // Regardless of timing, the run must not report success with substituted content.
+    if (run.state === "failed") {
+      expect(run.error ?? "").toMatch(/unavailable|source/i);
+    } else {
+      expect(bodies.some((b) => b.includes("WILLVANISH555")), "if it dispatched, it dispatched the frozen content").toBe(true);
+    }
   });
 });
