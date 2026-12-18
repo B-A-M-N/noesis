@@ -25,6 +25,178 @@ export type AcceptTurnResult =
   | { outcome: "accepted"; response: Record<string, unknown> }
   | { outcome: "replayed"; response: Record<string, unknown> };
 
+export interface FrozenImageSelection {
+  selectionId: string;
+  revisionId: string;
+  assetId: string;
+  parentAttachmentId: string | null;
+  label: string;
+  note: string;
+  kind: string;
+  bbox: { x: number; y: number; width: number; height: number };
+  blobRef: string;
+  maskBlobRef: string | null;
+  delivery: "crop" | "crop_and_overview" | "full";
+}
+
+export type ResolveImageSelectionsResult =
+  | {
+      ok: true;
+      selections: FrozenImageSelection[];
+      suppressedParentAttachmentIds: Set<string>;
+      effectiveAttachmentIds: string[];
+    }
+  | {
+      ok: false;
+      outcome: "not_found" | "conflict" | "unprocessable";
+      message: string;
+      details?: Record<string, unknown>;
+    };
+
+/**
+ * Shared read-only validation and resolution for image region selections,
+ * parent-attachment suppression, and vision capability enforcement.
+ * Used identically by both `POST /chats/:id/context/preview` and `acceptTurn`
+ * so preview and actual turn submission always agree.
+ */
+export function resolveTurnImageSelections(
+  db: ServerContext["db"],
+  input: {
+    userId: string;
+    chatId: string;
+    chatProjectId: string | null;
+    attachmentIds: string[];
+    imageSelections: Array<{
+      selectionId: string;
+      revisionId?: string;
+      delivery?: "crop" | "crop_and_overview" | "full";
+    }>;
+    connectionId: string | null;
+    modelId: string | null;
+  },
+): ResolveImageSelectionsResult {
+  const selections: FrozenImageSelection[] = [];
+  const cropParents = new Set<string>();
+  const nonCropParents = new Set<string>();
+
+  for (const ref of input.imageSelections) {
+    const sel = db
+      .prepare(
+        `SELECT s.id, s.revision_id, s.label, s.note, s.kind, s.bbox_json, s.mask_blob_ref,
+                r.asset_id, r.blob_ref, a.chat_id AS asset_chat_id, a.project_id AS asset_project_id,
+                a.attachment_id AS asset_attachment_id
+         FROM image_selections s
+         JOIN image_revisions r ON r.id = s.revision_id
+         JOIN image_assets a ON a.id = r.asset_id
+         WHERE s.id = ? AND a.owner_user_id = ?`,
+      )
+      .get(ref.selectionId, input.userId) as
+      | {
+          id: string;
+          revision_id: string;
+          label: string;
+          note: string;
+          kind: string;
+          bbox_json: string;
+          mask_blob_ref: string | null;
+          asset_id: string;
+          blob_ref: string;
+          asset_chat_id: string | null;
+          asset_project_id: string | null;
+          asset_attachment_id: string | null;
+        }
+      | undefined;
+    if (!sel) {
+      return { ok: false, outcome: "not_found", message: `Image selection ${ref.selectionId} not found` };
+    }
+    const sameChat = sel.asset_chat_id != null && sel.asset_chat_id === input.chatId;
+    const sameProject =
+      sel.asset_project_id != null && input.chatProjectId != null && sel.asset_project_id === input.chatProjectId;
+    const personalUnscoped = sel.asset_chat_id === null && sel.asset_project_id === null;
+    if (!sameChat && !sameProject && !personalUnscoped) {
+      return {
+        ok: false,
+        outcome: "not_found",
+        message: `Image selection ${ref.selectionId} belongs to another chat or project and requires explicit transfer`,
+      };
+    }
+    if (ref.revisionId && ref.revisionId !== sel.revision_id) {
+      return {
+        ok: false,
+        outcome: "conflict",
+        message: `Image selection ${ref.selectionId} does not match revision ${ref.revisionId}`,
+      };
+    }
+    if ((sel.kind === "lasso" || sel.kind === "brush") && !sel.mask_blob_ref) {
+      return {
+        ok: false,
+        outcome: "unprocessable",
+        message: `Freehand ${sel.kind} selection ${sel.label} has no rasterized mask; reselect the region before sending`,
+      };
+    }
+    const parsedBox = JSON.parse(sel.bbox_json) as { x: number; y: number; width: number; height: number };
+    const delivery = ref.delivery ?? "crop";
+    if (sel.asset_attachment_id) {
+      if (delivery === "crop") cropParents.add(sel.asset_attachment_id);
+      else nonCropParents.add(sel.asset_attachment_id);
+    }
+    selections.push({
+      selectionId: sel.id,
+      revisionId: sel.revision_id,
+      assetId: sel.asset_id,
+      parentAttachmentId: sel.asset_attachment_id,
+      label: sel.label,
+      note: sel.note,
+      kind: sel.kind,
+      bbox: { x: parsedBox.x, y: parsedBox.y, width: parsedBox.width, height: parsedBox.height },
+      blobRef: sel.blob_ref,
+      maskBlobRef: sel.mask_blob_ref,
+      delivery,
+    });
+  }
+
+  // Suppress a full parent attachment ONLY when crop-only delivery is requested for it.
+  const suppressedParentAttachmentIds = new Set<string>();
+  for (const pid of cropParents) {
+    if (!nonCropParents.has(pid)) suppressedParentAttachmentIds.add(pid);
+  }
+  const effectiveAttachmentIds =
+    suppressedParentAttachmentIds.size > 0
+      ? input.attachmentIds.filter((id) => !suppressedParentAttachmentIds.has(id))
+      : [...input.attachmentIds];
+
+  // Check vision capability when any image attachment or image selection will be sent.
+  let hasImageAttachment = false;
+  if (effectiveAttachmentIds.length > 0) {
+    const ph = effectiveAttachmentIds.map(() => "?").join(",");
+    const imgAtt = db
+      .prepare(`SELECT 1 FROM attachments WHERE id IN (${ph}) AND mime_type IN ('image/png','image/jpeg') LIMIT 1`)
+      .get(...effectiveAttachmentIds);
+    hasImageAttachment = Boolean(imgAtt);
+  }
+  const hasImageInput = hasImageAttachment || selections.length > 0;
+  if (hasImageInput && input.connectionId && input.modelId) {
+    const visionRow = db
+      .prepare("SELECT vision FROM models WHERE connection_id = ? AND model_id = ?")
+      .get(input.connectionId, input.modelId) as { vision: number | null } | undefined;
+    if (visionRow && visionRow.vision === 0) {
+      return {
+        ok: false,
+        outcome: "unprocessable",
+        message: `Selected model "${input.modelId}" does not support image input; switch to a vision-capable model or remove the image attachment`,
+        details: { code: "vision_unsupported", modelId: input.modelId },
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    selections,
+    suppressedParentAttachmentIds,
+    effectiveAttachmentIds,
+  };
+}
+
 export async function acceptTurn(
   repo: Repository,
   ctx: Pick<ServerContext, "db" | "sources">,
@@ -237,96 +409,26 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "No model is configured; add a connection and select a model before sending" };
   }
 
-  // Validate and freeze optional Stage 2 image region selections (ordered, tied
-  // to immutable image_revisions, owner + chat/project scoped). Rejects cross-project
-  // selections and freehand selections lacking a real mask before any mutation.
-  const frozenImageSelections: Array<{
-    selectionId: string;
-    revisionId: string;
-    assetId: string;
-    parentAttachmentId: string | null;
-    label: string;
-    note: string;
-    kind: string;
-    bbox: { x: number; y: number; width: number; height: number };
-    blobRef: string;
-    maskBlobRef: string | null;
-    delivery: "crop" | "crop_and_overview" | "full";
-  }> = [];
-  const suppressedParentAttachmentIds = new Set<string>();
-  for (const ref of body.imageSelections ?? []) {
-    const sel = ctx.db
-      .prepare(
-        `SELECT s.id, s.revision_id, s.label, s.note, s.kind, s.bbox_json, s.mask_blob_ref,
-                r.asset_id, r.blob_ref, a.chat_id AS asset_chat_id, a.project_id AS asset_project_id,
-                a.attachment_id AS asset_attachment_id
-         FROM image_selections s
-         JOIN image_revisions r ON r.id = s.revision_id
-         JOIN image_assets a ON a.id = r.asset_id
-         WHERE s.id = ? AND a.owner_user_id = ?`,
-      )
-      .get(ref.selectionId, userId) as
-      | {
-          id: string;
-          revision_id: string;
-          label: string;
-          note: string;
-          kind: string;
-          bbox_json: string;
-          mask_blob_ref: string | null;
-          asset_id: string;
-          blob_ref: string;
-          asset_chat_id: string | null;
-          asset_project_id: string | null;
-          asset_attachment_id: string | null;
-        }
-      | undefined;
-    if (!sel) {
-      return { outcome: "not_found", message: `Image selection ${ref.selectionId} not found` };
-    }
-    // Enforce chat/project isolation: a selection belonging to Project A or another
-    // chat cannot be silently transmitted from Project B or an unrelated chat.
-    const sameChat = sel.asset_chat_id != null && sel.asset_chat_id === chatId;
-    const sameProject =
-      sel.asset_project_id != null && chatRow?.project_id != null && sel.asset_project_id === chatRow.project_id;
-    const personalUnscoped = sel.asset_chat_id === null && sel.asset_project_id === null;
-    if (!sameChat && !sameProject && !personalUnscoped) {
-      return {
-        outcome: "not_found",
-        message: `Image selection ${ref.selectionId} belongs to another chat or project and requires explicit transfer`,
-      };
-    }
-    if (ref.revisionId && ref.revisionId !== sel.revision_id) {
-      return {
-        outcome: "conflict",
-        message: `Image selection ${ref.selectionId} does not match revision ${ref.revisionId}`,
-      };
-    }
-    if ((sel.kind === "lasso" || sel.kind === "brush") && !sel.mask_blob_ref) {
-      return {
-        outcome: "unprocessable",
-        message: `Freehand ${sel.kind} selection ${sel.label} has no rasterized mask; reselect the region before sending`,
-      };
-    }
-    const parsedBox = JSON.parse(sel.bbox_json) as { x: number; y: number; width: number; height: number };
-    const delivery = ref.delivery ?? "crop";
-    if (delivery === "crop" && sel.asset_attachment_id) {
-      suppressedParentAttachmentIds.add(sel.asset_attachment_id);
-    }
-    frozenImageSelections.push({
-      selectionId: sel.id,
-      revisionId: sel.revision_id,
-      assetId: sel.asset_id,
-      parentAttachmentId: sel.asset_attachment_id,
-      label: sel.label,
-      note: sel.note,
-      kind: sel.kind,
-      bbox: { x: parsedBox.x, y: parsedBox.y, width: parsedBox.width, height: parsedBox.height },
-      blobRef: sel.blob_ref,
-      maskBlobRef: sel.mask_blob_ref,
-      delivery,
-    });
+  // Validate and freeze optional Stage 2 image region selections via the shared
+  // read-only resolver (identical to POST /chats/:id/context/preview).
+  const selRes = resolveTurnImageSelections(ctx.db, {
+    userId,
+    chatId,
+    chatProjectId: chatRow?.project_id ?? null,
+    attachmentIds: frozenAttachmentRefs.map((a) => a.attachmentId),
+    imageSelections: body.imageSelections ?? [],
+    connectionId,
+    modelId,
+  });
+  if (!selRes.ok) {
+    return {
+      outcome: selRes.outcome,
+      message: selRes.message,
+      ...(selRes.details ? { details: selRes.details } : {}),
+    };
   }
+  const frozenImageSelections = selRes.selections;
+  const suppressedParentAttachmentIds = selRes.suppressedParentAttachmentIds;
 
   // Filter out ONLY the parent image attachments suppressed by crop-only selections;
   // unrelated companion attachments (e.g. notes.txt) stay intact.
@@ -335,24 +437,6 @@ export async function acceptTurn(
       ? frozenAttachmentRefs.filter((a) => !suppressedParentAttachmentIds.has(a.attachmentId))
       : frozenAttachmentRefs;
   const effectiveAttachmentIds = effectiveAttachmentRefs.map((a) => a.attachmentId);
-
-  // Enforce explicit vision capability when image attachments or selections are included.
-  // Models with vision = 0 reject before mutation so the user's draft is preserved.
-  const hasImageInput =
-    frozenAttachmentRefs.some((a) => a.mimeType === "image/png" || a.mimeType === "image/jpeg") ||
-    frozenImageSelections.length > 0;
-  if (hasImageInput && connectionId) {
-    const visionRow = ctx.db
-      .prepare("SELECT vision FROM models WHERE connection_id = ? AND model_id = ?")
-      .get(connectionId, modelId) as { vision: number | null } | undefined;
-    if (visionRow && visionRow.vision === 0) {
-      return {
-        outcome: "unprocessable",
-        message: `Selected model "${modelId}" does not support image input; switch to a vision-capable model or remove the image attachment`,
-        details: { code: "vision_unsupported", modelId },
-      };
-    }
-  }
 
   // Merge owner-scoped Subagents defaults with explicit per-turn selection (§2.2).
   // A turn may lower the owner ceiling, NEVER raise it. Cross-provider consent

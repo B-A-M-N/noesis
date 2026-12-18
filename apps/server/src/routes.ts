@@ -11,7 +11,7 @@ import {
 } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
-import { acceptTurn } from "./conversations/submit-turn.js";
+import { acceptTurn, resolveTurnImageSelections } from "./conversations/submit-turn.js";
 import { resolveModelEffort } from "./conversations/resolve-model-settings.js";
 import { validateAndOrderImport } from "./conversations/import-chat.js";
 import { assembleTurnContext } from "./context/assemble-turn.js";
@@ -1094,6 +1094,21 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         modelId = row.model_id;
       }
     }
+    const selRes = resolveTurnImageSelections(ctx.db, {
+      userId,
+      chatId: id,
+      chatProjectId: chatRow?.project_id ?? null,
+      attachmentIds: body.attachmentIds,
+      imageSelections: body.imageSelections,
+      connectionId,
+      modelId,
+    });
+    if (!selRes.ok) {
+      if (selRes.outcome === "not_found") return notFound(reply, selRes.message);
+      if (selRes.outcome === "conflict") return conflict(reply, selRes.message);
+      return unprocessable(reply, selRes.message, selRes.details);
+    }
+
     try {
       const assembled = assembleTurnContext(
         { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
@@ -1103,8 +1118,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
           includeHeadMessageId: branch.head_message_id ?? null,
           text: body.text,
           sourceScopeIds: body.sourceScopeIds,
-          attachmentIds: body.attachmentIds,
-          imageSelectionsCount: body.imageSelections.length,
+          attachmentIds: selRes.effectiveAttachmentIds,
+          imageSelectionsCount: selRes.selections.length,
           connectionId,
           modelId,
           maxOutputTokens: body.maxOutputTokens ?? null,
@@ -1114,7 +1129,15 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       return {
         preview: {
           branchId,
-          imageSelectionsCount: body.imageSelections.length,
+          imageSelectionsCount: selRes.selections.length,
+          imageSelections: selRes.selections.map((s) => ({
+            selectionId: s.selectionId,
+            revisionId: s.revisionId,
+            label: s.label,
+            kind: s.kind,
+            delivery: s.delivery,
+          })),
+          effectiveAttachmentIds: selRes.effectiveAttachmentIds,
           headMessageId: branch.head_message_id ?? null,
           report: assembled.report,
           messageCount: assembled.messages.length,
