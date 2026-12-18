@@ -141,7 +141,7 @@ console.log("RESTORE TEST PASSED");
   // own; a blob shared by both sources (same snapshot content hash).
   const { persistSource, persistSnapshot } = await import("../apps/server/src/db/source-store.js");
   const { SourceService } = await import("@noesis/sources");
-  const sources = new SourceService();
+  void SourceService;
   const nowIso = new Date().toISOString();
   const mkSnapshot = (sourceId: string, versionId: string, marker: string, contentHash: string) => ({
     sourceId,
