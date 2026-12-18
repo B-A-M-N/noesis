@@ -146,6 +146,10 @@ export class ChatCompletionsAdapter extends BaseAdapter {
     let pendingFinish: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" | null = null;
     // Per-stream state (never shared across concurrent or sequential stream() calls).
     const toolSlots = new Map<string, string>();
+    // Bounded per-slot buffer for argument/name fragments that arrive BEFORE the
+    // provider reveals tool_calls[].id on that slot. Never guesses an adjacent ID.
+    const pendingSlotFragments = new Map<string, { chunks: Array<{ name: string | null; argumentsDelta: string }>; bytes: number }>();
+    const MAX_PENDING_SLOT_BYTES = 64 * 1024;
 
     const parseUsage = (u: Record<string, unknown>): StreamChunk => {
       const details =
@@ -224,10 +228,27 @@ export class ChatCompletionsAdapter extends BaseAdapter {
           const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
           if (id) {
             toolSlots.set(slotKey, id);
+            const buffered = pendingSlotFragments.get(slotKey);
+            if (buffered) {
+              pendingSlotFragments.delete(slotKey);
+              for (const frag of buffered.chunks) {
+                out.push({ kind: "tool_call_delta", callId: id, name: frag.name, argumentsDelta: frag.argumentsDelta });
+              }
+            }
           }
           const effectiveId = id || toolSlots.get(slotKey) || "";
-          if (effectiveId || name || args) {
-            out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
+          if (effectiveId) {
+            if (name || args || id) {
+              out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
+            }
+          } else if (name || args) {
+            const entry = pendingSlotFragments.get(slotKey) ?? { chunks: [], bytes: 0 };
+            const addBytes = (name?.length ?? 0) + args.length;
+            if (entry.bytes + addBytes <= MAX_PENDING_SLOT_BYTES) {
+              entry.chunks.push({ name, argumentsDelta: args });
+              entry.bytes += addBytes;
+              pendingSlotFragments.set(slotKey, entry);
+            }
           }
         }
       }
@@ -293,7 +314,9 @@ export class ChatCompletionsAdapter extends BaseAdapter {
                   emittedFinish = true;
                   yield { kind: "finish", reason: pendingFinish ?? "stop" };
                 }
-                continue;
+                // End iteration immediately on [DONE] without waiting for transport EOF.
+                finished = true;
+                return;
               }
               for (const chunk of translateEvent(evt)) {
                 yield chunk;
