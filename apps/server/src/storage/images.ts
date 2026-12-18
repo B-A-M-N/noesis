@@ -23,6 +23,18 @@ async function withDecodeSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function hasPngMetadataChunk(bytes: Uint8Array): boolean {
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const len = ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0;
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    if (type === "eXIf" || type === "tEXt" || type === "iTXt" || type === "zTXt" || type === "tIME") return true;
+    if (type === "IEND") break;
+    offset += 12 + len;
+  }
+  return false;
+}
+
 export interface DecodedImage {
   kind: "valid_image";
   mimeType: "image/png" | "image/jpeg";
@@ -30,6 +42,7 @@ export interface DecodedImage {
   height: number;
   pixelHash: string;
   orientationApplied: boolean;
+  hasMetadata: boolean;
   /** Upright, metadata-stripped PNG bytes (always valid for model/canvas/crop). */
   normalizedPng: Buffer;
   /** Original bytes if upright PNG/JPEG, or upright normalized bytes if EXIF rotated. */
@@ -127,13 +140,20 @@ export async function decodeAndValidateImage(
 
       const pixelHash = createHash("sha256").update(rgba).digest("hex");
       const orientationApplied = typeof meta.orientation === "number" && meta.orientation > 1;
+      const detectedMime: "image/png" | "image/jpeg" = meta.format === "png" ? "image/png" : "image/jpeg";
+      const hasMetadata =
+        orientationApplied ||
+        Boolean(meta.exif) ||
+        Boolean(meta.xmp) ||
+        Boolean(meta.iptc) ||
+        Boolean(meta.comments && meta.comments.length > 0) ||
+        (detectedMime === "image/png" && hasPngMetadataChunk(bytes));
       const normalizedPng = await sharp(rgba, {
         raw: { width: info.width, height: info.height, channels: 4 },
       })
         .png({ compressionLevel: 6 })
         .toBuffer();
 
-      const detectedMime: "image/png" | "image/jpeg" = meta.format === "png" ? "image/png" : "image/jpeg";
       // Preserve upright original PNG bytes when no rotation was needed (keeps byte-identity);
       // for EXIF-rotated images, store the upright normalized PNG so all consumers share one grid.
       const storedBytes = orientationApplied ? new Uint8Array(normalizedPng) : bytes;
@@ -146,6 +166,7 @@ export async function decodeAndValidateImage(
         height: info.height,
         pixelHash,
         orientationApplied,
+        hasMetadata,
         normalizedPng,
         storedBytes,
         storedMimeType,

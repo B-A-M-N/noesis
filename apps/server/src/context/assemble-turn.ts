@@ -15,6 +15,7 @@ export interface FrozenAttachmentRef {
   sourceId: string | null;
   sourceVersionId: string | null;
   blobRef: string | null;
+  normalizedBlobRef?: string | null;
   filename: string;
   mimeType: string | null;
 }
@@ -37,6 +38,7 @@ export interface AssembleTurnInput {
   sourceVersionIds?: string[];
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
+  imageSelectionsCount?: number;
   connectionId?: string | null;
   modelId?: string | null;
   maxOutputTokens?: number | null;
@@ -242,7 +244,7 @@ export function assembleTurnContext(
       : (input.attachmentIds ?? []).map((attachmentId) => {
           const row = db
             .prepare(
-              "SELECT id, source_id, source_version_id, blob_ref, filename, mime_type, chat_id, project_id FROM attachments WHERE id = ?",
+              "SELECT id, source_id, source_version_id, blob_ref, normalized_blob_ref, filename, mime_type, chat_id, project_id FROM attachments WHERE id = ?",
             )
             .get(attachmentId) as
             | {
@@ -250,6 +252,7 @@ export function assembleTurnContext(
                 source_id: string | null;
                 source_version_id: string | null;
                 blob_ref: string | null;
+                normalized_blob_ref: string | null;
                 filename: string;
                 mime_type: string | null;
                 chat_id: string | null;
@@ -272,6 +275,7 @@ export function assembleTurnContext(
             sourceId: row.source_id,
             sourceVersionId: row.source_version_id,
             blobRef: row.blob_ref,
+            normalizedBlobRef: row.normalized_blob_ref,
             filename: row.filename,
             mimeType: row.mime_type,
           };
@@ -297,13 +301,16 @@ export function assembleTurnContext(
             : file.content;
         attachmentBlocks.push(`--- ${att.filename} / ${file.path} ---\n${content}`);
       }
-    } else if (att.blobRef && blobs && (att.mimeType === "image/png" || att.mimeType === "image/jpeg")) {
-      const raw = blobs.get(att.blobRef);
+    } else if ((att.normalizedBlobRef || att.blobRef) && blobs && (att.mimeType === "image/png" || att.mimeType === "image/jpeg")) {
+      // Always prefer the metadata-stripped normalized derivative for model transmission (§1C).
+      const targetRef = att.normalizedBlobRef ?? att.blobRef!;
+      const raw = blobs.get(targetRef);
+      const wireMime = att.normalizedBlobRef && att.normalizedBlobRef !== att.blobRef ? "image/png" : att.mimeType;
       if (raw && raw.byteLength > 0) {
         imageParts.push({
           kind: "image",
           data: Buffer.from(raw).toString("base64"),
-          mediaType: att.mimeType,
+          mediaType: wireMime,
         });
       } else {
         attachmentWarnings.push({ attachmentId: att.attachmentId, filename: att.filename, reason: "Image blob missing" });
@@ -339,8 +346,8 @@ export function assembleTurnContext(
     }
   }
   const effectiveOutputReserve = input.maxOutputTokens ?? modelMaxOutput ?? 4096;
-  // Account for binary image context overhead (~1,000 tokens per image) in addition to protocol framing.
-  const overheadReserve = 1024 + imageParts.length * 1000;
+  // Account for binary image + region crop context overhead (~1,000 tokens per image/region).
+  const overheadReserve = 1024 + (imageParts.length + (input.imageSelectionsCount ?? 0)) * 1000;
 
   const assembled = assembleRequest({
     history: history.map((h) => ({ role: h.role, content: h.content, messageId: h.messageId })),

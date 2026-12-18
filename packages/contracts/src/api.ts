@@ -328,6 +328,7 @@ export const ContextPreviewRequest = z.object({
   expectedHeadMessageId: ID.nullable().optional(),
   text: z.string().max(100_000).default(""),
   attachmentIds: z.array(ID).default([]),
+  imageSelections: z.array(TurnImageSelectionRef).max(12).default([]),
   sourceScopeIds: z.array(ID).default([]),
   modelRefId: ID.nullable().optional(),
   connectionId: ID.nullable().optional(),

@@ -92,9 +92,14 @@ export function registerSourcesAndMcpRoutes(
     }
     if (imageCheck.kind === "valid_image") {
       const blobHash = ctx.blobs.put(imageCheck.storedBytes);
+      // When the original carries EXIF/XMP/IPTC/text metadata or needed rotation,
+      // store the metadata-stripped normalizedPng separately for model transmission.
+      // For already-clean upright PNGs with zero metadata, reuse blobHash so no duplicate blob is created.
       const normalizedHash = imageCheck.orientationApplied
         ? blobHash
-        : ctx.blobs.put(imageCheck.normalizedPng);
+        : imageCheck.hasMetadata
+          ? ctx.blobs.put(imageCheck.normalizedPng)
+          : blobHash;
       const attachmentId = newId("att");
       const assetId = newId("img");
       const revisionId = newId("irev");

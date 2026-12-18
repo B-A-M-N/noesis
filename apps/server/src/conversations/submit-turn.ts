@@ -118,13 +118,14 @@ export async function acceptTurn(
     sourceId: string | null;
     sourceVersionId: string | null;
     blobRef: string | null;
+    normalizedBlobRef: string | null;
     filename: string;
     mimeType: string | null;
   }> = [];
   for (const attachmentId of dedupedAttachmentIds) {
     const row = ctx.db
       .prepare(
-        "SELECT id, chat_id, project_id, owner_user_id, source_id, source_version_id, blob_ref, filename, mime_type FROM attachments WHERE id = ?",
+        "SELECT id, chat_id, project_id, owner_user_id, source_id, source_version_id, blob_ref, normalized_blob_ref, filename, mime_type FROM attachments WHERE id = ?",
       )
       .get(attachmentId) as
       | {
@@ -135,6 +136,7 @@ export async function acceptTurn(
           source_id: string | null;
           source_version_id: string | null;
           blob_ref: string | null;
+          normalized_blob_ref: string | null;
           filename: string;
           mime_type: string | null;
         }
@@ -162,6 +164,7 @@ export async function acceptTurn(
       sourceId: row.source_id,
       sourceVersionId: resolvedAttVersionId,
       blobRef: row.blob_ref,
+      normalizedBlobRef: row.normalized_blob_ref,
       filename: row.filename,
       mimeType: row.mime_type,
     });
@@ -235,13 +238,13 @@ export async function acceptTurn(
   }
 
   // Validate and freeze optional Stage 2 image region selections (ordered, tied
-  // to immutable image_revisions, owner-scoped). When delivery === 'crop', the
-  // full parent image attachment is NOT appended automatically so pixels outside
-  // the selection stay private.
+  // to immutable image_revisions, owner + chat/project scoped). Rejects cross-project
+  // selections and freehand selections lacking a real mask before any mutation.
   const frozenImageSelections: Array<{
     selectionId: string;
     revisionId: string;
     assetId: string;
+    parentAttachmentId: string | null;
     label: string;
     note: string;
     kind: string;
@@ -250,11 +253,13 @@ export async function acceptTurn(
     maskBlobRef: string | null;
     delivery: "crop" | "crop_and_overview" | "full";
   }> = [];
+  const suppressedParentAttachmentIds = new Set<string>();
   for (const ref of body.imageSelections ?? []) {
     const sel = ctx.db
       .prepare(
         `SELECT s.id, s.revision_id, s.label, s.note, s.kind, s.bbox_json, s.mask_blob_ref,
-                r.asset_id, r.blob_ref
+                r.asset_id, r.blob_ref, a.chat_id AS asset_chat_id, a.project_id AS asset_project_id,
+                a.attachment_id AS asset_attachment_id
          FROM image_selections s
          JOIN image_revisions r ON r.id = s.revision_id
          JOIN image_assets a ON a.id = r.asset_id
@@ -271,10 +276,25 @@ export async function acceptTurn(
           mask_blob_ref: string | null;
           asset_id: string;
           blob_ref: string;
+          asset_chat_id: string | null;
+          asset_project_id: string | null;
+          asset_attachment_id: string | null;
         }
       | undefined;
     if (!sel) {
       return { outcome: "not_found", message: `Image selection ${ref.selectionId} not found` };
+    }
+    // Enforce chat/project isolation: a selection belonging to Project A or another
+    // chat cannot be silently transmitted from Project B or an unrelated chat.
+    const sameChat = sel.asset_chat_id != null && sel.asset_chat_id === chatId;
+    const sameProject =
+      sel.asset_project_id != null && chatRow?.project_id != null && sel.asset_project_id === chatRow.project_id;
+    const personalUnscoped = sel.asset_chat_id === null && sel.asset_project_id === null;
+    if (!sameChat && !sameProject && !personalUnscoped) {
+      return {
+        outcome: "not_found",
+        message: `Image selection ${ref.selectionId} belongs to another chat or project and requires explicit transfer`,
+      };
     }
     if (ref.revisionId && ref.revisionId !== sel.revision_id) {
       return {
@@ -282,20 +302,39 @@ export async function acceptTurn(
         message: `Image selection ${ref.selectionId} does not match revision ${ref.revisionId}`,
       };
     }
+    if ((sel.kind === "lasso" || sel.kind === "brush") && !sel.mask_blob_ref) {
+      return {
+        outcome: "unprocessable",
+        message: `Freehand ${sel.kind} selection ${sel.label} has no rasterized mask; reselect the region before sending`,
+      };
+    }
     const parsedBox = JSON.parse(sel.bbox_json) as { x: number; y: number; width: number; height: number };
+    const delivery = ref.delivery ?? "crop";
+    if (delivery === "crop" && sel.asset_attachment_id) {
+      suppressedParentAttachmentIds.add(sel.asset_attachment_id);
+    }
     frozenImageSelections.push({
       selectionId: sel.id,
       revisionId: sel.revision_id,
       assetId: sel.asset_id,
+      parentAttachmentId: sel.asset_attachment_id,
       label: sel.label,
       note: sel.note,
       kind: sel.kind,
       bbox: { x: parsedBox.x, y: parsedBox.y, width: parsedBox.width, height: parsedBox.height },
       blobRef: sel.blob_ref,
       maskBlobRef: sel.mask_blob_ref,
-      delivery: ref.delivery ?? "crop",
+      delivery,
     });
   }
+
+  // Filter out ONLY the parent image attachments suppressed by crop-only selections;
+  // unrelated companion attachments (e.g. notes.txt) stay intact.
+  const effectiveAttachmentRefs =
+    suppressedParentAttachmentIds.size > 0
+      ? frozenAttachmentRefs.filter((a) => !suppressedParentAttachmentIds.has(a.attachmentId))
+      : frozenAttachmentRefs;
+  const effectiveAttachmentIds = effectiveAttachmentRefs.map((a) => a.attachmentId);
 
   // Enforce explicit vision capability when image attachments or selections are included.
   // Models with vision = 0 reject before mutation so the user's draft is preserved.
@@ -393,8 +432,8 @@ export async function acceptTurn(
       budget,
       frozenInput: {
         text: body.text,
-        attachmentIds: dedupedAttachmentIds,
-        attachmentRefs: frozenAttachmentRefs,
+        attachmentIds: effectiveAttachmentIds,
+        attachmentRefs: effectiveAttachmentRefs,
         imageSelections: frozenImageSelections,
         sourceScopeIds: dedupedSourceIds,
         // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.

@@ -1104,6 +1104,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
           text: body.text,
           sourceScopeIds: body.sourceScopeIds,
           attachmentIds: body.attachmentIds,
+          imageSelectionsCount: body.imageSelections.length,
           connectionId,
           modelId,
           maxOutputTokens: body.maxOutputTokens ?? null,
@@ -1113,6 +1114,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       return {
         preview: {
           branchId,
+          imageSelectionsCount: body.imageSelections.length,
           headMessageId: branch.head_message_id ?? null,
           report: assembled.report,
           messageCount: assembled.messages.length,
