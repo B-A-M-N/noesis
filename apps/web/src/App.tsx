@@ -240,17 +240,21 @@ export default function App() {
   useEffect(() => () => streamCleanup.current?.(), []);
 
   const handleSubmit = useCallback(
-    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = []) => {
-      if (!state.activeChatId) return;
+    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = []): Promise<
+      { outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }
+    > => {
+      if (!state.activeChatId) return { outcome: "rejected", message: "No chat selected." };
       if (hasConnection && !selectedModel) {
-        setState((s) => ({ ...s, error: "Choose a model in the header before sending." }));
-        return;
+        const message = "Choose a model in the header before sending.";
+        setState((s) => ({ ...s, error: message }));
+        return { outcome: "rejected", message };
       }
       setState((s) => ({ ...s, error: null }));
       const selected = models.find((m) => m["connection_id"] + ":" + m["model_id"] === selectedModel);
       if (!selected) {
-        setState((s) => ({ ...s, error: "Select a configured model before sending." }));
-        return;
+        const message = "Select a configured model before sending.";
+        setState((s) => ({ ...s, error: message }));
+        return { outcome: "rejected", message };
       }
       const connectionId = String(selected["connection_id"]);
       const modelId = String(selected["model_id"]);
@@ -271,6 +275,8 @@ export default function App() {
           modelRefId,
           idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         });
+        // The server acknowledged: only now does the composer clear (the
+        // caller clears on the "accepted" result), and the optimistic row lands.
         setState((s) => ({
           ...s,
           messages: [
@@ -290,8 +296,14 @@ export default function App() {
         }));
         subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
         void refreshChats();
+        return { outcome: "accepted" };
       } catch (err) {
-        setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
+        const message = err instanceof Error ? err.message : String(err);
+        // A lost response after the request may have been accepted: the
+        // caller keeps the draft and offers a retry with the same key.
+        const uncertain = /network|failed to fetch|aborted/i.test(message);
+        setState((s) => ({ ...s, error: message }));
+        return uncertain ? { outcome: "uncertain", message } : { outcome: "rejected", message };
       }
     },
     [state.activeChatId, state.activeBranchId, state.messages, hasConnection, selectedModel, models, refreshChats, subscribeToRun],

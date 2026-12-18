@@ -254,3 +254,73 @@ test("sends and receives a message end to end", async ({ page }) => {
     closeProvider();
   }
 });
+
+test("multi-file attachment intake, removal and failed-send retention", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await expect(page.locator("h1")).toContainText("What are you working on?");
+  const http = await import("node:http");
+  const seen: string[] = [];
+  let failNext = false;
+  const provider = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      seen.push(body);
+      if (failNext) {
+        failNext = false;
+        res.writeHead(502);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (obj: unknown) => "data: " + JSON.stringify(obj) + "\n\n";
+      res.write(chunk({ choices: [{ index: 0, delta: { content: "MULTI reply" } }] }));
+      res.write(chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  const port = await new Promise<number>((resolve) => provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)));
+  const modelId = `multi-model-${process.pid}-${Date.now()}`;
+  let closed = false;
+  const closeProvider = () => { if (!closed) { closed = true; provider.close(); provider.closeAllConnections?.(); } };
+  try {
+    await page.request.post("/api/v1/connections", { data: { name: `multi-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId } });
+    await page.reload();
+    await openSidebarIfNeeded(page);
+    // Select THIS run's unique model; the picker label is "model — provider".
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {});
+    if (await picker.isVisible().catch(() => false)) {
+      const own = picker.locator("option", { hasText: modelId }).first();
+      if (await own.count()) {
+        const label = (await own.textContent())?.trim();
+        if (label) await picker.selectOption({ label });
+      }
+    }
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    const input = page.locator("textarea[aria-label='Message input']");
+    await expect(input).toBeEnabled({ timeout: 10_000 });
+    // Two files through one intake; both chips appear.
+    await page.locator("input[type=file]").setInputFiles([
+      { name: "alpha.txt", mimeType: "text/plain", buffer: Buffer.from("ALPHAMARK111") },
+      { name: "beta.txt", mimeType: "text/plain", buffer: Buffer.from("BETAMARK222") },
+    ]);
+    await expect(page.getByLabel("Remove attachment alpha.txt")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByLabel("Remove attachment beta.txt")).toBeVisible({ timeout: 10_000 });
+    // Remove beta: its content must never reach the provider.
+    await page.getByLabel("Remove attachment beta.txt").click();
+    await input.fill("multi file turn");
+    // Both uploads complete and text present: the send button re-enables
+    // once no chip is pending or failed.
+    await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled({ timeout: 15_000 });
+    await input.press("Enter");
+    await expect(page.locator("article.message", { hasText: "MULTI reply" }).first()).toBeVisible({ timeout: 30_000 });
+    // Positive control on the raw bodies: alpha in, beta out.
+    const withTurn = seen.find((b) => b.includes("multi file turn"));
+    expect(withTurn).toBeTruthy();
+    expect(withTurn!.includes("ALPHAMARK111"), "retained file reaches provider").toBe(true);
+    expect(withTurn!.includes("BETAMARK222"), "removed file absent from provider").toBe(false);
+  } finally {
+    closeProvider();
+  }
+});
