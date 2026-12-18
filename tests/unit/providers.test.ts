@@ -218,14 +218,6 @@ describe("Responses tool-call identity correlation", () => {
     JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } }),
   ];
 
-  function responsesStream(traceEvents: string[], splits: number[]): Uint8Array[] {
-    const enc = new TextEncoder();
-    const frames = traceEvents.map((e) => "event: response.output_item.added\ndata: " + e + "\n\n");
-    // Build one stream, then split at the given byte offsets.
-    const full = frames.join("");
-    const bytes = enc.encode(full);
-    return splits.map((n) => bytes.slice(0, n)).concat([bytes]);
-  }
 
   it("correlates item_id fragments to call_A with no duplicate arguments", async () => {
     const seen: StreamChunk[] = [];

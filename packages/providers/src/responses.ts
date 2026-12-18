@@ -397,7 +397,7 @@ export class ToolCallAccumulator {
    */
   drain(): StreamChunk[] {
     const out: StreamChunk[] = [];
-    for (const [key, entry] of [...this.items]) {
+    for (const [key, entry] of this.items) {
       if (entry.callId == null) continue; // identity not yet resolved: buffer
       if (entry.completeArgs == null) continue; // not done: buffer
       out.push({ kind: "tool_call_delta", callId: entry.callId, name: entry.name, argumentsDelta: entry.completeArgs ?? entry.args });
