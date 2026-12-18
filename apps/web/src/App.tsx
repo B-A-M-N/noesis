@@ -108,9 +108,92 @@ export default function App() {
   });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [imageWorkspace, setImageWorkspace] = useState<{ mode: "inspect" | "create"; assetId: string | null } | null>(null);
-  const [pendingImageSelections, setPendingImageSelections] = useState<
-    Array<{ selectionId: string; revisionId: string; label: string; delivery: "crop" | "crop_and_overview" | "full" }>
-  >([]);
+  const [savedImages, setSavedImages] = useState<Array<{ id: string; title: string; head_revision_id: string | null }>>([]);
+  const [showImageHistory, setShowImageHistory] = useState(false);
+  // Scope-keyed image selections so switching chats, clicking New chat, or changing
+  // branch/project immediately detaches the old draft's selections (§1A).
+  const draftScopeKey = `${state.activeProjectId ?? ""}|${state.activeChatId ?? ""}|${state.activeBranchId ?? ""}`;
+  const [selectionsByScope, setSelectionsByScope] = useState<
+    Record<
+      string,
+      Array<{
+        selectionId: string;
+        revisionId: string;
+        parentAttachmentId: string | null;
+        label: string;
+        delivery: "crop" | "crop_and_overview" | "full";
+      }>
+    >
+  >({});
+  const pendingImageSelections = selectionsByScope[draftScopeKey] ?? [];
+  const setPendingImageSelections = useCallback(
+    (
+      updater:
+        | Array<{
+            selectionId: string;
+            revisionId: string;
+            parentAttachmentId: string | null;
+            label: string;
+            delivery: "crop" | "crop_and_overview" | "full";
+          }>
+        | ((
+            prev: Array<{
+              selectionId: string;
+              revisionId: string;
+              parentAttachmentId: string | null;
+              label: string;
+              delivery: "crop" | "crop_and_overview" | "full";
+            }>,
+          ) => Array<{
+            selectionId: string;
+            revisionId: string;
+            parentAttachmentId: string | null;
+            label: string;
+            delivery: "crop" | "crop_and_overview" | "full";
+          }>),
+    ) => {
+      setSelectionsByScope((map) => {
+        const cur = map[draftScopeKey] ?? [];
+        const next = typeof updater === "function" ? updater(cur) : updater;
+        return { ...map, [draftScopeKey]: next };
+      });
+    },
+    [draftScopeKey],
+  );
+
+  const refreshSavedImages = useCallback(async () => {
+    try {
+      const res = await api.listImages();
+      setSavedImages(
+        (res.images ?? []).map((img) => ({
+          id: String(img["id"]),
+          title: String(img["title"] ?? "Image"),
+          head_revision_id: (img["head_revision_id"] as string | null) ?? null,
+        })),
+      );
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  useEffect(() => {
+    if (connected) void refreshSavedImages();
+  }, [connected, refreshSavedImages]);
+
+  // Shared delivery plan used by BOTH ContextPanel preview and handleSubmit (§1C):
+  // suppresses ONLY the parent image attachment when a crop-only selection references it,
+  // while preserving unrelated companion attachments (e.g. notes.txt).
+  const computeEffectiveAttachmentIds = useCallback(
+    (rawAttachmentIds: string[]) => {
+      const suppressed = new Set(
+        pendingImageSelections
+          .filter((s) => s.delivery === "crop" && s.parentAttachmentId)
+          .map((s) => s.parentAttachmentId!),
+      );
+      return suppressed.size > 0 ? rawAttachmentIds.filter((id) => !suppressed.has(id)) : rawAttachmentIds;
+    },
+    [pendingImageSelections],
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -319,6 +402,7 @@ export default function App() {
       try {
         const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
         const hasCropSelections = pendingImageSelections.length > 0;
+        const effectiveAttachmentIds = computeEffectiveAttachmentIds(payload.attachmentIds);
         const res = await api.submitTurn(targetChatId, {
           text: payload.text,
           branchId: targetBranchId ?? undefined,
@@ -326,9 +410,7 @@ export default function App() {
           effort: payload.effort === "auto" ? undefined : payload.effort,
           detail: payload.detail,
           workScope: payload.workScope,
-          // When crop-only image selections are queued, omit ordinary attachmentIds
-          // so the full uncropped parent image is never appended by accident.
-          attachmentIds: hasCropSelections ? [] : payload.attachmentIds,
+          attachmentIds: effectiveAttachmentIds,
           imageSelections: pendingImageSelections.map((s) => ({
             selectionId: s.selectionId,
             revisionId: s.revisionId,
@@ -380,6 +462,8 @@ export default function App() {
       selectedModelRow,
       pickedSourceIds,
       pendingImageSelections,
+      computeEffectiveAttachmentIds,
+      setPendingImageSelections,
       refreshChats,
       subscribeToRun,
     ],
@@ -663,6 +747,47 @@ export default function App() {
           >
             Docs
           </button>
+          {savedImages.length > 0 && (
+            <div style={{ position: "relative" }}>
+              <button
+                className="btn ghost"
+                style={{ fontSize: 12, padding: "4px 8px" }}
+                onClick={() => setShowImageHistory((v) => !v)}
+                aria-expanded={showImageHistory}
+              >
+                My images ({savedImages.length})
+              </button>
+              {showImageHistory && (
+                <div
+                  className="popover"
+                  role="dialog"
+                  aria-label="My images"
+                  style={{ position: "absolute", right: 0, top: 34, width: 260, maxHeight: 320, overflowY: "auto", zIndex: 80 }}
+                >
+                  {savedImages.map((img) => (
+                    <button
+                      key={img.id}
+                      className="chat-item"
+                      style={{ width: "100%", display: "flex", alignItems: "center", gap: 8, textAlign: "left" }}
+                      onClick={() => {
+                        setShowImageHistory(false);
+                        setImageWorkspace({ mode: "inspect", assetId: img.id });
+                      }}
+                    >
+                      {img.head_revision_id && (
+                        <img
+                          src={`/api/v1/images/revisions/${encodeURIComponent(img.head_revision_id)}/content`}
+                          alt={img.title}
+                          style={{ width: 28, height: 28, objectFit: "cover", borderRadius: 4 }}
+                        />
+                      )}
+                      <span className="title">{img.title}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <button
             className="icon-btn"
             onClick={cycleTheme}
@@ -821,7 +946,12 @@ export default function App() {
               modelRefId={selectedModelRow?.id ?? null}
               pickedSourceIds={pickedSourceIds}
               draftText={liveDraft.text}
-              draftAttachmentIds={liveDraft.attachmentIds}
+              draftAttachmentIds={computeEffectiveAttachmentIds(liveDraft.attachmentIds)}
+              imageSelections={pendingImageSelections.map((s) => ({
+                selectionId: s.selectionId,
+                revisionId: s.revisionId,
+                delivery: s.delivery,
+              }))}
               effort={liveDraft.effort}
               detail={liveDraft.detail}
               workScope={liveDraft.workScope}
@@ -878,6 +1008,10 @@ export default function App() {
             onAskAboutSelections={({ selections, promptSeed }) => {
               setPendingImageSelections(selections);
               setDraftSeed({ text: promptSeed, seq: ++draftSeedSeq.current });
+            }}
+            onImageCreated={() => {
+              void refreshSavedImages();
+              void refreshChats();
             }}
             onClose={() => setImageWorkspace(null)}
           />

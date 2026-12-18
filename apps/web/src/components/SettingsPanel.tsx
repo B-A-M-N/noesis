@@ -286,6 +286,37 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                   {(() => {
                     const connModelRows = (modelRows as Array<Record<string, unknown>>).filter((m) => m["connection_id"] === conn["id"]);
                     if (connModelRows.length === 0) return null;
+                    const toggleImgCap = async (
+                      modelRow: Record<string, unknown>,
+                      field: "vision" | "generate" | "edit" | "maskedEdit",
+                      checked: boolean,
+                    ) => {
+                      const curRaw = typeof modelRow["image_capabilities_json"] === "string" ? modelRow["image_capabilities_json"] : null;
+                      let cur: Record<string, unknown> = { input: modelRow["vision"] === 1, generate: false, edit: false, maskedEdit: false, allowedSizes: ["1024x1024", "1024x1536", "1536x1024"], allowedFormats: ["png"] };
+                      if (curRaw) {
+                        try {
+                          cur = { ...cur, ...(JSON.parse(curRaw) as Record<string, unknown>) };
+                        } catch {
+                          // ignore parse errors
+                        }
+                      }
+                      const nextCaps = {
+                        ...cur,
+                        ...(field === "vision" ? { input: checked } : { [field]: checked }),
+                      };
+                      await api.saveConnectionModels(String(conn["id"]), {
+                        modelIds: connModels,
+                        mode: "merge",
+                        capabilities: [
+                          {
+                            modelId: String(modelRow["model_id"]),
+                            ...(field === "vision" ? { vision: checked } : {}),
+                            imageCapabilities: nextCaps,
+                          },
+                        ],
+                      });
+                      await load();
+                    };
                     return (
                       <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
                         {connModelRows.slice(0, 6).map((m) => {
@@ -295,15 +326,63 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                           if (m["tools"] === 1) caps.push("tools");
                           if (m["structured_output"] === 1) caps.push("structured");
                           const verified = m["verified_at"] ? "verified" : "unverified";
+                          let imgCaps: { generate?: boolean; edit?: boolean; maskedEdit?: boolean } = {};
+                          if (typeof m["image_capabilities_json"] === "string") {
+                            try {
+                              imgCaps = JSON.parse(m["image_capabilities_json"]) as typeof imgCaps;
+                            } catch {
+                              // ignore
+                            }
+                          }
                           return (
-                            <div key={String(m["id"])}>
-                              {String(m["model_id"])} — {caps.join(" · ")} · {verified}
-                              {m["pricing_json"] == null ? " · pricing unknown" : ""}
+                            <div key={String(m["id"])} style={{ marginBottom: 6 }}>
+                              <div>
+                                {String(m["model_id"])} — {caps.join(" · ")} · {verified}
+                                {m["pricing_json"] == null ? " · pricing unknown" : ""}
+                              </div>
+                              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 2 }}>
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Vision input for ${String(m["model_id"])}`}
+                                    checked={m["vision"] === 1}
+                                    onChange={(e) => void toggleImgCap(m, "vision", e.target.checked)}
+                                  />
+                                  Vision
+                                </label>
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Image generation for ${String(m["model_id"])}`}
+                                    checked={Boolean(imgCaps.generate)}
+                                    onChange={(e) => void toggleImgCap(m, "generate", e.target.checked)}
+                                  />
+                                  Image generation
+                                </label>
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Image edit for ${String(m["model_id"])}`}
+                                    checked={Boolean(imgCaps.edit)}
+                                    onChange={(e) => void toggleImgCap(m, "edit", e.target.checked)}
+                                  />
+                                  Edit
+                                </label>
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Masked edit for ${String(m["model_id"])}`}
+                                    checked={Boolean(imgCaps.maskedEdit)}
+                                    onChange={(e) => void toggleImgCap(m, "maskedEdit", e.target.checked)}
+                                  />
+                                  Masked edit
+                                </label>
+                              </div>
                             </div>
                           );
                         })}
                         {connModelRows.length > 6 && <div>… {connModelRows.length - 6} more</div>}
-                        <div style={{ marginTop: 4 }}>Voice, image generation and realtime audio are not available in this release.</div>
+                        <div style={{ marginTop: 4 }}>Voice and realtime audio are not available in this release.</div>
                       </div>
                     );
                   })()}

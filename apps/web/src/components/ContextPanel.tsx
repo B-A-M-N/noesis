@@ -10,6 +10,7 @@ interface ContextPanelProps {
   pickedSourceIds: string[];
   draftText: string;
   draftAttachmentIds: string[];
+  imageSelections?: Array<{ selectionId: string; revisionId: string; delivery: "crop" | "crop_and_overview" | "full" }>;
   effort?: string;
   detail?: string;
   workScope?: string;
@@ -41,6 +42,7 @@ export function ContextPanel({
   pickedSourceIds,
   draftText,
   draftAttachmentIds,
+  imageSelections = [],
   effort,
   detail,
   workScope,
@@ -63,6 +65,7 @@ export function ContextPanel({
           branchId,
           text: draftText,
           attachmentIds: draftAttachmentIds,
+          imageSelections,
           sourceScopeIds: pickedSourceIds,
           modelRefId: modelRefId || undefined,
           effort: effort || undefined,
@@ -78,7 +81,7 @@ export function ContextPanel({
     } finally {
       setLoading(false);
     }
-  }, [chatId, branchId, draftText, draftAttachmentIds, pickedSourceIds, modelRefId, effort, detail, workScope]);
+  }, [chatId, branchId, draftText, draftAttachmentIds, imageSelections, pickedSourceIds, modelRefId, effort, detail, workScope]);
 
   useEffect(() => {
     void load();

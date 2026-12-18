@@ -10,6 +10,8 @@ export interface ModelCatalogRow {
   display_name?: string | null;
   context_tokens?: number | null;
   max_output_tokens?: number | null;
+  vision?: number | null;
+  image_capabilities_json?: string | null;
 }
 
 /**
@@ -40,6 +42,8 @@ export function useModelPicker() {
         display_name: m["display_name"] != null ? String(m["display_name"]) : null,
         context_tokens: typeof m["context_tokens"] === "number" ? m["context_tokens"] : null,
         max_output_tokens: typeof m["max_output_tokens"] === "number" ? m["max_output_tokens"] : null,
+        vision: typeof m["vision"] === "number" ? m["vision"] : null,
+        image_capabilities_json: typeof m["image_capabilities_json"] === "string" ? m["image_capabilities_json"] : null,
       }));
       setHasConnection(conns.length > 0);
       setConnectionNameById(new Map(conns.map((c) => [String(c["id"]), String(c["name"])])));

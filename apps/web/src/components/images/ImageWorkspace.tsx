@@ -31,7 +31,13 @@ export interface ImageWorkspaceProps {
   branchId: string | null;
   models: Array<{ id: string; model_id: string; connection_id: string; image_capabilities_json?: string | null }>;
   onAskAboutSelections: (input: {
-    selections: Array<{ selectionId: string; revisionId: string; label: string; delivery: "crop" | "crop_and_overview" | "full" }>;
+    selections: Array<{
+      selectionId: string;
+      revisionId: string;
+      parentAttachmentId: string | null;
+      label: string;
+      delivery: "crop" | "crop_and_overview" | "full";
+    }>;
     promptSeed: string;
   }) => void;
   onImageCreated?: (info: { assetId: string; revisionId: string; attachmentId: string }) => void;
@@ -52,6 +58,7 @@ export default function ImageWorkspace({
 }: ImageWorkspaceProps) {
   const [mode, setMode] = useState<"inspect" | "create">(initialMode);
   const [assetId, setAssetId] = useState<string | null>(initialAssetId);
+  const [assetAttachmentId, setAssetAttachmentId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [headRevisionId, setHeadRevisionId] = useState<string | null>(null);
   const [revisions, setRevisions] = useState<ImageRevisionItem[]>([]);
@@ -101,6 +108,7 @@ export default function ImageWorkspace({
       const res = await api.getImage(id);
       const a = res.asset as Record<string, unknown>;
       setTitle(String(a["title"] ?? "Image"));
+      setAssetAttachmentId((a["attachment_id"] as string | null) ?? null);
       const head = (a["head_revision_id"] as string | null) ?? null;
       setHeadRevisionId(head);
       const revs: ImageRevisionItem[] = (res.revisions ?? []).map((r) => ({
@@ -209,13 +217,44 @@ export default function ImageWorkspace({
     if (tool === "pan") return;
 
     let box: SourceBox;
+    let maskBase64: string | undefined;
+    let geometry: Record<string, unknown> = { tool };
     if (tool === "point") {
       box = clampSourceBox({ x: Math.floor(endPt.x) - 12, y: Math.floor(endPt.y) - 12, width: 24, height: 24 }, activeRev.width, activeRev.height);
     } else if (tool === "lasso" || tool === "brush") {
-      const pts = lassoPoints.length > 0 ? lassoPoints : [dragStart, endPt];
+      const pts = [...(lassoPoints.length > 0 ? lassoPoints : [dragStart]), endPt];
       const xs = pts.map((p) => p.x);
       const ys = pts.map((p) => p.y);
       box = boxFromPoints({ x: Math.min(...xs), y: Math.min(...ys) }, { x: Math.max(...xs), y: Math.max(...ys) }, activeRev.width, activeRev.height);
+      geometry = { tool, points: pts.map((p) => [Math.round(p.x), Math.round(p.y)]) };
+      // Rasterize the actual freehand lasso polygon or brush stroke at source resolution
+      // so unselected pixels inside the bounding box are strictly 0 (protected).
+      const canvas = document.createElement("canvas");
+      canvas.width = activeRev.width;
+      canvas.height = activeRev.height;
+      const ctx2d = canvas.getContext("2d");
+      if (ctx2d) {
+        ctx2d.fillStyle = "#000000";
+        ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+        ctx2d.beginPath();
+        ctx2d.moveTo(pts[0]!.x, pts[0]!.y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx2d.lineTo(pts[i]!.x, pts[i]!.y);
+        }
+        if (tool === "lasso") {
+          ctx2d.closePath();
+          ctx2d.fillStyle = "#ffffff";
+          ctx2d.fill();
+        } else {
+          ctx2d.strokeStyle = "#ffffff";
+          ctx2d.lineWidth = Math.max(8, Math.round(Math.min(activeRev.width, activeRev.height) * 0.03));
+          ctx2d.lineCap = "round";
+          ctx2d.lineJoin = "round";
+          ctx2d.stroke();
+        }
+        const dataUrl = canvas.toDataURL("image/png");
+        maskBase64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+      }
       setLassoPoints([]);
     } else {
       box = boxFromPoints(dragStart, endPt, activeRev.width, activeRev.height);
@@ -228,7 +267,8 @@ export default function ImageWorkspace({
         note: "",
         kind: tool,
         bbox: box,
-        geometry: { tool },
+        geometry,
+        ...(maskBase64 ? { maskBase64 } : {}),
         chatId,
         branchId,
       });
@@ -682,6 +722,7 @@ export default function ImageWorkspace({
                           selections: revSelections.map((s) => ({
                             selectionId: s.id,
                             revisionId: activeRevId,
+                            parentAttachmentId: assetAttachmentId,
                             label: s.label,
                             delivery,
                           })),
@@ -738,7 +779,7 @@ export default function ImageWorkspace({
                         {compareRevId === r.id ? "Uncompare" : "Compare"}
                       </button>
                     )}
-                    {r.id !== headRevisionId && r.status !== "rejected" && (
+                    {r.id !== headRevisionId && r.status === "accepted" && (
                       <button
                         className="btn ghost"
                         style={{ fontSize: 10, padding: "2px 4px" }}
