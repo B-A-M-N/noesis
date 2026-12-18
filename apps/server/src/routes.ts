@@ -49,6 +49,37 @@ function validate<T>(schema: z.ZodType<T>, data: unknown, reply: FastifyReply): 
   return null;
 }
 
+interface RawMessageRow {
+  id: string;
+  chat_id: string;
+  branch_id: string;
+  parent_message_id: string | null;
+  role: string;
+  content: string;
+  status: string;
+  settings_json: string | null;
+  usage_json: string | null;
+  parts_json?: string | null;
+  created_at: string;
+}
+
+/** Serialize a message row to the contracts Message DTO (camelCase, typed settings/usage). */
+export function toMessageDTO(row: RawMessageRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    branchId: row.branch_id,
+    parentId: row.parent_message_id,
+    role: row.role,
+    content: row.content,
+    status: row.status,
+    settings: row.settings_json ? JSON.parse(row.settings_json) : null,
+    usage: row.usage_json ? JSON.parse(row.usage_json) : null,
+    createdAt: row.created_at,
+    citations: [],
+  };
+}
+
 export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
   const repo = new Repository(ctx.db);
   const sources = ctx.sources;
@@ -150,11 +181,11 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       const branch = repo.getBranch(resolvedBranchId);
       if (branch && branch.chat_id === id) {
         const path = repo.ancestorPath(resolvedBranchId);
-        return { chat, branches, messages: path, activeBranchId: resolvedBranchId, headMessageId: branch.head_message_id };
+        return { chat, branches, messages: path.map(toMessageDTO), activeBranchId: resolvedBranchId, headMessageId: branch.head_message_id };
       }
       if (query) return notFound(reply, "Branch not found");
     }
-    const messages = branches.flatMap((b) => repo.listMessages(b.id));
+    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 

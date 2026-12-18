@@ -349,6 +349,13 @@ export class Repository {
     this.db.prepare("UPDATE message_fts SET content = ? WHERE message_id = ?").run(content, id);
   }
 
+  /** Merge fields into a message's settings JSON (read-modify-write). */
+  appendMessageSettings(id: string, extra: Record<string, unknown>): void {
+    const row = this.db.prepare("SELECT settings_json FROM messages WHERE id = ?").get(id) as { settings_json: string | null } | undefined;
+    const existing = row?.settings_json ? (JSON.parse(row.settings_json) as Record<string, unknown>) : {};
+    this.db.prepare("UPDATE messages SET settings_json = ? WHERE id = ?").run(JSON.stringify({ ...existing, ...extra }), id);
+  }
+
   updateMessageUsage(id: string, usage: unknown): void {
     this.db.prepare("UPDATE messages SET usage_json = ? WHERE id = ?").run(JSON.stringify(usage), id);
   }

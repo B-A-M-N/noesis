@@ -203,6 +203,7 @@ export class RunWorker {
       // cancellation or budget stop. Each iteration is one attempt with its
       // own reservation; no SQL transaction is held across network I/O.
       const convo: PortableMessage[] = [...dispatchState.messages];
+      let lastFinishReason: string | null = null;
       for (;;) {
         if (consumed.modelCalls >= budget.maxModelCalls) {
           // Out of budget with a pending answer: stop with what exists.
@@ -244,6 +245,7 @@ export class RunWorker {
               break;
             case "finish":
               roundFinish = chunk.reason;
+              lastFinishReason = chunk.reason;
               break;
             case "tool_call_delta": {
               const entry = pendingCalls.get(chunk.callId) ?? { name: "", args: "" };
@@ -361,8 +363,10 @@ export class RunWorker {
         }
       }
 
-      // Journal completion.
+      // Journal completion. The finish reason belongs on the answer's
+      // settings so the inspector can show it without inventing it.
       repo.updateMessageContent(assistantMessageId, fullText, status);
+      repo.appendMessageSettings(assistantMessageId, { finishReason: lastFinishReason ?? null, model: modelId, connectionId: connectionId ?? null, workScope, effort: effortSelection.effective ?? null });
 
       if (usage) {
         repo.updateMessageUsage(assistantMessageId, usage);
