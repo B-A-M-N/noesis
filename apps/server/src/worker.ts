@@ -119,6 +119,8 @@ export class RunWorker {
         detail?: string;
         workScope?: string;
         sourceScopeIds?: string[];
+        continueOf?: string;
+        prefix?: string;
       };
       const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
 
@@ -126,9 +128,16 @@ export class RunWorker {
       const adapter = createAdapter(kind, { baseUrl, apiKey });
 
       // Build the dispatch request from frozen input.
-      const messages: PortableMessage[] = [
-        { role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] },
-      ];
+      const messages: PortableMessage[] = [];
+      if (frozen.continueOf && typeof frozen.prefix === "string") {
+        // Continue: replay the partial answer as the assistant turn and ask
+        // the model to extend it without repeating completed text.
+        messages.push({ role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] });
+        messages.push({ role: "assistant", parts: [{ kind: "text", text: frozen.prefix }] });
+        messages.push({ role: "user", parts: [{ kind: "text", text: "Continue exactly where the previous answer stopped. Do not repeat text already written." }] });
+      } else {
+        messages.push({ role: "user", parts: [{ kind: "text", text: frozen.text ?? "" }] });
+      }
 
       const effortSelection: EffortSelection = frozen.effortSelection
         ? (frozen.effortSelection as EffortSelection)
@@ -271,7 +280,7 @@ export class RunWorker {
    */
   private async runInvestigation(
     runId: string,
-    run: { id: string; branch_id: string; budget_json: string; consumed_json: string },
+    run: { id: string; branch_id: string; budget_json: string; consumed_json: string; model_id?: string | null },
     adapter: ProviderAdapter,
     effortSelection: EffortSelection,
     workScope: "investigate" | "review" | "write",
@@ -348,7 +357,7 @@ export class RunWorker {
         "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)",
       ).run(attemptId, runId, new Date().toISOString());
       this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
-      const result = await this.runStage(runId, adapter, effortSelection, template, input, controller, repo, consumed, budget);
+      const result = await this.runStage(runId, adapter, effortSelection, template, input, controller, repo, consumed, budget, run.model_id ?? null);
       this.ctx.db
         .prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?")
         .run(result.ok ? "complete" : "unverified", result.ok ? sha256(result.raw).slice(0, 32) : null, stepId);
@@ -459,6 +468,7 @@ export class RunWorker {
     repo: Repository,
     consumed: { modelCalls: number; toolReads: number },
     budget: { maxToolReads: number },
+    modelId?: string | null,
   ): Promise<{ ok: boolean; raw: string }> {
     void consumed;
     void budget;
@@ -471,7 +481,7 @@ export class RunWorker {
       const dispatch: DispatchRequest = {
         messages,
         tools: [],
-        model: "investigation",
+        model: modelId ?? runId,
         effortSelection,
         detail: "standard",
         maxOutputTokens: 2048,

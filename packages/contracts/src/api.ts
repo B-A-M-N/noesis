@@ -34,6 +34,20 @@ export type TurnRequest = z.infer<typeof TurnRequest>;
 export const BranchRequest = z.object({
   fromMessageId: ID,
   idempotencyKey: IdempotencyKey,
+  mode: z.enum(["branch", "fork"]).default("branch"),
+  title: z.string().max(200).optional(),
+});
+
+export const RegenerateRequest = z.object({
+  userMessageId: ID,
+  connectionId: ID.optional(),
+  modelId: z.string().optional(),
+  idempotencyKey: IdempotencyKey,
+});
+
+export const ContinueRequest = z.object({
+  assistantMessageId: ID,
+  idempotencyKey: IdempotencyKey,
 });
 
 export const RunActionRequest = z.object({
@@ -59,6 +73,35 @@ export const CreateConnectionRequest = z.object({
   apiKey: z.string().min(1).optional(),
   modelIds: z.array(z.string()).default([]),
   defaultModelId: z.string().nullable().optional(),
+  preset: z.string().max(50).optional(),
+});
+
+export const ProviderPreset = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum(["responses", "chat_completions"]),
+  baseUrl: z.string(),
+  requiresKey: z.boolean(),
+  local: z.boolean(),
+  hint: z.string(),
+});
+
+export const SaveModelCatalogRequest = z.object({
+  modelIds: z.array(z.string().min(1).max(200)).max(500),
+  defaultModelId: z.string().min(1).max(200).nullable().optional(),
+  capabilities: z
+    .array(
+      z.object({
+        modelId: z.string().min(1).max(200),
+        contextTokens: z.number().int().positive().nullable().optional(),
+        maxOutputTokens: z.number().int().positive().nullable().optional(),
+        vision: z.boolean().nullable().optional(),
+        tools: z.boolean().nullable().optional(),
+        structuredOutput: z.boolean().nullable().optional(),
+      }),
+    )
+    .max(500)
+    .optional(),
 });
 
 export const TestConnectionRequest = z.object({

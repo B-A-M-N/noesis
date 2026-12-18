@@ -40,7 +40,13 @@ export interface HealthResponse {
 }
 
 export interface ChatListResponse { chats: Chat[]; }
-export interface ChatDetailResponse { chat: Chat; branches: Array<{ id: string }>; messages: Message[]; }
+export interface ChatDetailResponse {
+  chat: Chat;
+  branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
+  messages: Message[];
+  activeBranchId?: string;
+  headMessageId?: string | null;
+}
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
 export interface TurnResponse { messageId: string; runId: string; resolution: EffortSelection; }
 export interface RunResponse { run: RunView; }
@@ -54,7 +60,7 @@ export const api = {
   logout: () => request<{ ok: boolean }>("/logout", { method: "POST" }),
 
   listChats: () => request<ChatListResponse>("/chats"),
-  getChat: (id: string) => request<ChatDetailResponse>(`/chats/${encodeURIComponent(id)}`),
+  getChat: (idOrPath: string) => request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`),
   createChat: (title?: string) => request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title }) }),
   updateChat: (id: string, patch: Record<string, unknown>) =>
     request<{ chat: Chat }>(`/chats/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
@@ -65,11 +71,26 @@ export const api = {
   submitTurn: (chatId: string, body: Record<string, unknown>) =>
     request<TurnResponse>(`/chats/${encodeURIComponent(chatId)}/turns`, { method: "POST", body: JSON.stringify(body) }),
 
-  branchFrom: (chatId: string, fromMessageId: string, idempotencyKey: string) =>
-    request<{ branch: { id: string } }>(`/chats/${encodeURIComponent(chatId)}/branches`, {
+  branchFrom: (chatId: string, fromMessageId: string, idempotencyKey: string, mode: "branch" | "fork" = "branch", title?: string) =>
+    request<{ chatId: string; branchId: string; headMessageId: string | null; forked: boolean }>(`/chats/${encodeURIComponent(chatId)}/branches`, {
       method: "POST",
-      body: JSON.stringify({ fromMessageId, idempotencyKey }),
+      body: JSON.stringify({ fromMessageId, idempotencyKey, mode, title }),
     }),
+
+  regenerate: (chatId: string, userMessageId: string, idempotencyKey: string) =>
+    request<{ runId: string; messageId: string; branchId: string; userMessageId: string }>(`/chats/${encodeURIComponent(chatId)}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify({ userMessageId, idempotencyKey }),
+    }),
+
+  continueMessage: (chatId: string, assistantMessageId: string, idempotencyKey: string) =>
+    request<{ runId: string; messageId: string; branchId: string; continues: string }>(`/chats/${encodeURIComponent(chatId)}/continue`, {
+      method: "POST",
+      body: JSON.stringify({ assistantMessageId, idempotencyKey }),
+    }),
+
+  /** Sibling branches sharing the same parent branch: for prev/next navigation. */
+  siblingBranches: (chatId: string, _branchId: string) => request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}`),
 
   getRun: (runId: string) => request<RunResponse>(`/runs/${encodeURIComponent(runId)}`),
   runAction: (runId: string, body: Record<string, unknown>) =>
@@ -77,7 +98,11 @@ export const api = {
 
   listConnections: () => request<ConnectionListResponse>("/connections"),
   createConnection: (body: Record<string, unknown>) => request<{ connection: Record<string, unknown> }>("/connections", { method: "POST", body: JSON.stringify(body) }),
-  testConnection: (body: Record<string, unknown>) => request<{ ok: boolean; models?: string[]; error?: string }>("/connections/test", { method: "POST", body: JSON.stringify(body) }),
+  listProviderPresets: () => request<{ presets: Array<{ id: string; label: string; kind: string; baseUrl: string; requiresKey: boolean; local: boolean; hint: string }> }>("/provider-presets"),
+  testConnection: (body: Record<string, unknown>) => request<{ ok: boolean; models?: string[]; error?: string; inferenceTested?: boolean }>("/connections/test", { method: "POST", body: JSON.stringify(body) }),
+  saveConnectionModels: (id: string, body: Record<string, unknown>) =>
+    request<{ ok: boolean; defaultModelId: string | null }>(`/connections/${encodeURIComponent(id)}/models`, { method: "POST", body: JSON.stringify(body) }),
+  listModels: () => request<{ models: Array<Record<string, unknown>> }>("/models"),
 
   listSources: () => request<{ sources: Array<Record<string, unknown>> }>("/sources"),
   createSource: (body: Record<string, unknown>) => request<{ source: Record<string, unknown> }>("/sources", { method: "POST", body: JSON.stringify(body) }),

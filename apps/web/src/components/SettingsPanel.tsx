@@ -13,6 +13,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [mcpServers, setMcpServers] = useState<Array<Record<string, unknown>>>([]);
   const [usage, setUsage] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<string | null>(null);
 
   // New connection form.
   const [connName, setConnName] = useState("");
@@ -66,6 +67,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         kind: connKind,
         baseUrl: connUrl,
         apiKey: connKey || undefined,
+        defaultModelId: connModel || null,
         modelIds: connModel ? [connModel] : [],
       });
       setConnName("");
@@ -78,15 +80,25 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
     }
   };
 
+  const setDefault = async (connectionId: string, modelId: string) => {
+    try {
+      await api.saveConnectionModels(connectionId, { modelIds: [modelId], defaultModelId: modelId });
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   const testConnection = async (id: string) => {
     try {
       const res = await api.testConnection({ connectionId: id, discloseBillable: false });
       if (res.ok) {
         setError(null);
-        alert(`Connection works. Models: ${(res.models ?? []).join(", ") || "none discovered"}`);
+        setTestResult(`Connection OK. ${res.models?.length ?? 0} models discovered (listing ≠ inference test).`);
       } else {
         setError(`Test failed: ${res.error}`);
       }
+      await load();
     } catch (err) {
       setError(String(err));
     }
@@ -150,25 +162,44 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         </div>
 
         {error && <div className="error-banner" role="alert">{error}</div>}
+        {testResult && tab === "connections" && <div className="info-banner">{testResult}</div>}
 
         {tab === "connections" && (
           <div>
             <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
               Add a model provider. Credentials are stored server-side, encrypted, and never sent to the browser.
             </p>
-            {connections.map((conn) => (
-              <div key={String(conn["id"])} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
-                <strong>{String(conn["name"])}</strong>
-                <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>
-                  {String(conn["kind"])} · {String(conn["base_url"])}
-                </span>
-                <div style={{ marginTop: 8 }}>
-                  <button className="btn" onClick={() => testConnection(String(conn["id"]))}>
-                    Test
-                  </button>
+            {connections.map((conn) => {
+              const connModels = (String(conn["model_ids_json"] ?? "[]").startsWith("[") ? JSON.parse(String(conn["model_ids_json"])) : []) as string[];
+              return (
+                <div key={String(conn["id"])} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+                  <strong>{String(conn["name"])}</strong>
+                  <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>
+                    {String(conn["kind"])} · {String(conn["base_url"])}
+                  </span>
+                  <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <button className="btn" onClick={() => testConnection(String(conn["id"]))}>
+                      Test & discover models
+                    </button>
+                    {connModels.length > 0 && (
+                      <label style={{ fontSize: 13 }}>
+                        Default model:{" "}
+                        <select
+                          aria-label={`Default model for ${String(conn["name"])}`}
+                          value={String(conn["default_model_id"] ?? "")}
+                          onChange={(e) => setDefault(String(conn["id"]), e.target.value)}
+                        >
+                          <option value="">Select…</option>
+                          {connModels.map((m) => (
+                            <option key={m} value={m}>{m}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "16px 0" }} />
             <div className="field">
               <label htmlFor="conn-name">Name</label>

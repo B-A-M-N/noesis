@@ -1,0 +1,175 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { buildServer } from "../../apps/server/src/main.js";
+import type { ServerHandles } from "../../apps/server/src/main.js";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+let handles: ServerHandles;
+let baseUrl: string;
+let cookie = "";
+
+beforeAll(async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "noesis-addb-"));
+  const masterKeyPath = join(tmpDir, "master.key");
+  writeFileSync(masterKeyPath, "addendum-b-master-key-32-characters!");
+  handles = await buildServer({
+    dataDir: join(tmpDir, "data"),
+    masterKeyPath,
+    host: "127.0.0.1",
+    port: 0,
+    logLevel: "silent",
+  });
+  await handles.app.listen({ host: "127.0.0.1", port: 0 });
+  const address = handles.app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+  const res = await fetch(`${baseUrl}/api/v1/bootstrap`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ setupSecret: "addb-setup", password: "strong-password-123" }),
+  });
+  cookie = (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+});
+
+afterAll(async () => {
+  await handles?.app.close();
+  handles?.db.close();
+});
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  if (init.body != null) headers["content-type"] = "application/json";
+  if (cookie) headers["cookie"] = cookie;
+  return fetch(`${baseUrl}${path}`, { ...init, headers });
+}
+
+async function json(res: Response): Promise<any> {
+  return res.json();
+}
+
+async function setupChatWithTurns(): Promise<{ chatId: string; branchId: string; msgIds: string[] }> {
+  const conn = await api("/api/v1/connections", {
+    method: "POST",
+    body: JSON.stringify({ name: `b-${Date.now()}`, kind: "chat_completions", baseUrl: "http://127.0.0.1:9", modelIds: ["m"], defaultModelId: "m" }),
+  });
+  const connectionId = (await json(conn)).connection.id;
+  const chat = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+  const chatId = (await json(chat)).chat.id;
+  const msgIds: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const t = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: `turn ${i}`, workScope: "chat", connectionId, idempotencyKey: `addb-${chatId}-${i}` }),
+    });
+    expect(t.status).toBe(202);
+    const body = await json(t);
+    msgIds.push(body.messageId); // assistant message id; user message precedes it
+  }
+  const detail = await json(await api(`/api/v1/chats/${chatId}`));
+  return { chatId, branchId: detail.branches[0].id, msgIds };
+}
+
+describe("B: branch, fork, regenerate, continue", () => {
+  it("branch here creates an alternate continuation ending on the selected message", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const firstAssistant = detail.messages.find((m: { id: string; role: string }) => m.role === "assistant");
+    const res = await api(`/api/v1/chats/${chatId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({ fromMessageId: firstAssistant.id, idempotencyKey: "addb-branch-1", mode: "branch" }),
+    });
+    expect(res.status).toBe(201);
+    const body = await json(res);
+    expect(body.forked).toBe(false);
+    expect(body.branchId).not.toBe(detail.branches[0].id);
+
+    // Branch-scoped view: exactly the ancestor path through the selected message.
+    const scoped = await json(await api(`/api/v1/chats/${chatId}?branchId=${body.branchId}`));
+    expect(scoped.activeBranchId).toBe(body.branchId);
+    expect(scoped.headMessageId).toBe(firstAssistant.id);
+    const ids = scoped.messages.map((m: { id: string }) => m.id);
+    expect(ids).toContain(firstAssistant.id);
+    // The second turn's messages (later than the branch point) must not appear.
+    const secondUser = scoped.messages.filter((m: { role: string }) => m.role === "user");
+    expect(secondUser.length).toBeLessThanOrEqual(1);
+  });
+
+  it("fork creates an independent chat with a copied prefix", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const firstAssistant = detail.messages.find((m: { id: string; role: string }) => m.role === "assistant");
+    const res = await api(`/api/v1/chats/${chatId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({ fromMessageId: firstAssistant.id, idempotencyKey: "addb-fork-1", mode: "fork", title: "My fork" }),
+    });
+    expect(res.status).toBe(201);
+    const body = await json(res);
+    expect(body.forked).toBe(true);
+    expect(body.chatId).not.toBe(chatId);
+
+    // The fork is an independent chat with its own copies.
+    const forkDetail = await json(await api(`/api/v1/chats/${body.chatId}`));
+    expect(forkDetail.chat.title).toBe("My fork");
+    expect(forkDetail.messages.length).toBeGreaterThan(0);
+    // Fresh IDs: no message id is shared with the original.
+    const origIds = new Set(detail.messages.map((m: { id: string }) => m.id));
+    for (const m of forkDetail.messages) expect(origIds.has(m.id)).toBe(false);
+    // Prefix content is preserved in order.
+    const roles = forkDetail.messages.map((m: { role: string }) => m.role);
+    expect(roles[0]).toBe("user");
+    // Deleting the original must not remove the fork.
+    await api(`/api/v1/chats/${chatId}`, { method: "DELETE" });
+    const forkAfter = await api(`/api/v1/chats/${body.chatId}`);
+    expect(forkAfter.status).toBe(200);
+  });
+
+  it("regenerate creates a sibling assistant run from the same user turn", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const userMsg = detail.messages.find((m: { role: string }) => m.role === "user");
+    const res = await api(`/api/v1/chats/${chatId}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify({ userMessageId: userMsg.id, idempotencyKey: "addb-regen-1" }),
+    });
+    expect(res.status).toBe(202);
+    const body = await json(res);
+    expect(body.runId).toMatch(/^run_/);
+    expect(body.branchId).not.toBe(detail.branches[0].id);
+    // The regenerated run's frozen text must equal the original prompt — no duplicated prompt message.
+    const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
+    const frozen = JSON.parse(run.frozen_input_json);
+    expect(frozen.text).toBe(userMsg.content);
+    expect(frozen.regeneratedFrom).toBe(userMsg.id);
+  });
+
+  it("regenerate rejects non-user messages", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const assistant = detail.messages.find((m: { role: string }) => m.role === "assistant");
+    const res = await api(`/api/v1/chats/${chatId}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify({ userMessageId: assistant.id, idempotencyKey: "addb-regen-bad" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  it("continue enqueues a run carrying the recorded prefix", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const assistant = detail.messages.find((m: { id: string; role: string; status: string }) => m.role === "assistant");
+    // Mark it partial so the flow resembles a stopped answer.
+    handles.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+    const res = await api(`/api/v1/chats/${chatId}/continue`, {
+      method: "POST",
+      body: JSON.stringify({ assistantMessageId: assistant.id, idempotencyKey: "addb-cont-1" }),
+    });
+    expect(res.status).toBe(202);
+    const body = await json(res);
+    expect(body.continues).toBe(assistant.id);
+    const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
+    const frozen = JSON.parse(run.frozen_input_json);
+    expect(frozen.continueOf).toBe(assistant.id);
+    expect(frozen.prefix).toBe(assistant.content);
+  });
+});

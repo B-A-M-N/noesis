@@ -5,12 +5,15 @@ import { Markdown } from "./components/Markdown.js";
 import { Composer } from "./components/Composer.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
+import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
 import { SettingsPanel } from "./components/SettingsPanel.js";
 
 interface AppState {
   bootstrapped: boolean;
   chats: Chat[];
   activeChatId: string | null;
+  activeBranchId: string | null;
+  branchCount: number;
   messages: Message[];
   streamingMessageId: string | null;
   streamingText: string;
@@ -29,6 +32,8 @@ export default function App() {
     bootstrapped: false,
     chats: [],
     activeChatId: null,
+    activeBranchId: null,
+    branchCount: 1,
     messages: [],
     streamingMessageId: null,
     streamingText: "",
@@ -41,7 +46,35 @@ export default function App() {
   });
 
   const [connected, setConnected] = useState<boolean | null>(null);
+  const [connectionsLoaded, setConnectionsLoaded] = useState(false);
+  const [hasConnection, setHasConnection] = useState(false);
+  const [models, setModels] = useState<Array<Record<string, unknown>>>([]);
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [connectDismissed, setConnectDismissed] = useState(false);
   const streamCleanup = useRef<(() => void) | null>(null);
+
+  const loadModelPicker = useCallback(async () => {
+    try {
+      const [connRes, modelRes] = await Promise.all([api.listConnections(), api.listModels()]);
+      const conns = connRes.connections as Array<Record<string, unknown>>;
+      setHasConnection(conns.length > 0);
+      setModels(modelRes.models as Array<Record<string, unknown>>);
+      // Effective target: last used (localStorage) if still valid, else the
+      // connection's default, else nothing — never an implicit first row.
+      const lastUsed = localStorage.getItem("noesis-model");
+      const identity = (m: Record<string, unknown>) => `${m["connection_id"]}:${m["model_id"]}`;
+      const valid = lastUsed && modelRes.models.some((m) => identity(m) === lastUsed)
+        ? lastUsed
+        : (() => {
+            const conn = conns.find((c) => c["default_model_id"] != null);
+            return conn ? `${conn["id"]}:${conn["default_model_id"]}` : "";
+          })();
+      setSelectedModel(valid ?? "");
+      setConnectionsLoaded(true);
+    } catch {
+      setConnectionsLoaded(true);
+    }
+  }, []);
 
   // Theme application.
   useEffect(() => {
@@ -65,12 +98,14 @@ export default function App() {
     }
   }, []);
 
-  const loadChat = useCallback(async (chatId: string) => {
+  const loadChat = useCallback(async (chatId: string, branchId?: string) => {
     try {
-      const res = await api.getChat(chatId);
+      const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
       setState((s) => ({
         ...s,
         activeChatId: chatId,
+        activeBranchId: res.activeBranchId ?? res.branches[0]?.id ?? null,
+        branchCount: res.branches.length,
         messages: res.messages,
         streamingMessageId: null,
         streamingText: "",
@@ -90,10 +125,13 @@ export default function App() {
       .then((h) => {
         setState((s) => ({ ...s, bootstrapped: h.bootstrapped }));
         setConnected(h.bootstrapped);
-        if (h.bootstrapped) void refreshChats();
+        if (h.bootstrapped) {
+          void refreshChats();
+          void loadModelPicker();
+        }
       })
       .catch(() => setConnected(false));
-  }, [refreshChats]);
+  }, [refreshChats, loadModelPicker]);
 
   const subscribeToRun = useCallback((runId: string, messageId: string) => {
     streamCleanup.current?.();
@@ -148,13 +186,23 @@ export default function App() {
   const handleSubmit = useCallback(
     async (text: string, effort: string, detail: string, workScope: string) => {
       if (!state.activeChatId) return;
+      if (hasConnection && !selectedModel) {
+        setState((s) => ({ ...s, error: "Choose a model in the header before sending." }));
+        return;
+      }
       setState((s) => ({ ...s, error: null }));
+      const [connectionId, modelId] = selectedModel ? selectedModel.split(":") : [undefined, undefined];
       try {
+        const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
         const res = await api.submitTurn(state.activeChatId, {
           text,
+          branchId: state.activeBranchId ?? undefined,
+          expectedHeadMessageId: head,
           effort: effort === "auto" ? undefined : effort,
           detail,
           workScope,
+          connectionId: connectionId ?? undefined,
+          modelId: modelId ?? undefined,
           idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         });
         setState((s) => ({
@@ -179,7 +227,7 @@ export default function App() {
         setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
       }
     },
-    [state.activeChatId, refreshChats, subscribeToRun],
+    [state.activeChatId, state.activeBranchId, state.messages, hasConnection, selectedModel, refreshChats, subscribeToRun],
   );
 
   const handleStop = useCallback(async () => {
@@ -232,6 +280,20 @@ export default function App() {
     return <SetupScreen onDone={() => window.location.reload()} loginOnly />;
   }
 
+  // After owner setup: offer "Connect a model" before first use.
+  if (connectionsLoaded && !hasConnection && !connectDismissed) {
+    return (
+      <ConnectModelScreen
+        onDone={() => {
+          setConnectDismissed(false);
+          void loadModelPicker();
+          void refreshChats();
+        }}
+        onSkip={() => setConnectDismissed(true)}
+      />
+    );
+  }
+
   const activeChat = state.chats.find((c) => c.id === state.activeChatId);
 
   return (
@@ -252,6 +314,27 @@ export default function App() {
           <span className="brand" style={{ fontWeight: 650 }}>Noesis</span>
           {activeChat && <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{activeChat.title}</span>}
           <div style={{ flex: 1 }} />
+          {hasConnection && (
+            <select
+              className="model-picker"
+              aria-label="Model"
+              value={selectedModel}
+              onChange={(e) => {
+                setSelectedModel(e.target.value);
+                if (e.target.value) localStorage.setItem("noesis-model", e.target.value);
+              }}
+            >
+              {models.length === 0 && <option value="">No models configured</option>}
+              {models.map((m) => {
+                const identity = `${m["connection_id"]}:${m["model_id"]}`;
+                return (
+                  <option key={identity} value={identity}>
+                    {String(m["model_id"])}
+                  </option>
+                );
+              })}
+            </select>
+          )}
           <span className={`status-dot ${state.error ? "err" : "ok"}`} aria-label={state.error ? "Error" : "Connected"} />
         </header>
 
@@ -271,17 +354,43 @@ export default function App() {
                   onBranch={async (msgId) => {
                     if (!state.activeChatId) return;
                     try {
-                      await api.branchFrom(state.activeChatId, msgId, `branch_${Date.now()}`);
-                      await loadChat(state.activeChatId);
+                      const r = await api.branchFrom(state.activeChatId, msgId, `branch_${Date.now()}`, "branch");
+                      await loadChat(state.activeChatId, r.branchId);
                     } catch (err) {
                       setState((s) => ({ ...s, error: String(err) }));
                     }
                   }}
-                  onRetry={async (msgId) => {
+                  onFork={async (msgId) => {
                     if (!state.activeChatId) return;
-                    const msg = state.messages.find((m) => m.id === msgId);
-                    if (msg?.role === "user") {
-                      await handleSubmit(msg.content, "auto", "adaptive", "chat");
+                    try {
+                      const r = await api.branchFrom(state.activeChatId, msgId, `fork_${Date.now()}`, "fork");
+                      await refreshChats();
+                      await loadChat(r.chatId, r.branchId);
+                    } catch (err) {
+                      setState((s) => ({ ...s, error: String(err) }));
+                    }
+                  }}
+                  onRegenerate={async (assistantId) => {
+                    if (!state.activeChatId) return;
+                    // The regenerate target is the user turn preceding this answer.
+                    const idx = state.messages.findIndex((m) => m.id === assistantId);
+                    const userMsg = state.messages.slice(0, idx).reverse().find((m) => m.role === "user");
+                    if (!userMsg) return;
+                    try {
+                      const r = await api.regenerate(state.activeChatId, userMsg.id, `regen_${Date.now()}`);
+                      await loadChat(state.activeChatId, r.branchId);
+                      subscribeToRun(r.runId, r.messageId);
+                    } catch (err) {
+                      setState((s) => ({ ...s, error: String(err) }));
+                    }
+                  }}
+                  onContinue={async (assistantId) => {
+                    if (!state.activeChatId) return;
+                    try {
+                      const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`);
+                      subscribeToRun(r.runId, r.messageId);
+                    } catch (err) {
+                      setState((s) => ({ ...s, error: String(err) }));
                     }
                   }}
                 />
@@ -346,10 +455,12 @@ interface MessageViewProps {
   isStreaming: boolean;
   streamingText: string;
   onBranch: (messageId: string) => void;
-  onRetry: (messageId: string) => void;
+  onFork: (messageId: string) => void;
+  onRegenerate: (assistantMessageId: string) => void;
+  onContinue: (assistantMessageId: string) => void;
 }
 
-function MessageView({ message, isStreaming, streamingText, onBranch, onRetry }: MessageViewProps) {
+function MessageView({ message, isStreaming, streamingText, onBranch, onFork, onRegenerate, onContinue }: MessageViewProps) {
   const content = isStreaming ? streamingText : message.content;
   const [copied, setCopied] = useState(false);
 
@@ -377,12 +488,20 @@ function MessageView({ message, isStreaming, streamingText, onBranch, onRetry }:
         </button>
         {message.role === "assistant" && (
           <>
+            <button className="icon-btn" aria-label="Regenerate this answer" onClick={() => onRegenerate(message.id)} title="Regenerate">
+              ↻
+            </button>
             <button className="icon-btn" aria-label="Branch from this message" onClick={() => onBranch(message.id)} title="Branch">
               ⑃
             </button>
-            <button className="icon-btn" aria-label="Retry" onClick={() => onRetry(message.id)} title="Retry">
-              ↻
+            <button className="icon-btn" aria-label="Fork into a new chat" onClick={() => onFork(message.id)} title="Fork to new chat">
+              ⎇
             </button>
+            {message.status === "partial" && (
+              <button className="icon-btn" aria-label="Continue this answer" onClick={() => onContinue(message.id)} title="Continue">
+                ▸
+              </button>
+            )}
           </>
         )}
       </div>

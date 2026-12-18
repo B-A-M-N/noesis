@@ -7,7 +7,7 @@ import {
   McpAddServerRequest, McpToolCallRequest, CreateDocumentRequest, ReviseDocumentRequest,
   ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
   GrantRequest, CreateProjectRequest,
-  EffortRequest, Detail,
+  EffortRequest, Detail, SaveModelCatalogRequest, RegenerateRequest, ContinueRequest,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
 import { createAdapter } from "@noesis/providers";
@@ -121,6 +121,15 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const branches = repo.listBranches(id);
+    const query = (request.query as { branchId?: string }).branchId;
+    // When a branch is requested return exactly one ordered ancestor path;
+    // otherwise return all branches' messages (legacy view).
+    if (query) {
+      const branch = repo.getBranch(query);
+      if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+      const path = repo.ancestorPath(query);
+      return { chat, branches, messages: path, activeBranchId: query, headMessageId: branch.head_message_id };
+    }
     const messages = branches.flatMap((b) => repo.listMessages(b.id));
     return { chat, branches, messages };
   });
@@ -165,14 +174,160 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { id } = request.params as { id: string };
     const body = validate(BranchRequest, request.body, reply);
     if (!body) return;
+    const userId = currentUser(request);
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const source = repo.getMessage(body.fromMessageId);
     if (!source || source.chat_id !== id) return notFound(reply, "Source message not found");
     const sourceBranch = repo.getBranch(source.branch_id);
     if (!sourceBranch) return notFound(reply, "Source branch not found");
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(201).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
+    if (body.mode === "fork") {
+      // Independent fork: new chat, copied prefix through the selected message
+      // inclusive, fresh IDs with remapped parents. Blobs are content-addressed
+      // and stay shared; provenance is preserved in settings.
+      const path = repo.ancestorPath(sourceBranch.id, body.fromMessageId);
+      const newChat = repo.createChat(body.title ?? `${chat.title} (fork)`, null);
+      const newBranch = repo.createBranch(newChat.id, null, null);
+      const idMap = new Map<string, string>();
+      for (const msg of path) {
+        const copy = repo.appendMessage({
+          chatId: newChat.id,
+          branchId: newBranch.id,
+          parentMessageId: msg.parent_message_id ? idMap.get(msg.parent_message_id) ?? null : null,
+          role: msg.role,
+          content: msg.content,
+          status: msg.status,
+          settings: msg.settings_json ? { ...(JSON.parse(msg.settings_json) as Record<string, unknown>), forkedFrom: msg.id, forkedFromChat: id } : { forkedFrom: msg.id, forkedFromChat: id },
+        });
+        idMap.set(msg.id, copy.id);
+      }
+      const newHead = idMap.get(body.fromMessageId) ?? null;
+      if (newHead) repo.setBranchHead(newBranch.id, newHead);
+      const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
+      repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+      return reply.code(201).send(response);
+    }
+
+    // Branch here: alternate continuation within the same chat through the
+    // selected message. Empty child branch ends on the inherited ancestor.
     const branch = repo.createBranch(id, sourceBranch.id, body.fromMessageId);
-    return reply.code(201).send({ branch });
+    const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(201).send(response);
+  });
+
+  /** Regenerate: another assistant child of the same user turn. */
+  app.post("/api/v1/chats/:id/regenerate", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(RegenerateRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const userMessage = repo.getMessage(body.userMessageId);
+    if (!userMessage || userMessage.chat_id !== id) return notFound(reply, "User message not found");
+    if (userMessage.role !== "user") return unprocessable(reply, "Regeneration requires a user message");
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
+    // Sibling branch from the same parent (the user turn), so both answers stay reachable.
+    const sourceBranch = repo.getBranch(userMessage.branch_id);
+    if (!sourceBranch) return notFound(reply, "Branch not found");
+    const sibling = repo.createBranch(id, sourceBranch.id, userMessage.parent_message_id);
+    const connectionId = body.connectionId ?? (repo.listConnections(userId)[0]?.["id"] as string | undefined) ?? null;
+    const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+    const modelId = body.modelId ?? (connection?.["default_model_id"] as string | null) ?? null;
+    if (connectionId != null && modelId == null) {
+      return unprocessable(reply, "No default model configured; select a model for regeneration");
+    }
+    const frozenSettings = (userMessage.settings_json ? JSON.parse(userMessage.settings_json) : {}) as Record<string, unknown>;
+    const resolution = resolveReasoning({
+      capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
+      workScope: (frozenSettings["workScope"] as "chat") ?? "chat",
+      detail: (frozenSettings["detail"] as "adaptive") ?? "adaptive",
+      task: { complex: false },
+      responseAllowance: 4096,
+    });
+    const run = repo.createRun({
+      chatId: id, branchId: sibling.id, parentMessageId: userMessage.parent_message_id, workScope: "chat",
+      connectionId: connectionId ?? null, modelId, budget: defaultBudgetFor("chat"),
+      frozenInput: {
+        text: userMessage.content, attachmentIds: [], sourceScopeIds: [],
+        effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: "chat",
+        regeneratedFrom: userMessage.id,
+      },
+    });
+    ctx.enqueueRun(run.id);
+    const assistantMessage = repo.appendMessage({
+      chatId: id, branchId: sibling.id, parentMessageId: userMessage.parent_message_id, role: "assistant", content: "", status: "streaming",
+      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: modelId, connectionId: connectionId ?? null, regenerated: true },
+    });
+    repo.setBranchHead(sibling.id, userMessage.id);
+    const response = { runId: run.id, messageId: assistantMessage.id, branchId: sibling.id, userMessageId: userMessage.id, resolution: toEffortSelection(resolution) };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(202).send(response);
+  });
+
+  /** Continue: extend a partial answer using the recorded prefix. */
+  app.post("/api/v1/chats/:id/continue", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ContinueRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const assistant = repo.getMessage(body.assistantMessageId);
+    if (!assistant || assistant.chat_id !== id) return notFound(reply, "Assistant message not found");
+    if (assistant.role !== "assistant") return unprocessable(reply, "Continue requires an assistant message");
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
+    const branchId = assistant.branch_id;
+    // A continue message is a child of the partial answer; its run input
+    // carries the prefix so the provider extends rather than repeats.
+    const settings = (assistant.settings_json ? JSON.parse(assistant.settings_json) : {}) as Record<string, unknown>;
+    const connectionId = (settings["connectionId"] as string | null) ?? (repo.listConnections(userId)[0]?.["id"] as string | undefined) ?? null;
+    const modelId = (settings["model"] as string | null) ?? null;
+    if (connectionId == null || modelId == null) {
+      return unprocessable(reply, "The partial answer has no resolvable model; select a model and retry");
+    }
+    const resolution = resolveReasoning({
+      capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
+      workScope: "chat", detail: (settings["detail"] as "adaptive") ?? "adaptive",
+      task: { complex: false }, responseAllowance: 4096,
+    });
+    const run = repo.createRun({
+      chatId: id, branchId, parentMessageId: assistant.id, workScope: "chat",
+      connectionId, modelId, budget: defaultBudgetFor("chat"),
+      frozenInput: {
+        text: "", continueOf: assistant.id, prefix: assistant.content,
+        effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: "chat",
+      },
+    });
+    ctx.enqueueRun(run.id);
+    const continueMessage = repo.appendMessage({
+      chatId: id, branchId, parentMessageId: assistant.id, role: "assistant", content: "", status: "streaming",
+      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: modelId, connectionId, continues: assistant.id },
+    });
+    repo.setBranchHead(branchId, continueMessage.id);
+    const response = { runId: run.id, messageId: continueMessage.id, branchId, continues: assistant.id };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(202).send(response);
   });
 
   app.post("/api/v1/chats/:id/turns", async (request, reply) => {
@@ -223,9 +378,17 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     }
     const userMessage = appended.message;
 
-    const connectionId = body.connectionId ?? (repo.listConnections()[0]?.["id"] as string | undefined) ?? null;
+    const connectionId = body.connectionId ?? (repo.listConnections(currentUser(request))[0]?.["id"] as string | undefined) ?? null;
     const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
     const modelId = body.modelId ?? (connection?.["default_model_id"] as string | null) ?? null;
+    // No implicit first-row routing: a connection without a default model must
+    // be chosen explicitly per turn rather than silently resolved.
+    if (connectionId != null && modelId == null) {
+      return unprocessable(reply, "No default model is configured for this connection; select a model for this turn or set a default", {
+        connectionId,
+        models: ctx.db.prepare("SELECT model_id FROM models WHERE connection_id = ? ORDER BY model_id").all(connectionId).map((r) => (r as { model_id: string }).model_id),
+      });
+    }
 
     const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
     const resolution = resolveReasoning({
@@ -402,6 +565,20 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return reply.code(201).send({ connection: redactSecrets(repo.getConnection(id)) });
   });
 
+  app.get("/api/v1/provider-presets", async () => ({
+    presets: [
+      { id: "openai", label: "OpenAI", kind: "responses", baseUrl: "https://api.openai.com/v1", requiresKey: true, local: false, hint: "API key from platform.openai.com" },
+      { id: "anthropic", label: "Anthropic", kind: "chat_completions", baseUrl: "https://api.anthropic.com/v1", requiresKey: true, local: false, hint: "API key from console.anthropic.com" },
+      { id: "google", label: "Google Gemini", kind: "chat_completions", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", requiresKey: true, local: false, hint: "API key from aistudio.google.com" },
+      { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
+      { id: "ollama", label: "Ollama", kind: "chat_completions", baseUrl: "http://127.0.0.1:11434/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
+      { id: "lmstudio", label: "LM Studio", kind: "chat_completions", baseUrl: "http://127.0.0.1:1234/v1", requiresKey: false, local: true, hint: "Runs on this machine (the Noesis backend host)" },
+      { id: "vllm", label: "vLLM", kind: "chat_completions", baseUrl: "http://127.0.0.1:8000/v1", requiresKey: false, local: true, hint: "Self-hosted endpoint; set the address if remote" },
+      { id: "llamacpp", label: "llama.cpp", kind: "chat_completions", baseUrl: "http://127.0.0.1:8080/v1", requiresKey: false, local: true, hint: "Self-hosted endpoint; set the address if remote" },
+      { id: "custom", label: "Custom compatible endpoint", kind: "chat_completions", baseUrl: "", requiresKey: false, local: false, hint: "Any OpenAI-compatible /v1 endpoint" },
+    ],
+  }));
+
   app.post("/api/v1/connections/test", async (request, reply) => {
     const body = validate(TestConnectionRequest, request.body, reply);
     if (!body) return;
@@ -418,8 +595,47 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const adapter = createAdapter(kind, { baseUrl, apiKey });
     try {
       const models = adapter.listModels ? await adapter.listModels() : [];
-      return { ok: true, models, disclosed: body.discloseBillable };
-    } catch (err) { return { ok: false, error: String(err) }; }
+      // Populate the model catalog; a discovered list is not a generation test.
+      if (body.connectionId) {
+        const now = new Date().toISOString();
+        for (const modelId of models) {
+          ctx.db.prepare(
+            `INSERT INTO models (id, connection_id, model_id, verified_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(connection_id, model_id) DO UPDATE SET verified_at = excluded.verified_at`,
+          ).run(newId("mdl"), body.connectionId, modelId, now);
+        }
+        if (models.length > 0) {
+          ctx.db.prepare("UPDATE connections SET verified_features_json = ?, updated_at = ? WHERE id = ?")
+            .run(JSON.stringify({ modelsListed: models.length, listedAt: now }), now, body.connectionId);
+        }
+      }
+      return { ok: true, models, disclosed: body.discloseBillable, inferenceTested: false };
+    } catch (err) {
+      return { ok: false, error: String(err), inferenceTested: false };
+    }
+  });
+
+  app.post("/api/v1/connections/:id/models", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(SaveModelCatalogRequest, request.body, reply);
+    if (!body) return;
+    const conn = repo.getConnection(id) as Record<string, unknown> | null;
+    if (!conn) return notFound(reply, "Connection not found");
+    if (body.defaultModelId != null && !body.modelIds.includes(body.defaultModelId)) {
+      return badRequest(reply, "Default model must be in the model catalog");
+    }
+    repo.setConnectionModels(id, body.modelIds, body.defaultModelId ?? null);
+    const now = new Date().toISOString();
+    for (const cap of body.capabilities ?? []) {
+      const existing = ctx.db.prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?").get(id, cap.modelId) as { id: string } | undefined;
+      const rowId = existing?.id ?? newId("mdl");
+      ctx.db.prepare(
+        `INSERT INTO models (id, connection_id, model_id, context_tokens, max_output_tokens, vision, tools, structured_output, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, model_id) DO UPDATE SET context_tokens = excluded.context_tokens, max_output_tokens = excluded.max_output_tokens,
+         vision = excluded.vision, tools = excluded.tools, structured_output = excluded.structured_output, verified_at = excluded.verified_at`,
+      ).run(rowId, id, cap.modelId, cap.contextTokens ?? null, cap.maxOutputTokens ?? null, cap.vision == null ? null : cap.vision ? 1 : 0, cap.tools == null ? null : cap.tools ? 1 : 0, cap.structuredOutput == null ? null : cap.structuredOutput ? 1 : 0, now);
+    }
+    return { ok: true, defaultModelId: body.defaultModelId ?? (conn["default_model_id"] as string | null) };
   });
 
   app.get("/api/v1/models", async () => ({ models: (ctx.db.prepare("SELECT * FROM models ORDER BY connection_id, model_id").all() as Array<Record<string, unknown>>).map(redactSecrets) }));

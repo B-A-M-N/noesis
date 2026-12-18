@@ -189,6 +189,40 @@ export class Repository {
     return this.db.prepare("SELECT * FROM branches WHERE chat_id = ? ORDER BY created_at").all(chatId) as BranchRow[];
   }
 
+  /**
+   * Ordered ancestor path for a branch: messages from head to root, returned
+   * root-first. Walks parent_message_id links with cycle protection. Branches
+   * inherit only ancestor records — siblings never appear.
+   */
+  ancestorPath(branchId: string, upToMessageId?: string | null): MessageRow[] {
+    const branch = this.getBranch(branchId);
+    if (!branch) return [];
+    const stopAt = upToMessageId ?? branch.head_message_id;
+    const visited = new Set<string>();
+    const chain: string[] = [];
+    let cursor: string | null = stopAt;
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      chain.push(cursor);
+      const row = this.db.prepare("SELECT parent_message_id FROM messages WHERE id = ?").get(cursor) as { parent_message_id: string | null } | undefined;
+      if (!row) break; // missing parent: stop at the broken edge
+      cursor = row.parent_message_id;
+    }
+    if (chain.length === 0) return [];
+    const placeholders = chain.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`)
+      .all(...chain) as MessageRow[];
+    // Root-first ordering.
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const ordered: MessageRow[] = [];
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const m = byId.get(chain[i]!);
+      if (m) ordered.push(m);
+    }
+    return ordered;
+  }
+
   createBranch(chatId: string, parentId: string | null, headMessageId: string | null): BranchRow {
     const id = newId("branch");
     const now = new Date().toISOString();
@@ -423,6 +457,28 @@ export class Repository {
 
   deleteConnection(id: string): void {
     this.db.prepare("DELETE FROM connections WHERE id = ?").run(id);
+  }
+
+  /** Replace the connection's model catalog and default model atomically. */
+  setConnectionModels(id: string, modelIds: string[], defaultModelId: string | null): void {
+    const now = new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      this.db.prepare("UPDATE connections SET model_ids_json = ?, default_model_id = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(modelIds), defaultModelId, now, id);
+      if (defaultModelId != null && !modelIds.includes(defaultModelId)) {
+        throw new Error("default model must be in the catalog");
+      }
+      this.db.prepare("DELETE FROM models WHERE connection_id = ?").run(id);
+      for (const modelId of modelIds) {
+        this.db
+          .prepare(
+            `INSERT INTO models (id, connection_id, model_id) VALUES (?, ?, ?)
+             ON CONFLICT(connection_id, model_id) DO NOTHING`,
+          )
+          .run(newId("mdl"), id, modelId);
+      }
+    });
+    tx();
   }
 
   // --- Usage ledger ---

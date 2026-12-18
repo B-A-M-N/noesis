@@ -98,6 +98,13 @@ describe("HTTP API", () => {
     expect(res.status).toBe(201);
     const body = (await res.json()) as { connection: Record<string, unknown> };
     expect(body.connection["secret_ref"]).toBe("[redacted]");
+    // Give the connection a default model: sends resolve it instead of
+    // silently falling back to an arbitrary connection (no implicit routing).
+    const setRes = await api(`/api/v1/connections/${body.connection["id"]}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["test-model"], defaultModelId: "test-model" }),
+    });
+    expect(setRes.status).toBe(200);
   });
 
   it("submit turn enqueues run and returns resolution", async () => {
