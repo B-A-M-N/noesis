@@ -191,3 +191,24 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm test:restore`: PASS
   - All 7 diagnostic probes: `04f6e46-{stream,state,browser}` (3/3, 13/13, 6/6 PASS), `32554ce-{stream,regenerate,check}` (9/9, 6/6, 8/8 PASS), `227e2694-check` (ALL PASS).
 - **Live / Deferred**: Live image/vision provider calls, `pnpm test:live`, FreeInference/staging gateways, real OAuth/PKCE, voice/audio, and PDF rasterization remain withheld/excluded.
+
+## e304bff Remediation — Image Privacy, Mask Geometry, Durable Execution & E2E (2026-12-18)
+
+- **Privacy, Scope, EXIF Stripping & Preview Alignment (`080a0a7`)**:
+  - `apps/server/src/storage/images.ts` & `routes/sources-mcp.ts`: detected EXIF/XMP/IPTC/tEXt metadata chunks (`hasMetadata`) so metadata-bearing images always emit a stripped `normalized_blob_ref` while clean upright PNGs preserve byte-identity.
+  - `apps/server/src/conversations/submit-turn.ts` & `context/assemble-turn.ts`: enforced chat/project scope on `imageSelections` (404 before mutation on cross-project access), required `mask_blob_ref` for `lasso`/`brush` selections (422), transmitted `normalizedBlobRef ?? blobRef` (EXIF-stripped), suppressed only the parent image attachment for crop-only selections while preserving companion attachments (`notes.txt`), and wired `imageSelections` into `POST /chats/:id/context/preview`.
+- **Single-Owner Durable Image Execution & Strict Review (`568e4d1`)**:
+  - Added `apps/server/src/runs/execute-image.ts` invoked exclusively by `RunWorker` (`worker.ts`) under lease/fencing with `reserveModelAttempt` → `markAttemptDispatched` → `settleAttemptReceipt` → `finalizeRunFenced` and `waitForImageRun` so overlapping same-key requests share one run and one provider call.
+  - Slimmed `apps/server/src/routes/images.ts`: removed direct provider I/O from HTTP handlers; atomic SQLite idempotency pre-claim + durable run creation for standalone and chat-linked image ops; required rasterized mask PNG for `lasso`/`brush` with authoritative bbox derived from selected pixels; `POST /restore` rejects `rejected` or unaccepted `candidate` revisions with `409`.
+- **Settings Capabilities, Model Picker, Lasso Rasterization, Scoped Selections & Reopen UI (`58f8af0`)**:
+  - `apps/web/src/hooks/useModelPicker.ts` preserved `vision` and `image_capabilities_json` on `ModelCatalogRow`.
+  - `apps/web/src/components/SettingsPanel.tsx` replaced the unavailable notice with per-model `Vision`, `Image generation`, `Edit`, and `Masked edit` controls persisting via `saveConnectionModels(..., { mode: "merge" })`.
+  - `apps/web/src/components/images/ImageWorkspace.tsx` rasterizes freehand `lasso` polygons and `brush` strokes to full-resolution masks (`maskBase64`), passes `parentAttachmentId` on `Ask about selection`, and hides `Restore` for non-accepted revisions.
+  - `apps/web/src/App.tsx` & `ContextPanel.tsx` scope selections by `draftScopeKey` (clearing on New chat / branch / project switches), share `computeEffectiveAttachmentIds` between Context preview and turn submit, and add a topbar `My images` reopen list persisting across reload.
+- **Desktop + Mobile Image Workflow E2E & Polish (`62aa0a1`)**:
+  - Added full browser E2E in `tests/e2e/app.spec.ts` covering lazy chunk non-load, Settings capability toggles, Create image, diagonal Lasso triangle mask + pixel preservation outside triangle, `Ask about selection`, `+ New chat` scope isolation, and `My images` reopen after reload (both desktop and mobile).
+- **Final Verification Gates**:
+  - `pnpm install --offline --frozen-lockfile`, `pnpm typecheck`, `pnpm lint` (0 errors, 0 warnings on tracked files), `pnpm build`: PASS
+  - `pnpm test`: **131/131** PASS | `pnpm test:integration`: **152/152** PASS | `pnpm test:e2e`: **28/28** PASS (14 desktop + 14 mobile) | `pnpm test:performance`: **2/2** PASS | `pnpm test:restore`: PASS
+  - All 11 diagnostic probes PASS (exit 0): `e304bff-{scope,region,execution,workflow}` (3/3, 10/10, 8/8, 7/7), `04f6e46-{stream,state,browser}` (3/3, 13/13, 6/6), `32554ce-{stream,regenerate,check}` (9/9, 6/6, 8/8), `227e2694-check` (15/15).
+- **Withheld / Excluded**: `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, real provider credentials, live OAuth/PKCE, voice/audio, and PDF rasterization.
