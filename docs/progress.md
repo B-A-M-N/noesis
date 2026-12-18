@@ -81,3 +81,21 @@ General-purpose WebUI addendum (A-E), implemented and verified on top of the rem
 - **E — Verification**: full DoD exercise script ran clean-install → preset connection → 3-turn chat (provider saw exactly the selected model + credential) → branch/fork → temp/memory/draft → graceful restart (messages, branches, fork, session, memory all survive).
 
 New tests: addendum-a (5), addendum-b (5), addendum-c (6). E2E updated for the connect flow: 16/16 pass. Suite totals: 102 unit, 91 integration, 16 e2e, performance 2, restore passed.
+
+## Consolidated HI-port brief rounds (2026-12-18)
+
+Executed the Noesis-Implementation-and-HI-Port brief (§1, §4, §5, §6, §10) on top of round-3 remediation (3ccc409):
+
+- **§4.1 SSE framing** (1af6618): SseParser pending-CR held across pushes; event blocks span from the last blank line; field-level CR stripped. Exhaustive byte-split test (38 splits, CRLF + UTF-8) plus one-byte-per-push; repro at split 13 fixed.
+- **§4.2 Tool-call correlation** (43ee5fc): Responses item_id→call_id accumulator (complete-at-done, exactly-once, incomplete never dispatches); Chat Completions choice+tool-index slot keying (index 0 is a key); synthetic trace + interleave tests.
+- **§4.2 dispatch authorization** (2a7b611): dispatchTools via public approvedTools(); per-request alias map (manufactured names get correlated errors, no I/O); receipts clear outcome_unknown; migration 5 messages.parts_json persists correlated tool_call/tool_result pairs.
+- **§1 send lifecycle** (dba2eb8): discriminated submit result — composer clears only on acceptance; ordered multi-file attachment intake with bounded concurrency, paste/drop, per-item retry; e2e asserts removed marker absent from provider body with retained positive control.
+- **§5.1 attempt authority**: both attempt paths reserve→dispatch→receipt; recovery only relabels expired-lease attempts (unchanged, verified).
+- **§2 scoped sources + FilePicker** (5fc1d98, c171e2c): listScopedSources (chat-owned/library/project); GET /sources?chatId=; shared FilePicker (search, sort-preserving-selection, bounded escaped preview, Escape); turn acceptance rejects out-of-scope source IDs 404 before mutation or I/O.
+- **§3 authoritative context assembly** (10f0a83): assembleRequest in packages/runtime shared by dispatch and GET /chats/:id/context; preview read-only, zero inference calls, dispatch matches reported ancestry.
+- **§4 response controls** (5604283, ac5b579): message DTO serialization (settings/usage reach the client); finishReason persisted; collapsed response details (model/reasoning/finish/outcome/tokens); Continue highlights on length stop; temperature/topP/maxOutputTokens frozen per turn and transmitted (omitted stays off the wire).
+- **§6 context controls** (be67151): migration 6 context_excluded + PATCH endpoint; pins and exclusions flow through the authoritative assembly (reversible, reported); sourceVersionIds frozen at acceptance — refresh never substitutes content mid-conversation, vanished version fails visibly.
+
+Gates at be67151: typecheck 0, lint 0, build ok, unit 111, integration 118, e2e 20/20, restore PASS (5 fixtures), performance p95 ≈ 28 ms, Noesis-227e2694-check 15/15 exit 0. Commits 1af6618…be67151.
+
+Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture exists, no live claim), image/voice modalities (declared unavailable in UI), live provider inference (opt-in only), Anthropic Messages adapter (not started — marked unavailable rather than routed through Chat).
