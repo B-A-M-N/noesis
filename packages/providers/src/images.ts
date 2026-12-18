@@ -123,7 +123,7 @@ export class OpenAiImagesAdapter {
   }
 
   private authHeaders(): Record<string, string> {
-    const headers: Record<string, string> = { ...(this.config.headers ?? {}) };
+    const headers: Record<string, string> = { ...this.config.headers };
     if (this.config.apiKey) headers["authorization"] = `Bearer ${this.config.apiKey}`;
     return headers;
   }

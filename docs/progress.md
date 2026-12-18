@@ -167,3 +167,27 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm test:restore`: PASS
   - Diagnostic probes: `Noesis-32554ce-stream.mjs` (9/9 PASS), `Noesis-32554ce-regenerate.mjs` (6/6 PASS), `Noesis-32554ce-check.mjs` (8/8 PASS), `Noesis-227e2694-check.mjs` (ALL PASS).
 - **Withheld / Deferred**: Live provider inference (`pnpm test:live`), FreeInference/FreeInferenceStaging live gateways, real OAuth/PKCE, audio/voice input, image generation, and PDF rasterization remain intentionally withheld/unavailable without live credentials or extra runtime dependencies.
+
+## 04f6e46 Remediation + Complete Image Workflow Stages 1–3 (2026-12-18)
+
+- **04f6e46 remediation (`95964ab`, `460e069`, `58ae90e`, `026ff6d`, `2090b69`, `2efc05a`)**:
+  - **Continue, Inherited Edit & Regenerate**: Enforced tip-only resumable Continue (`409` on stale head, `422` on completed answers, atomic CAS inside tx, history-only assembly without synthetic empty user draft), `ancestorPath` membership for inherited edits on regenerated branches, and explicit cap/model preservation on Regenerate.
+  - **Shared Budget Holds**: Preserved unresolved token reservations on `uncertain` and usage-less `received` attempts (`dispatch-attempt.ts`) so explicit hard caps are never reissued when a provider omits usage frames.
+  - **Import DAG & Stream Termination**: Extracted topological DAG validator (`apps/server/src/conversations/import-chat.ts`) validating branch + message graphs independently (handling child-before-parent arrays and rejecting branch cycles/missing parents atomically with 422); buffered pre-ID tool argument fragments per slot and ended iterator immediately on `[DONE]` before transport EOF (`packages/providers/src/chat-completions.ts`).
+  - **WebUI & Deterministic Cancel**: Fixed Composer preset range replacement (`abXYZcd` → `abINSERTcd`), extracted `CommandPalette.tsx` with ArrowDown/ArrowUp/Enter/Escape keyboard nav, and stabilized `remediation.test.ts` F2 cancel test with a deterministic HTTP latch barrier + separate 409 stale-version check (3/3 consecutive passes).
+- **Image Workflow Stages 1–3 (`9af31af`, `ef79719`, `e707861`, `0d9f4b3`)**:
+  - **Stage 1 (Authoritative Decode & Backup Retention)**: Added `sharp` strictly to `@noesis/server` (`apps/server/src/storage/images.ts`) with 10 MiB / 8,192px / 32M-pixel / concurrency-4 bounds, EXIF upright normalization, metadata-stripped derivatives, `GET /api/v1/attachments/:id/content`, vision capability guard (`vision=0` → 422), Migration 10 (`image_assets`, `image_revisions`, `image_selections`, `models.image_capabilities_json`, `settings.default_image_model_ref_id`), and fixed `backup-service.ts` `retainedBlobHashes()` to retain standalone image attachments, revisions, and masks while excluding temporary-only blobs.
+  - **Stage 2 (Contextual Image Workspace & Region Analysis)**: Added pure view-transform geometry (`apps/web/src/components/images/geometry.ts`), lazily code-split `ImageWorkspace.tsx` (`15.90 kB` / `4.88 kB` gzipped — never loaded on ordinary text chat), pan/zoom/point/rect/brush/lasso tools, side-by-side compare (zero model calls), persisted selections, and server-side `cropRegionPng` isolating selected quadrant pixels without leaking outside regions.
+  - **Stage 3 (OpenAI Images Generation & RGBA Regional Editing)**: Added `OpenAiImagesAdapter` (`packages/providers/src/images.ts`) for `POST /images/generations` (JSON) and `POST /images/edits` (multipart) rejecting URL-only responses; added thin authenticated `apps/server/src/routes/images.ts` reusing durable runs/attempts/budgets, `toOpenAiAlphaMaskPng`, local 4-channel RGBA `compositeAndVerifyMaskedEdit` (catching alpha-only leaks outside the mask), explicit candidate Accept (with two-tab CAS 409) / Reject / non-destructive Restore, and Composer thumbnail/paste/Create-image controls.
+- **Final Verification Gates**:
+  - `pnpm install --offline --frozen-lockfile`: PASS
+  - `pnpm typecheck`: PASS
+  - `pnpm lint`: PASS (0 errors, 0 warnings on tracked code)
+  - `pnpm build`: PASS (`ImageWorkspace` code-split into lazy chunk)
+  - `pnpm test`: **131/131** unit tests PASS (10 files)
+  - `pnpm test:integration`: **152/152** integration tests PASS (22 files)
+  - `pnpm test:e2e`: **26/26** Playwright browser tests PASS (13 desktop + 13 mobile)
+  - `pnpm test:performance`: **2/2** PASS
+  - `pnpm test:restore`: PASS
+  - All 7 diagnostic probes: `04f6e46-{stream,state,browser}` (3/3, 13/13, 6/6 PASS), `32554ce-{stream,regenerate,check}` (9/9, 6/6, 8/8 PASS), `227e2694-check` (ALL PASS).
+- **Live / Deferred**: Live image/vision provider calls, `pnpm test:live`, FreeInference/staging gateways, real OAuth/PKCE, voice/audio, and PDF rasterization remain withheld/excluded.
