@@ -174,12 +174,13 @@ export class RunWorker {
             }),
           );
 
-      // Per-request alias map: model-visible names to exact server+tool.
-      const toolAliasMap = this.buildToolAliasMap();
+      // One authorized enumeration for both wire tools and alias resolution.
+      const turnTools = this.resolveTurnTools();
+      const toolAliasMap = turnTools.aliasMap;
 
       const dispatch: DispatchRequest = {
         messages: dispatchState.messages,
-        tools: this.dispatchTools(run.branch_id),
+        tools: turnTools.tools,
         model: modelId,
         effortSelection,
         detail: (frozen.detail as "adaptive") ?? "adaptive",
@@ -941,44 +942,32 @@ export class RunWorker {
   }
 
   /** Approved MCP tools bound to this branch's chat scope, as dispatch tool schemas. */
-  private dispatchTools(_branchId: string): DispatchRequest["tools"] {
-    // Only the public approvedTools() surface is used; the private discovery
-    // cache is never cast into. Disabled servers are excluded.
+  /**
+   * Resolve this turn's tools once. One authorized enumeration produces both
+   * the wire definitions and the per-request alias map (provider-safe alias
+   * to the exact server and tool). Disabled servers and unapproved tools are
+   * excluded; the model can only select among these and can never choose a
+   * server by manufacturing a name.
+   */
+  private resolveTurnTools(): { tools: DispatchRequest["tools"]; aliasMap: Map<string, { serverId: string; toolName: string }> } {
     const tools: DispatchRequest["tools"] = [];
+    const aliasMap = new Map<string, { serverId: string; toolName: string }>();
     try {
       for (const config of this.ctx.mcp.listConfigs()) {
         if (config.disabled) continue;
         for (const tool of this.ctx.mcp.approvedTools(config.id)) {
           tools.push({ name: tool.namespacedName, description: tool.description, inputSchema: tool.inputSchema });
+          // Collision check: identical namespaced names across configs must
+          // not silently alias to one server.
+          if (!aliasMap.has(tool.namespacedName)) {
+            aliasMap.set(tool.namespacedName, { serverId: config.id, toolName: tool.name });
+          }
         }
       }
     } catch {
       // MCP unavailable: dispatch without tools.
     }
-    return tools;
-  }
-
-  /**
-   * Build the per-request alias map for this dispatch: provider-safe aliases
-   * (namespaced names) to the exact server and tool. The model can only
-   * select among these; it can never choose a server by manufacturing a name.
-   */
-  private buildToolAliasMap(): Map<string, { serverId: string; toolName: string }> {
-    const map = new Map<string, { serverId: string; toolName: string }>();
-    try {
-      for (const config of this.ctx.mcp.listConfigs()) {
-        if (config.disabled) continue;
-        for (const tool of this.ctx.mcp.approvedTools(config.id)) {
-          // Collision check: identical namespaced names across configs must
-          // not silently alias to one server.
-          if (map.has(tool.namespacedName)) continue;
-          map.set(tool.namespacedName, { serverId: config.id, toolName: tool.name });
-        }
-      }
-    } catch {
-      // MCP unavailable: empty map.
-    }
-    return map;
+    return { tools, aliasMap };
   }
 
   /** Store or replace the structured tool-call parts of the assistant message. */
