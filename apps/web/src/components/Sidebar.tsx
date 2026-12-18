@@ -264,13 +264,16 @@ export function Sidebar({
               {projects.map((p) => (
                 <div
                   key={p.id}
-                  className={`chat-item ${p.id === activeProjectId ? "active" : ""}`}
-                  style={{ display: "flex", alignItems: "center", gap: 4 }}
+                  className={`project-item ${p.id === activeProjectId ? "active" : ""}`}
+                  style={{ display: "flex", alignItems: "center", gap: 4, padding: "2px 4px", borderRadius: 6 }}
                 >
                   <button
                     className="btn ghost"
                     style={{ flex: 1, justifyContent: "flex-start", padding: "4px 6px", textAlign: "left", overflow: "hidden" }}
-                    onClick={() => onSelectProject(p.id)}
+                    onClick={() => {
+                      onSelectProject(p.id);
+                      onClose();
+                    }}
                   >
                     <span>{p.icon || "📁"}</span>{" "}
                     <span className="title">{p.name}</span>

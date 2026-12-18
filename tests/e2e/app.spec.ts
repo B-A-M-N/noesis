@@ -431,3 +431,191 @@ test("§1 A & B: toggle Subagents as last action after typing and retry preserve
     closeProvider();
   }
 });
+
+test("§2.3 lost-acknowledgement retry (route.fetch -> 202 -> abort delivery -> retry replays exact IDs)", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  const http = await import("node:http");
+  let providerCalls = 0;
+  const provider = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      providerCalls += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "LOST_ACK_SINGLE_REPLY" } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  const port = await new Promise<number>((resolve) =>
+    provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)),
+  );
+  const modelId = `lostack-${process.pid}-${Date.now()}`;
+  let closed = false;
+  const closeProvider = () => { if (!closed) { closed = true; provider.close(); provider.closeAllConnections?.(); } };
+
+  try {
+    await page.request.post("/api/v1/connections", {
+      data: { name: `lostack-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId },
+    });
+    await page.reload();
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 });
+    const own = picker.locator("option", { hasText: modelId }).first();
+    const label = (await own.textContent())?.trim();
+    if (label) await picker.selectOption({ label });
+
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    const input = page.locator("textarea[aria-label='Message input']");
+    await expect(input).toBeEnabled({ timeout: 10_000 });
+
+    let firstAccepted: { runId: string; userMessageId: string } | null = null;
+    let replayResponse: { runId: string; userMessageId: string } | null = null;
+    let intercepted = false;
+
+    await page.route("**/api/v1/chats/*/turns", async (route) => {
+      const postData = route.request().postDataJSON() as Record<string, unknown>;
+      if (!intercepted && postData["text"] === "LOST_ACK_TURN") {
+        intercepted = true;
+        // Forward to the REAL test server, assert 202 acceptance, then drop delivery to the browser!
+        const upstream = await route.fetch();
+        expect(upstream.status()).toBe(202);
+        firstAccepted = (await upstream.json()) as { runId: string; userMessageId: string };
+        await route.abort("failed");
+        return;
+      }
+      if (intercepted && postData["text"] === "LOST_ACK_TURN") {
+        const upstream = await route.fetch();
+        expect(upstream.status()).toBe(202);
+        const bodyText = await upstream.text();
+        replayResponse = JSON.parse(bodyText) as { runId: string; userMessageId: string };
+        await route.fulfill({ response: upstream, body: bodyText });
+        return;
+      }
+      await route.continue();
+    });
+
+    await input.fill("LOST_ACK_TURN");
+    await page.getByRole("button", { name: "Send message" }).click();
+    // Wait for the aborted network failure to surface before asserting & retrying
+    await expect(page.locator(".error-banner")).toBeVisible({ timeout: 10_000 });
+    await expect(input).toHaveValue("LOST_ACK_TURN");
+    expect(firstAccepted).not.toBeNull();
+
+    // Retry from UI: replays exact same runId & userMessageId, zero duplicate provider call!
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.locator("article.message", { hasText: "LOST_ACK_SINGLE_REPLY" }).first()).toBeVisible({ timeout: 30_000 });
+
+    expect(replayResponse).not.toBeNull();
+    expect(replayResponse!.runId).toBe(firstAccepted!.runId);
+    expect(replayResponse!.userMessageId).toBe(firstAccepted!.userMessageId);
+    expect(providerCalls).toBe(1);
+    expect(await page.locator("article.message", { hasText: "LOST_ACK_TURN" }).count()).toBe(1);
+  } finally {
+    closeProvider();
+  }
+});
+
+test("§3 & §4 end-to-end: empty-state lazy chat via native Anthropic Messages, Context panel, Documents edit/restore/export, Projects UI", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  const http = await import("node:http");
+  const anthropicBodies: Array<Record<string, unknown>> = [];
+  const anthropic = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.url?.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "claude-fixture-1" }] }));
+        return;
+      }
+      anthropicBodies.push(JSON.parse(body) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 12 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ANTHROPIC_REV1_SENTINEL" } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 9 } })}\n\n`);
+      res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+      res.end();
+    });
+  });
+  const port = await new Promise<number>((resolve) =>
+    anthropic.listen(0, "127.0.0.1", () => resolve((anthropic.address() as { port: number }).port)),
+  );
+  const modelId = `claude-fixture-${process.pid}-${Date.now()}`;
+  let closed = false;
+  const closeAnthropic = () => { if (!closed) { closed = true; anthropic.close(); anthropic.closeAllConnections?.(); } };
+
+  try {
+    await page.request.post("/api/v1/connections", {
+      data: {
+        name: `Anthropic-${modelId}`,
+        kind: "anthropic_messages",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "sk-ant-fixture",
+        modelIds: [modelId],
+        defaultModelId: modelId,
+      },
+    });
+    await page.reload();
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 });
+    const own = picker.locator("option", { hasText: modelId }).first();
+    const label = (await own.textContent())?.trim();
+    if (label) await picker.selectOption({ label });
+
+    // §3.1: Type directly on empty state WITHOUT clicking "+ New chat" (lazy chat creation!)
+    const input = page.locator("textarea[aria-label='Message input']");
+    await expect(input).toBeEnabled({ timeout: 10_000 });
+    await input.fill("Hello native Anthropic");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.locator("article.message", { hasText: "ANTHROPIC_REV1_SENTINEL" }).first()).toBeVisible({ timeout: 30_000 });
+    expect(anthropicBodies.length).toBe(1);
+
+    // §3.5: Open Context panel and confirm preview renders without extra inference calls
+    await page.getByRole("button", { name: "Toggle context panel" }).click();
+    await expect(page.locator("aside[aria-label='Context inspector']")).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator("aside[aria-label='Context inspector']")).toContainText("Messages:");
+    expect(anthropicBodies.length).toBe(1);
+    await page.getByRole("button", { name: "Close context panel" }).click();
+
+    // §3.6: Save answer as document, edit to rev 2, restore rev 1 as rev 3, and verify JSON export bytes
+    await page.getByRole("button", { name: "Save as document" }).first().click();
+    const docPanel = page.locator("aside[aria-label='Document workspace']");
+    await expect(docPanel).toBeVisible({ timeout: 10_000 });
+    const secText = docPanel.locator("textarea[aria-label='Section 1 text']");
+    await expect(secText).toHaveValue(/ANTHROPIC_REV1_SENTINEL/, { timeout: 10_000 });
+
+    await secText.fill("DOC_REV2_EDITED_SENTINEL");
+    await docPanel.getByRole("button", { name: "Save revision" }).click();
+    await expect(docPanel).toContainText("Saved revision 2", { timeout: 10_000 });
+
+    // Switch to r1 and restore as r3
+    await docPanel.locator("select[aria-label='Document revision']").selectOption("1");
+    await docPanel.getByRole("button", { name: "Restore r1" }).click();
+    await expect(docPanel).toContainText("Restored revision 1 as revision 3", { timeout: 10_000 });
+
+    // Download JSON export and parse actual bytes
+    const downloadPromise = page.waitForEvent("download");
+    await docPanel.getByRole("button", { name: "Export JSON" }).click();
+    const download = await downloadPromise;
+    const dlPath = await download.path();
+    expect(dlPath).toBeTruthy();
+    const fs = await import("node:fs");
+    const exported = JSON.parse(fs.readFileSync(dlPath!, "utf8")) as { revision: number; sections: Array<{ text: string }> };
+    expect(exported.revision).toBe(3);
+    expect(exported.sections[0]?.text).toContain("ANTHROPIC_REV1_SENTINEL");
+    await page.getByRole("button", { name: "Close document panel" }).click();
+
+    // §3.4: Create a Project through the Sidebar UI
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "New project" }).click();
+    await page.locator("input[aria-label='Project name']").fill("Alpha Project");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(page.locator("h1")).toContainText("Alpha Project", { timeout: 10_000 });
+  } finally {
+    closeAnthropic();
+  }
+});

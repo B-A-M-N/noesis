@@ -23,12 +23,19 @@ export function useBranchAttachments(
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const attachGeneration = useRef(0);
+  const prevBranchRef = useRef<string | null | undefined>(branchId);
 
-  // Switching branches invalidates any in-flight upload.
+  // Switching from one real branch to a different branch invalidates any
+  // in-flight upload. Transitioning from `null` (empty state) to the first
+  // lazily created branch preserves files the user just attached.
   useEffect(() => {
-    attachGeneration.current += 1;
-    setAttachments([]);
-    setAttachError(null);
+    const prev = prevBranchRef.current;
+    prevBranchRef.current = branchId;
+    if (prev != null && prev !== branchId) {
+      attachGeneration.current += 1;
+      setAttachments([]);
+      setAttachError(null);
+    }
   }, [branchId]);
 
   const intakeFiles = useCallback(

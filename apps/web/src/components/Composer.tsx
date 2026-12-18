@@ -117,17 +117,28 @@ export function Composer({
     textareaRef.current?.focus();
   }, [draftSeed]);
 
-  // Restore the saved draft when the branch changes.
+  // Restore the saved draft when switching between real branches.
+  // When transitioning from empty state (null) to a newly created branch,
+  // preserve any text the user already typed before the branch arrived.
+  const prevBranchIdRef = useRef<string | null | undefined>(branchId);
   useEffect(() => {
+    const prev = prevBranchIdRef.current;
+    prevBranchIdRef.current = branchId;
     let cancelled = false;
-    pendingKeyRef.current = null;
+    if (prev != null && prev !== branchId) {
+      pendingKeyRef.current = null;
+    }
     if (!branchId) return;
     api
       .listDrafts()
       .then((res) => {
         if (!cancelled) {
           const mine = res.drafts.find((d) => d.branch_id === branchId);
-          setText(mine?.text ?? "");
+          if (prev != null && prev !== branchId) {
+            setText(mine?.text ?? "");
+          } else if (mine?.text) {
+            setText((curr) => (curr.length > 0 ? curr : mine.text));
+          }
         }
       })
       .catch(() => {});

@@ -119,22 +119,24 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
     };
   }
 
-  // Unknown capability: Auto permits ordinary default chat without fabricating a
-  // reasoning parameter on the wire; explicit overrides forward honestly with a note.
+  // Unknown capability: Auto permits ordinary default chat (effective baseline
+  // without transmitting a fabricated wire field on an unverified model).
   if (requested === "auto" || requested === "off") {
     const resolution = resolveReasoning({
-      capability: { kind: "none" },
-      turnOverride: "auto",
+      capability: requested === "off" ? { kind: "none" } : { kind: "enum", levels: ["low", "medium", "high", "max"] },
+      turnOverride: requested === "off" ? "auto" : "auto",
       workScope: input.workScope,
       detail: input.detail,
       task: { complex: input.workScope !== "chat", evidenceInScope: input.evidenceInScope ?? false },
       responseAllowance: effectiveAllowance,
     });
+    const sel = toEffortSelection(resolution);
     return {
       ok: true,
       selection: {
-        ...toEffortSelection(resolution),
+        ...sel,
         requested,
+        wire: null, // Never fabricate a wire parameter on an unverified model
         explanation:
           requested === "off"
             ? "Reasoning disabled by request."
