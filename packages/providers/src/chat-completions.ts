@@ -1,0 +1,300 @@
+import type {
+  DispatchRequest,
+  PortableMessage,
+  ProviderError,
+  StreamChunk,
+  StreamHandle,
+} from "@noesis/contracts";
+import { BaseAdapter, SseParser, truncateForLog } from "./sse.js";
+
+interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | Array<Record<string, unknown>> | null;
+  tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
+  tool_call_id?: string;
+  name?: string;
+}
+
+function toChatMessages(messages: PortableMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const m of messages) {
+    if (m.role === "system") {
+      out.push({ role: "system", content: m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("\n") });
+      continue;
+    }
+    const toolCalls = m.parts.filter((p) => p.kind === "tool_call");
+    const textParts = m.parts.filter((p) => p.kind === "text" || p.kind === "image");
+    if (m.role === "tool") {
+      for (const p of m.parts) {
+        if (p.kind === "tool_result") {
+          out.push({ role: "tool", tool_call_id: p.callId, content: p.content });
+        }
+      }
+      continue;
+    }
+    const content: ChatMessage["content"] =
+      textParts.length === 1 && textParts[0]?.kind === "text"
+        ? textParts[0].text
+        : textParts.map((p) => {
+            if (p.kind === "text") return { type: "text", text: p.text };
+            return { type: "image_url", image_url: { url: `data:${p.mediaType};base64,${p.data}` } };
+          });
+    const msg: ChatMessage = { role: m.role as "user" | "assistant", content };
+    if (toolCalls.length > 0) {
+      msg.tool_calls = toolCalls.map((p) => ({
+        id: p.id,
+        type: "function" as const,
+        function: { name: p.name, arguments: JSON.stringify(p.arguments) },
+      }));
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
+function buildBody(request: DispatchRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: request.model,
+    stream: true,
+    messages: toChatMessages(request.messages),
+    max_tokens: request.maxOutputTokens,
+  };
+  if (request.tools.length > 0) {
+    body["tools"] = request.tools.map((t) => ({
+      type: "function",
+      function: { name: t.name, description: t.description, parameters: t.inputSchema },
+    }));
+    body["tool_choice"] = "auto";
+  }
+  const wire = request.effortSelection.wire;
+  if (wire) {
+    // Compatible endpoints vary; pass the mapped field through at top level.
+    body[wire.field] = wire.value;
+  }
+  if (request.temperature != null) body["temperature"] = request.temperature;
+  return body;
+}
+
+function mapHttpError(status: number, bodyText: string): ProviderError {
+  if (status === 401 || status === 403) {
+    return { code: "auth_failed", message: "The provider rejected the credential. Check the connection's API key.", retryable: false, httpStatus: status };
+  }
+  if (status === 429) {
+    return { code: "rate_limited", message: "The provider rate-limited this request. Wait and retry.", retryable: true, httpStatus: status };
+  }
+  if (status === 400 || status === 422) {
+    const lower = bodyText.toLowerCase();
+    if (lower.includes("context") && (lower.includes("length") || lower.includes("token"))) {
+      return { code: "context_overflow", message: "The conversation exceeds this model's context window.", retryable: false, httpStatus: status };
+    }
+    if (lower.includes("effort") || lower.includes("reasoning") || lower.includes("thinking")) {
+      return { code: "unsupported_setting", message: "The provider rejected the reasoning setting for this model.", retryable: false, httpStatus: status };
+    }
+    return { code: "malformed_response", message: "The provider rejected the request as invalid.", retryable: false, httpStatus: status };
+  }
+  if (status >= 500) {
+    return { code: "server_error", message: "The provider returned a server error. Retry may succeed.", retryable: true, httpStatus: status };
+  }
+  return { code: "unknown", message: `Provider returned HTTP ${status}.`, retryable: status >= 500, httpStatus: status };
+}
+
+export class ChatCompletionsAdapter extends BaseAdapter {
+  readonly id = "chat_completions";
+
+  async stream(request: DispatchRequest, signal: AbortSignal): Promise<StreamHandle> {
+    const url = `${this.config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl()(url, {
+        method: "POST",
+        headers: this.authHeaders(),
+        body: JSON.stringify(buildBody(request)),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) return { chunks: emptyIterable(), cancel: () => {} };
+      throw {
+        code: "connection_failed",
+        message: `Could not reach the provider endpoint: ${truncateForLog(String(err))}`,
+        retryable: true,
+      } satisfies ProviderError;
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      signal.removeEventListener("abort", onAbort);
+      throw mapHttpError(res.status, text);
+    }
+    if (!res.body) {
+      signal.removeEventListener("abort", onAbort);
+      throw { code: "premature_eof", message: "The provider response had no body.", retryable: true } satisfies ProviderError;
+    }
+
+    const parser = new SseParser();
+    const reader = res.body.getReader();
+    let finished = false;
+    let sawTerminal = false;
+    // eslint-disable-next-line typescript/no-this-alias -- async generator method has its own `this`
+    const self = this;
+
+    const chunks: AsyncIterable<StreamChunk> = {
+      async *[Symbol.asyncIterator]() {
+        try {
+          while (!finished && !signal.aborted) {
+            let result: ReadableStreamReadResult<Uint8Array>;
+            try {
+              result = await reader.read();
+            } catch (err) {
+              if (signal.aborted) break;
+              throw {
+                code: "connection_failed",
+                message: `Stream read failed: ${truncateForLog(String(err))}`,
+                retryable: true,
+              } satisfies ProviderError;
+            }
+            if (result.done) {
+              if (!sawTerminal) {
+                for (const evt of parser.flush()) {
+                  const chunk = self.translateEvent(evt);
+                  if (chunk) yield chunk;
+                }
+                yield { kind: "finish", reason: "unknown" };
+              }
+              break;
+            }
+            const events = parser.push(result.value);
+            for (const evt of events) {
+              if (evt.data === "[DONE]") {
+                sawTerminal = true;
+                yield { kind: "finish", reason: "stop" };
+                continue;
+              }
+              const chunk = self.translateEvent(evt);
+              if (chunk) {
+                if (chunk.kind === "finish") sawTerminal = true;
+                yield chunk;
+              }
+            }
+          }
+        } finally {
+          finished = true;
+          signal.removeEventListener("abort", onAbort);
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+        }
+      },
+    };
+
+    return {
+      chunks,
+      cancel: () => {
+        controller.abort();
+      },
+    };
+  }
+
+  private translateEvent(evt: { data: string }): StreamChunk | null {
+    if (evt.data.trim() === "") return null;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(evt.data);
+    } catch {
+      return null;
+    }
+    if (obj == null || typeof obj !== "object" || Array.isArray(obj)) return null;
+    const o = { ...(obj as Record<string, unknown>) };
+    const choices = o["choices"];
+    if (!Array.isArray(choices) || choices.length === 0) {
+      // Some endpoints surface errors inside a 200 stream.
+      const err = o["error"];
+      if (err && typeof err === "object" && !Array.isArray(err)) {
+        const e = { ...(err as Record<string, unknown>) };
+        throw {
+          code: "server_error",
+          message: typeof e["message"] === "string" ? e["message"] : "Provider stream error.",
+          retryable: true,
+        } satisfies ProviderError;
+      }
+      return null;
+    }
+    if (typeof choices[0] !== "object" || choices[0] === null) return null;
+    const choice: Record<string, unknown> = choices[0];
+    const delta = typeof choice["delta"] === "object" && choice["delta"] !== null ? (choice["delta"] as Record<string, unknown>) : {};
+    const out: StreamChunk[] = [];
+
+    const content = delta["content"];
+    if (typeof content === "string" && content.length > 0) out.push({ kind: "delta", text: content });
+
+    const reasoning = delta["reasoning"] ?? delta["reasoning_content"] ?? delta["thinking"];
+    if (typeof reasoning === "string" && reasoning.length > 0) out.push({ kind: "reasoning_delta", text: reasoning });
+
+    const toolCalls = delta["tool_calls"];
+    if (Array.isArray(toolCalls)) {
+      for (const tc of toolCalls) {
+        if (tc == null || typeof tc !== "object" || Array.isArray(tc)) continue;
+        const t: Record<string, unknown> = tc;
+        const fn = typeof t["function"] === "object" && t["function"] !== null ? (t["function"] as Record<string, unknown>) : undefined;
+        const id = typeof t["id"] === "string" ? t["id"] : "";
+        const name = fn && typeof fn["name"] === "string" ? fn["name"] : null;
+        const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
+        if (id || name) out.push({ kind: "tool_call_delta", callId: id, name, argumentsDelta: args });
+      }
+    }
+
+    const usage = o["usage"];
+    if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+      const u = { ...(usage as Record<string, unknown>) };
+      out.push({
+        kind: "usage",
+        usage: {
+          inputTokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
+          outputTokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
+          reasoningTokens: null,
+        },
+      });
+    }
+
+    const finish = choice["finish_reason"];
+    if (typeof finish === "string" && finish.length > 0) {
+      const reason =
+        finish === "stop" ? "stop"
+        : finish === "length" ? "length"
+        : finish === "tool_calls" || finish === "function_call" ? "tool_calls"
+        : finish === "content_filter" ? "content_filter"
+        : "unknown";
+      out.push({ kind: "finish", reason });
+    }
+
+    for (const chunk of out) this.pendingTail.push(chunk);
+    return this.pendingTail.shift() ?? null;
+  }
+
+  private pendingTail: StreamChunk[] = [];
+
+  async listModels(): Promise<string[]> {
+    const url = `${this.config.baseUrl.replace(/\/+$/, "")}/models`;
+    const res = await this.fetchImpl()(url, { headers: this.authHeaders() });
+    if (!res.ok) throw mapHttpError(res.status, await res.text().catch(() => ""));
+    const body = (await res.json().catch(() => null)) as { data?: unknown } | null;
+    const data = Array.isArray(body?.data) ? body.data : [];
+    return data
+      .map((m) => (m && typeof m === "object" && typeof (m as Record<string, unknown>)["id"] === "string" ? ((m as Record<string, unknown>)["id"] as string) : null))
+      .filter((x): x is string => x !== null);
+  }
+}
+
+function emptyIterable(): AsyncIterable<StreamChunk> {
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: () => Promise.resolve({ done: true, value: undefined as never }),
+    }),
+  };
+}

@@ -1,0 +1,124 @@
+import type Database from "better-sqlite3";
+import type { SourceService, SourceRecord, SourceSnapshot, EvidenceRecord } from "@noesis/sources";
+import type { BlobStore } from "../storage/blobs.js";
+
+/**
+ * SQLite persistence for sources, immutable versions, and evidence.
+ *
+ * Source content is stored in the content-addressed blob store; the
+ * source_versions table references it by blob hash. On startup the server
+ * hydrates the in-memory SourceService so search and citation resolution
+ * survive a restart.
+ */
+
+interface SourceVersionRow {
+  id: string;
+  source_id: string;
+  content_hash: string;
+  blob_ref: string;
+  byte_size: number;
+  line_count: number | null;
+  extraction_status: string;
+  parser_coverage_json: string | null;
+  issues_json: string | null;
+  total_bytes: number;
+  truncated: number;
+  observed_at: string;
+}
+
+/** Persist a source record. */
+export function persistSource(db: Database.Database, record: SourceRecord): void {
+  db.prepare(
+    `INSERT INTO sources (id, chat_id, project_id, title, kind, origin, locator, revision, access_scope, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at`,
+  ).run(
+    record.id, record.chatId, record.projectId, record.title, record.kind, record.origin,
+    record.locator, record.revision, record.accessScope, record.createdAt, record.updatedAt,
+  );
+}
+
+/** Persist an immutable source version. Content goes to the blob store. */
+export function persistSnapshot(db: Database.Database, blobs: BlobStore, snapshot: SourceSnapshot): void {
+  const content = JSON.stringify(snapshot);
+  const blobRef = blobs.put(content);
+  const byteSize = Buffer.byteLength(content, "utf8");
+  const lineCount = snapshot.files.reduce((sum, f) => sum + f.content.split("\n").length, 0);
+  db.prepare(
+    `INSERT INTO source_versions (id, source_id, content_hash, blob_ref, byte_size, line_count, extraction_status, parser_coverage_json, issues_json, total_bytes, truncated, observed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+  ).run(
+    snapshot.versionId, snapshot.sourceId, snapshot.contentHash, blobRef, byteSize, lineCount,
+    snapshot.extractionStatus, JSON.stringify(snapshot.parserCoverage), JSON.stringify(snapshot.issues),
+    snapshot.totalBytes, snapshot.truncated ? 1 : 0, new Date().toISOString(),
+  );
+}
+
+/** Persist an evidence excerpt. */
+export function persistEvidence(db: Database.Database, evidence: EvidenceRecord): void {
+  db.prepare(
+    `INSERT INTO excerpts (id, source_version_id, source_id, branch_id, locator, excerpt, capture_method, retrieved_at, truncated, symbol, line_start, line_end, page)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+  ).run(
+    evidence.id, evidence.sourceVersionId, evidence.sourceId, evidence.branchId, evidence.locator,
+    evidence.excerpt, evidence.captureMethod, evidence.retrievedAt, evidence.truncated ? 1 : 0,
+    evidence.symbol ?? null, evidence.lineStart ?? null, evidence.lineEnd ?? null, evidence.page ?? null,
+  );
+}
+
+/**
+ * Hydrate the in-memory SourceService from SQLite. Returns the counts loaded.
+ * Source content is read back from the blob store via blob_ref.
+ */
+export function hydrateSources(db: Database.Database, blobs: BlobStore, sources: SourceService): { sources: number; versions: number; evidence: number } {
+  const sourceRows = db.prepare("SELECT * FROM sources").all() as Array<Record<string, unknown>>;
+  const versionRows = db.prepare("SELECT * FROM source_versions").all() as SourceVersionRow[];
+  const evidenceRows = db.prepare("SELECT * FROM excerpts").all() as Array<Record<string, unknown>>;
+
+  const records: SourceRecord[] = sourceRows.map((r) => ({
+    id: r["id"] as string,
+    chatId: (r["chat_id"] as string | null) ?? null,
+    projectId: (r["project_id"] as string | null) ?? null,
+    title: r["title"] as string,
+    kind: r["kind"] as string,
+    origin: r["origin"] as string,
+    locator: r["locator"] as string,
+    revision: (r["revision"] as string | null) ?? null,
+    accessScope: r["access_scope"] as SourceRecord["accessScope"],
+    createdAt: r["created_at"] as string,
+    updatedAt: r["updated_at"] as string,
+  }));
+
+  const snapshots: SourceSnapshot[] = [];
+  for (const v of versionRows) {
+    const content = blobs.getText(v.blob_ref);
+    if (content == null) continue; // blob missing; skip this version
+    try {
+      const snapshot = JSON.parse(content) as SourceSnapshot;
+      snapshots.push(snapshot);
+    } catch {
+      // Corrupt blob; skip.
+    }
+  }
+
+  const evidenceRecords: EvidenceRecord[] = evidenceRows.map((r) => ({
+    id: r["id"] as string,
+    sourceVersionId: r["source_version_id"] as string,
+    sourceId: r["source_id"] as string,
+    branchId: r["branch_id"] as string,
+    locator: r["locator"] as string,
+    excerpt: r["excerpt"] as string,
+    captureMethod: r["capture_method"] as EvidenceRecord["captureMethod"],
+    retrievedAt: r["retrieved_at"] as string,
+    truncated: (r["truncated"] as number) === 1,
+    symbol: (r["symbol"] as string | null) ?? undefined,
+    lineStart: (r["line_start"] as number | null) ?? undefined,
+    lineEnd: (r["line_end"] as number | null) ?? undefined,
+    page: (r["page"] as number | null) ?? undefined,
+  }));
+
+  sources.restore({ sources: records, snapshots, evidence: evidenceRecords });
+  return { sources: records.length, versions: snapshots.length, evidence: evidenceRecords.length };
+}

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.noesis/
+*.tsbuildinfo
+.env
+noesis-master.key
+*.log
+.DS_Store
+coverage/
+test-results/
+playwright-report/
+blob-report/
+apps/web/dist/
+apps/server/dist/
+packages/*/dist/

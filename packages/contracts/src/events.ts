@@ -1,0 +1,180 @@
+import { z } from "zod";
+import { ID, ISO, RunState, Usage } from "./enums.js";
+
+export const RunEventType = z.enum([
+  "status",
+  "response.delta",
+  "tool.started",
+  "tool.finished",
+  "evidence.added",
+  "question.added",
+  "claim.added",
+  "decision.recorded",
+  "usage",
+  "input.required",
+  "document.revised",
+  "activity",
+  "terminal",
+]);
+export type RunEventType = z.infer<typeof RunEventType>;
+
+const EventBase = z.object({
+  runId: ID,
+  seq: z.number().int().nonnegative(),
+  type: RunEventType,
+  at: ISO,
+});
+
+export const RunEvent = z.discriminatedUnion("type", [
+  EventBase.extend({
+    type: z.literal("status"),
+    state: RunState,
+    stateVersion: z.number().int(),
+    note: z.string().nullable().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("response.delta"),
+    messageId: ID,
+    text: z.string(),
+  }),
+  EventBase.extend({
+    type: z.literal("tool.started"),
+    callId: ID,
+    tool: z.string(),
+    serverId: ID.nullable().optional(),
+    argumentsDigest: z.string(),
+  }),
+  EventBase.extend({
+    type: z.literal("tool.finished"),
+    callId: ID,
+    ok: z.boolean(),
+    durationMs: z.number().int().nonnegative(),
+    resultDigest: z.string().nullable(),
+    error: z.string().nullable().optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("evidence.added"),
+    evidenceId: ID,
+    locator: z.string(),
+    excerptDigest: z.string(),
+  }),
+  EventBase.extend({
+    type: z.literal("question.added"),
+    questionId: ID,
+    text: z.string(),
+    priority: z.number().int(),
+  }),
+  EventBase.extend({
+    type: z.literal("claim.added"),
+    claimId: ID,
+    statementDigest: z.string(),
+    status: z.string(),
+  }),
+  EventBase.extend({
+    type: z.literal("decision.recorded"),
+    decisionId: ID,
+    selectedOption: z.string(),
+  }),
+  EventBase.extend({
+    type: z.literal("usage"),
+    usage: Usage,
+    attemptId: ID.nullable().optional(),
+    late: z.boolean().default(false),
+  }),
+  EventBase.extend({
+    type: z.literal("input.required"),
+    prompt: z.string(),
+    choices: z.array(z.string()).optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("document.revised"),
+    documentId: ID,
+    revision: z.number().int(),
+  }),
+  EventBase.extend({
+    type: z.literal("activity"),
+    summary: z.string(),
+    detail: z.record(z.string(), z.unknown()).optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("terminal"),
+    state: z.enum(["completed", "partial", "failed", "cancelled"]),
+    reason: z.string().nullable().optional(),
+    finalMessageId: ID.nullable().optional(),
+  }),
+]);
+export type RunEvent = z.infer<typeof RunEvent>;
+
+export const EventsPage = z.object({
+  events: z.array(RunEvent),
+  lastSeq: z.number().int(),
+  hasMore: z.boolean(),
+  snapshotApplied: z.boolean().default(false),
+});
+
+export const RunView = z.object({
+  id: ID,
+  chatId: ID,
+  branchId: ID,
+  state: RunState,
+  stateVersion: z.number().int(),
+  workScope: z.string(),
+  connectionId: ID.nullable(),
+  modelId: z.string().nullable(),
+  budget: z.object({
+    maxModelCalls: z.number().int(),
+    maxToolReads: z.number().int(),
+    maxWallClockMs: z.number().int(),
+  }),
+  consumed: z.object({
+    modelCalls: z.number().int(),
+    toolReads: z.number().int(),
+    activeWallClockMs: z.number().int(),
+    inputTokens: z.number().int(),
+    outputTokens: z.number().int(),
+  }),
+  createdAt: ISO,
+  startedAt: ISO.nullable(),
+  finishedAt: ISO.nullable(),
+  error: z.string().nullable().optional(),
+});
+export type RunView = z.infer<typeof RunView>;
+
+export const ApiError = z.object({
+  error: z.object({
+    code: z.string(),
+    message: z.string(),
+    details: z.record(z.string(), z.unknown()).nullable().optional(),
+  }),
+});
+
+export const Session = z.object({
+  id: ID,
+  createdAt: ISO,
+  lastUsedAt: ISO,
+  expiresAt: ISO,
+  userAgent: z.string().nullable().optional(),
+});
+
+export const ContextBreakdown = z.object({
+  included: z.array(
+    z.object({
+      kind: z.enum(["message", "evidence", "decision", "question", "instruction", "policy"]),
+      id: ID,
+      label: z.string(),
+      tokens: z.number().int(),
+    }),
+  ),
+  omitted: z.array(
+    z.object({
+      kind: z.enum(["message", "evidence", "decision", "question", "instruction", "policy"]),
+      id: ID,
+      label: z.string(),
+      reason: z.string(),
+    }),
+  ),
+  tokenEstimate: z.number().int(),
+  estimateMethod: z.enum(["provider_tokenizer", "conservative_estimate"]),
+  outputReserveTokens: z.number().int(),
+});
+export type ContextBreakdown = z.infer<typeof ContextBreakdown>;

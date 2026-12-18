@@ -1,0 +1,438 @@
+import type Database from "better-sqlite3";
+import { newId } from "@noesis/sources";
+import type { Budget, WorkScope } from "@noesis/contracts";
+
+export interface ChatRow {
+  id: string;
+  project_id: string | null;
+  title: string;
+  archived: number;
+  pinned: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BranchRow {
+  id: string;
+  chat_id: string;
+  parent_id: string | null;
+  head_message_id: string | null;
+  created_at: string;
+}
+
+export interface MessageRow {
+  id: string;
+  chat_id: string;
+  branch_id: string;
+  parent_message_id: string | null;
+  role: string;
+  content: string;
+  status: string;
+  settings_json: string | null;
+  usage_json: string | null;
+  created_at: string;
+}
+
+export interface RunRow {
+  id: string;
+  chat_id: string;
+  branch_id: string;
+  parent_message_id: string | null;
+  state: string;
+  state_version: number;
+  work_scope: string;
+  connection_id: string | null;
+  model_id: string | null;
+  budget_json: string;
+  frozen_input_json: string | null;
+  consumed_json: string;
+  lease_owner: string | null;
+  lease_expires_at: number | null;
+  fencing_generation: number;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export class Repository {
+  constructor(private readonly db: Database.Database) {}
+
+  // --- Bootstrap / users ---
+
+  isBootstrapped(): boolean {
+    const row = this.db.prepare("SELECT bootstrapped FROM setup_state WHERE id = 1").get() as { bootstrapped: number } | undefined;
+    return row != null && row.bootstrapped === 1;
+  }
+
+  getSetupSecretHash(): string | null {
+    const row = this.db.prepare("SELECT setup_secret_hash FROM setup_state WHERE id = 1").get() as { setup_secret_hash: string | null } | undefined;
+    return row?.setup_secret_hash ?? null;
+  }
+
+  markBootstrapped(setupSecretHash: string | null): void {
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO setup_state (id, setup_secret_hash, bootstrapped, created_at) VALUES (1, ?, 1, ?)
+       ON CONFLICT(id) DO UPDATE SET setup_secret_hash = excluded.setup_secret_hash, bootstrapped = 1`,
+    ).run(setupSecretHash, now);
+  }
+
+  createUser(passwordHash: string, passwordSalt: string): string {
+    const id = newId("user");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(id, passwordHash, passwordSalt, now, now);
+    this.db.prepare(
+      "INSERT INTO settings (user_id, updated_at) VALUES (?, ?)",
+    ).run(id, now);
+    return id;
+  }
+
+  getPrimaryUser(): { id: string; password_hash: string; password_salt: string } | null {
+    const row = this.db.prepare("SELECT id, password_hash, password_salt FROM users ORDER BY created_at ASC LIMIT 1").get() as
+      | { id: string; password_hash: string; password_salt: string }
+      | undefined;
+    return row ?? null;
+  }
+
+  // --- Chats ---
+
+  createChat(title: string, projectId: string | null): ChatRow {
+    const id = newId("chat");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "INSERT INTO chats (id, project_id, title, archived, pinned, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
+    ).run(id, projectId, title, now, now);
+    const branchId = newId("branch");
+    this.db.prepare(
+      "INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)",
+    ).run(branchId, id, now);
+    return this.db.prepare("SELECT * FROM chats WHERE id = ?").get(id) as ChatRow;
+  }
+
+  getChat(id: string): ChatRow | null {
+    return this.db.prepare("SELECT * FROM chats WHERE id = ?").get(id) as ChatRow | null;
+  }
+
+  listChats(includeArchived = false): ChatRow[] {
+    const sql = includeArchived
+      ? "SELECT * FROM chats ORDER BY updated_at DESC"
+      : "SELECT * FROM chats WHERE archived = 0 ORDER BY updated_at DESC";
+    return this.db.prepare(sql).all() as ChatRow[];
+  }
+
+  updateChat(id: string, patch: { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null }): void {
+    const now = new Date().toISOString();
+    const fields: string[] = ["updated_at = ?"];
+    const values: unknown[] = [now];
+    if (patch.title != null) {
+      fields.push("title = ?");
+      values.push(patch.title);
+    }
+    if (patch.archived != null) {
+      fields.push("archived = ?");
+      values.push(patch.archived ? 1 : 0);
+    }
+    if (patch.pinned != null) {
+      fields.push("pinned = ?");
+      values.push(patch.pinned ? 1 : 0);
+    }
+    if (patch.projectId !== undefined) {
+      fields.push("project_id = ?");
+      values.push(patch.projectId);
+    }
+    values.push(id);
+    this.db.prepare(`UPDATE chats SET ${fields.join(", ")} WHERE id = ?`).run(...values);
+  }
+
+  deleteChat(id: string): void {
+    this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+  }
+
+  // --- Branches ---
+
+  getBranch(id: string): BranchRow | null {
+    return this.db.prepare("SELECT * FROM branches WHERE id = ?").get(id) as BranchRow | null;
+  }
+
+  listBranches(chatId: string): BranchRow[] {
+    return this.db.prepare("SELECT * FROM branches WHERE chat_id = ? ORDER BY created_at").all(chatId) as BranchRow[];
+  }
+
+  createBranch(chatId: string, parentId: string | null, headMessageId: string | null): BranchRow {
+    const id = newId("branch");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(id, chatId, parentId, headMessageId, now);
+    return this.db.prepare("SELECT * FROM branches WHERE id = ?").get(id) as BranchRow;
+  }
+
+  setBranchHead(branchId: string, messageId: string): void {
+    this.db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(messageId, branchId);
+  }
+
+  // --- Messages ---
+
+  appendMessage(input: {
+    chatId: string;
+    branchId: string;
+    parentMessageId: string | null;
+    role: string;
+    content: string;
+    status: string;
+    settings?: unknown;
+    usage?: unknown;
+  }): MessageRow {
+    const id = newId("msg");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.chatId,
+      input.branchId,
+      input.parentMessageId,
+      input.role,
+      input.content,
+      input.status,
+      input.settings != null ? JSON.stringify(input.settings) : null,
+      input.usage != null ? JSON.stringify(input.usage) : null,
+      now,
+    );
+    this.db.prepare("INSERT INTO message_fts (message_id, content) VALUES (?, ?)").run(id, input.content);
+    this.db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(now, input.chatId);
+    return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow;
+  }
+
+  getMessage(id: string): MessageRow | null {
+    return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow | null;
+  }
+
+  listMessages(branchId: string): MessageRow[] {
+    return this.db.prepare("SELECT * FROM messages WHERE branch_id = ? ORDER BY created_at").all(branchId) as MessageRow[];
+  }
+
+  updateMessageContent(id: string, content: string, status: string): void {
+    this.db.prepare("UPDATE messages SET content = ?, status = ? WHERE id = ?").run(content, status, id);
+    this.db.prepare("UPDATE message_fts SET content = ? WHERE message_id = ?").run(content, id);
+  }
+
+  updateMessageUsage(id: string, usage: unknown): void {
+    this.db.prepare("UPDATE messages SET usage_json = ? WHERE id = ?").run(JSON.stringify(usage), id);
+  }
+
+  // --- Idempotency ---
+
+  findByIdempotency(userId: string, key: string): { request_digest: string; response_json: string } | null {
+    return this.db
+      .prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?")
+      .get(userId, key) as { request_digest: string; response_json: string } | null;
+  }
+
+  saveIdempotency(userId: string, key: string, digest: string, response: unknown): void {
+    this.db
+      .prepare(
+        "INSERT INTO idempotency (id, user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(newId("idem"), userId, key, digest, JSON.stringify(response), new Date().toISOString());
+  }
+
+  // --- Runs ---
+
+  createRun(input: {
+    chatId: string;
+    branchId: string;
+    parentMessageId: string | null;
+    workScope: WorkScope;
+    connectionId: string | null;
+    modelId: string | null;
+    budget: Budget;
+    frozenInput: unknown;
+  }): RunRow {
+    const id = newId("run");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+        budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at)
+       VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, NULL, NULL)`,
+    ).run(
+      id,
+      input.chatId,
+      input.branchId,
+      input.parentMessageId,
+      input.workScope,
+      input.connectionId,
+      input.modelId,
+      JSON.stringify(input.budget),
+      JSON.stringify(input.frozenInput),
+      JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }),
+      now,
+    );
+    return this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as RunRow;
+  }
+
+  getRun(id: string): RunRow | null {
+    return this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as RunRow | null;
+  }
+
+  listRunsByChat(chatId: string): RunRow[] {
+    return this.db.prepare("SELECT * FROM runs WHERE chat_id = ? ORDER BY created_at").all(chatId) as RunRow[];
+  }
+
+  listQueuedRuns(limit = 20): RunRow[] {
+    return this.db
+      .prepare("SELECT * FROM runs WHERE state = 'queued' ORDER BY created_at LIMIT ?")
+      .all(limit) as RunRow[];
+  }
+
+  updateRunState(id: string, state: string, expectedVersion: number, error?: string | null): boolean {
+    const now = new Date().toISOString();
+    const terminal = state === "completed" || state === "partial" || state === "failed" || state === "cancelled";
+    const result = this.db
+      .prepare(
+        `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END,
+         lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
+         lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
+         WHERE id = ? AND state_version = ?`,
+      )
+      .run(state, error ?? null, terminal ? 1 : 0, now, terminal ? 1 : 0, terminal ? 1 : 0, id, expectedVersion);
+    return result.changes > 0;
+  }
+
+  claimRun(id: string, owner: string, leaseMs: number): boolean {
+    const now = Date.now();
+    const result = this.db
+      .prepare(
+        `UPDATE runs SET lease_owner = ?, lease_expires_at = ?, fencing_generation = fencing_generation + 1,
+         state = CASE WHEN state = 'queued' THEN 'running' ELSE state END,
+         state_version = state_version + CASE WHEN state = 'queued' THEN 1 ELSE 0 END,
+         started_at = CASE WHEN started_at IS NULL THEN ? ELSE started_at END
+         WHERE id = ? AND (lease_owner IS NULL OR lease_expires_at < ? OR lease_owner = ?)`,
+      )
+      .run(owner, now + leaseMs, new Date().toISOString(), id, now, owner);
+    return result.changes > 0;
+  }
+
+  renewLease(id: string, owner: string, leaseMs: number): boolean {
+    const result = this.db
+      .prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ? AND lease_owner = ?")
+      .run(Date.now() + leaseMs, id, owner);
+    return result.changes > 0;
+  }
+
+  updateRunConsumed(id: string, consumed: unknown): void {
+    this.db.prepare("UPDATE runs SET consumed_json = ? WHERE id = ?").run(JSON.stringify(consumed), id);
+  }
+
+  // --- Events ---
+
+  appendEvent(runId: string, seq: number, type: string, payload: unknown): void {
+    this.db
+      .prepare("INSERT INTO events (run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?)")
+      .run(runId, seq, type, new Date().toISOString(), JSON.stringify(payload));
+  }
+
+  nextEventSeq(runId: string): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM events WHERE run_id = ?").get(runId) as { m: number };
+    return row.m + 1;
+  }
+
+  listEvents(runId: string, afterSeq: number, limit = 500): Array<{ seq: number; type: string; at: string; payload_json: string }> {
+    return this.db
+      .prepare("SELECT seq, type, at, payload_json FROM events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?")
+      .all(runId, afterSeq, limit) as Array<{ seq: number; type: string; at: string; payload_json: string }>;
+  }
+
+  // --- Connections ---
+
+  createConnection(input: {
+    name: string;
+    kind: string;
+    baseUrl: string;
+    secretRef: string | null;
+    modelIds: string[];
+    defaultModelId: string | null;
+  }): string {
+    const id = newId("conn");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO connections (id, name, kind, base_url, secret_ref, model_ids_json, default_model_id, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    ).run(id, input.name, input.kind, input.baseUrl, input.secretRef, JSON.stringify(input.modelIds), input.defaultModelId, now, now);
+    return id;
+  }
+
+  getConnection(id: string): Record<string, unknown> | null {
+    return this.db.prepare("SELECT * FROM connections WHERE id = ?").get(id) as Record<string, unknown> | null;
+  }
+
+  listConnections(): Array<Record<string, unknown>> {
+    return this.db.prepare("SELECT * FROM connections ORDER BY created_at").all() as Array<Record<string, unknown>>;
+  }
+
+  updateConnection(id: string, patch: { name?: string; baseUrl?: string; secretRef?: string | null; modelIds?: string[]; defaultModelId?: string | null; enabled?: boolean }): void {
+    const fields: string[] = ["updated_at = ?"];
+    const values: unknown[] = [new Date().toISOString()];
+    if (patch.name != null) { fields.push("name = ?"); values.push(patch.name); }
+    if (patch.baseUrl != null) { fields.push("base_url = ?"); values.push(patch.baseUrl); }
+    if (patch.secretRef !== undefined) { fields.push("secret_ref = ?"); values.push(patch.secretRef); }
+    if (patch.modelIds != null) { fields.push("model_ids_json = ?"); values.push(JSON.stringify(patch.modelIds)); }
+    if (patch.defaultModelId !== undefined) { fields.push("default_model_id = ?"); values.push(patch.defaultModelId); }
+    if (patch.enabled != null) { fields.push("enabled = ?"); values.push(patch.enabled ? 1 : 0); }
+    values.push(id);
+    this.db.prepare(`UPDATE connections SET ${fields.join(", ")} WHERE id = ?`).run(...values);
+  }
+
+  deleteConnection(id: string): void {
+    this.db.prepare("DELETE FROM connections WHERE id = ?").run(id);
+  }
+
+  // --- Usage ledger ---
+
+  recordUsage(input: {
+    userId: string;
+    runId: string | null;
+    connectionId: string | null;
+    modelId: string | null;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    costAmount: number | null;
+    costCurrency: string | null;
+    priceVersion: string | null;
+  }): void {
+    this.db.prepare(
+      `INSERT INTO usage_ledger (id, user_id, run_id, connection_id, model_id, input_tokens, output_tokens, reasoning_tokens,
+        cost_amount, cost_currency, price_version, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      newId("use"),
+      input.userId,
+      input.runId,
+      input.connectionId,
+      input.modelId,
+      input.inputTokens,
+      input.outputTokens,
+      input.reasoningTokens,
+      input.costAmount,
+      input.costCurrency,
+      input.priceVersion,
+      new Date().toISOString(),
+    );
+  }
+
+  sumUsage(userId: string, sinceIso: string): { inputTokens: number; outputTokens: number; costAmount: number | null } {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                SUM(cost_amount) AS cost_amount
+         FROM usage_ledger WHERE user_id = ? AND recorded_at >= ?`,
+      )
+      .get(userId, sinceIso) as { input_tokens: number; output_tokens: number; cost_amount: number | null };
+    return { inputTokens: row.input_tokens, outputTokens: row.output_tokens, costAmount: row.cost_amount };
+  }
+}

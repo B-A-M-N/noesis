@@ -1,0 +1,187 @@
+# Noesis
+
+Standalone, self-hosted engineering-analysis web application. Open a chat, pick a model, and talk through a problem. Bring in source files, documentation, and live evidence. Ask the model to investigate uncertainties. Challenge its conclusions. When ready, produce an implementable document — without giving the application authority to modify your system.
+
+Noesis owns conversation state, investigation records, and deliverable revisions. A model API can be replaced mid-conversation. No external coding runtime, repository indexing service, or proprietary agent protocol is required.
+
+## Features
+
+- **Conversational chat** with real incremental streaming, Markdown rendering, and syntax highlighting during generation.
+- **Reasoning as a real control**: a composer selector maps Auto/Low/Medium/High/Maximum to the model's native effort, with a deterministic, inspectable resolver. Response detail (Adaptive/Brief/Standard/Comprehensive) and work scope (Chat/Investigate/Review/Write) are independent.
+- **Sources**: upload text, Markdown, code, JSON, CSV, PDF, images, or ZIP/directory snapshots. Local full-text search, path matching, literal search, and Python/TypeScript symbol extraction. ZIP import enforces traversal, symlink, nested-archive, and bomb bounds.
+- **Native MCP**: connect MCP servers over stdio or Streamable HTTP. Deny-by-default tool authority, bounded output/time/concurrency, clean environment for local launches.
+- **Durable runs**: leased worker with fencing, atomic budget reservations, idempotent turn submission, event replay with cursors, and crash recovery that exposes uncertain attempts instead of promising exactly-once execution.
+- **Deliverables**: versioned documents with scoped regeneration, conflict views, exact-edit records with dependency ordering, and Markdown/JSON export from one versioned record.
+- **Privacy**: credentials encrypted server-side and redacted from logs and responses. Loopback-only default binding. Restricted Markdown renderer. No analytics.
+
+## Requirements
+
+- Linux (x64 or arm64)
+- Node.js 22.12 or later
+- pnpm 11 (via corepack)
+- Docker (optional, for container deployment)
+
+## Quick start (source run)
+
+```bash
+# 1. Install dependencies
+pnpm install --frozen-lockfile
+
+# 2. Build the web client and server
+pnpm build
+
+# 3. Generate a master key OUTSIDE the data directory
+openssl rand -hex 32 > ../noesis-master.key
+
+# 4. Start the server (loopback only by default)
+NOESIS_DATA_DIR=./.noesis \
+NOESIS_MASTER_KEY=../noesis-master.key \
+NOESIS_WEB_ROOT=./apps/web/dist \
+node --enable-source-maps apps/server/dist/main.js
+```
+
+Open http://127.0.0.1:8787 in your browser.
+
+### First run
+
+1. The setup screen appears. Paste the setup secret (printed to the server log on first boot, or generate your own) and choose a password of at least 10 characters. There is no default password.
+2. After signing in, open **Settings → Connections** and add a model provider:
+   - **Name**: any label.
+   - **Type**: OpenAI-compatible (Chat Completions) or Native (Responses API).
+   - **Endpoint**: the provider base URL, e.g. `https://api.openai.com/v1` or a local endpoint like `http://127.0.0.1:1234/v1`.
+   - **API key**: stored server-side, encrypted, never sent to the browser.
+   - **Default model ID**: optional; you can also type a model ID manually in the composer.
+3. Click **Test** to verify connectivity. The test discloses whether it is billable.
+4. Create a chat and start talking. The reasoning selector (beside the model name) controls how much effort the model puts into each answer.
+
+## Docker deployment
+
+```bash
+# Generate a master key outside the data volume
+openssl rand -hex 32 > noesis-master.key
+
+# Build and start (loopback-only binding by default)
+docker compose up --build -d
+
+# Check health
+curl http://127.0.0.1:8787/api/v1/health
+```
+
+The Compose service binds to `127.0.0.1:8787` only. To expose it remotely, put a TLS-terminating reverse proxy with authentication in front; do not bind the container port directly to a public interface.
+
+### Persistent storage
+
+The database and blob store live in the named volume `noesis-data`. The master key is mounted read-only from `./noesis-master.key`. Keep the master key outside the data volume so a data-volume loss does not expose secrets.
+
+### Secret mounts
+
+- `NOESIS_MASTER_KEY` → `/run/secrets/noesis-master.key` (read-only).
+- Provider API keys are entered in the UI and stored encrypted in the database.
+
+### MCP stdio servers
+
+To let Noesis launch a local stdio MCP server, mount its directory read-only and reference the executable path in Settings → MCP:
+
+```yaml
+# compose.yaml
+services:
+  noesis:
+    volumes:
+      - ./mcp-servers:/mcp-servers:ro
+```
+
+Do not mount the Docker socket or the user's home directory. A tool allowlist cannot sandbox an untrusted executable; use OS isolation and read-only mounts.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `NOESIS_HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only behind a proxy. |
+| `NOESIS_PORT` | `8787` | Listen port. `0` selects a random port. |
+| `NOESIS_DATA_DIR` | `./.noesis` | SQLite database and blob store location. |
+| `NOESIS_MASTER_KEY` | (required) | Path to the master key file, outside the data volume. |
+| `NOESIS_WEB_ROOT` | auto-detected | Compiled web client directory. |
+| `NOESIS_LOG_LEVEL` | `info` | Logging verbosity. |
+| `NOESIS_TRUST_PROXY` | `0` | Trust `X-Forwarded-*` headers. Enable only behind a proxy you control. |
+| `NOESIS_SECURE_COOKIES` | `0` | Mark session cookies `Secure`. Enable over HTTPS. |
+
+See `.env.example` for a complete template.
+
+## Commands
+
+```bash
+pnpm install --frozen-lockfile   # Fresh deterministic dependency install
+pnpm lint                        # ESLint
+pnpm typecheck                   # TypeScript project references build
+pnpm build                       # Production web + server build
+pnpm test                        # Unit and property tests
+pnpm test:integration            # Real SQLite, migrations, MCP transports, controlled provider endpoints
+pnpm test:e2e                    # Browser automation (desktop + mobile widths)
+pnpm test:performance            # 10,000-message seed, p95 search and transcript load
+pnpm test:restore                # Backup, restore, blob hashes, failed-restore handling
+pnpm test:live                   # Opt-in real model calls (aborts without config)
+pnpm eval:reasoning              # Dry-run inventory and cost preview
+pnpm db:migrate                  # Apply database migrations
+pnpm backup                      # Operator backup
+pnpm restore                     # Operator restore
+```
+
+## Backup and restore
+
+```bash
+# Backup a populated instance
+pnpm backup --path /path/to/backup
+
+# Restore into empty isolated storage
+pnpm restore --path /path/to/backup --data-dir /path/to/new/data
+```
+
+Backups capture a consistent database snapshot and the blob store. Restore verifies checksums and schema compatibility before replacing live data. Credentials are excluded by default. Local deletion cannot retract already transmitted data or rewrite existing backups.
+
+## Upgrade
+
+```bash
+git pull
+pnpm install --frozen-lockfile
+pnpm build
+# Migrations run automatically under a lock on startup.
+# Restart the server or container.
+```
+
+## Rollback
+
+1. Stop the server.
+2. Restore the previous database and blob snapshot from your last backup.
+3. Check out the previous revision and rebuild.
+4. Restart.
+
+## Uninstall
+
+```bash
+docker compose down          # Remove the container
+docker volume rm noesis_noesis-data   # Remove persistent data (irreversible)
+rm noesis-master.key         # Remove the master key
+```
+
+Or for a source run, delete the `NOESIS_DATA_DIR` directory and the master key file.
+
+## Troubleshooting
+
+- **"No master key configured"**: set `NOESIS_MASTER_KEY` to a file path with at least 32 characters, generated with `openssl rand -hex 32`.
+- **"Instance not bootstrapped"**: complete the setup screen first.
+- **Connection test fails**: verify the endpoint URL, API key, and network access. Some endpoints require the `/v1` suffix.
+- **Port already in use**: change `NOESIS_PORT` or stop the conflicting process.
+- **Web client not found**: run `pnpm build` or set `NOESIS_WEB_ROOT` to the built client directory.
+
+## Privacy and security
+
+- Credentials are encrypted with AES-256-GCM using a master key stored outside the data volume.
+- Secrets are redacted from logs and API responses.
+- The Markdown renderer blocks active HTML, remote tracking images, and unsafe links.
+- No analytics. No background inference on idle conversations.
+- Model APIs, user uploads, and local storage work independently. Native MCP is the general external tool boundary.
+- v1 has no shell, editor, terminal, git write access, or autonomous deployment. The model may write example code or proposed diffs in a response; the host never applies them.
+
+## License
+
+Private. Not for distribution.

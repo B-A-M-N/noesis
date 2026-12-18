@@ -1,0 +1,476 @@
+import Database from "better-sqlite3";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+export const SCHEMA_VERSION = 1;
+
+export interface DbHandle {
+  db: Database.Database;
+  path: string;
+}
+
+export function openDatabase(path: string): DbHandle {
+  mkdirSync(dirname(path), { recursive: true });
+  const db = new Database(path);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  db.pragma("busy_timeout = 5000");
+  db.pragma("synchronous = NORMAL");
+  return { db, path };
+}
+
+export function runMigrations(db: Database.Database): { applied: number[]; alreadyApplied: number[] } {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+  `);
+  const applied = new Set(
+    db.prepare("SELECT version FROM schema_migrations").all().map((r) => (r as { version: number }).version),
+  );
+  const newlyApplied: number[] = [];
+  const already: number[] = [];
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) {
+      already.push(migration.version);
+      continue;
+    }
+    const apply = db.transaction(() => {
+      migration.up(db);
+      db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(
+        migration.version,
+        new Date().toISOString(),
+      );
+    });
+    apply();
+    newlyApplied.push(migration.version);
+  }
+
+  return { applied: newlyApplied, alreadyApplied: already };
+}
+
+export interface Migration {
+  version: number;
+  up: (db: Database.Database) => void;
+}
+
+export const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE users (
+          id TEXT PRIMARY KEY,
+          password_hash TEXT NOT NULL,
+          password_salt TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          last_used_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          user_agent TEXT,
+          revoked_at TEXT
+        );
+        CREATE INDEX idx_sessions_user ON sessions(user_id);
+        CREATE INDEX idx_sessions_token ON sessions(token_hash);
+
+        CREATE TABLE setup_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          setup_secret_hash TEXT,
+          bootstrapped INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE projects (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          instructions TEXT NOT NULL DEFAULT '',
+          allowed_connection_ids TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE chats (
+          id TEXT PRIMARY KEY,
+          project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          archived INTEGER NOT NULL DEFAULT 0,
+          pinned INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_chats_project ON chats(project_id);
+        CREATE INDEX idx_chats_updated ON chats(updated_at DESC);
+
+        CREATE TABLE branches (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          parent_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+          head_message_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_branches_chat ON branches(chat_id);
+
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          parent_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          status TEXT NOT NULL,
+          settings_json TEXT,
+          usage_json TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_messages_branch ON messages(branch_id, created_at);
+        CREATE INDEX idx_messages_chat ON messages(chat_id, created_at);
+
+        CREATE VIRTUAL TABLE message_fts USING fts5(
+          message_id UNINDEXED,
+          content
+        );
+
+        CREATE TABLE connections (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          base_url TEXT NOT NULL,
+          secret_ref TEXT,
+          model_ids_json TEXT NOT NULL DEFAULT '[]',
+          default_model_id TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          verified_features_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE models (
+          id TEXT PRIMARY KEY,
+          connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+          model_id TEXT NOT NULL,
+          display_name TEXT,
+          context_tokens INTEGER,
+          max_output_tokens INTEGER,
+          reasoning_json TEXT,
+          tools INTEGER,
+          structured_output INTEGER,
+          vision INTEGER,
+          search INTEGER,
+          pricing_json TEXT,
+          price_source TEXT,
+          verified_at TEXT,
+          UNIQUE(connection_id, model_id)
+        );
+        CREATE INDEX idx_models_connection ON models(connection_id);
+
+        CREATE TABLE runs (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          parent_message_id TEXT,
+          state TEXT NOT NULL,
+          state_version INTEGER NOT NULL DEFAULT 1,
+          work_scope TEXT NOT NULL,
+          connection_id TEXT REFERENCES connections(id) ON DELETE SET NULL,
+          model_id TEXT,
+          budget_json TEXT NOT NULL,
+          frozen_input_json TEXT,
+          consumed_json TEXT NOT NULL,
+          lease_owner TEXT,
+          lease_expires_at INTEGER,
+          fencing_generation INTEGER NOT NULL DEFAULT 0,
+          error TEXT,
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT
+        );
+        CREATE INDEX idx_runs_chat ON runs(chat_id);
+        CREATE INDEX idx_runs_state ON runs(state);
+        CREATE INDEX idx_runs_lease ON runs(lease_expires_at);
+
+        CREATE TABLE attempts (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          state TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          usage_json TEXT,
+          outcome_unknown INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          received_at TEXT
+        );
+        CREATE INDEX idx_attempts_run ON attempts(run_id);
+
+        CREATE TABLE steps (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          order_index INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          input_digest TEXT NOT NULL,
+          result_digest TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_steps_run ON steps(run_id, order_index);
+
+        CREATE TABLE events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          at TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          UNIQUE(run_id, seq)
+        );
+        CREATE INDEX idx_events_run_seq ON events(run_id, seq);
+
+        CREATE TABLE sources (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+          project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          origin TEXT NOT NULL,
+          locator TEXT NOT NULL,
+          revision TEXT,
+          access_scope TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_sources_chat ON sources(chat_id);
+
+        CREATE TABLE source_versions (
+          id TEXT PRIMARY KEY,
+          source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+          content_hash TEXT NOT NULL,
+          blob_ref TEXT NOT NULL,
+          byte_size INTEGER NOT NULL,
+          line_count INTEGER,
+          extraction_status TEXT NOT NULL,
+          parser_coverage_json TEXT,
+          issues_json TEXT,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          truncated INTEGER NOT NULL DEFAULT 0,
+          observed_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_source_versions_source ON source_versions(source_id);
+        CREATE INDEX idx_source_versions_hash ON source_versions(content_hash);
+
+        CREATE TABLE excerpts (
+          id TEXT PRIMARY KEY,
+          source_version_id TEXT NOT NULL REFERENCES source_versions(id) ON DELETE CASCADE,
+          source_id TEXT NOT NULL,
+          branch_id TEXT NOT NULL,
+          locator TEXT NOT NULL,
+          excerpt TEXT NOT NULL,
+          capture_method TEXT NOT NULL,
+          retrieved_at TEXT NOT NULL,
+          truncated INTEGER NOT NULL DEFAULT 0,
+          symbol TEXT,
+          line_start INTEGER,
+          line_end INTEGER,
+          page INTEGER
+        );
+        CREATE INDEX idx_experiments_branch ON excerpts(branch_id);
+        CREATE INDEX idx_experiments_source ON excerpts(source_id);
+
+        CREATE TABLE questions (
+          id TEXT PRIMARY KEY,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          parent_id TEXT REFERENCES questions(id) ON DELETE SET NULL,
+          text TEXT NOT NULL,
+          decision_affected TEXT,
+          priority INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL,
+          next_useful_check TEXT,
+          blocker TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_questions_branch ON questions(branch_id);
+
+        CREATE TABLE claims (
+          id TEXT PRIMARY KEY,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          statement TEXT NOT NULL,
+          type TEXT NOT NULL,
+          supporting_evidence_json TEXT NOT NULL DEFAULT '[]',
+          conflicting_evidence_json TEXT NOT NULL DEFAULT '[]',
+          dependencies_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL,
+          semantic_check_json TEXT,
+          last_checked_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_claims_branch ON claims(branch_id);
+
+        CREATE TABLE claim_evidence (
+          claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+          evidence_id TEXT NOT NULL REFERENCES excerpts(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          PRIMARY KEY (claim_id, evidence_id, relation)
+        );
+
+        CREATE TABLE dependencies (
+          id TEXT PRIMARY KEY,
+          from_id TEXT NOT NULL,
+          from_kind TEXT NOT NULL,
+          to_id TEXT NOT NULL,
+          to_kind TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_dependencies_to ON dependencies(to_id, to_kind);
+        CREATE INDEX idx_dependencies_from ON dependencies(from_id, from_kind);
+
+        CREATE TABLE decisions (
+          id TEXT PRIMARY KEY,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          selected_option TEXT NOT NULL,
+          authorizing_turn_id TEXT,
+          rationale TEXT NOT NULL,
+          alternatives_json TEXT NOT NULL DEFAULT '[]',
+          constraints_json TEXT NOT NULL DEFAULT '[]',
+          affected_claims_json TEXT NOT NULL DEFAULT '[]',
+          reversal_conditions_json TEXT NOT NULL DEFAULT '[]',
+          superseded_by TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_decisions_branch ON decisions(branch_id);
+
+        CREATE TABLE documents (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          format TEXT NOT NULL,
+          current_revision INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_documents_chat ON documents(chat_id);
+
+        CREATE TABLE document_versions (
+          id TEXT PRIMARY KEY,
+          document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+          revision INTEGER NOT NULL,
+          author TEXT NOT NULL,
+          base_revision INTEGER NOT NULL,
+          sections_json TEXT NOT NULL,
+          edit_records_json TEXT NOT NULL DEFAULT '[]',
+          change_summary TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(document_id, revision)
+        );
+        CREATE INDEX idx_doc_versions_doc ON document_versions(document_id, revision);
+
+        CREATE TABLE grants (
+          id TEXT PRIMARY KEY,
+          subject_kind TEXT NOT NULL,
+          subject_id TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          scope_id TEXT NOT NULL,
+          granted_at TEXT NOT NULL,
+          revoked_at TEXT,
+          note TEXT
+        );
+        CREATE INDEX idx_grants_scope ON grants(scope, scope_id);
+        CREATE INDEX idx_grants_subject ON grants(subject_kind, subject_id);
+
+        CREATE TABLE settings (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          theme TEXT NOT NULL DEFAULT 'system',
+          personal_instructions TEXT NOT NULL DEFAULT '',
+          default_effort TEXT,
+          default_detail TEXT NOT NULL DEFAULT 'adaptive',
+          send_on_enter INTEGER NOT NULL DEFAULT 1,
+          usage_cap_tokens_per_day INTEGER,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE effort_preferences (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          scope TEXT NOT NULL,
+          chat_id TEXT,
+          connection_id TEXT,
+          model_id TEXT,
+          effort TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, scope, chat_id, connection_id, model_id)
+        );
+
+        CREATE TABLE idempotency (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          key TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          response_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(user_id, key)
+        );
+
+        CREATE TABLE usage_ledger (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          run_id TEXT,
+          connection_id TEXT,
+          model_id TEXT,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+          cost_amount INTEGER,
+          cost_currency TEXT,
+          price_version TEXT,
+          recorded_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_usage_user ON usage_ledger(user_id, recorded_at);
+
+        CREATE TABLE mcpservers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          transport TEXT NOT NULL,
+          endpoint TEXT,
+          command TEXT,
+          args_json TEXT,
+          cwd TEXT,
+          secret_ref TEXT,
+          approved_tools_json TEXT NOT NULL DEFAULT '[]',
+          disabled INTEGER NOT NULL DEFAULT 0,
+          discovery_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE pins (
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          scope_id TEXT NOT NULL,
+          text TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_pins_scope ON pins(scope, scope_id);
+
+        CREATE TABLE drafts (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL,
+          text TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, branch_id)
+        );
+      `);
+    },
+  },
+];
+
+export function blobPathFor(dataDir: string, hash: string): string {
+  return join(dataDir, "blobs", hash.slice(0, 2), hash);
+}

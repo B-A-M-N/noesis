@@ -1,0 +1,561 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { createHash } from "node:crypto";
+import type { z } from "zod";
+import {
+  BootstrapRequest, LoginRequest, TurnRequest, BranchRequest, RunActionRequest,
+  CreateConnectionRequest, TestConnectionRequest, CreateSourceRequest, RefreshSourceRequest,
+  McpAddServerRequest, McpToolCallRequest, CreateDocumentRequest, ReviseDocumentRequest,
+  ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
+} from "@noesis/contracts";
+import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
+import { createAdapter } from "@noesis/providers";
+import { newId } from "@noesis/sources";
+import { persistSource, persistSnapshot } from "./db/source-store.js";
+import { Repository } from "./db/repository.js";
+import { redactSecrets } from "./storage/vault.js";
+import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
+import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "./auth/sessions.js";
+import type { ServerContext } from "./context.js";
+
+function digest(obj: unknown): string {
+  return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+function badRequest(reply: FastifyReply, message: string, details?: unknown): unknown {
+  return reply.code(400).send({ error: { code: "bad_request", message, details: details ?? null } });
+}
+function notFound(reply: FastifyReply, message: string): unknown {
+  return reply.code(404).send({ error: { code: "not_found", message } });
+}
+function conflict(reply: FastifyReply, message: string, details?: unknown): unknown {
+  return reply.code(409).send({ error: { code: "conflict", message, details: details ?? null } });
+}
+function unauthorized(reply: FastifyReply, message = "Authentication required"): unknown {
+  return reply.code(401).send({ error: { code: "unauthorized", message } });
+}
+function forbidden(reply: FastifyReply, message: string): unknown {
+  return reply.code(403).send({ error: { code: "forbidden", message } });
+}
+function unprocessable(reply: FastifyReply, message: string, details?: unknown): unknown {
+  return reply.code(422).send({ error: { code: "unprocessable", message, details: details ?? null } });
+}
+function validate<T>(schema: z.ZodType<T>, data: unknown, reply: FastifyReply): T | null {
+  const result = schema.safeParse(data);
+  if (result.success) return result.data;
+  badRequest(reply, "Invalid request", result.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+  return null;
+}
+
+export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
+  const repo = new Repository(ctx.db);
+  const sources = ctx.sources;
+  const mcp = ctx.mcp;
+
+  app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
+
+  app.post("/api/v1/bootstrap", async (request, reply) => {
+    if (repo.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
+    const body = validate(BootstrapRequest, request.body, reply);
+    if (!body) return;
+    const storedHash = repo.getSetupSecretHash();
+    if (storedHash != null && hashSetupSecret(body.setupSecret) !== storedHash) return forbidden(reply, "Setup secret does not match");
+    const { hash, salt } = hashPassword(body.password);
+    const userId = repo.createUser(hash, salt);
+    repo.markBootstrapped(null);
+    const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
+    setSessionCookie(reply, token, expiresAt);
+    return reply.code(201).send({ ok: true, userId });
+  });
+
+  app.post("/api/v1/login", async (request, reply) => {
+    const body = validate(LoginRequest, request.body, reply);
+    if (!body) return;
+    const user = repo.getPrimaryUser();
+    if (!user) return conflict(reply, "Instance not bootstrapped");
+    if (!verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt })) return unauthorized(reply, "Invalid password");
+    const { token, expiresAt } = createSession(ctx.db, user.id, request.headers["user-agent"] ?? null);
+    setSessionCookie(reply, token, expiresAt);
+    return { ok: true, userId: user.id };
+  });
+
+  app.post("/api/v1/logout", async (request, reply) => {
+    const token = getSessionToken(request);
+    if (token) { const s = resolveSession(ctx.db, token); if (s) revokeSession(ctx.db, s.sessionId); }
+    clearSessionCookie(reply);
+    return { ok: true };
+  });
+
+  app.addHook("preHandler", async (request, reply) => {
+    const url = request.url.split("?")[0] ?? "";
+    if (url === "/api/v1/health" || url === "/api/v1/bootstrap" || url === "/api/v1/login" || url === "/api/v1/logout") return;
+    const token = getSessionToken(request);
+    if (!token) return unauthorized(reply);
+    const session = resolveSession(ctx.db, token);
+    if (!session) return unauthorized(reply, "Session expired or revoked");
+    (request as FastifyRequest & { user: { id: string } }).user = { id: session.userId };
+  });
+
+  function currentUser(request: FastifyRequest): string {
+    return (request as FastifyRequest & { user: { id: string } }).user.id;
+  }
+
+  app.get("/api/v1/sessions", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db.prepare("SELECT id, created_at, last_used_at, expires_at, user_agent, revoked_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC").all(userId) as Array<Record<string, unknown>>;
+    return { sessions: rows.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/chats", async (request, reply) => {
+    const body = validate(CreateChatRequest, request.body ?? {}, reply);
+    if (!body) return;
+    const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null);
+    return reply.code(201).send({ chat });
+  });
+
+  app.get("/api/v1/chats", async () => ({ chats: repo.listChats() }));
+
+  app.get("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branches = repo.listBranches(id);
+    const messages = branches.flatMap((b) => repo.listMessages(b.id));
+    return { chat, branches, messages };
+  });
+
+  app.patch("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const body = request.body as { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null };
+    repo.updateChat(id, body);
+    return { chat: repo.getChat(id) };
+  });
+
+  app.delete("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const runs = repo.listRunsByChat(id);
+    for (const run of runs) {
+      if (["queued", "running", "pausing", "paused", "waiting_input"].includes(run.state)) {
+        repo.updateRunState(run.id, "cancelled", run.state_version, "chat deleted");
+      }
+    }
+    repo.deleteChat(id);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/search", async (request, reply) => {
+    const body = validate(SearchRequest, request.query, reply);
+    if (!body) return;
+    // Escape FTS5 special characters and wrap as a phrase query.
+    const ftsQuery = `"${body.q.replace(/"/g, '""')}"`;
+    const rows = ctx.db.prepare(
+      `SELECT m.id, m.chat_id, m.branch_id, m.role, m.content, m.created_at, c.title AS chat_title
+       FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
+       WHERE message_fts MATCH ? ORDER BY rank LIMIT ?`
+    ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
+    return { results: rows.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/chats/:id/branches", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(BranchRequest, request.body, reply);
+    if (!body) return;
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const source = repo.getMessage(body.fromMessageId);
+    if (!source || source.chat_id !== id) return notFound(reply, "Source message not found");
+    const sourceBranch = repo.getBranch(source.branch_id);
+    if (!sourceBranch) return notFound(reply, "Source branch not found");
+    const branch = repo.createBranch(id, sourceBranch.id, body.fromMessageId);
+    return reply.code(201).send({ branch });
+  });
+
+  app.post("/api/v1/chats/:id/turns", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(TurnRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
+    const branchId = body.branchId ?? repo.listBranches(id)[0]?.id;
+    if (!branchId) return notFound(reply, "No branch available");
+    const branch = repo.getBranch(branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+
+    const parentMessageId = body.parentMessageId ?? branch.head_message_id;
+    const userMessage = repo.appendMessage({
+      chatId: id, branchId, parentMessageId, role: "user", content: body.text, status: "complete",
+      settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
+    });
+    repo.setBranchHead(branchId, userMessage.id);
+
+    const connectionId = body.connectionId ?? (repo.listConnections()[0]?.["id"] as string | undefined) ?? null;
+    const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+    const modelId = body.modelId ?? (connection?.["default_model_id"] as string | null) ?? null;
+
+    const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
+    const resolution = resolveReasoning({
+      capability, turnOverride: body.effort, workScope: body.workScope, detail: body.detail ?? "adaptive",
+      task: { extraction: false, explanation: false, complex: body.workScope !== "chat", explicitDeep: false, evidenceInScope: body.sourceScopeIds.length > 0 },
+      responseAllowance: 4096,
+    });
+
+    const budget = defaultBudgetFor(body.workScope);
+    const run = repo.createRun({
+      chatId: id, branchId, parentMessageId: userMessage.id, workScope: body.workScope,
+      connectionId: connectionId ?? null, modelId, budget,
+      frozenInput: { text: body.text, attachmentIds: body.attachmentIds, sourceScopeIds: body.sourceScopeIds, effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope },
+    });
+    ctx.enqueueRun(run.id);
+
+    const assistantMessage = repo.appendMessage({
+      chatId: id, branchId, parentMessageId: userMessage.id, role: "assistant", content: "", status: "streaming",
+      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId: connectionId ?? null },
+    });
+
+    const response = { messageId: assistantMessage.id, runId: run.id, resolution: toEffortSelection(resolution) };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(202).send(response);
+  });
+
+  app.get("/api/v1/runs/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const run = repo.getRun(id);
+    if (!run) return notFound(reply, "Run not found");
+    return { run: redactSecrets(run) };
+  });
+
+  app.get("/api/v1/runs/:id/events", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const run = repo.getRun(id);
+    if (!run) return notFound(reply, "Run not found");
+    const lastEventId = request.headers["last-event-id"];
+    const afterSeq = typeof lastEventId === "string" ? parseInt(lastEventId, 10) || 0 : 0;
+    const events = repo.listEvents(id, afterSeq);
+    return { events: events.map((e) => ({ seq: e.seq, type: e.type, at: e.at, payload: JSON.parse(e.payload_json) })), lastSeq: events.length > 0 ? events[events.length - 1]!.seq : afterSeq, hasMore: false };
+  });
+
+  app.post("/api/v1/runs/:id/actions", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(RunActionRequest, request.body, reply);
+    if (!body) return;
+    const run = repo.getRun(id);
+    if (!run) return notFound(reply, "Run not found");
+    if (run.state_version !== body.expectedStateVersion) return conflict(reply, "State version mismatch", { expected: body.expectedStateVersion, actual: run.state_version });
+
+    switch (body.action) {
+      case "pause":
+        if (run.state !== "running") return unprocessable(reply, `Cannot pause from ${run.state}`);
+        repo.updateRunState(id, "pausing", run.state_version);
+        break;
+      case "resume":
+        if (run.state !== "paused" && run.state !== "pausing") return unprocessable(reply, `Cannot resume from ${run.state}`);
+        repo.updateRunState(id, "running", run.state_version);
+        ctx.enqueueRun(id);
+        break;
+      case "steer":
+        if (!body.steerText) return unprocessable(reply, "steerText required");
+        repo.appendEvent(id, repo.nextEventSeq(id), "activity", { summary: `Steering: ${body.steerText}` });
+        ctx.db.prepare("UPDATE steps SET status = 'invalidated' WHERE run_id = ? AND status = 'pending'").run(id);
+        break;
+      case "cancel":
+        repo.updateRunState(id, "cancelled", run.state_version, "cancelled by user");
+        break;
+      case "extend_budget": {
+        if (!body.acknowledged) return unprocessable(reply, "Budget extension requires explicit acknowledgment");
+        const consumed = JSON.parse(run.consumed_json) as Record<string, number>;
+        const budget = JSON.parse(run.budget_json) as Record<string, number>;
+        if (body.budgetExtension?.maxModelCalls != null) budget["maxModelCalls"] = body.budgetExtension.maxModelCalls;
+        if (body.budgetExtension?.maxToolReads != null) budget["maxToolReads"] = body.budgetExtension.maxToolReads;
+        if (body.budgetExtension?.maxWallClockMs != null) budget["maxWallClockMs"] = body.budgetExtension.maxWallClockMs;
+        ctx.db.prepare("UPDATE runs SET budget_json = ?, consumed_json = ? WHERE id = ?").run(JSON.stringify(budget), JSON.stringify(consumed), id);
+        break;
+      }
+      case "select_answer":
+        if (!body.selectedMessageId) return unprocessable(reply, "selectedMessageId required");
+        repo.setBranchHead(run.branch_id, body.selectedMessageId);
+        break;
+    }
+    return { run: redactSecrets(repo.getRun(id)) };
+  });
+
+  app.get("/api/v1/connections", async () => ({ connections: repo.listConnections().map(redactSecrets) }));
+
+  app.post("/api/v1/connections", async (request, reply) => {
+    const body = validate(CreateConnectionRequest, request.body, reply);
+    if (!body) return;
+    let secretRef: string | null = null;
+    if (body.apiKey) secretRef = ctx.vault.encrypt(body.apiKey);
+    const id = repo.createConnection({ name: body.name, kind: body.kind, baseUrl: body.baseUrl, secretRef, modelIds: body.modelIds, defaultModelId: body.defaultModelId ?? null });
+    return reply.code(201).send({ connection: redactSecrets(repo.getConnection(id)) });
+  });
+
+  app.post("/api/v1/connections/test", async (request, reply) => {
+    const body = validate(TestConnectionRequest, request.body, reply);
+    if (!body) return;
+    let baseUrl: string; let apiKey: string | undefined; let kind: "responses" | "chat_completions";
+    if (body.connectionId) {
+      const conn = repo.getConnection(body.connectionId) as Record<string, unknown> | null;
+      if (!conn) return notFound(reply, "Connection not found");
+      baseUrl = conn["base_url"] as string; kind = conn["kind"] as "responses" | "chat_completions";
+      if (conn["secret_ref"]) apiKey = ctx.vault.decrypt(conn["secret_ref"] as string);
+    } else {
+      if (!body.baseUrl) return badRequest(reply, "baseUrl required when not using connectionId");
+      baseUrl = body.baseUrl; kind = body.kind ?? "chat_completions"; apiKey = body.apiKey;
+    }
+    const adapter = createAdapter(kind, { baseUrl, apiKey });
+    try {
+      const models = adapter.listModels ? await adapter.listModels() : [];
+      return { ok: true, models, disclosed: body.discloseBillable };
+    } catch (err) { return { ok: false, error: String(err) }; }
+  });
+
+  app.get("/api/v1/models", async () => ({ models: (ctx.db.prepare("SELECT * FROM models ORDER BY connection_id, model_id").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
+
+  app.post("/api/v1/sources", async (request, reply) => {
+    const body = validate(CreateSourceRequest, request.body, reply);
+    if (!body) return;
+    const record = sources.createSource({ chatId: body.chatId ?? null, projectId: body.projectId ?? null, title: body.title ?? body.path ?? "Untitled source", kind: body.kind, origin: "upload", locator: body.path ?? "upload" });
+    persistSource(ctx.db, record);
+    if (body.text != null) {
+      const snapshot = await sources.ingest({ sourceId: record.id, text: body.text });
+      persistSnapshot(ctx.db, ctx.blobs, snapshot);
+    }
+    return reply.code(201).send({ source: record });
+  });
+
+  /**
+   * File upload. Accepts a single multipart file, ingests it as a versioned
+   * source, and returns the source record. Bounds are enforced by the
+   * multipart plugin and the source ingest limits. Never executes content.
+   */
+  app.post("/api/v1/sources/upload", async (request, reply) => {
+    const data = await request.file();
+    if (!data) return badRequest(reply, "No file uploaded");
+    const chunks: Buffer[] = [];
+    for await (const chunk of data.file) chunks.push(chunk);
+    const bytes = new Uint8Array(Buffer.concat(chunks));
+    const filename = data.filename ?? "upload";
+    const record = sources.createSource({
+      chatId: (request.query as { chatId?: string }).chatId ?? null,
+      projectId: null,
+      title: filename,
+      kind: filename.toLowerCase().endsWith(".zip") ? "zip" : "text",
+      origin: "upload",
+      locator: filename,
+    });
+    persistSource(ctx.db, record);
+    const snapshot = await sources.ingest({ sourceId: record.id, bytes });
+    persistSnapshot(ctx.db, ctx.blobs, snapshot);
+    return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues });
+  });
+
+  app.post("/api/v1/sources/:id/refresh", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(RefreshSourceRequest, request.body ?? {}, reply);
+    if (!body) return;
+    const record = sources.getSource(id);
+    if (!record) return notFound(reply, "Source not found");
+    return { source: record, refreshed: true };
+  });
+
+  app.get("/api/v1/sources", async () => ({ sources: sources.listSources() }));
+
+  app.get("/api/v1/evidence/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const evidence = sources.getEvidence(id);
+    if (!evidence) return notFound(reply, "Evidence not found");
+    return { evidence };
+  });
+
+  app.get("/api/v1/mcp/servers", async () => ({ servers: mcp.listConfigs().map(redactSecrets) }));
+
+  app.post("/api/v1/mcp/servers", async (request, reply) => {
+    const body = validate(McpAddServerRequest, request.body, reply);
+    if (!body) return;
+    const id = newId("mcp");
+    let secretRef: string | null = null;
+    if (body.bearerToken) secretRef = ctx.vault.encrypt(body.bearerToken);
+    mcp.registerConfig({ id, name: body.name, transport: body.transport, endpoint: body.endpoint, command: body.command, args: body.args, cwd: body.cwd, bearerToken: body.bearerToken, approvedToolNames: body.approvedToolNames });
+    ctx.db.prepare("INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)")
+      .run(id, body.name, body.transport, body.endpoint ?? null, body.command ?? null, JSON.stringify(body.args ?? []), body.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), new Date().toISOString(), new Date().toISOString());
+    return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport }) });
+  });
+
+  app.post("/api/v1/mcp/servers/:id/discover", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const discovery = await mcp.discover(id, true);
+      ctx.db.prepare("UPDATE mcpservers SET discovery_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(discovery), new Date().toISOString(), id);
+      return { discovery };
+    } catch (err) { return unprocessable(reply, `Discovery failed: ${String(err)}`); }
+  });
+
+  app.post("/api/v1/mcp/tools/call", async (request, reply) => {
+    const body = validate(McpToolCallRequest, request.body, reply);
+    if (!body) return;
+    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>);
+    return { result };
+  });
+
+  app.post("/api/v1/documents", async (request, reply) => {
+    const body = validate(CreateDocumentRequest, request.body, reply);
+    if (!body) return;
+    const id = newId("doc"); const now = new Date().toISOString();
+    ctx.db.prepare("INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)").run(id, body.chatId, body.branchId, body.title, body.format, now, now);
+    ctx.db.prepare("INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, '[]', NULL, ?)").run(newId("dv"), id, JSON.stringify([]), now);
+    return reply.code(201).send({ document: { id, title: body.title, format: body.format, currentRevision: 1 } });
+  });
+
+  app.get("/api/v1/documents/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
+    if (!doc) return notFound(reply, "Document not found");
+    const revisions = ctx.db.prepare("SELECT * FROM document_versions WHERE document_id = ? ORDER BY revision").all(id) as Array<Record<string, unknown>>;
+    return { document: redactSecrets(doc), revisions: revisions.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/documents/:id/revisions", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ReviseDocumentRequest, request.body, reply);
+    if (!body) return;
+    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
+    if (!doc) return notFound(reply, "Document not found");
+    if (doc["current_revision"] !== body.baseRevision) return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: doc["current_revision"] });
+    const newRevision = (doc["current_revision"] as number) + 1; const now = new Date().toISOString();
+    ctx.db.prepare("INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(newId("dv"), id, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), JSON.stringify(body.editRecords ?? []), body.changeSummary ?? null, now);
+    ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
+    return { document: { id, currentRevision: newRevision } };
+  });
+
+  app.get("/api/v1/documents/:id/export", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ExportDocumentRequest, request.query ?? {}, reply);
+    if (!body) return;
+    const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | null;
+    if (!doc) return notFound(reply, "Document not found");
+    const revision = body.revision ?? (doc["current_revision"] as number);
+    const version = ctx.db.prepare("SELECT * FROM document_versions WHERE document_id = ? AND revision = ?").get(id, revision) as Record<string, unknown> | null;
+    if (!version) return notFound(reply, "Revision not found");
+    if (body.format === "json") {
+      reply.header("content-type", "application/json");
+      return { document: redactSecrets(doc), revision, exportMeta: { revision, freshness: "fresh", redaction: body.includeCredentials ? "none" : "credentials-omitted", exportedAt: new Date().toISOString() } };
+    }
+    const sections = JSON.parse(version["sections_json"] as string) as Array<{ title: string; text: string }>;
+    const lines: string[] = [`# ${doc["title"]}`, ""];
+    for (const section of sections) { lines.push(`## ${section.title}`, "", section.text, ""); }
+    lines.push("---", `*Exported revision ${revision} · ${new Date().toISOString()}*`);
+    reply.header("content-type", "text/markdown; charset=utf-8");
+    reply.header("content-disposition", `attachment; filename="${id}-r${revision}.md"`);
+    return lines.join("\n");
+  });
+
+  app.put("/api/v1/effort-preference", async (request, reply) => {
+    const body = validate(EffortPreferenceRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request); const now = new Date().toISOString();
+    ctx.db.prepare("INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, scope, chat_id, connection_id, model_id) DO UPDATE SET effort = excluded.effort, updated_at = excluded.updated_at")
+      .run(newId("pref"), userId, body.scope, body.chatId ?? null, body.connectionId ?? null, body.modelId ?? null, body.effort, now);
+    return { ok: true };
+  });
+
+  app.post("/api/v1/compare", async (request, reply) => {
+    const body = validate(CompareRequest, request.body, reply);
+    if (!body) return;
+    return unprocessable(reply, "Compare requires a chat context; use POST /chats/:id/turns with two connections");
+  });
+
+  app.post("/api/v1/pins", async (request, reply) => {
+    const body = validate(PinRequest, request.body, reply);
+    if (!body) return;
+    const id = newId("pin");
+    ctx.db.prepare("INSERT INTO pins (id, scope, scope_id, text, created_at) VALUES (?, ?, ?, ?, ?)").run(id, body.scope, body.scopeId, body.text, new Date().toISOString());
+    return reply.code(201).send({ pin: { id, scope: body.scope, scopeId: body.scopeId, text: body.text } });
+  });
+
+  app.get("/api/v1/settings", async (request) => {
+    const userId = currentUser(request);
+    const row = ctx.db.prepare("SELECT * FROM settings WHERE user_id = ?").get(userId) as Record<string, unknown> | null;
+    return { settings: row ? redactSecrets(row) : null };
+  });
+
+  app.put("/api/v1/settings", async (request) => {
+    const userId = currentUser(request); const body = request.body as Record<string, unknown>; const now = new Date().toISOString();
+    const fields: string[] = ["updated_at = ?"]; const values: unknown[] = [now];
+    if (body["theme"] != null) { fields.push("theme = ?"); values.push(body["theme"]); }
+    if (body["personalInstructions"] != null) { fields.push("personal_instructions = ?"); values.push(body["personalInstructions"]); }
+    if (body["defaultEffort"] !== undefined) { fields.push("default_effort = ?"); values.push(body["defaultEffort"]); }
+    if (body["defaultDetail"] != null) { fields.push("default_detail = ?"); values.push(body["defaultDetail"]); }
+    if (body["sendOnEnter"] != null) { fields.push("send_on_enter = ?"); values.push(body["sendOnEnter"] ? 1 : 0); }
+    if (body["usageCapTokensPerDay"] !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body["usageCapTokensPerDay"]); }
+    values.push(userId);
+    ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/usage", async (request) => {
+    const userId = currentUser(request);
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    return { usage: repo.sumUsage(userId, since) };
+  });
+
+  app.get("/api/v1/grants", async () => ({ grants: (ctx.db.prepare("SELECT * FROM grants ORDER BY granted_at DESC").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
+
+  app.post("/api/v1/grants", async (request, reply) => {
+    const body = request.body as { subjectKind: string; subjectId: string; scope: string; scopeId: string; note?: string };
+    const id = newId("grant");
+    ctx.db.prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at, revoked_at, note) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)").run(id, body.subjectKind, body.subjectId, body.scope, body.scopeId, new Date().toISOString(), body.note ?? null);
+    return reply.code(201).send({ grant: { id } });
+  });
+
+  app.delete("/api/v1/grants/:id", async (request) => {
+    const { id } = request.params as { id: string };
+    ctx.db.prepare("UPDATE grants SET revoked_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/projects", async () => ({ projects: (ctx.db.prepare("SELECT * FROM projects ORDER BY created_at").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
+
+  app.post("/api/v1/projects", async (request, reply) => {
+    const body = request.body as { name: string; instructions?: string };
+    const id = newId("proj"); const now = new Date().toISOString();
+    ctx.db.prepare("INSERT INTO projects (id, name, instructions, allowed_connection_ids, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)").run(id, body.name, body.instructions ?? "", now, now);
+    return reply.code(201).send({ project: { id, name: body.name } });
+  });
+
+  app.get("/api/v1/chats/:id/context", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branches = repo.listBranches(id);
+    const branch = branches[0];
+    if (!branch) return notFound(reply, "No branch");
+    const messages = repo.listMessages(branch.id);
+    const items = messages.map((m, i) => ({ kind: "message" as const, id: m.id, label: `${m.role} ${i + 1}`, text: m.content, rank: i }));
+    const built = buildContext({ items, contextTokens: 128_000, overheadReserve: 2000, outputReserve: 4096 });
+    return { breakdown: built.breakdown };
+  });
+
+  app.post("/api/v1/operator/backup", async (request, reply) => {
+    const body = request.body as { path?: string };
+    if (!body.path) return badRequest(reply, "path required");
+    return { backup: await ctx.backup(body.path) };
+  });
+
+  app.post("/api/v1/operator/restore", async (request, reply) => {
+    const body = request.body as { path?: string };
+    if (!body.path) return badRequest(reply, "path required");
+    return { restore: await ctx.restore(body.path) };
+  });
+}

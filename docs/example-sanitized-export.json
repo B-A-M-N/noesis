@@ -1,0 +1,83 @@
+{
+  "document": {
+    "id": "doc_example",
+    "title": "Implementation Brief: Export Deduplication",
+    "format": "implementation_brief",
+    "currentRevision": 1
+  },
+  "revision": {
+    "id": "dv_example",
+    "revision": 1,
+    "author": "model",
+    "baseRevision": 0,
+    "sections": [
+      {
+        "id": "sec_goal",
+        "order": 0,
+        "title": "Goal",
+        "text": "Prevent duplicate exports when a retry follows a lost acknowledgment. The export service must reuse the persisted operation ID across retries so the destination's deduplication window can collapse identical payloads.",
+        "supportingClaimIds": ["claim_1"],
+        "referencedDecisionIds": ["decision_1"],
+        "freshness": "fresh",
+        "author": "model",
+        "revision": 1
+      },
+      {
+        "id": "sec_current",
+        "order": 1,
+        "title": "Current behavior",
+        "text": "On timeout, retryAfterTimeout() creates a fresh operation ID (src/export-service.ts, retryAfterTimeout). If the previous commit landed but the acknowledgment was lost, the retry produces a second export outside the destination's 5-minute deduplication window.",
+        "supportingClaimIds": ["claim_2"],
+        "referencedDecisionIds": [],
+        "freshness": "fresh",
+        "author": "model",
+        "revision": 1
+      },
+      {
+        "id": "sec_edits",
+        "order": 2,
+        "title": "Required edits",
+        "text": "E1: In retryAfterTimeout, read the operation ID persisted by the prior attempt and reuse it instead of calling beginExport. E2: Add a test asserting that two resumes of the same export produce one destination object and one stable operation ID.",
+        "supportingClaimIds": ["claim_2", "claim_3"],
+        "referencedDecisionIds": ["decision_1"],
+        "freshness": "fresh",
+        "author": "model",
+        "revision": 1
+      }
+    ],
+    "editRecords": [
+      {
+        "id": "E1",
+        "requires": [],
+        "target": {
+          "path": "src/export-service.ts",
+          "kind": "existing",
+          "symbol": "retryAfterTimeout",
+          "revision": "fixture-v3"
+        },
+        "evidence": ["S1:L38-L61"],
+        "current": "A timeout queues a fresh upload with a new request ID.",
+        "change": "Read the operation ID persisted by E0 before resubmitting. Reuse it for every retry of this export.",
+        "invariant": "Distinct exports of identical bytes must remain distinct.",
+        "blockedBy": ["Confirm destination deduplication lifetime covers the retry window."],
+        "tests": [
+          {
+            "id": "T1",
+            "given": "The destination committed and the reply was lost",
+            "when": "Resume twice",
+            "expect": "One destination object and one stable operation ID",
+            "status": "proposed"
+          }
+        ]
+      }
+    ],
+    "changeSummary": "Initial brief generated from the investigation."
+  },
+  "exportMeta": {
+    "revision": 1,
+    "freshness": "fresh",
+    "redaction": "credentials-omitted",
+    "exportedAt": "2026-12-17T00:00:00.000Z",
+    "note": "Sanitized example. No real source attachments, credentials, or private endpoint details are included."
+  }
+}

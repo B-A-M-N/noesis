@@ -1,0 +1,185 @@
+import { z } from "zod";
+import { Detail, EffortRequest, ID, ISO, WorkScope, WriteFormat } from "./enums.js";
+import { IdempotencyKey } from "./enums.js";
+
+export const CreateChatRequest = z.object({
+  title: z.string().max(200).optional(),
+  projectId: ID.nullable().optional(),
+});
+
+export const TurnRequest = z.object({
+  parentMessageId: ID.nullable().optional(),
+  branchId: ID.nullable().optional(),
+  text: z.string().min(1).max(100_000),
+  attachmentIds: z.array(ID).default([]),
+  sourceScopeIds: z.array(ID).default([]),
+  connectionId: ID.nullable().optional(),
+  modelId: z.string().nullable().optional(),
+  effort: EffortRequest.optional(),
+  detail: Detail.optional(),
+  workScope: WorkScope.default("chat"),
+  writeFormat: WriteFormat.optional(),
+  budget: z
+    .object({
+      maxModelCalls: z.number().int().positive().optional(),
+      maxToolReads: z.number().int().nonnegative().optional(),
+      maxWallClockMs: z.number().int().positive().optional(),
+    })
+    .optional(),
+  idempotencyKey: IdempotencyKey,
+});
+export type TurnRequest = z.infer<typeof TurnRequest>;
+
+export const BranchRequest = z.object({
+  fromMessageId: ID,
+  idempotencyKey: IdempotencyKey,
+});
+
+export const RunActionRequest = z.object({
+  action: z.enum(["pause", "resume", "steer", "cancel", "extend_budget", "select_answer"]),
+  expectedStateVersion: z.number().int().nonnegative(),
+  steerText: z.string().max(10_000).optional(),
+  selectedMessageId: ID.optional(),
+  budgetExtension: z
+    .object({
+      maxModelCalls: z.number().int().positive().optional(),
+      maxToolReads: z.number().int().nonnegative().optional(),
+      maxWallClockMs: z.number().int().positive().optional(),
+    })
+    .optional(),
+  acknowledged: z.boolean().optional(),
+});
+export type RunActionRequest = z.infer<typeof RunActionRequest>;
+
+export const CreateConnectionRequest = z.object({
+  name: z.string().min(1).max(100),
+  kind: z.enum(["responses", "chat_completions"]),
+  baseUrl: z.string().url(),
+  apiKey: z.string().min(1).optional(),
+  modelIds: z.array(z.string()).default([]),
+  defaultModelId: z.string().nullable().optional(),
+});
+
+export const TestConnectionRequest = z.object({
+  connectionId: ID.optional(),
+  kind: z.enum(["responses", "chat_completions"]).optional(),
+  baseUrl: z.string().url().optional(),
+  apiKey: z.string().optional(),
+  modelId: z.string().optional(),
+  discloseBillable: z.boolean().default(false),
+});
+
+export const CreateSourceRequest = z.object({
+  chatId: ID.nullable().optional(),
+  projectId: ID.nullable().optional(),
+  kind: z.enum(["pasted", "text", "markdown", "code", "json", "csv", "pdf", "image", "directory_snapshot", "zip"]),
+  title: z.string().max(200).optional(),
+  text: z.string().max(30_000_000).optional(),
+  path: z.string().optional(),
+});
+
+export const RefreshSourceRequest = z.object({
+  revision: z.string().nullable().optional(),
+  force: z.boolean().default(false),
+});
+
+export const McpAddServerRequest = z.object({
+  name: z.string().min(1).max(100),
+  transport: z.enum(["stdio", "streamable_http"]),
+  endpoint: z.string().url().optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).max(50).optional(),
+  cwd: z.string().optional(),
+  bearerToken: z.string().optional(),
+  approvedToolNames: z.array(z.string()).default([]),
+});
+
+export const McpToolCallRequest = z.object({
+  serverId: ID,
+  toolName: z.string(),
+  arguments: z.record(z.string(), z.unknown()),
+});
+
+export const CreateDocumentRequest = z.object({
+  chatId: ID,
+  branchId: ID,
+  title: z.string().min(1).max(300),
+  format: z.enum(["design", "decision_record", "implementation_brief", "exact_edits", "custom"]),
+  sourceMessageIds: z.array(ID).default([]),
+});
+
+export const ReviseDocumentRequest = z.object({
+  baseRevision: z.number().int().nonnegative(),
+  author: z.enum(["model", "user"]),
+  sections: z.array(
+    z.object({
+      id: ID.optional(),
+      title: z.string(),
+      text: z.string(),
+      order: z.number().int().nonnegative().optional(),
+      supportingClaimIds: z.array(ID).default([]),
+      referencedDecisionIds: z.array(ID).default([]),
+    }),
+  ),
+  changeSummary: z.string().max(2000).optional(),
+  editRecords: z.array(z.unknown()).optional(),
+  scopedSectionIds: z.array(ID).optional(),
+});
+
+export const ExportDocumentRequest = z.object({
+  format: z.enum(["markdown", "json"]),
+  revision: z.number().int().positive().optional(),
+  includeRawSources: z.boolean().default(false),
+  includeCredentials: z.boolean().default(false),
+});
+
+export const EffortPreferenceRequest = z.object({
+  scope: z.enum(["turn", "chat", "model", "user"]),
+  chatId: ID.optional(),
+  connectionId: ID.optional(),
+  modelId: z.string().optional(),
+  effort: EffortRequest.nullable(),
+});
+
+export const CompareRequest = z.object({
+  parentMessageId: ID.nullable(),
+  branchId: ID.nullable(),
+  text: z.string().min(1).max(100_000),
+  connectionAId: ID,
+  modelAId: z.string(),
+  connectionBId: ID,
+  modelBId: z.string(),
+  effort: EffortRequest.optional(),
+  detail: Detail.optional(),
+  sourceScopeIds: z.array(ID).default([]),
+  liveTools: z.boolean().default(false),
+  idempotencyKey: IdempotencyKey,
+});
+
+export const SearchRequest = z.object({
+  q: z.string().min(1).max(500),
+  projectId: ID.optional(),
+  chatId: ID.optional(),
+  from: ISO.optional(),
+  to: ISO.optional(),
+  modelId: z.string().optional(),
+  limit: z.number().int().positive().max(100).default(20),
+});
+
+export const PinRequest = z.object({
+  scope: z.enum(["branch", "chat", "project"]),
+  scopeId: ID,
+  text: z.string().min(1).max(5000),
+});
+
+export const BootstrapRequest = z.object({
+  setupSecret: z.string().min(1),
+  password: z.string().min(10).max(200),
+});
+
+export const LoginRequest = z.object({
+  password: z.string().min(1).max(200),
+});
+
+export type SearchRequest = z.infer<typeof SearchRequest>;
+export type CreateSourceRequest = z.infer<typeof CreateSourceRequest>;

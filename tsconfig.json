@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/contracts" },
+    { "path": "packages/providers" },
+    { "path": "packages/sources" },
+    { "path": "packages/runtime" },
+    { "path": "apps/server" },
+    { "path": "apps/web" }
+  ]
+}

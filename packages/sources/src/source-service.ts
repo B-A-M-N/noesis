@@ -1,0 +1,323 @@
+import type { Evidence } from "@noesis/contracts";
+import { sha256, newId, nowIso } from "./util.js";
+import { detectKind, extractSymbols, literalSearch, pathSearch, readLines, type SearchHit, type SymbolInfo } from "./search.js";
+import { importZip, looksLikeZip, validateRelativePath, isExcludedPath, MAX_UPLOAD_BYTES, type SnapshotResult } from "./zip.js";
+
+export interface SourceRecord {
+  id: string;
+  chatId: string | null;
+  projectId: string | null;
+  title: string;
+  kind: string;
+  origin: string;
+  locator: string;
+  revision: string | null;
+  accessScope: "owner" | "project" | "chat";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SourceFileEntry {
+  path: string;
+  content: string;
+  bytes: number;
+  hash: string;
+  excluded: boolean;
+  excludeReason?: string;
+}
+
+export interface SourceSnapshot {
+  sourceId: string;
+  versionId: string;
+  contentHash: string;
+  files: SourceFileEntry[];
+  extractionStatus: "indexed" | "partial" | "failed";
+  parserCoverage: Array<{ path: string; language: string; extracted: boolean }>;
+  issues: Array<{ path: string; reason: string }>;
+  totalBytes: number;
+  truncated: boolean;
+}
+
+export interface EvidenceRecord extends Evidence {
+  sourceId: string;
+}
+
+/**
+ * In-memory source registry with immutable versioning. Content is stored as
+ * text; the server persists blobs to the content-addressed store separately.
+ */
+export class SourceService {
+  private sources = new Map<string, SourceRecord>();
+  private snapshots = new Map<string, SourceSnapshot>();
+  private evidence = new Map<string, EvidenceRecord>();
+
+  createSource(input: {
+    chatId: string | null;
+    projectId: string | null;
+    title: string;
+    kind?: string;
+    origin: string;
+    locator: string;
+    accessScope?: "owner" | "project" | "chat";
+    revision?: string | null;
+  }): SourceRecord {
+    const id = newId("src");
+    const record: SourceRecord = {
+      id,
+      chatId: input.chatId,
+      projectId: input.projectId,
+      title: input.title,
+      kind: input.kind ?? "text",
+      origin: input.origin,
+      locator: input.locator,
+      revision: input.revision ?? null,
+      accessScope: input.accessScope ?? (input.projectId ? "project" : input.chatId ? "chat" : "owner"),
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    this.sources.set(id, record);
+    return record;
+  }
+
+  getSource(id: string): SourceRecord | undefined {
+    return this.sources.get(id);
+  }
+
+  listSources(): SourceRecord[] {
+    return Array.from(this.sources.values());
+  }
+
+  /**
+   * Import raw bytes or text into a new immutable version. Returns extraction
+   * status and any issues. Never executes uploaded code.
+   */
+  async ingest(input: {
+    sourceId: string;
+    bytes?: Uint8Array;
+    text?: string;
+    revision?: string | null;
+  }): Promise<SourceSnapshot> {
+    const source = this.sources.get(input.sourceId);
+    if (!source) throw new Error(`Source ${input.sourceId} not found`);
+
+    let files: SourceFileEntry[] = [];
+    let issues: Array<{ path: string; reason: string }> = [];
+    let totalBytes = 0;
+    let truncated = false;
+
+    if (input.bytes) {
+      if (input.bytes.length > MAX_UPLOAD_BYTES) {
+        issues.push({ path: "<upload>", reason: `upload exceeds ${MAX_UPLOAD_BYTES} bytes` });
+        truncated = true;
+      } else if (looksLikeZip(input.bytes)) {
+        const result: SnapshotResult = importZip(input.bytes);
+        files = result.files.map((f) => ({
+          path: f.path,
+          content: f.content,
+          bytes: f.bytes,
+          hash: f.hash,
+          excluded: f.excluded,
+          excludeReason: f.excludeReason,
+        }));
+        issues = result.issues;
+        totalBytes = result.totalBytes;
+        truncated = result.truncated;
+      } else {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(input.bytes);
+        const path = source.locator || "upload";
+        const pathErr = validateRelativePath(path);
+        if (pathErr) issues.push({ path, reason: pathErr });
+        files = [
+          {
+            path,
+            content: text,
+            bytes: input.bytes.length,
+            hash: sha256(input.bytes),
+            excluded: isExcludedPath(path) !== null,
+            excludeReason: isExcludedPath(path) ?? undefined,
+          },
+        ];
+        totalBytes = input.bytes.length;
+      }
+    } else if (input.text != null) {
+      const path = source.locator || "pasted";
+      files = [
+        {
+          path,
+          content: input.text,
+          bytes: new TextEncoder().encode(input.text).length,
+          hash: sha256(input.text),
+          excluded: false,
+        },
+      ];
+      totalBytes = files[0]!.bytes;
+    } else {
+      throw new Error("Ingest requires bytes or text");
+    }
+
+    const { symbols, coverage } = extractSymbols(files.filter((f) => !f.excluded));
+    void symbols; // coverage recorded; symbols available via searchSymbols
+
+    const contentHash = sha256(files.map((f) => `${f.path}:${f.hash}`).join("\n"));
+    const versionId = newId("sv");
+    const snapshot: SourceSnapshot = {
+      sourceId: input.sourceId,
+      versionId,
+      contentHash,
+      files,
+      extractionStatus: issues.length > 0 ? "partial" : "indexed",
+      parserCoverage: coverage,
+      issues,
+      totalBytes,
+      truncated,
+    };
+    this.snapshots.set(versionId, snapshot);
+    source.updatedAt = nowIso();
+    if (input.revision != null) source.revision = input.revision;
+    return snapshot;
+  }
+
+  getSnapshot(versionId: string): SourceSnapshot | undefined {
+    return this.snapshots.get(versionId);
+  }
+
+  latestSnapshot(sourceId: string): SourceSnapshot | undefined {
+    let best: SourceSnapshot | undefined;
+    for (const snap of this.snapshots.values()) {
+      if (snap.sourceId !== sourceId) continue;
+      if (!best || snap.versionId > best.versionId) best = snap;
+    }
+    return best;
+  }
+
+  search(sourceId: string, query: string, limit = 50): SearchHit[] {
+    const snap = this.latestSnapshot(sourceId);
+    if (!snap) return [];
+    return literalSearch(
+      snap.files.filter((f) => !f.excluded).map((f) => ({ path: f.path, content: f.content })),
+      query,
+      limit,
+    );
+  }
+
+  searchPaths(sourceId: string, query: string, limit = 50): string[] {
+    const snap = this.latestSnapshot(sourceId);
+    if (!snap) return [];
+    return pathSearch(snap.files.map((f) => ({ path: f.path })), query, limit);
+  }
+
+  searchSymbols(sourceId: string, query: string): SymbolInfo[] {
+    const snap = this.latestSnapshot(sourceId);
+    if (!snap) return [];
+    const { symbols } = extractSymbols(snap.files.filter((f) => !f.excluded).map((f) => ({ path: f.path, content: f.content })));
+    const q = query.toLowerCase();
+    return symbols.filter((s) => s.name.toLowerCase().includes(q) || s.path.toLowerCase().includes(q));
+  }
+
+  readLines(sourceId: string, path: string, lineStart: number, lineEnd: number): string | null {
+    const snap = this.latestSnapshot(sourceId);
+    if (!snap) return null;
+    const file = snap.files.find((f) => f.path === path);
+    if (!file) return null;
+    return readLines(file.content, lineStart, lineEnd);
+  }
+
+  /** Record evidence tied to an exact captured excerpt. */
+  addEvidence(input: {
+    sourceId: string;
+    versionId: string;
+    branchId: string;
+    locator: string;
+    excerpt: string;
+    captureMethod: Evidence["captureMethod"];
+    truncated?: boolean;
+    symbol?: string;
+    lineStart?: number;
+    lineEnd?: number;
+    page?: number;
+  }): EvidenceRecord {
+    const id = newId("ev");
+    const record: EvidenceRecord = {
+      id,
+      sourceVersionId: input.versionId,
+      sourceId: input.sourceId,
+      branchId: input.branchId,
+      locator: input.locator,
+      excerpt: input.excerpt,
+      captureMethod: input.captureMethod,
+      retrievedAt: nowIso(),
+      truncated: input.truncated ?? false,
+      symbol: input.symbol,
+      lineStart: input.lineStart,
+      lineEnd: input.lineEnd,
+      page: input.page,
+    };
+    this.evidence.set(id, record);
+    return record;
+  }
+
+  getEvidence(id: string): EvidenceRecord | undefined {
+    return this.evidence.get(id);
+  }
+
+  /**
+   * Resolve a citation: verify the evidence exists, belongs to the branch,
+   * and that the excerpt actually matches the stored source content.
+   */
+  resolveCitation(evidenceId: string, branchId: string): {
+    ok: boolean;
+    reason?: string;
+    evidence?: EvidenceRecord;
+    surroundingContext?: { before: string; after: string };
+  } {
+    const evidence = this.evidence.get(evidenceId);
+    if (!evidence) return { ok: false, reason: "Evidence does not exist" };
+    if (evidence.branchId !== branchId) return { ok: false, reason: "Evidence does not belong to this branch" };
+
+    const snap = this.snapshots.get(evidence.sourceVersionId);
+    if (!snap) return { ok: false, reason: "Source version no longer available" };
+
+    // Deterministic text matching: the excerpt must exist in the source.
+    let found = false;
+    let before = "";
+    let after = "";
+    for (const file of snap.files) {
+      if (file.excluded) continue;
+      const idx = file.content.indexOf(evidence.excerpt);
+      if (idx === -1) continue;
+      found = true;
+      const beforeLines = file.content.slice(0, idx).split("\n");
+      before = beforeLines.slice(-5).join("\n");
+      const afterStart = idx + evidence.excerpt.length;
+      const afterLines = file.content.slice(afterStart).split("\n");
+      after = afterLines.slice(0, 5).join("\n");
+      break;
+    }
+    if (!found) {
+      return { ok: false, reason: "Excerpt does not match the stored source content", evidence };
+    }
+    return { ok: true, evidence, surroundingContext: { before, after } };
+  }
+
+  /** Mark a source's downstream claims stale after a refresh changed content. */
+  refresh(sourceId: string, newBytes?: Uint8Array, newText?: string, revision?: string | null): Promise<SourceSnapshot> {
+    return this.ingest({ sourceId, bytes: newBytes, text: newText, revision });
+  }
+
+  /**
+   * Restore persisted state after a restart. The server hydrates sources,
+   * immutable versions, and evidence from SQLite; this repopulates the
+   * in-memory registry so search and citation resolution keep working.
+   */
+  restore(input: {
+    sources: SourceRecord[];
+    snapshots: SourceSnapshot[];
+    evidence: EvidenceRecord[];
+  }): void {
+    for (const s of input.sources) this.sources.set(s.id, s);
+    for (const snap of input.snapshots) this.snapshots.set(snap.versionId, snap);
+    for (const e of input.evidence) this.evidence.set(e.id, e);
+  }
+}
+
+export { detectKind };

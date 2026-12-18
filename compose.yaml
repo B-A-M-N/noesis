@@ -1,0 +1,32 @@
+services:
+  noesis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: noesis:latest
+    container_name: noesis
+    # Loopback-only default binding. Change to "0.0.0.0:8787:8787" only
+    # behind a TLS-terminating reverse proxy with authentication.
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      NOESIS_HOST: "0.0.0.0"
+      NOESIS_PORT: "8787"
+      NOESIS_DATA_DIR: "/data"
+      NOESIS_WEB_ROOT: "/app/apps/web/dist"
+      NOESIS_LOG_LEVEL: "info"
+      # Master key is mounted read-only from outside the data volume.
+      # Generate with: openssl rand -hex 32 > noesis-master.key
+      NOESIS_MASTER_KEY: "/run/secrets/noesis-master.key"
+    volumes:
+      - noesis-data:/data
+      - ./noesis-master.key:/run/secrets/noesis-master.key:ro
+    # Optional: mount MCP stdio servers read-only. Example:
+    #   - ./mcp-servers:/mcp-servers:ro
+    # Do NOT mount the Docker socket or the user's home directory.
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  noesis-data:

@@ -1,0 +1,43 @@
+{
+  "name": "noesis",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Noesis — standalone engineering-analysis web application",
+  "type": "module",
+  "packageManager": "pnpm@11.24.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "lint": "oxlint .",
+    "typecheck": "tsc --build",
+    "build": "pnpm --filter @noesis/web build && pnpm --filter @noesis/server build",
+    "dev": "node scripts/dev.mjs",
+    "start": "node --enable-source-maps apps/server/dist/main.js",
+    "test": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:e2e": "playwright test --config tests/e2e/playwright.config.ts",
+    "test:performance": "node --import tsx scripts/performance.ts",
+    "test:restore": "node --import tsx scripts/restore-test.ts",
+    "test:live": "node --import tsx scripts/live.ts",
+    "eval:reasoning": "node --import tsx scripts/eval-reasoning.ts",
+    "db:migrate": "node --import tsx apps/server/src/cli/migrate.ts",
+    "backup": "node --import tsx apps/server/src/cli/backup.ts",
+    "restore": "node --import tsx apps/server/src/cli/restore.ts"
+  },
+  "devDependencies": {
+    "@noesis/contracts": "workspace:*",
+    "@noesis/providers": "workspace:*",
+    "@noesis/runtime": "workspace:*",
+    "@noesis/sources": "workspace:*",
+    "@playwright/test": "1.66.0",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "26.6.12",
+    "better-sqlite3": "13.2.0",
+    "fastify": "5.12.10",
+    "oxlint": "1.98.0",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}
