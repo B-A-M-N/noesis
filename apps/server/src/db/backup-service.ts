@@ -129,14 +129,18 @@ export function retainedBlobHashes(snapshotPath: string): Set<string> {
   const snap = new Database(snapshotPath, { readonly: true });
   try {
     const hashes = new Set<string>();
-    // source_versions.blob_ref addresses the stored JSON snapshot.
-    // attachments.blob_ref stores a content digest, not a store address — an
-    // attachment's retrievable content lives in its source's versions.
+    const hasTable = (name: string): boolean =>
+      Boolean(snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+    const hasColumn = (table: string, col: string): boolean =>
+      (snap.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
+
+    // 1. Source version JSON snapshots.
     for (const row of snap
       .prepare("SELECT blob_ref AS h FROM source_versions WHERE blob_ref IS NOT NULL")
       .all() as Array<{ h: string }>) {
       hashes.add(row.h);
     }
+    // 2. Attachments backed by source versions.
     for (const row of snap
       .prepare(
         `SELECT sv.blob_ref AS h FROM attachments a
@@ -145,6 +149,41 @@ export function retainedBlobHashes(snapshotPath: string): Set<string> {
       )
       .all() as Array<{ h: string }>) {
       hashes.add(row.h);
+    }
+    // 3. Standalone binary attachments (e.g. PNG/JPEG images with source_id IS NULL)
+    //    whose blob_ref (and optional normalized_blob_ref) are direct blob-store keys.
+    for (const row of snap
+      .prepare("SELECT blob_ref AS h FROM attachments WHERE source_id IS NULL AND blob_ref IS NOT NULL")
+      .all() as Array<{ h: string }>) {
+      hashes.add(row.h);
+    }
+    if (hasColumn("attachments", "normalized_blob_ref")) {
+      for (const row of snap
+        .prepare("SELECT normalized_blob_ref AS h FROM attachments WHERE normalized_blob_ref IS NOT NULL")
+        .all() as Array<{ h: string }>) {
+        hashes.add(row.h);
+      }
+    }
+    // 4. Image revisions (originals, generated outputs, edit candidates, masks).
+    if (hasTable("image_revisions")) {
+      for (const row of snap
+        .prepare("SELECT blob_ref AS h FROM image_revisions WHERE blob_ref IS NOT NULL")
+        .all() as Array<{ h: string }>) {
+        hashes.add(row.h);
+      }
+      for (const row of snap
+        .prepare("SELECT mask_blob_ref AS h FROM image_revisions WHERE mask_blob_ref IS NOT NULL")
+        .all() as Array<{ h: string }>) {
+        hashes.add(row.h);
+      }
+    }
+    // 5. Image selection masks.
+    if (hasTable("image_selections")) {
+      for (const row of snap
+        .prepare("SELECT mask_blob_ref AS h FROM image_selections WHERE mask_blob_ref IS NOT NULL")
+        .all() as Array<{ h: string }>) {
+        hashes.add(row.h);
+      }
     }
     return hashes;
   } finally {

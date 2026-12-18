@@ -649,6 +649,78 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 10,
+    up: (db) => {
+      // Image workflow: decoded attachment geometry, immutable image lineage
+      // (assets + revisions), persisted region selections/masks, and explicit
+      // per-model image generation/editing capabilities.
+      db.exec(`
+        ALTER TABLE attachments ADD COLUMN width INTEGER;
+        ALTER TABLE attachments ADD COLUMN height INTEGER;
+        ALTER TABLE attachments ADD COLUMN pixel_hash TEXT;
+        ALTER TABLE attachments ADD COLUMN normalized_blob_ref TEXT;
+
+        ALTER TABLE models ADD COLUMN image_capabilities_json TEXT;
+        ALTER TABLE settings ADD COLUMN default_image_model_ref_id TEXT;
+
+        CREATE TABLE IF NOT EXISTS image_assets (
+          id TEXT PRIMARY KEY,
+          owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+          project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+          branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+          attachment_id TEXT REFERENCES attachments(id) ON DELETE SET NULL,
+          head_revision_id TEXT,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_image_assets_chat ON image_assets(chat_id);
+        CREATE INDEX IF NOT EXISTS idx_image_assets_owner ON image_assets(owner_user_id);
+
+        CREATE TABLE IF NOT EXISTS image_revisions (
+          id TEXT PRIMARY KEY,
+          asset_id TEXT NOT NULL REFERENCES image_assets(id) ON DELETE CASCADE,
+          parent_revision_id TEXT REFERENCES image_revisions(id) ON DELETE SET NULL,
+          operation TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'accepted',
+          blob_ref TEXT NOT NULL,
+          mask_blob_ref TEXT,
+          mime_type TEXT NOT NULL,
+          width INTEGER NOT NULL,
+          height INTEGER NOT NULL,
+          pixel_hash TEXT NOT NULL,
+          prompt TEXT,
+          model_id TEXT,
+          connection_id TEXT,
+          run_id TEXT,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_image_revisions_asset ON image_revisions(asset_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS image_selections (
+          id TEXT PRIMARY KEY,
+          owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT REFERENCES branches(id) ON DELETE CASCADE,
+          attachment_id TEXT REFERENCES attachments(id) ON DELETE CASCADE,
+          revision_id TEXT REFERENCES image_revisions(id) ON DELETE CASCADE,
+          label TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL,
+          bbox_json TEXT NOT NULL,
+          geometry_json TEXT NOT NULL,
+          mask_blob_ref TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_image_selections_rev ON image_selections(revision_id);
+        CREATE INDEX IF NOT EXISTS idx_image_selections_att ON image_selections(attachment_id);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

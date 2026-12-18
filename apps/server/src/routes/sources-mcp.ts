@@ -5,6 +5,7 @@ import { CreateSourceRequest, RefreshSourceRequest, McpAddServerRequest, McpTool
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { persistSource, persistSnapshot, listScopedSources } from "../db/source-store.js";
+import { decodeAndValidateImage, MAX_IMAGE_BYTES } from "../storage/images.js";
 import { redactSecrets } from "../storage/vault.js";
 import { validate, badRequest, notFound, unprocessable, conflict } from "./http.js";
 
@@ -60,46 +61,123 @@ export function registerSourcesAndMcpRoutes(
     const data = await request.file();
     if (!data) return badRequest(reply, "No file uploaded");
     const chunks: Buffer[] = [];
-    for await (const chunk of data.file) chunks.push(chunk);
+    let totalBytes = 0;
+    const isClaimedImage =
+      Boolean(data.mimetype && data.mimetype.toLowerCase().startsWith("image/")) ||
+      /\.(png|jpe?g|gif|webp|bmp|ico|avif|tiff?)$/i.test(data.filename ?? "");
+    const maxBytes = isClaimedImage ? MAX_IMAGE_BYTES : 30 * 1024 * 1024;
+    for await (const chunk of data.file) {
+      totalBytes += (chunk as Buffer).length;
+      if (totalBytes > maxBytes) {
+        return unprocessable(reply, `Uploaded file exceeds maximum size of ${maxBytes} bytes`);
+      }
+      chunks.push(chunk as Buffer);
+    }
+    if (data.file.truncated) {
+      return unprocessable(reply, "Uploaded file stream was truncated before completion");
+    }
     const bytes = new Uint8Array(Buffer.concat(chunks));
     const filename = data.filename ?? "upload";
     const uploadChatId = (request.query as { chatId?: string }).chatId ?? null;
     const uploadChat = uploadChatId
-      ? (ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(uploadChatId) as { project_id: string | null } | undefined)
+      ? (ctx.db.prepare("SELECT project_id, active_branch_id FROM chats WHERE id = ?").get(uploadChatId) as
+          | { project_id: string | null; active_branch_id: string | null }
+          | undefined)
       : undefined;
 
-    // Validate claimed or magic-byte PNG/JPEG images structurally before storing.
-    // Truncated or malformed images are rejected with 422 without creating any blob or attachment.
-    const imageCheck = validateImageUpload(bytes, data.mimetype ?? null, filename);
+    // Authoritative server-side image decode via sharp (rejects truncated/corrupt/animated/oversized).
+    const imageCheck = await decodeAndValidateImage(bytes, data.mimetype ?? null, filename);
     if (imageCheck.kind === "invalid_image") {
       return unprocessable(reply, imageCheck.message);
     }
     if (imageCheck.kind === "valid_image") {
-      const blobHash = ctx.blobs.put(bytes);
+      const blobHash = ctx.blobs.put(imageCheck.storedBytes);
+      const normalizedHash = imageCheck.orientationApplied
+        ? blobHash
+        : ctx.blobs.put(imageCheck.normalizedPng);
       const attachmentId = newId("att");
-      ctx.db
-        .prepare(
-          "INSERT INTO attachments (id, chat_id, project_id, owner_user_id, branch_id, message_id, filename, mime_type, byte_size, blob_ref, source_id, source_version_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?)",
-        )
-        .run(
-          attachmentId,
-          uploadChatId,
-          uploadChat?.project_id ?? null,
-          currentUser(request),
-          filename,
-          imageCheck.mimeType,
-          bytes.length,
-          blobHash,
-          new Date().toISOString(),
-        );
+      const assetId = newId("img");
+      const revisionId = newId("irev");
+      const now = new Date().toISOString();
+      const userId = currentUser(request);
+
+      const tx = ctx.db.transaction(() => {
+        ctx.db
+          .prepare(
+            `INSERT INTO attachments (
+               id, chat_id, project_id, owner_user_id, branch_id, message_id,
+               filename, mime_type, byte_size, blob_ref, source_id, source_version_id,
+               width, height, pixel_hash, normalized_blob_ref, created_at
+             ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            attachmentId,
+            uploadChatId,
+            uploadChat?.project_id ?? null,
+            userId,
+            uploadChat?.active_branch_id ?? null,
+            filename,
+            imageCheck.storedMimeType,
+            imageCheck.storedBytes.byteLength,
+            blobHash,
+            imageCheck.width,
+            imageCheck.height,
+            imageCheck.pixelHash,
+            normalizedHash,
+            now,
+          );
+        ctx.db
+          .prepare(
+            `INSERT INTO image_assets (
+               id, owner_user_id, chat_id, project_id, branch_id, attachment_id,
+               head_revision_id, title, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            assetId,
+            userId,
+            uploadChatId,
+            uploadChat?.project_id ?? null,
+            uploadChat?.active_branch_id ?? null,
+            attachmentId,
+            revisionId,
+            filename,
+            now,
+            now,
+          );
+        ctx.db
+          .prepare(
+            `INSERT INTO image_revisions (
+               id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
+               mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
+               metadata_json, created_at
+             ) VALUES (?, ?, NULL, 'upload', 'accepted', ?, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
+          )
+          .run(
+            revisionId,
+            assetId,
+            blobHash,
+            imageCheck.storedMimeType,
+            imageCheck.width,
+            imageCheck.height,
+            imageCheck.pixelHash,
+            JSON.stringify({ filename, orientationApplied: imageCheck.orientationApplied }),
+            now,
+          );
+      });
+      tx();
+
       return reply.code(201).send({
         source: null,
         extractionStatus: "binary_image",
         issues: [],
         attachmentId,
-        mimeType: imageCheck.mimeType,
+        assetId,
+        revisionId,
+        mimeType: imageCheck.storedMimeType,
         width: imageCheck.width,
         height: imageCheck.height,
+        pixelHash: imageCheck.pixelHash,
       });
     }
 
@@ -134,6 +212,26 @@ export function registerSourcesAndMcpRoutes(
         new Date().toISOString(),
       );
     return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues, attachmentId });
+  });
+
+  app.get("/api/v1/attachments/:id/content", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const row = ctx.db
+      .prepare("SELECT id, owner_user_id, mime_type, blob_ref, filename FROM attachments WHERE id = ?")
+      .get(id) as
+      | { id: string; owner_user_id: string | null; mime_type: string | null; blob_ref: string | null; filename: string }
+      | undefined;
+    if (!row) return notFound(reply, "Attachment not found");
+    if (row.owner_user_id && row.owner_user_id !== currentUser(request)) {
+      return notFound(reply, "Attachment not found");
+    }
+    if (!row.blob_ref) return notFound(reply, "Attachment content unavailable");
+    const bytes = ctx.blobs.get(row.blob_ref);
+    if (!bytes) return notFound(reply, "Attachment bytes missing");
+    reply.header("content-type", row.mime_type ?? "application/octet-stream");
+    reply.header("cache-control", "private, max-age=3600");
+    reply.header("x-content-type-options", "nosniff");
+    return reply.send(Buffer.from(bytes));
   });
 
   app.delete("/api/v1/attachments/:id", async (request, reply) => {
@@ -368,175 +466,4 @@ export function registerSourcesAndMcpRoutes(
     if (res.changes === 0) return notFound(reply, "MCP server not found");
     return { ok: true };
   });
-}
-
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_IMAGE_DIM = 8192;
-const MAX_IMAGE_PIXELS = 32_000_000;
-
-type ImageValidation =
-  | { kind: "not_image" }
-  | { kind: "valid_image"; mimeType: "image/png" | "image/jpeg"; width: number; height: number }
-  | { kind: "invalid_image"; message: string };
-
-/**
- * Structurally validate PNG/JPEG uploads (headers, chunks/markers, dimensions,
- * completeness). Rejects truncated signatures and malformed claimed images
- * rather than falling through to text extraction.
- */
-function validateImageUpload(bytes: Uint8Array, mimeType: string | null, filename: string): ImageValidation {
-  const isPngMagic =
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a;
-  const isJpegMagic = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  const claimedImage =
-    Boolean(mimeType && mimeType.toLowerCase().startsWith("image/")) ||
-    /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(filename);
-
-  if (!isPngMagic && !isJpegMagic && !claimedImage) {
-    return { kind: "not_image" };
-  }
-  if (bytes.length > MAX_IMAGE_BYTES) {
-    return { kind: "invalid_image", message: `Image exceeds maximum size of ${MAX_IMAGE_BYTES} bytes` };
-  }
-
-  if (isPngMagic) {
-    return parsePng(bytes);
-  }
-  if (isJpegMagic) {
-    return parseJpeg(bytes);
-  }
-  return { kind: "invalid_image", message: `Unsupported or malformed image upload (${mimeType ?? filename}); only valid PNG and JPEG images are supported` };
-}
-
-function readUint32BE(b: Uint8Array, offset: number): number {
-  return ((b[offset]! << 24) | (b[offset + 1]! << 16) | (b[offset + 2]! << 8) | b[offset + 3]!) >>> 0;
-}
-
-function parsePng(bytes: Uint8Array): ImageValidation {
-  // Minimum valid PNG: 8-byte sig + IHDR(25) + IDAT(>=12) + IEND(12)
-  if (bytes.length < 33) {
-    return { kind: "invalid_image", message: "Truncated or malformed PNG image" };
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 8;
-  let width = 0;
-  let height = 0;
-  let sawIhdr = false;
-  let sawIdat = false;
-  let sawIend = false;
-  let chunks = 0;
-
-  while (offset + 12 <= bytes.length && chunks < 2048) {
-    chunks++;
-    const length = readUint32BE(bytes, offset);
-    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
-    const dataStart = offset + 8;
-    const nextOffset = dataStart + length + 4; // +4 CRC
-    if (nextOffset > bytes.length) {
-      return { kind: "invalid_image", message: `Truncated PNG chunk "${type}"` };
-    }
-    if (!sawIhdr) {
-      if (type !== "IHDR" || length !== 13) {
-        return { kind: "invalid_image", message: "Invalid PNG header (missing IHDR)" };
-      }
-      width = view.getUint32(dataStart, false);
-      height = view.getUint32(dataStart + 4, false);
-      if (width === 0 || height === 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
-        return { kind: "invalid_image", message: `PNG dimensions out of bounds (${width}x${height})` };
-      }
-      sawIhdr = true;
-    } else if (type === "IDAT") {
-      sawIdat = true;
-    } else if (type === "IEND") {
-      if (length !== 0) return { kind: "invalid_image", message: "Malformed PNG IEND chunk" };
-      sawIend = true;
-      break;
-    }
-    offset = nextOffset;
-  }
-
-  if (!sawIhdr || !sawIdat || !sawIend) {
-    return { kind: "invalid_image", message: "Incomplete PNG image (missing IHDR, IDAT, or IEND)" };
-  }
-  return { kind: "valid_image", mimeType: "image/png", width, height };
-}
-
-function parseJpeg(bytes: Uint8Array): ImageValidation {
-  if (bytes.length < 16) {
-    return { kind: "invalid_image", message: "Truncated or malformed JPEG image" };
-  }
-  let offset = 2;
-  let width = 0;
-  let height = 0;
-  let sawSof = false;
-  let sawEoi = false;
-  let segments = 0;
-
-  while (offset + 1 < bytes.length && segments < 4096) {
-    segments++;
-    if (bytes[offset] !== 0xff) {
-      // Inside entropy-coded scan data after SOS: scan forward for EOI (0xFF 0xD9).
-      while (offset + 1 < bytes.length) {
-        if (bytes[offset] === 0xff && bytes[offset + 1] === 0xd9) {
-          sawEoi = true;
-          break;
-        }
-        offset++;
-      }
-      break;
-    }
-    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
-    if (offset >= bytes.length) break;
-    const marker = bytes[offset++]!;
-    if (marker === 0xd9) {
-      sawEoi = true;
-      break;
-    }
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
-    if (offset + 2 > bytes.length) {
-      return { kind: "invalid_image", message: "Truncated JPEG marker segment" };
-    }
-    const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
-    if (segLen < 2 || offset + segLen > bytes.length) {
-      return { kind: "invalid_image", message: "Invalid JPEG segment length" };
-    }
-    const isSof =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-    if (isSof && segLen >= 7) {
-      height = (bytes[offset + 3]! << 8) | bytes[offset + 4]!;
-      width = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
-      if (width === 0 || height === 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
-        return { kind: "invalid_image", message: `JPEG dimensions out of bounds (${width}x${height})` };
-      }
-      sawSof = true;
-    }
-    offset += segLen;
-    if (marker === 0xda) {
-      // SOS: scan forward for EOI marker 0xFF 0xD9.
-      while (offset + 1 < bytes.length) {
-        if (bytes[offset] === 0xff && bytes[offset + 1] === 0xd9) {
-          sawEoi = true;
-          break;
-        }
-        offset++;
-      }
-      break;
-    }
-  }
-
-  if (!sawSof || !sawEoi) {
-    return { kind: "invalid_image", message: "Incomplete JPEG image (missing SOF or EOI)" };
-  }
-  return { kind: "valid_image", mimeType: "image/jpeg", width, height };
 }

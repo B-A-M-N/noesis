@@ -234,6 +234,25 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "No model is configured; add a connection and select a model before sending" };
   }
 
+  // Enforce explicit vision capability when image attachments or selections are included.
+  // Models with vision = 0 reject before mutation so the user's draft is preserved.
+  const hasImageInput =
+    frozenAttachmentRefs.some((a) => a.mimeType === "image/png" || a.mimeType === "image/jpeg") ||
+    (Array.isArray((body as Record<string, unknown>)["imageSelectionIds"]) &&
+      ((body as Record<string, unknown>)["imageSelectionIds"] as unknown[]).length > 0);
+  if (hasImageInput && connectionId) {
+    const visionRow = ctx.db
+      .prepare("SELECT vision FROM models WHERE connection_id = ? AND model_id = ?")
+      .get(connectionId, modelId) as { vision: number | null } | undefined;
+    if (visionRow && visionRow.vision === 0) {
+      return {
+        outcome: "unprocessable",
+        message: `Selected model "${modelId}" does not support image input; switch to a vision-capable model or remove the image attachment`,
+        details: { code: "vision_unsupported", modelId },
+      };
+    }
+  }
+
   // Merge owner-scoped Subagents defaults with explicit per-turn selection (§2.2).
   // A turn may lower the owner ceiling, NEVER raise it. Cross-provider consent
   // requires durable owner policy — a body flag alone cannot expand authority.
