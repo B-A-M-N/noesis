@@ -28,6 +28,7 @@ interface SidebarProps {
   onPin: (chatId: string, pinned: boolean) => Promise<void>;
   onArchive: (chatId: string, archived: boolean) => Promise<void>;
   onExportChat: (chatId: string) => Promise<void>;
+  onImportChat?: (payload: Record<string, unknown>) => Promise<void>;
   onDelete: (chatId: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
@@ -78,6 +79,7 @@ export function Sidebar({
   onPin,
   onArchive,
   onExportChat,
+  onImportChat,
   onDelete,
   onOpenSettings,
   onClose,
@@ -94,6 +96,23 @@ export function Sidebar({
   const [showNewProject, setShowNewProject] = useState(false);
   const [projName, setProjName] = useState("");
   const [projIcon, setProjIcon] = useState("📁");
+  const [showArchived, setShowArchived] = useState(false);
+  const [archivedChats, setArchivedChats] = useState<Chat[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showArchived) return;
+    let cancelled = false;
+    void api
+      .listChats(true)
+      .then((res) => {
+        if (!cancelled) setArchivedChats(res.chats.filter((c) => c.archived));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showArchived, chats]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -409,6 +428,80 @@ export function Sidebar({
             ))}
             {visibleChats.length === 0 && (
               <p style={{ color: "var(--text-muted)", fontSize: 13, padding: "12px 10px" }}>No chats yet.</p>
+            )}
+
+            <div style={{ marginTop: 14, paddingTop: 10, borderTop: "1px solid var(--border)", display: "flex", gap: 6 }}>
+              <button
+                className="btn ghost"
+                style={{ flex: 1, fontSize: 11 }}
+                onClick={() => setShowArchived((v) => !v)}
+                aria-pressed={showArchived}
+              >
+                {showArchived ? "Hide archived" : "Archived"}
+              </button>
+              {onImportChat && (
+                <button
+                  className="btn ghost"
+                  style={{ flex: 1, fontSize: 11 }}
+                  onClick={() => {
+                    const picker = document.createElement("input");
+                    picker.type = "file";
+                    picker.accept = "application/json,.json";
+                    picker.onchange = async () => {
+                      const file = picker.files?.[0];
+                      if (!file) return;
+                      setImportError(null);
+                      try {
+                        const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+                        await onImportChat(parsed);
+                      } catch (err) {
+                        setImportError(err instanceof Error ? err.message : String(err));
+                      }
+                    };
+                    picker.click();
+                  }}
+                >
+                  Import JSON
+                </button>
+              )}
+            </div>
+            {importError && (
+              <p style={{ fontSize: 11, color: "var(--danger)", padding: "4px 6px" }} role="alert">
+                {importError}
+              </p>
+            )}
+            {showArchived && (
+              <div style={{ marginTop: 8 }}>
+                <div className="date-group-label">Archived ({archivedChats.length})</div>
+                {archivedChats.length === 0 ? (
+                  <p style={{ fontSize: 12, color: "var(--text-muted)", padding: "4px 8px" }}>No archived chats.</p>
+                ) : (
+                  archivedChats.map((c) => (
+                    <div key={c.id} className="chat-item-row" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <button
+                        className="chat-item"
+                        style={{ flex: 1, textAlign: "left" }}
+                        onClick={() => {
+                          onSelect(c.id);
+                          onClose();
+                        }}
+                      >
+                        <span className="title">{c.title}</span>
+                      </button>
+                      <button
+                        className="btn ghost"
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        onClick={async () => {
+                          await onArchive(c.id, false);
+                          setArchivedChats((prev) => prev.filter((x) => x.id !== c.id));
+                        }}
+                      >
+                        Restore
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
             )}
           </>
         )}

@@ -68,6 +68,36 @@ export function registerSourcesAndMcpRoutes(
       ? (ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(uploadChatId) as { project_id: string | null } | undefined)
       : undefined;
 
+    // Detect validated PNG/JPEG images by magic bytes + mime/extension.
+    // Store raw binary bytes directly in the blob store without UTF-8 text extraction.
+    const detectedImageMime = detectImageMime(bytes, data.mimetype ?? null, filename);
+    if (detectedImageMime) {
+      const blobHash = ctx.blobs.put(bytes);
+      const attachmentId = newId("att");
+      ctx.db
+        .prepare(
+          "INSERT INTO attachments (id, chat_id, project_id, owner_user_id, branch_id, message_id, filename, mime_type, byte_size, blob_ref, source_id, source_version_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?)",
+        )
+        .run(
+          attachmentId,
+          uploadChatId,
+          uploadChat?.project_id ?? null,
+          currentUser(request),
+          filename,
+          detectedImageMime,
+          bytes.length,
+          blobHash,
+          new Date().toISOString(),
+        );
+      return reply.code(201).send({
+        source: null,
+        extractionStatus: "binary_image",
+        issues: [],
+        attachmentId,
+        mimeType: detectedImageMime,
+      });
+    }
+
     const record = sources.createSource({
       chatId: uploadChatId,
       projectId: uploadChat?.project_id ?? null,
@@ -333,4 +363,27 @@ export function registerSourcesAndMcpRoutes(
     if (res.changes === 0) return notFound(reply, "MCP server not found");
     return { ok: true };
   });
+}
+
+/** Validate PNG or JPEG by magic bytes (prevents spoofed binary uploads). */
+function detectImageMime(bytes: Uint8Array, mimeType: string | null, filename: string): "image/png" | "image/jpeg" | null {
+  const isPngMagic =
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a;
+  if (isPngMagic) return "image/png";
+
+  const isJpegMagic = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (isJpegMagic) return "image/jpeg";
+
+  // Reject non-matching magic bytes even if extension/mime claims image.
+  void mimeType;
+  void filename;
+  return null;
 }

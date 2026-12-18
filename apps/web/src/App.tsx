@@ -101,6 +101,45 @@ export default function App() {
     detail: "adaptive",
     workScope: "chat",
   });
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteResults, setPaletteResults] = useState<Array<Record<string, unknown>>>([]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        setPaletteQuery("");
+        setPaletteResults([]);
+      } else if (e.key === "Escape") {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!paletteOpen || !paletteQuery.trim()) {
+      setPaletteResults([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void api
+        .search(paletteQuery.trim())
+        .then((r) => {
+          if (!cancelled) setPaletteResults(r.results ?? []);
+        })
+        .catch(() => {});
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [paletteOpen, paletteQuery]);
+
   // Lazily created chat ID for an uncreated empty thread; reused across retries so zero empty-chat pileup occurs (§3.1).
   const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
 
@@ -545,6 +584,11 @@ export default function App() {
           a.remove();
           URL.revokeObjectURL(url);
         }}
+        onImportChat={async (payload) => {
+          const res = await api.importChat(payload);
+          await refreshChats();
+          await loadChat(res.chat.id);
+        }}
         onDelete={handleDeleteChat}
         onOpenSettings={() => setState((s) => ({ ...s, showSettings: true }))}
         onClose={() => setState((s) => ({ ...s, sidebarOpen: false }))}
@@ -804,6 +848,76 @@ export default function App() {
             void loadModelPicker();
           }}
         />
+      )}
+
+      {paletteOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Command palette"
+          onClick={() => setPaletteOpen(false)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.45)",
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "center",
+            paddingTop: 80,
+            zIndex: 120,
+          }}
+        >
+          <div
+            className="panel-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: "min(520px, 92vw)", background: "var(--surface)", padding: 14, borderRadius: 10 }}
+          >
+            <input
+              autoFocus
+              value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)}
+              placeholder="Search conversations or choose an action…"
+              aria-label="Command palette search"
+              style={{ width: "100%", padding: "8px 10px", marginBottom: 10, borderRadius: 6, border: "1px solid var(--border)", background: "var(--bg)", color: "var(--text)" }}
+            />
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+              <button className="btn ghost" onClick={() => { setPaletteOpen(false); void handleNewChat(false, state.activeProjectId); }}>
+                + New chat
+              </button>
+              <button className="btn ghost" onClick={() => { setPaletteOpen(false); void handleNewChat(true, null); }}>
+                ⏱ Temp chat
+              </button>
+              <button className="btn ghost" onClick={() => { setPaletteOpen(false); setState((s) => ({ ...s, sidePanel: s.sidePanel === "context" ? null : "context" })); }}>
+                Toggle Context
+              </button>
+              <button className="btn ghost" onClick={() => { setPaletteOpen(false); setState((s) => ({ ...s, sidePanel: s.sidePanel === "documents" ? null : "documents" })); }}>
+                Toggle Docs
+              </button>
+              <button className="btn ghost" onClick={() => { setPaletteOpen(false); setState((s) => ({ ...s, showSettings: true })); }}>
+                Settings
+              </button>
+            </div>
+            {paletteResults.length > 0 && (
+              <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                {paletteResults.map((r) => (
+                  <button
+                    key={String(r["id"])}
+                    className="chat-item"
+                    style={{ width: "100%", textAlign: "left", flexDirection: "column", alignItems: "flex-start" }}
+                    onClick={() => {
+                      setPaletteOpen(false);
+                      void loadChat(String(r["chat_id"]), r["branch_id"] ? String(r["branch_id"]) : undefined);
+                    }}
+                  >
+                    <span className="title">{String(r["chat_title"] ?? "Chat")}</span>
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{String(r["content"] ?? "").slice(0, 90)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

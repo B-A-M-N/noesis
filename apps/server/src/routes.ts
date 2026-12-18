@@ -164,10 +164,11 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return reply.code(201).send({ chat });
   });
 
-  app.get("/api/v1/chats", async () => {
+  app.get("/api/v1/chats", async (request) => {
     // Temporary chats past their TTL are removed lazily on listing.
     repo.purgeExpiredTemporaryChats(new Date().toISOString());
-    return { chats: repo.listChats() };
+    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === "1";
+    return { chats: repo.listChats(includeArchived) };
   });
 
   app.get("/api/v1/chats/:id", async (request, reply) => {
@@ -261,6 +262,38 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.post("/api/v1/chats/import", async (request, reply) => {
     const body = validate(ImportChatSchema, request.body, reply);
     if (!body) return;
+
+    // Validate graph integrity atomically BEFORE any DB write:
+    // reject duplicate IDs, dangling branch/parent/head refs, or cycles.
+    const branchIds = new Set<string>();
+    for (const b of body.branches) {
+      if (branchIds.has(b.id)) return unprocessable(reply, `Duplicate branch ID in import: ${b.id}`);
+      branchIds.add(b.id);
+    }
+    const msgById = new Map<string, (typeof body.messages)[number]>();
+    for (const m of body.messages) {
+      if (msgById.has(m.id)) return unprocessable(reply, `Duplicate message ID in import: ${m.id}`);
+      if (!branchIds.has(m.branchId)) return unprocessable(reply, `Message ${m.id} references unknown branch ${m.branchId}`);
+      msgById.set(m.id, m);
+    }
+    for (const m of body.messages) {
+      if (m.parentId != null && !msgById.has(m.parentId)) {
+        return unprocessable(reply, `Message ${m.id} references unknown parent ${m.parentId}`);
+      }
+      const seen = new Set<string>([m.id]);
+      let cur = m.parentId ?? null;
+      while (cur != null) {
+        if (seen.has(cur)) return unprocessable(reply, `Cycle detected in imported message graph at ${cur}`);
+        seen.add(cur);
+        cur = msgById.get(cur)?.parentId ?? null;
+      }
+    }
+    for (const b of body.branches) {
+      if (b.headMessageId != null && !msgById.has(b.headMessageId)) {
+        return unprocessable(reply, `Branch ${b.id} references unknown head message ${b.headMessageId}`);
+      }
+    }
+
     const tx = ctx.db.transaction(() => {
       const chat = repo.createChat(body.chat.title, null, { temporary: false });
       const initialBranch = repo.listBranches(chat.id)[0]!;

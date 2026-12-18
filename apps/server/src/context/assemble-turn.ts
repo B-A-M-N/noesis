@@ -234,6 +234,7 @@ export function assembleTurnContext(
 
   // Attachments — use frozen refs or resolve from DB with scope recheck, never silently dropping plain files.
   const attachmentBlocks: string[] = [];
+  const imageParts: ContentPart[] = [];
   const attachmentWarnings: Array<{ attachmentId: string; filename: string; reason: string }> = [];
   const attRefs: FrozenAttachmentRef[] =
     input.attachmentRefs && input.attachmentRefs.length > 0
@@ -295,6 +296,17 @@ export function assembleTurnContext(
             ? `${file.content.slice(0, MAX_EXCERPT_CHARS)}\n[truncated]`
             : file.content;
         attachmentBlocks.push(`--- ${att.filename} / ${file.path} ---\n${content}`);
+      }
+    } else if (att.blobRef && blobs && (att.mimeType === "image/png" || att.mimeType === "image/jpeg")) {
+      const raw = blobs.get(att.blobRef);
+      if (raw && raw.byteLength > 0) {
+        imageParts.push({
+          kind: "image",
+          data: Buffer.from(raw).toString("base64"),
+          mediaType: att.mimeType,
+        });
+      } else {
+        attachmentWarnings.push({ attachmentId: att.attachmentId, filename: att.filename, reason: "Image blob missing" });
       }
     } else if (att.blobRef && blobs && isTextLikeMime(att.mimeType, att.filename)) {
       const text = blobs.getText(att.blobRef);
@@ -373,6 +385,23 @@ export function assembleTurnContext(
       }
     }
     enrichedMessages.push(msg);
+  }
+
+  // Attach validated binary image parts to the final user turn (or create one if image-only).
+  if (imageParts.length > 0) {
+    let lastUserIdx = -1;
+    for (let i = enrichedMessages.length - 1; i >= 0; i--) {
+      if (enrichedMessages[i]!.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      const target = enrichedMessages[lastUserIdx]!;
+      enrichedMessages[lastUserIdx] = { ...target, parts: [...target.parts, ...imageParts] };
+    } else {
+      enrichedMessages.push({ role: "user", parts: imageParts });
+    }
   }
 
   return {

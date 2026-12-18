@@ -99,6 +99,8 @@ export function Composer({
   const [subagents, setSubagents] = useState(false);
   const [showReasoning, setShowReasoning] = useState(false);
   const [showScope, setShowScope] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
+  const [presets, setPresets] = useState<Array<{ id: string; name: string; content: string }>>([]);
   const [submitPending, setSubmitPending] = useState(false);
 
   const {
@@ -424,6 +426,59 @@ export function Composer({
             Subagents · {subagents ? "On" : "Off"}
           </button>
         )}
+
+        <div style={{ position: "relative" }}>
+          <button
+            className="selector"
+            onClick={() => {
+              const next = !showPresets;
+              setShowPresets(next);
+              if (next) {
+                void api
+                  .listPromptPresets()
+                  .then((r) =>
+                    setPresets(
+                      (r.presets ?? []).map((p) => ({
+                        id: String(p["id"]),
+                        name: String(p["name"]),
+                        content: String(p["content"]),
+                      })),
+                    ),
+                  )
+                  .catch(() => {});
+              }
+            }}
+            aria-label="Prompt presets"
+            aria-expanded={showPresets}
+            title="Insert a saved prompt preset without sending"
+          >
+            Presets
+          </button>
+          {showPresets && (
+            <div className="popover" role="dialog" aria-label="Insert prompt preset" style={{ minWidth: 220 }}>
+              {presets.length === 0 ? (
+                <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 4 }}>
+                  No prompt presets saved yet. Add one in Settings → Memory.
+                </p>
+              ) : (
+                presets.map((p) => (
+                  <button
+                    key={p.id}
+                    className="btn ghost"
+                    style={{ width: "100%", justifyContent: "flex-start" }}
+                    onClick={() => {
+                      setText((prev) => (prev.trim() ? `${prev}\n${p.content}` : p.content));
+                      setShowPresets(false);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    {p.name}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="composer-spacer" />
 
