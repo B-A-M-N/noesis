@@ -134,18 +134,34 @@ export function reserveModelAttempt(
       }
     }
 
-    // Sum in-flight reservations on active attempts under this root so concurrent
-    // calls (e.g. parallel children) cannot exceed the shared token budget (§2).
+    // Sum unresolved reservations across active, uncertain, and usage-less
+    // received attempts under this root so concurrent calls, uncertain dispatches,
+    // and providers that omit usage frames can NEVER exceed the shared token cap (§2).
+    // Once a received attempt reports a dimension (including real 0), that
+    // dimension's hold releases and settled consumed usage takes over.
     const inFlight = db
       .prepare(
-        `SELECT COALESCE(SUM(reserved_output_tokens), 0) AS out_res,
-                COALESCE(SUM(reserved_input_tokens), 0) AS in_res
+        `SELECT
+           COALESCE(SUM(
+             CASE
+               WHEN state IN ('reserved', 'dispatched', 'uncertain') THEN reserved_output_tokens
+               WHEN state = 'received' AND (usage_json IS NULL OR json_extract(usage_json, '$.outputTokens') IS NULL) THEN reserved_output_tokens
+               ELSE 0
+             END
+           ), 0) AS out_res,
+           COALESCE(SUM(
+             CASE
+               WHEN state IN ('reserved', 'dispatched', 'uncertain') THEN reserved_input_tokens
+               WHEN state = 'received' AND (usage_json IS NULL OR json_extract(usage_json, '$.inputTokens') IS NULL) THEN reserved_input_tokens
+               ELSE 0
+             END
+           ), 0) AS in_res
          FROM attempts
-         WHERE root_run_id = ? AND state IN ('reserved', 'dispatched')`,
+         WHERE root_run_id = ?`,
       )
       .get(rootRunId) as { out_res: number; in_res: number };
 
-    // Input token bound check (including in-flight reservations).
+    // Input token bound check (including unresolved reservations).
     const estIn = Math.max(0, Math.floor(params.estimatedInputTokens ?? 0));
     if (budget.maxInputTokens != null) {
       const remainingIn = budget.maxInputTokens - consumed.inputTokens - inFlight.in_res;
@@ -159,13 +175,20 @@ export function reserveModelAttempt(
     }
 
     // Output token bound calculation:
-    // remaining = rootLimit - settledUsage - inFlightReservations - protectedSynthesis
+    // remaining = rootLimit - settledUsage - unresolvedReservations - protectedSynthesis
     // allowed   = min(requestLimitOrDefault, providerLimit, remaining, availableContext)
     let allowedOutput = Math.max(1, Math.floor(params.requestedMaxOutputTokens ?? 4096));
     if (params.providerMaxOutputTokens != null && params.providerMaxOutputTokens > 0) {
       allowedOutput = Math.min(allowedOutput, Math.floor(params.providerMaxOutputTokens));
     }
-    if (params.availableContextTokens != null && params.availableContextTokens > 0) {
+    if (params.availableContextTokens != null) {
+      if (params.availableContextTokens <= 0) {
+        return {
+          ok: false,
+          reason: "token_limit_exceeded",
+          message: "No remaining context window headroom for model output",
+        };
+      }
       allowedOutput = Math.min(allowedOutput, Math.floor(params.availableContextTokens));
     }
     if (budget.maxOutputTokens != null) {
