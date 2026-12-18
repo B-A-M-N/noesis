@@ -169,22 +169,18 @@ export class ResponsesAdapter extends BaseAdapter {
                     yield chunk;
                   }
                 }
-                yield { kind: "finish", reason: "unknown" };
+                if (!sawTerminal) {
+                  sawTerminal = true;
+                  yield { kind: "finish", reason: "unknown" };
+                }
               }
               break;
             }
             const events = parser.push(result.value);
             for (const evt of events) {
-              if (evt.event === "response.completed" || evt.event === "response.done" || evt.data.includes('"status":"completed"')) {
-                sawTerminal = true;
-              }
               for (const chunk of self.translateEvent(evt, toolAccumulator)) {
                 if (chunk.kind === "finish") sawTerminal = true;
                 yield chunk;
-              }
-              while (self.pendingTail.length > 0) {
-                const tail = self.pendingTail.shift();
-                if (tail) yield tail;
               }
             }
           }
@@ -270,28 +266,52 @@ export class ResponsesAdapter extends BaseAdapter {
         const reason = mapFinishReason(o);
         const resp = (o["response"] as Record<string, unknown> | undefined) ?? o;
         const usage = resp["usage"] as ResponseCompletedUsage | undefined;
+        const out: StreamChunk[] = [];
         if (usage) {
-          this.pendingTail = [
-            {
-              kind: "usage",
-              usage: {
-                inputTokens: usage.input_tokens ?? 0,
-                outputTokens: usage.output_tokens ?? 0,
-                reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
-              },
+          out.push({
+            kind: "usage",
+            usage: {
+              inputTokens: usage.input_tokens ?? 0,
+              outputTokens: usage.output_tokens ?? 0,
+              reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
             },
-            { kind: "finish", reason },
-          ];
-          return [this.pendingTail[0]!];
+          });
         }
-        return [{ kind: "finish", reason }];
+        out.push({ kind: "finish", reason });
+        return out;
       }
-      case "response.failed":
       case "response.incomplete": {
+        const resp = (o["response"] as Record<string, unknown> | undefined) ?? o;
+        const details = resp["incomplete_details"] as { reason?: string } | undefined;
+        const incReason = details?.reason;
+        const usage = resp["usage"] as ResponseCompletedUsage | undefined;
+        const out: StreamChunk[] = [];
+        if (usage) {
+          out.push({
+            kind: "usage",
+            usage: {
+              inputTokens: usage.input_tokens ?? 0,
+              outputTokens: usage.output_tokens ?? 0,
+              reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
+            },
+          });
+        }
+        if (incReason === "max_output_tokens") {
+          out.push({ kind: "finish", reason: "length" });
+          return out;
+        }
+        if (incReason === "content_filter") {
+          out.push({ kind: "finish", reason: "content_filter" });
+          return out;
+        }
+        out.push({ kind: "finish", reason: "unknown" });
+        return out;
+      }
+      case "response.failed": {
         const status = o["response"] as Record<string, unknown> | undefined;
         const err = status?.["error"] as Record<string, unknown> | undefined;
         const msg = typeof err?.["message"] === "string" ? err["message"] : "The provider reported a failed response.";
-        throw { code: status?.["status"] === "incomplete" ? "context_overflow" : "server_error", message: msg, retryable: false } satisfies ProviderError;
+        throw { code: "server_error", message: msg, retryable: false } satisfies ProviderError;
       }
       case "error": {
         const err = o["error"] as Record<string, unknown> | undefined;
@@ -305,8 +325,6 @@ export class ResponsesAdapter extends BaseAdapter {
         return [];
     }
   }
-
-  private pendingTail: StreamChunk[] = [];
 
   async listModels(): Promise<string[]> {
     const url = `${this.config.baseUrl.replace(/\/+$/, "")}/models`;

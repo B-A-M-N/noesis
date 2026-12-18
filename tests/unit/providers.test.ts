@@ -350,3 +350,101 @@ describe("advanced sampling controls reach the wire", () => {
     expect(captured && "top_p" in captured).toBe(false);
   });
 });
+
+describe("Stream framing, terminal preservation, and per-stream isolation", () => {
+  async function drain(adapter: ChatCompletionsAdapter | ResponsesAdapter): Promise<StreamChunk[]> {
+    const out: StreamChunk[] = [];
+    const handle = await adapter.stream(makeRequest(), new AbortController().signal);
+    for await (const c of handle.chunks) out.push(c);
+    return out;
+  }
+
+  it("preserves length finish across [DONE] and parses reasoning tokens in trailing and combined usage", async () => {
+    const trailingBody =
+      'data: {"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"length"}]}\n\n' +
+      'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":3}}}\n\n' +
+      "data: [DONE]\n\n";
+    const trailingAdapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(trailingBody, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const trailing = await drain(trailingAdapter);
+    expect(trailing.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
+    expect(trailing.find((c) => c.kind === "usage")).toEqual({
+      kind: "usage",
+      usage: { inputTokens: 11, outputTokens: 8, reasoningTokens: 3 },
+    });
+
+    const combinedBody =
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":11,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":3}}}\n\n' +
+      "data: [DONE]\n\n";
+    const combinedAdapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(combinedBody, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const combined = await drain(combinedAdapter);
+    expect(combined.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
+    expect(combined.find((c) => c.kind === "usage")).toEqual({
+      kind: "usage",
+      usage: { inputTokens: 11, outputTokens: 8, reasoningTokens: 3 },
+    });
+  });
+
+  it("isolates state across sequential streams on the same adapter instance", async () => {
+    const bodies = [
+      'data: {"choices":[{"index":0,"delta":{"content":"B"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"C"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    ];
+    let i = 0;
+    const shared = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(bodies[i++]!, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const first = await drain(shared);
+    const second = await drain(shared);
+    expect(first.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
+    expect(second).toEqual([
+      { kind: "delta", text: "C" },
+      { kind: "finish", reason: "stop" },
+    ]);
+  });
+
+  it("emits two tool calls delivered in one SSE frame without dropping either or losing tool_calls finish", async () => {
+    const body =
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call0","type":"function","function":{"name":"read0","arguments":"{}"}},{"index":1,"id":"call1","type":"function","function":{"name":"read1","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+      "data: [DONE]\n\n";
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const chunks = await drain(adapter);
+    expect(chunks.filter((c) => c.kind === "tool_call_delta").map((c) => (c.kind === "tool_call_delta" ? c.callId : ""))).toEqual([
+      "call0",
+      "call1",
+    ]);
+    expect(chunks.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "tool_calls" }]);
+  });
+
+  it("Responses adapter emits usage once and preserves max_output_tokens incomplete as partial length", async () => {
+    const completedBody =
+      'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":11,"output_tokens":8,"output_tokens_details":{"reasoning_tokens":3}}}}\n\n';
+    const completedAdapter = new ResponsesAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(completedBody, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const completed = await drain(completedAdapter);
+    expect(completed.filter((c) => c.kind === "usage")).toHaveLength(1);
+    expect(completed.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "stop" }]);
+
+    const incompleteBody =
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"HALF"}\n\n' +
+      'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}\n\n';
+    const incompleteAdapter = new ResponsesAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(incompleteBody, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const incomplete = await drain(incompleteAdapter);
+    expect(incomplete.find((c) => c.kind === "delta")).toEqual({ kind: "delta", text: "HALF" });
+    expect(incomplete.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
+  });
+});

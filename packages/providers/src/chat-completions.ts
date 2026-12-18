@@ -142,9 +142,113 @@ export class ChatCompletionsAdapter extends BaseAdapter {
     const parser = new SseParser();
     const reader = res.body.getReader();
     let finished = false;
-    let sawTerminal = false;
-    // eslint-disable-next-line typescript/no-this-alias -- async generator method has its own `this`
-    const self = this;
+    let emittedFinish = false;
+    let pendingFinish: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" | null = null;
+    // Per-stream state (never shared across concurrent or sequential stream() calls).
+    const toolSlots = new Map<string, string>();
+
+    const parseUsage = (u: Record<string, unknown>): StreamChunk => {
+      const details =
+        typeof u["completion_tokens_details"] === "object" && u["completion_tokens_details"] !== null
+          ? (u["completion_tokens_details"] as Record<string, unknown>)
+          : undefined;
+      return {
+        kind: "usage",
+        usage: {
+          inputTokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
+          outputTokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
+          reasoningTokens: details && typeof details["reasoning_tokens"] === "number" ? details["reasoning_tokens"] : null,
+        },
+      };
+    };
+
+    const translateEvent = (evt: { data: string }): StreamChunk[] => {
+      if (evt.data.trim() === "") return [];
+      let obj: unknown;
+      try {
+        obj = JSON.parse(evt.data);
+      } catch {
+        return [];
+      }
+      if (obj == null || typeof obj !== "object" || Array.isArray(obj)) return [];
+      const o = obj as Record<string, unknown>;
+      const choices = o["choices"];
+      if (!Array.isArray(choices) || choices.length === 0) {
+        // Usage-only trailing frame (OpenAI stream_options: include_usage).
+        const u = o["usage"];
+        if (u && typeof u === "object" && !Array.isArray(u)) {
+          return [parseUsage(u as Record<string, unknown>)];
+        }
+        // Some endpoints surface errors inside a 200 stream.
+        const err = o["error"];
+        if (err && typeof err === "object" && !Array.isArray(err)) {
+          const e = err as Record<string, unknown>;
+          throw {
+            code: "server_error",
+            message: typeof e["message"] === "string" ? e["message"] : "Provider stream error.",
+            retryable: true,
+          } satisfies ProviderError;
+        }
+        return [];
+      }
+      if (typeof choices[0] !== "object" || choices[0] === null) return [];
+      const choice = choices[0] as Record<string, unknown>;
+      const delta =
+        typeof choice["delta"] === "object" && choice["delta"] !== null
+          ? (choice["delta"] as Record<string, unknown>)
+          : {};
+      const out: StreamChunk[] = [];
+
+      const content = delta["content"];
+      if (typeof content === "string" && content.length > 0) out.push({ kind: "delta", text: content });
+
+      const reasoning = delta["reasoning"] ?? delta["reasoning_content"] ?? delta["thinking"];
+      if (typeof reasoning === "string" && reasoning.length > 0) out.push({ kind: "reasoning_delta", text: reasoning });
+
+      const toolCalls = delta["tool_calls"];
+      if (Array.isArray(toolCalls)) {
+        for (const tc of toolCalls) {
+          if (tc == null || typeof tc !== "object" || Array.isArray(tc)) continue;
+          const t = tc as Record<string, unknown>;
+          // Chat Completions keys a fragment by choice index + tool index until
+          // the true tool_calls[].id arrives. Index 0 is a real key, not absence.
+          const choiceIndex = typeof choice["index"] === "number" ? choice["index"] : 0;
+          const toolIndex = typeof t["index"] === "number" ? t["index"] : 0;
+          const slotKey = `${choiceIndex}:${toolIndex}`;
+          const fn =
+            typeof t["function"] === "object" && t["function"] !== null
+              ? (t["function"] as Record<string, unknown>)
+              : undefined;
+          const id = typeof t["id"] === "string" && t["id"].length > 0 ? t["id"] : "";
+          const name = fn && typeof fn["name"] === "string" ? fn["name"] : null;
+          const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
+          if (id) {
+            toolSlots.set(slotKey, id);
+          }
+          const effectiveId = id || toolSlots.get(slotKey) || "";
+          if (effectiveId || name || args) {
+            out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
+          }
+        }
+      }
+
+      const usage = o["usage"];
+      if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+        out.push(parseUsage(usage as Record<string, unknown>));
+      }
+
+      const finish = choice["finish_reason"];
+      if (typeof finish === "string" && finish.length > 0) {
+        pendingFinish =
+          finish === "stop" ? "stop"
+          : finish === "length" ? "length"
+          : finish === "tool_calls" || finish === "function_call" ? "tool_calls"
+          : finish === "content_filter" ? "content_filter"
+          : "unknown";
+      }
+
+      return out;
+    };
 
     const chunks: AsyncIterable<StreamChunk> = {
       async *[Symbol.asyncIterator]() {
@@ -162,25 +266,36 @@ export class ChatCompletionsAdapter extends BaseAdapter {
               } satisfies ProviderError;
             }
             if (result.done) {
-              if (!sawTerminal) {
+              if (!emittedFinish) {
                 for (const evt of parser.flush()) {
-                  const chunk = self.translateEvent(evt);
-                  if (chunk) yield chunk;
+                  if (evt.data === "[DONE]") {
+                    if (!emittedFinish) {
+                      emittedFinish = true;
+                      yield { kind: "finish", reason: pendingFinish ?? "stop" };
+                    }
+                    continue;
+                  }
+                  for (const chunk of translateEvent(evt)) {
+                    yield chunk;
+                  }
                 }
-                yield { kind: "finish", reason: "unknown" };
+                if (!emittedFinish) {
+                  emittedFinish = true;
+                  yield { kind: "finish", reason: pendingFinish ?? "unknown" };
+                }
               }
               break;
             }
             const events = parser.push(result.value);
             for (const evt of events) {
               if (evt.data === "[DONE]") {
-                sawTerminal = true;
-                yield { kind: "finish", reason: "stop" };
+                if (!emittedFinish) {
+                  emittedFinish = true;
+                  yield { kind: "finish", reason: pendingFinish ?? "stop" };
+                }
                 continue;
               }
-              const chunk = self.translateEvent(evt);
-              if (chunk) {
-                if (chunk.kind === "finish") sawTerminal = true;
+              for (const chunk of translateEvent(evt)) {
                 yield chunk;
               }
             }
@@ -204,118 +319,6 @@ export class ChatCompletionsAdapter extends BaseAdapter {
       },
     };
   }
-
-  private lastToolCallId = "";
-  /** choice:tool index -> revealed call id for this response. */
-  private toolSlots = new Map<string, string>();
-
-  private translateEvent(evt: { data: string }): StreamChunk | null {
-    if (evt.data.trim() === "") return null;
-    let obj: unknown;
-    try {
-      obj = JSON.parse(evt.data);
-    } catch {
-      return null;
-    }
-    if (obj == null || typeof obj !== "object" || Array.isArray(obj)) return null;
-    const o = { ...(obj as Record<string, unknown>) };
-    const choices = o["choices"];
-    if (!Array.isArray(choices) || choices.length === 0) {
-      // Usage-only trailing frame (OpenAI stream_options: include_usage).
-      const u = o["usage"];
-      if (u && typeof u === "object" && !Array.isArray(u)) {
-        const usage = u as Record<string, unknown>;
-        const details = typeof usage["completion_tokens_details"] === "object" && usage["completion_tokens_details"] !== null
-          ? (usage["completion_tokens_details"] as Record<string, unknown>)
-          : undefined;
-        return {
-          kind: "usage",
-          usage: {
-            inputTokens: Number(usage["prompt_tokens"] ?? 0),
-            outputTokens: Number(usage["completion_tokens"] ?? 0),
-            reasoningTokens: details && typeof details["reasoning_tokens"] === "number" ? details["reasoning_tokens"] : null,
-          },
-        };
-      }
-      // Some endpoints surface errors inside a 200 stream.
-      const err = o["error"];
-      if (err && typeof err === "object" && !Array.isArray(err)) {
-        const e = { ...(err as Record<string, unknown>) };
-        throw {
-          code: "server_error",
-          message: typeof e["message"] === "string" ? e["message"] : "Provider stream error.",
-          retryable: true,
-        } satisfies ProviderError;
-      }
-      return null;
-    }
-    if (typeof choices[0] !== "object" || choices[0] === null) return null;
-    const choice: Record<string, unknown> = choices[0];
-    const delta = typeof choice["delta"] === "object" && choice["delta"] !== null ? (choice["delta"] as Record<string, unknown>) : {};
-    const out: StreamChunk[] = [];
-
-    const content = delta["content"];
-    if (typeof content === "string" && content.length > 0) out.push({ kind: "delta", text: content });
-
-    const reasoning = delta["reasoning"] ?? delta["reasoning_content"] ?? delta["thinking"];
-    if (typeof reasoning === "string" && reasoning.length > 0) out.push({ kind: "reasoning_delta", text: reasoning });
-
-    const toolCalls = delta["tool_calls"];
-    if (Array.isArray(toolCalls)) {
-      for (const tc of toolCalls) {
-        if (tc == null || typeof tc !== "object" || Array.isArray(tc)) continue;
-        const t: Record<string, unknown> = tc;
-        // Chat Completions keys a fragment by choice index + tool index until
-        // the true tool_calls[].id arrives. Index 0 is a real key, not absence.
-        const choiceIndex = typeof choice["index"] === "number" ? choice["index"] : 0;
-        const toolIndex = typeof t["index"] === "number" ? t["index"] : 0;
-        const slotKey = `${choiceIndex}:${toolIndex}`;
-        const fn = typeof t["function"] === "object" && t["function"] !== null ? (t["function"] as Record<string, unknown>) : undefined;
-        const id = typeof t["id"] === "string" && t["id"].length > 0 ? t["id"] : "";
-        const name = fn && typeof fn["name"] === "string" ? fn["name"] : null;
-        const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
-        if (id) {
-          // Identity revealed: bind the slot to this id; later fragments in
-          // the same slot join it.
-          this.toolSlots.set(slotKey, id);
-          this.lastToolCallId = id;
-        }
-        const effectiveId = id || this.toolSlots.get(slotKey) || this.lastToolCallId;
-        if (effectiveId || name || args) {
-          out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
-        }
-      }
-    }
-
-    const usage = o["usage"];
-    if (usage && typeof usage === "object" && !Array.isArray(usage)) {
-      const u = { ...(usage as Record<string, unknown>) };
-      out.push({
-        kind: "usage",
-        usage: {
-          inputTokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
-          outputTokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
-          reasoningTokens: null,
-        },
-      });
-    }
-
-    const finish = choice["finish_reason"];
-    if (typeof finish === "string" && finish.length > 0) {
-      const reason =
-        finish === "stop" ? "stop"
-        : finish === "length" ? "length"
-        : finish === "tool_calls" || finish === "function_call" ? "tool_calls"
-        : finish === "content_filter" ? "content_filter"
-        : "unknown";
-      out.push({ kind: "finish", reason });
-    }
-
-    for (const chunk of out) this.pendingTail.push(chunk);
-    return this.pendingTail.shift() ?? null;
-  }
-
-  private pendingTail: StreamChunk[] = [];
 
   async listModels(): Promise<string[]> {
     const url = `${this.config.baseUrl.replace(/\/+$/, "")}/models`;
