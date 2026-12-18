@@ -304,18 +304,36 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                         ...cur,
                         ...(field === "vision" ? { input: checked } : { [field]: checked }),
                       };
-                      await api.saveConnectionModels(String(conn["id"]), {
-                        modelIds: connModels,
-                        mode: "merge",
-                        capabilities: [
-                          {
-                            modelId: String(modelRow["model_id"]),
-                            ...(field === "vision" ? { vision: checked } : {}),
-                            imageCapabilities: nextCaps,
-                          },
-                        ],
-                      });
-                      await load();
+                      // Optimistically reflect the toggled capability immediately so the controlled checkbox updates without lag.
+                      const nextCapsJson = JSON.stringify(nextCaps);
+                      setModelRows((prev) =>
+                        prev.map((row) =>
+                          row["id"] === modelRow["id"]
+                            ? {
+                                ...row,
+                                ...(field === "vision" ? { vision: checked ? 1 : 0 } : {}),
+                                image_capabilities_json: nextCapsJson,
+                              }
+                            : row,
+                        ),
+                      );
+                      try {
+                        await api.saveConnectionModels(String(conn["id"]), {
+                          modelIds: connModels,
+                          mode: "merge",
+                          capabilities: [
+                            {
+                              modelId: String(modelRow["model_id"]),
+                              ...(field === "vision" ? { vision: checked } : {}),
+                              imageCapabilities: nextCaps,
+                            },
+                          ],
+                        });
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        await load();
+                      }
                     };
                     return (
                       <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>

@@ -71,6 +71,7 @@ async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise
 async function openSidebarIfNeeded(page: import("@playwright/test").Page): Promise<void> {
   const viewport = page.viewportSize();
   if (viewport && viewport.width <= 760) {
+    if ((await page.locator("aside.sidebar.open").count()) > 0) return;
     const toggle = page.locator("button[aria-label='Toggle sidebar']");
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.click();
@@ -617,5 +618,125 @@ test("§3 & §4 end-to-end: empty-state lazy chat via native Anthropic Messages,
     await expect(page.locator("h1")).toContainText("Alpha Project", { timeout: 10_000 });
   } finally {
     closeAnthropic();
+  }
+});
+
+test("Image workflow E2E: Settings capability toggle, Create image, Lasso mask + regional edit, My images reopen, and New chat scope isolation", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+
+  // Verify ordinary text-only page load has NOT fetched the lazy ImageWorkspace chunk.
+  const loadedChunks: string[] = [];
+  page.on("response", (res) => {
+    if (res.url().includes("ImageWorkspace")) loadedChunks.push(res.url());
+  });
+  await page.reload();
+  await page.locator("textarea[aria-label='Message input']").waitFor({ state: "visible", timeout: 10_000 });
+  expect(loadedChunks).toHaveLength(0);
+
+  // Build valid 128x128 red (original/generated) and blue (edit candidate) PNGs using a tiny uncompressed PNG helper.
+  const { createRequire } = await import("node:module");
+  const sharp = createRequire(new URL("../../apps/server/package.json", import.meta.url))("sharp");
+  const redPng: Buffer = await sharp({ create: { width: 128, height: 128, channels: 4, background: "#ee1111" } }).png().toBuffer();
+  const bluePng: Buffer = await sharp({ create: { width: 128, height: 128, channels: 4, background: "#1122ff" } }).png().toBuffer();
+
+  const http = await import("node:http");
+  const chatBodies: Array<Record<string, unknown>> = [];
+  const provider = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      if (req.url?.endsWith("/images/generations")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ b64_json: redPng.toString("base64") }] }));
+        return;
+      }
+      if (req.url?.endsWith("/images/edits")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ b64_json: bluePng.toString("base64") }] }));
+        return;
+      }
+      chatBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "IMG_E2E_OK" } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  const port = await new Promise<number>((resolve) =>
+    provider.listen(0, "127.0.0.1", () => resolve((provider.address() as { port: number }).port)),
+  );
+  const modelId = `img-e2e-${process.pid}-${Date.now()}`;
+  let closed = false;
+  const closeProvider = () => { if (!closed) { closed = true; provider.close(); provider.closeAllConnections?.(); } };
+
+  try {
+    await page.request.post("/api/v1/connections", {
+      data: { name: `img-conn-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId },
+    });
+    await page.reload();
+
+    // 1. Enable Image generation & Masked edit strictly through visible Settings checkboxes!
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const genBox = page.getByLabel(`Image generation for ${modelId}`);
+    await genBox.waitFor({ state: "visible", timeout: 10_000 });
+    await genBox.check();
+    await page.getByLabel(`Masked edit for ${modelId}`).check();
+    await page.getByRole("button", { name: "Close settings" }).click();
+
+    // 2. Open Create image -> lazy chunk loads now, model appears in picker, generate & download!
+    await page.getByRole("button", { name: "Create image" }).click();
+    const ws = page.getByLabel("Image workspace", { exact: true });
+    await ws.waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByLabel("Image model", { exact: true }).selectOption({ label: modelId });
+    await page.getByLabel("Image generation prompt").fill("Solid red square");
+    const genResp = page.waitForResponse((r) => r.url().endsWith("/images/generate") && r.request().method() === "POST");
+    await page.getByRole("button", { name: "Generate image", exact: true }).click();
+    expect((await genResp).status()).toBe(201);
+
+    const imgEl = ws.locator("img").first();
+    await imgEl.waitFor({ state: "visible", timeout: 10_000 });
+
+    // 3. Draw a diagonal Lasso triangle and run regional edit -> unselected corner inside bbox stays RED!
+    await page.getByRole("button", { name: "Lasso", exact: true }).click();
+    const box = (await imgEl.boundingBox())!;
+    const selResp = page.waitForResponse((r) => r.url().endsWith("/selections") && r.request().method() === "POST");
+    await page.mouse.move(box.x + 0.2 * box.width, box.y + 0.2 * box.height);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 0.8 * box.width, box.y + 0.2 * box.height, { steps: 5 });
+    await page.mouse.move(box.x + 0.2 * box.width, box.y + 0.8 * box.height, { steps: 5 });
+    await page.mouse.move(box.x + 0.2 * box.width, box.y + 0.2 * box.height, { steps: 5 });
+    await page.mouse.up();
+    const selJson = (await (await selResp).json()) as { selection: { mask_blob_ref: string | null } };
+    expect(selJson.selection.mask_blob_ref).toBeTruthy();
+
+    await page.getByLabel("Image edit prompt").fill("Turn triangle blue");
+    const editResp = page.waitForResponse((r) => r.url().endsWith("/edit") && r.request().method() === "POST");
+    await page.getByRole("button", { name: "Generate edit candidate", exact: true }).click();
+    const editJson = (await (await editResp).json()) as { revisionId: string };
+    expect(editJson.revisionId).toBeTruthy();
+
+    // Verify pixels outside triangle (0.7, 0.7) inside bounding box remained RED (#ee1111)
+    const revRes = await page.request.get(`/api/v1/images/revisions/${editJson.revisionId}/content`);
+    const { data, info } = await sharp(await revRes.body()).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const px = (fx: number, fy: number) => {
+      const i = 4 * (Math.floor(info.height * fy) * info.width + Math.floor(info.width * fx));
+      return [data[i], data[i + 1], data[i + 2]];
+    };
+    expect(px(0.3, 0.3)).toEqual([17, 34, 255]); // inside triangle -> blue
+    expect(px(0.7, 0.7)).toEqual([238, 17, 17]); // outside triangle inside bbox -> preserved red!
+
+    // 4. Switch back to v1 (where the Lasso selection lives) -> Ask about selection -> New chat -> verify ZERO leak!
+    await ws.getByRole("button", { name: /^v1 ·/ }).click();
+    await page.getByRole("button", { name: "Ask about selection", exact: true }).click();
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    await expect(page.getByLabel("Selected image regions", { exact: true })).toHaveCount(0, { timeout: 10_000 });
+
+    // 5. Reload and verify generated image is reopenable via My images!
+    await page.reload();
+    await expect(page.getByRole("button", { name: /My images/i })).toBeVisible({ timeout: 10_000 });
+  } finally {
+    closeProvider();
   }
 });

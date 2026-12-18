@@ -487,9 +487,9 @@ export default function ImageWorkspace({
             </button>
           </div>
         ) : (
-          <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", flex: 1, minHeight: 0, overflowY: "auto" }}>
             {/* Main canvas / compare stage */}
-            <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+            <div style={{ flex: "1 1 320px", minHeight: 280, display: "flex", flexDirection: "column", minWidth: 0 }}>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "8px 12px", borderBottom: "1px solid var(--border)" }}>
                 {(["pan", "point", "rect", "brush", "lasso"] as ToolMode[]).map((t) => (
                   <button
@@ -664,7 +664,7 @@ export default function ImageWorkspace({
             </div>
 
             {/* Right inspector: selections, Ask about selection, Edit, Revisions */}
-            <div style={{ width: 290, borderLeft: "1px solid var(--border)", padding: 12, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ flex: "0 1 290px", minWidth: 260, borderLeft: "1px solid var(--border)", padding: 12, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
               {activeRev && activeRev.status === "candidate" && (
                 <div className="panel-card" style={{ padding: 8, border: "1px solid var(--accent, #2563eb)" }}>
                   <strong style={{ fontSize: 12 }}>Candidate review</strong>
