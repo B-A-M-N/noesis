@@ -278,8 +278,10 @@ export default function App() {
         lazyChatRef.current = null;
         const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
         const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
+        const resolvedProjectId = res.chat.projectId ?? null;
         setState((s) => ({
           ...s,
+          activeProjectId: resolvedProjectId,
           activeChatId: chatId,
           activeBranchId: resolvedBranch,
           branches: res.branches,
@@ -292,7 +294,7 @@ export default function App() {
           error: null,
           sidebarOpen: false,
         }));
-        if (pushUrl) syncUrl(chatId, resolvedBranch, stateRef.current.activeProjectId);
+        if (pushUrl) syncUrl(chatId, resolvedBranch, resolvedProjectId);
       } catch (err) {
         setState((s) => ({ ...s, error: String(err) }));
       }
@@ -1014,6 +1016,7 @@ export default function App() {
             assetId={imageWorkspace.assetId}
             chatId={state.activeChatId}
             branchId={state.activeBranchId}
+            projectId={state.activeProjectId}
             models={models}
             onAskAboutSelections={({ selections, promptSeed, assetChatId, assetBranchId }) => {
               if (assetChatId && !state.activeChatId) {

@@ -29,6 +29,7 @@ export interface ImageWorkspaceProps {
   assetId: string | null;
   chatId: string | null;
   branchId: string | null;
+  projectId?: string | null;
   models: Array<{ id: string; model_id: string; connection_id: string; image_capabilities_json?: string | null }>;
   onAskAboutSelections: (input: {
     selections: Array<{
@@ -61,6 +62,7 @@ export default function ImageWorkspace({
   assetId: initialAssetId,
   chatId,
   branchId,
+  projectId = null,
   models,
   onAskAboutSelections,
   onImageCreated,
@@ -325,6 +327,7 @@ export default function ImageWorkspace({
       size: genSize,
       chatId,
       branchId,
+      projectId: chatId ? null : projectId,
     });
     let key: string;
     if (pendingGenRef.current && pendingGenRef.current.snapshot === snapshot) {
@@ -340,6 +343,7 @@ export default function ImageWorkspace({
         size: genSize,
         chatId,
         branchId,
+        ...(chatId ? {} : projectId ? { projectId } : {}),
         idempotencyKey: key,
       });
       pendingGenRef.current = null;

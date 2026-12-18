@@ -50,6 +50,7 @@ const GenerateImageSchema = z.object({
   title: z.string().max(200).optional(),
   chatId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
+  projectId: ID.nullable().optional(),
   idempotencyKey: IdempotencyKey,
 });
 
@@ -451,19 +452,26 @@ export function registerImageRoutes(
 
       let chatId = body.chatId ?? null;
       let branchId = body.branchId ?? null;
-      let projectId: string | null = null;
+      let projectId: string | null = body.projectId ?? null;
       if (chatId || branchId) {
         const scope = resolveOwnedChatAndBranch(repo, chatId, branchId);
         if (!scope.ok) {
           return { kind: "scope_error" as const, code: scope.code, message: scope.message };
         }
+        if (projectId != null && scope.projectId !== projectId) {
+          return { kind: "scope_error" as const, code: 422 as const, message: "Chat/branch does not belong to the requested project" };
+        }
         chatId = scope.chatId;
         branchId = scope.branchId;
         projectId = scope.projectId;
       } else {
-        // Standalone generation still gets a durable owning chat+branch so every
-        // provider call is tracked in runs & attempts under RunWorker.
-        const created = repo.createChat(body.title?.trim() || body.prompt.trim().slice(0, 60) || "Generated image", null, {
+        if (projectId != null) {
+          const proj = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(projectId);
+          if (!proj) return { kind: "scope_error" as const, code: 404 as const, message: "Project not found" };
+        }
+        // Standalone generation still gets a durable owning chat+branch (preserving
+        // any validated projectId) so every provider call is tracked under RunWorker.
+        const created = repo.createChat(body.title?.trim() || body.prompt.trim().slice(0, 60) || "Generated image", projectId, {
           temporary: false,
         });
         chatId = created.id;

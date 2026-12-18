@@ -137,6 +137,7 @@ export function registerProjectAndMemoryRoutes(
         ctx.db.prepare("UPDATE chats SET project_id = NULL WHERE project_id = ?").run(id);
       }
       ctx.db.prepare("DELETE FROM memories WHERE scope = 'project' AND scope_id = ?").run(id);
+      ctx.db.prepare("DELETE FROM pins WHERE scope = 'project' AND scope_id = ?").run(id);
       ctx.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
     });
     tx();
@@ -168,13 +169,27 @@ export function registerProjectAndMemoryRoutes(
   app.post("/api/v1/memories", async (request, reply) => {
     const body = validate(MemoryRequest, request.body, reply);
     if (!body) return;
+    const scopeId = body.scopeId ?? null;
+    if (body.scope === "global") {
+      if (scopeId != null) return unprocessable(reply, "Global memories must not specify a scopeId");
+    } else if (body.scope === "project") {
+      if (!scopeId) return unprocessable(reply, "Project memories require a scopeId");
+      if (!ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(scopeId)) {
+        return notFound(reply, "Project not found");
+      }
+    } else if (body.scope === "chat") {
+      if (!scopeId) return unprocessable(reply, "Chat memories require a scopeId");
+      if (!ctx.db.prepare("SELECT id FROM chats WHERE id = ?").get(scopeId)) {
+        return notFound(reply, "Chat not found");
+      }
+    }
     const userId = currentUser(request);
     const now = new Date().toISOString();
     const id = newId("mem");
     ctx.db
       .prepare("INSERT INTO memories (id, user_id, content, scope, scope_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', ?, ?)")
-      .run(id, userId, body.content, body.scope, body.scopeId ?? null, now, now);
-    return reply.code(201).send({ memory: { id, content: body.content, scope: body.scope, scopeId: body.scopeId ?? null } });
+      .run(id, userId, body.content, body.scope, scopeId, now, now);
+    return reply.code(201).send({ memory: { id, content: body.content, scope: body.scope, scopeId } });
   });
 
   app.patch("/api/v1/memories/:id", async (request, reply) => {
@@ -213,6 +228,19 @@ export function registerProjectAndMemoryRoutes(
   app.post("/api/v1/pins", async (request, reply) => {
     const body = validate(PinRequest, request.body, reply);
     if (!body) return;
+    if (body.scope === "branch") {
+      if (!ctx.db.prepare("SELECT id FROM branches WHERE id = ?").get(body.scopeId)) {
+        return notFound(reply, "Branch not found");
+      }
+    } else if (body.scope === "chat") {
+      if (!ctx.db.prepare("SELECT id FROM chats WHERE id = ?").get(body.scopeId)) {
+        return notFound(reply, "Chat not found");
+      }
+    } else if (body.scope === "project") {
+      if (!ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId)) {
+        return notFound(reply, "Project not found");
+      }
+    }
     const id = newId("pin");
     ctx.db
       .prepare("INSERT INTO pins (id, scope, scope_id, text, created_at) VALUES (?, ?, ?, ?, ?)")

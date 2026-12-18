@@ -130,19 +130,24 @@ export function assembleTurnContext(
         systemParts.push(`Project instructions: ${proj.instructions}`);
       }
     }
-    // Temporary chats never inject unrelated global/project memories
+    // Temporary chats never inject unrelated global/project/chat memories
     if (!chatRow?.temporary) {
       const memories = db
-        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC LIMIT 20")
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC, id ASC LIMIT 20")
         .all(userId) as Array<{ content: string }>;
       for (const m of memories) systemParts.push(`Remembered preference: ${m.content}`);
 
       if (chatRow?.project_id) {
         const projMemories = db
-          .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC LIMIT 10")
+          .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
           .all(userId, chatRow.project_id) as Array<{ content: string }>;
         for (const m of projMemories) systemParts.push(`Project memory: ${m.content}`);
       }
+
+      const chatMemories = db
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'chat' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
+        .all(userId, input.chatId) as Array<{ content: string }>;
+      for (const m of chatMemories) systemParts.push(`Chat memory: ${m.content}`);
     }
   }
 
@@ -194,10 +199,22 @@ export function assembleTurnContext(
 
   const excludedMessageIds = chain.filter((m) => m.context_excluded === 1).map((m) => m.id);
 
-  // Branch-scoped pins
-  const pinnedItems = db
-    .prepare("SELECT id, text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC LIMIT 10")
+  // Applicable pins across project -> chat -> branch scopes (deterministic order).
+  const pinnedItems: Array<{ id: string; text: string }> = [];
+  if (chatRow?.project_id) {
+    const projectPins = db
+      .prepare("SELECT id, text FROM pins WHERE scope = 'project' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
+      .all(chatRow.project_id) as Array<{ id: string; text: string }>;
+    pinnedItems.push(...projectPins);
+  }
+  const chatPins = db
+    .prepare("SELECT id, text FROM pins WHERE scope = 'chat' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
+    .all(input.chatId) as Array<{ id: string; text: string }>;
+  pinnedItems.push(...chatPins);
+  const branchPins = db
+    .prepare("SELECT id, text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
     .all(input.branchId) as Array<{ id: string; text: string }>;
+  pinnedItems.push(...branchPins);
 
   // Frozen source snapshots — strictly by explicit (sourceId, versionId) pair.
   const sourceBlocks: string[] = [];
