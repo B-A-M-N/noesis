@@ -639,6 +639,16 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 9,
+    up: (db) => {
+      // §2 concurrent in-flight token reservation tracking on attempts.
+      db.exec(`
+        ALTER TABLE attempts ADD COLUMN reserved_output_tokens INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE attempts ADD COLUMN reserved_input_tokens INTEGER NOT NULL DEFAULT 0;
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

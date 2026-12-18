@@ -106,7 +106,8 @@ function buildAnthropicBody(request: DispatchRequest): Record<string, unknown> {
     }));
   }
 
-  // Thinking budget mapping: reserve answer capacity alongside numeric thinking budget.
+  // Thinking budget mapping: NEVER raise max_tokens above request.maxOutputTokens (§2).
+  // Fit thinking budget strictly inside the authorized allowance, reserving visible answer space.
   const eff = request.effortSelection.effective;
   const wire = request.effortSelection.wire;
   if (wire && eff && eff !== "off") {
@@ -116,13 +117,19 @@ function buildAnthropicBody(request: DispatchRequest): Record<string, unknown> {
       high: 4096,
       max: 8192,
     };
-    const budgetTokens = typeof wire.value === "number" ? wire.value : budgetMap[eff];
-    if (budgetTokens && budgetTokens >= 1024) {
-      // Ensure max_tokens strictly exceeds budget_tokens so visible answer tokens are reserved.
-      const answerReserve = Math.max(1024, request.maxOutputTokens || 2048);
-      maxTokens = Math.max(maxTokens, budgetTokens + answerReserve);
-      body["max_tokens"] = maxTokens;
-      body["thinking"] = { type: "enabled", budget_tokens: budgetTokens };
+    const desiredBudget = typeof wire.value === "number" ? wire.value : budgetMap[eff];
+    if (desiredBudget && desiredBudget >= 1024) {
+      const minAnswerReserve = Math.min(1024, Math.max(256, Math.floor(maxTokens / 4)));
+      const maxThinking = maxTokens - minAnswerReserve;
+      if (maxThinking >= 1024) {
+        body["thinking"] = { type: "enabled", budget_tokens: Math.min(desiredBudget, maxThinking) };
+      } else if (request.effortSelection.requested !== "auto") {
+        throw {
+          code: "unsupported_setting",
+          message: `Authorized output limit (${maxTokens} tokens) is too small to enable Anthropic thinking (requires >1024 tokens).`,
+          retryable: false,
+        } satisfies ProviderError;
+      }
     }
   }
 

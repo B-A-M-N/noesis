@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { DispatchRequest, ProviderAdapter } from "@noesis/contracts";
-import { newId } from "@noesis/sources/util";
+import { estimateTokens, newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 
 export interface LeaseToken {
@@ -23,7 +23,13 @@ export interface PendingToolCall {
 }
 
 export type ReserveAttemptResult =
-  | { ok: true; attemptId: string; rootRunId: string; remainingModelCalls: number }
+  | {
+      ok: true;
+      attemptId: string;
+      rootRunId: string;
+      remainingModelCalls: number;
+      allowedMaxOutputTokens: number;
+    }
   | {
       ok: false;
       reason: "not_found" | "inactive" | "lease_lost" | "budget_exhausted" | "wall_clock_exceeded" | "token_limit_exceeded";
@@ -74,6 +80,10 @@ export function reserveModelAttempt(
     executingRunId: string;
     lease?: LeaseToken;
     reserveMargin?: number;
+    requestedMaxOutputTokens?: number;
+    estimatedInputTokens?: number;
+    providerMaxOutputTokens?: number | null;
+    availableContextTokens?: number | null;
     nowMs?: number;
   },
 ): ReserveAttemptResult {
@@ -124,12 +134,49 @@ export function reserveModelAttempt(
       }
     }
 
-    // Token caps if explicitly set on budget.
-    if (budget.maxInputTokens != null && consumed.inputTokens >= budget.maxInputTokens) {
-      return { ok: false, reason: "token_limit_exceeded", message: "Input token budget exhausted" };
+    // Sum in-flight reservations on active attempts under this root so concurrent
+    // calls (e.g. parallel children) cannot exceed the shared token budget (§2).
+    const inFlight = db
+      .prepare(
+        `SELECT COALESCE(SUM(reserved_output_tokens), 0) AS out_res,
+                COALESCE(SUM(reserved_input_tokens), 0) AS in_res
+         FROM attempts
+         WHERE root_run_id = ? AND state IN ('reserved', 'dispatched')`,
+      )
+      .get(rootRunId) as { out_res: number; in_res: number };
+
+    // Input token bound check (including in-flight reservations).
+    const estIn = Math.max(0, Math.floor(params.estimatedInputTokens ?? 0));
+    if (budget.maxInputTokens != null) {
+      const remainingIn = budget.maxInputTokens - consumed.inputTokens - inFlight.in_res;
+      if (remainingIn <= 0 || (estIn > 0 && estIn > remainingIn)) {
+        return {
+          ok: false,
+          reason: "token_limit_exceeded",
+          message: `Input token budget exhausted (estimated ${estIn}, remaining ${Math.max(0, remainingIn)})`,
+        };
+      }
     }
-    if (budget.maxOutputTokens != null && consumed.outputTokens >= budget.maxOutputTokens) {
-      return { ok: false, reason: "token_limit_exceeded", message: "Output token budget exhausted" };
+
+    // Output token bound calculation:
+    // remaining = rootLimit - settledUsage - inFlightReservations - protectedSynthesis
+    // allowed   = min(requestLimitOrDefault, providerLimit, remaining, availableContext)
+    let allowedOutput = Math.max(1, Math.floor(params.requestedMaxOutputTokens ?? 4096));
+    if (params.providerMaxOutputTokens != null && params.providerMaxOutputTokens > 0) {
+      allowedOutput = Math.min(allowedOutput, Math.floor(params.providerMaxOutputTokens));
+    }
+    if (params.availableContextTokens != null && params.availableContextTokens > 0) {
+      allowedOutput = Math.min(allowedOutput, Math.floor(params.availableContextTokens));
+    }
+    if (budget.maxOutputTokens != null) {
+      // Subordinate work (reserveMargin > 0) holds back at least 1 token (or a
+      // bounded share) for the parent's final synthesis call.
+      const protectedSynthesis = margin > 0 ? Math.max(1, Math.min(256, Math.floor(budget.maxOutputTokens / 4))) : 0;
+      const remainingOut = budget.maxOutputTokens - consumed.outputTokens - inFlight.out_res - protectedSynthesis;
+      if (remainingOut <= 0) {
+        return { ok: false, reason: "token_limit_exceeded", message: "Output token budget exhausted" };
+      }
+      allowedOutput = Math.min(allowedOutput, remainingOut);
     }
 
     // Model-call allowance check (including synthesis reserve margin).
@@ -147,9 +194,12 @@ export function reserveModelAttempt(
     const attemptId = newId("att");
     const nowIso = new Date(nowMs).toISOString();
     db.prepare(
-      `INSERT INTO attempts (id, run_id, root_run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at, cost_status)
-       VALUES (?, ?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL, 'unknown')`,
-    ).run(attemptId, params.executingRunId, rootRunId, nowIso);
+      `INSERT INTO attempts (
+         id, run_id, root_run_id, state, kind, usage_json, outcome_unknown,
+         created_at, dispatched_at, received_at, cost_status,
+         reserved_output_tokens, reserved_input_tokens
+       ) VALUES (?, ?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL, 'unknown', ?, ?)`,
+    ).run(attemptId, params.executingRunId, rootRunId, nowIso, allowedOutput, estIn);
 
     consumed.modelCalls += 1;
     db.prepare("UPDATE runs SET consumed_json = ? WHERE id = ?").run(JSON.stringify(consumed), rootRunId);
@@ -165,6 +215,7 @@ export function reserveModelAttempt(
       attemptId,
       rootRunId,
       remainingModelCalls: budget.maxModelCalls - consumed.modelCalls,
+      allowedMaxOutputTokens: allowedOutput,
     };
   });
 
@@ -376,10 +427,27 @@ export async function dispatchModelStream(params: {
     return { ok: false, text: "", finishReason: "cancelled", usage: null, toolCalls: [], aborted: true };
   }
 
+  // Estimate input tokens conservatively from messages + tool definitions.
+  const estimatedInputTokens = estimateTokens(
+    JSON.stringify(params.request.messages) + (params.request.tools.length > 0 ? JSON.stringify(params.request.tools) : ""),
+  );
+
+  // Look up provider model's max_output_tokens ceiling if known.
+  let providerMaxOutputTokens: number | null = null;
+  if (params.connectionId && params.modelId) {
+    const mRow = params.db
+      .prepare("SELECT max_output_tokens FROM models WHERE connection_id = ? AND model_id = ?")
+      .get(params.connectionId, params.modelId) as { max_output_tokens: number | null } | undefined;
+    providerMaxOutputTokens = mRow?.max_output_tokens ?? null;
+  }
+
   const reservation = reserveModelAttempt(params.db, {
     executingRunId: params.executingRunId,
     lease: params.lease,
     reserveMargin: params.reserveMargin,
+    requestedMaxOutputTokens: params.request.maxOutputTokens,
+    estimatedInputTokens,
+    providerMaxOutputTokens,
   });
 
   if (!reservation.ok) {
@@ -399,7 +467,11 @@ export async function dispatchModelStream(params: {
     };
   }
 
-  const { attemptId, rootRunId } = reservation;
+  const { attemptId, rootRunId, allowedMaxOutputTokens } = reservation;
+  const clampedRequest: DispatchRequest = {
+    ...params.request,
+    maxOutputTokens: allowedMaxOutputTokens,
+  };
 
   // Recheck abort BEFORE touching transport so a pre-dispatch cancel refunds cleanly.
   if (params.signal.aborted) {
@@ -415,7 +487,7 @@ export async function dispatchModelStream(params: {
   const pendingCalls = new Map<string, PendingToolCall>();
 
   try {
-    const handle = await params.adapter.stream(params.request, params.signal);
+    const handle = await params.adapter.stream(clampedRequest, params.signal);
     for await (const chunk of handle.chunks) {
       if (params.signal.aborted) break;
       switch (chunk.kind) {

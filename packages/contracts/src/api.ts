@@ -62,6 +62,8 @@ export const TurnRequest = z.object({
       maxModelCalls: z.number().int().positive().optional(),
       maxToolReads: z.number().int().nonnegative().optional(),
       maxWallClockMs: z.number().int().positive().optional(),
+      maxInputTokens: z.number().int().positive().optional(),
+      maxOutputTokens: z.number().int().positive().optional(),
     })
     .optional(),
   idempotencyKey: IdempotencyKey,
