@@ -8,6 +8,11 @@ interface ContextPanelProps {
   messages: Message[];
   modelRefId: string | null;
   pickedSourceIds: string[];
+  draftText: string;
+  draftAttachmentIds: string[];
+  effort?: string;
+  detail?: string;
+  workScope?: string;
   onClose: () => void;
   onRefreshChat: () => void;
 }
@@ -34,13 +39,17 @@ export function ContextPanel({
   messages,
   modelRefId,
   pickedSourceIds,
+  draftText,
+  draftAttachmentIds,
+  effort,
+  detail,
+  workScope,
   onClose,
   onRefreshChat,
 }: ContextPanelProps) {
   const [preview, setPreview] = useState<PreviewData | null>(null);
   const [pins, setPins] = useState<Array<{ id: string; text: string }>>([]);
   const [newPin, setNewPin] = useState("");
-  const [draftCheck, setDraftCheck] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,9 +61,13 @@ export function ContextPanel({
       const [prevRes, pinRes] = await Promise.all([
         api.previewContext(chatId, {
           branchId,
-          text: draftCheck,
+          text: draftText,
+          attachmentIds: draftAttachmentIds,
           sourceScopeIds: pickedSourceIds,
           modelRefId: modelRefId || undefined,
+          effort: effort || undefined,
+          detail: detail || undefined,
+          workScope: workScope || undefined,
         }),
         api.listPins("branch", branchId),
       ]);
@@ -65,7 +78,7 @@ export function ContextPanel({
     } finally {
       setLoading(false);
     }
-  }, [chatId, branchId, draftCheck, pickedSourceIds, modelRefId]);
+  }, [chatId, branchId, draftText, draftAttachmentIds, pickedSourceIds, modelRefId, effort, detail, workScope]);
 
   useEffect(() => {
     void load();
@@ -119,19 +132,15 @@ export function ContextPanel({
         <div className="side-panel-body">
           {error && <div className="error-banner" role="alert">{error}</div>}
 
-          <div className="field">
-            <label htmlFor="ctx-draft-preview">Preview with pending draft</label>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                id="ctx-draft-preview"
-                value={draftCheck}
-                onChange={(e) => setDraftCheck(e.target.value)}
-                placeholder="Optional draft text…"
-              />
-              <button className="btn ghost" onClick={() => void load()} disabled={loading}>
-                Refresh
-              </button>
-            </div>
+          <div className="field" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              Live composer draft
+              {draftText.trim() ? ` (${draftText.trim().length} chars)` : " (empty)"}
+              {draftAttachmentIds.length > 0 ? ` · ${draftAttachmentIds.length} attachment${draftAttachmentIds.length === 1 ? "" : "s"}` : ""}
+            </span>
+            <button className="btn ghost" onClick={() => void load()} disabled={loading}>
+              Refresh
+            </button>
           </div>
 
           {preview && (

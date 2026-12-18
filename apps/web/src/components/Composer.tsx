@@ -35,6 +35,14 @@ export interface ComposerSubmitPayload {
   idempotencyKey: string;
 }
 
+export interface ComposerDraftSnapshot {
+  text: string;
+  attachmentIds: string[];
+  effort: string;
+  detail: string;
+  workScope: string;
+}
+
 export type ComposerSubmitResult =
   | { outcome: "accepted" }
   | { outcome: "rejected"; message: string }
@@ -42,6 +50,8 @@ export type ComposerSubmitResult =
 
 interface ComposerProps {
   onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
+  /** Live draft snapshot callback for Context preview (no separate input). */
+  onDraftChange?: (draft: ComposerDraftSnapshot) => void;
   /** Whether the Subagents toggle is available in the composer (default Off per turn). */
   subagentsAvailable?: boolean;
   onStop: () => void;
@@ -69,6 +79,7 @@ function newIdempotencyKey(): string {
 
 export function Composer({
   onSubmit,
+  onDraftChange,
   onStop,
   isStreaming,
   disabled,
@@ -109,6 +120,16 @@ export function Composer({
   // uncertain network retries. Changing any part of the snapshot (or server
   // acceptance) mints a fresh key.
   const pendingKeyRef = useRef<{ snapshot: string; key: string } | null>(null);
+
+  // Expose the live draft snapshot (text, ready attachment IDs, settings) to
+  // the shell so the Context panel previews the exact unsent turn.
+  useEffect(() => {
+    if (!onDraftChange) return;
+    const readyIds = attachments
+      .filter((a) => a.phase === "ready" && a.attachmentId)
+      .map((a) => a.attachmentId!);
+    onDraftChange({ text, attachmentIds: readyIds, effort, detail, workScope });
+  }, [onDraftChange, text, attachments, effort, detail, workScope]);
 
   // Apply external draft seed (e.g. example chip or prompt preset) for editing without auto-sending.
   useEffect(() => {

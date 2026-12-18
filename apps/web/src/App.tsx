@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api.js";
 import type { Chat, Message } from "@noesis/contracts";
-import { Composer, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
+import { Composer, type ComposerDraftSnapshot, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
 import { MessageView } from "./components/MessageView.js";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
@@ -94,6 +94,13 @@ export default function App() {
   );
   const [draftSeed, setDraftSeed] = useState<{ text: string; seq: number } | null>(null);
   const draftSeedSeq = useRef(0);
+  const [liveDraft, setLiveDraft] = useState<ComposerDraftSnapshot>({
+    text: "",
+    attachmentIds: [],
+    effort: "auto",
+    detail: "adaptive",
+    workScope: "chat",
+  });
   // Lazily created chat ID for an uncreated empty thread; reused across retries so zero empty-chat pileup occurs (§3.1).
   const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
 
@@ -741,6 +748,7 @@ export default function App() {
               <div className="composer-inner">
                 <Composer
                   onSubmit={handleSubmit}
+                  onDraftChange={setLiveDraft}
                   subagentsAvailable
                   onStop={handleStop}
                   isStreaming={state.runState === "running" && state.streamingMessageId != null}
@@ -765,6 +773,11 @@ export default function App() {
               messages={state.messages}
               modelRefId={selectedModelRow?.id ?? null}
               pickedSourceIds={pickedSourceIds}
+              draftText={liveDraft.text}
+              draftAttachmentIds={liveDraft.attachmentIds}
+              effort={liveDraft.effort}
+              detail={liveDraft.detail}
+              workScope={liveDraft.workScope}
               onClose={() => setState((s) => ({ ...s, sidePanel: null }))}
               onRefreshChat={() => {
                 if (state.activeChatId) void loadChat(state.activeChatId, state.activeBranchId ?? undefined, false);

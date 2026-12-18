@@ -39,6 +39,20 @@ export interface HealthResponse {
   version: string;
 }
 
+/** Normalize snake_case SQLite chat rows and camelCase DTOs into one typed Chat shape. */
+export function normalizeChat(raw: unknown): Chat {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return {
+    id: String(r["id"] ?? ""),
+    projectId: (r["projectId"] ?? r["project_id"] ?? null) as string | null,
+    title: String(r["title"] ?? "New chat"),
+    pinned: Boolean(r["pinned"]),
+    archived: Boolean(r["archived"]),
+    createdAt: String(r["createdAt"] ?? r["created_at"] ?? ""),
+    updatedAt: String(r["updatedAt"] ?? r["updated_at"] ?? ""),
+  };
+}
+
 export interface ChatListResponse { chats: Chat[]; }
 export interface ChatDetailResponse {
   chat: Chat;
@@ -67,19 +81,34 @@ export const api = {
   login: (password: string) => request<{ ok: boolean }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   logout: () => request<{ ok: boolean }>("/logout", { method: "POST" }),
 
-  listChats: () => request<ChatListResponse>("/chats"),
+  listChats: async (includeArchived = false): Promise<ChatListResponse> => {
+    const res = await request<{ chats: unknown[] }>(`/chats${includeArchived ? "?includeArchived=1" : ""}`);
+    return { chats: (res.chats ?? []).map(normalizeChat) };
+  },
   saveDraft: (branchId: string, text: string, attachmentIds?: string[]) =>
     request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text, attachmentIds }) }),
   listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string }> }>("/drafts"),
-  getChat: (idOrPath: string) => request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`),
-  createChat: (title?: string, temporary?: boolean, projectId?: string | null) =>
-    request<{ chat: Chat }>("/chats", { method: "POST", body: JSON.stringify({ title, temporary: temporary ?? false, projectId: projectId ?? null }) }),
-  updateChat: (id: string, patch: Record<string, unknown>) =>
-    request<{ chat: Chat }>(`/chats/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  getChat: async (idOrPath: string): Promise<ChatDetailResponse> => {
+    const res = await request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`);
+    return { ...res, chat: normalizeChat(res.chat) };
+  },
+  createChat: async (title?: string, temporary?: boolean, projectId?: string | null): Promise<{ chat: Chat }> => {
+    const res = await request<{ chat: unknown }>("/chats", {
+      method: "POST",
+      body: JSON.stringify({ title, temporary: temporary ?? false, projectId: projectId ?? null }),
+    });
+    return { chat: normalizeChat(res.chat) };
+  },
+  updateChat: async (id: string, patch: Record<string, unknown>): Promise<{ chat: Chat }> => {
+    const res = await request<{ chat: unknown }>(`/chats/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) });
+    return { chat: normalizeChat(res.chat) };
+  },
   deleteChat: (id: string) => request<{ ok: boolean }>(`/chats/${encodeURIComponent(id)}`, { method: "DELETE" }),
   exportChat: (id: string) => request<Record<string, unknown>>(`/chats/${encodeURIComponent(id)}/export`),
-  importChat: (payload: Record<string, unknown>) =>
-    request<{ chat: Chat }>("/chats/import", { method: "POST", body: JSON.stringify(payload) }),
+  importChat: async (payload: Record<string, unknown>): Promise<{ chat: Chat }> => {
+    const res = await request<{ chat: unknown }>("/chats/import", { method: "POST", body: JSON.stringify(payload) });
+    return { chat: normalizeChat(res.chat) };
+  },
   setMessageExcluded: (chatId: string, messageId: string, excluded: boolean) =>
     request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
