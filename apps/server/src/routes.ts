@@ -7,10 +7,12 @@ import {
   GrantRequest,
   EffortRequest, Detail, RegenerateRequest, ContinueRequest,
   DraftRequest, SubagentPreferences, ContextPreviewRequest, PromptPresetRequest,
+  type ConnectionKind, type WorkScope,
 } from "@noesis/contracts";
-import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/runtime";
+import { defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
 import { acceptTurn } from "./conversations/submit-turn.js";
+import { resolveModelEffort } from "./conversations/resolve-model-settings.js";
 import { assembleTurnContext } from "./context/assemble-turn.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerConnectionRoutes } from "./routes/connections.js";
@@ -372,52 +374,145 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const userId = currentUser(request);
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
+
+    const requestDigest = digest({ op: "regenerate", chatId: id, body });
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === requestDigest) return reply.code(202).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
     const userMessage = repo.getMessage(body.userMessageId);
     if (!userMessage || userMessage.chat_id !== id) return notFound(reply, "User message not found");
     if (userMessage.role !== "user") return unprocessable(reply, "Regeneration requires a user message");
 
-    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
-    if (existing) {
-      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
-      return conflict(reply, "Idempotency key reused with a different payload");
-    }
-
-    // Sibling branch from the same parent (the user turn), so both answers stay reachable.
     const sourceBranch = repo.getBranch(userMessage.branch_id);
     if (!sourceBranch) return notFound(reply, "Branch not found");
-    const sibling = repo.createBranch(id, sourceBranch.id, userMessage.parent_message_id);
-    const connectionId = body.connectionId ?? (repo.listConnections(userId)[0]?.["id"] as string | undefined) ?? null;
-    const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
-    const modelId = body.modelId ?? (connection?.["default_model_id"] as string | null) ?? null;
-    if (connectionId != null && modelId == null) {
-      return unprocessable(reply, "No default model configured; select a model for regeneration");
+
+    // Preserve the original turn's model, connection, and frozen inputs when
+    // omitted — never silently fall back to connection row 0.
+    const originalRun = ctx.db
+      .prepare(
+        "SELECT connection_id, model_id, work_scope, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(id, userMessage.id) as
+      | { connection_id: string | null; model_id: string | null; work_scope: string; frozen_input_json: string | null }
+      | undefined;
+    const originalAssistant = ctx.db
+      .prepare(
+        "SELECT settings_json FROM messages WHERE chat_id = ? AND parent_message_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(id, userMessage.id) as { settings_json: string | null } | undefined;
+    const originalAssistantSettings = originalAssistant?.settings_json
+      ? (JSON.parse(originalAssistant.settings_json) as Record<string, unknown>)
+      : {};
+    const originalFrozen = originalRun?.frozen_input_json
+      ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
+      : {};
+    const userSettings = userMessage.settings_json
+      ? (JSON.parse(userMessage.settings_json) as Record<string, unknown>)
+      : {};
+
+    let connectionId =
+      body.connectionId ??
+      originalRun?.connection_id ??
+      (originalAssistantSettings["connectionId"] as string | null | undefined) ??
+      null;
+    let modelId =
+      body.modelId ??
+      originalRun?.model_id ??
+      (originalAssistantSettings["model"] as string | null | undefined) ??
+      null;
+
+    if (connectionId && !modelId) {
+      const connRow = repo.getConnection(connectionId) as Record<string, unknown> | null;
+      modelId = (connRow?.["default_model_id"] as string | null) ?? null;
     }
-    const frozenSettings = (userMessage.settings_json ? JSON.parse(userMessage.settings_json) : {}) as Record<string, unknown>;
-    const resolution = resolveReasoning({
-      capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
-      workScope: (frozenSettings["workScope"] as "chat") ?? "chat",
-      detail: (frozenSettings["detail"] as "adaptive") ?? "adaptive",
-      task: { complex: false },
-      responseAllowance: 4096,
+    if (!connectionId || !modelId) {
+      return unprocessable(reply, "No resolvable model for regeneration; select a model and retry");
+    }
+    const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+    if (!connection || connection["enabled"] === 0) {
+      return unprocessable(reply, "The connection used for this turn is unavailable; select another model");
+    }
+
+    const workScope = ((originalRun?.work_scope ?? userSettings["workScope"] ?? "chat") as WorkScope);
+    const detail = ((originalFrozen["detail"] ?? userSettings["detail"] ?? "adaptive") as "adaptive" | "brief" | "standard" | "comprehensive");
+    const requestedEffort = (userSettings["effort"] as z.infer<typeof EffortRequest> | null | undefined) ?? undefined;
+    const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
+
+    const effortRes = resolveModelEffort({
+      db: ctx.db,
+      connectionId,
+      modelId,
+      connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+      requestedEffort,
+      detail,
+      workScope,
+      responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,
+      evidenceInScope: sourceScopeIds.length > 0,
     });
-    const run = repo.createRun({
-      chatId: id, branchId: sibling.id, parentMessageId: userMessage.parent_message_id, workScope: "chat",
-      connectionId: connectionId ?? null, modelId, budget: defaultBudgetFor("chat"),
-      frozenInput: {
-        text: userMessage.content, attachmentIds: [], sourceScopeIds: [],
-        effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: "chat",
-        regeneratedFrom: userMessage.id,
-      },
+    if (!effortRes.ok) {
+      return unprocessable(reply, effortRes.message, { code: effortRes.code, modelId });
+    }
+    const { selection: effortSelection, resolution } = effortRes;
+
+    const tx = ctx.db.transaction(() => {
+      // Fork a sibling branch AT userMessage.id so the user message stays on
+      // the path and both assistant replies remain reachable as alternatives.
+      const sibling = repo.createBranch(id, sourceBranch.id, userMessage.id);
+      const run = repo.createRun({
+        chatId: id,
+        branchId: sibling.id,
+        parentMessageId: userMessage.id,
+        workScope,
+        connectionId,
+        modelId,
+        budget: defaultBudgetFor(workScope),
+        frozenInput: {
+          ...originalFrozen,
+          text: userMessage.content,
+          effortSelection,
+          detail: resolution.effectiveDetail,
+          workScope,
+          regeneratedFrom: userMessage.id,
+        },
+      });
+      const assistantMessage = repo.appendMessage({
+        chatId: id,
+        branchId: sibling.id,
+        parentMessageId: userMessage.id,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        settings: {
+          effort: resolution.effective,
+          detail: resolution.effectiveDetail,
+          workScope,
+          model: modelId,
+          connectionId,
+          regenerated: true,
+        },
+      });
+      ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
+      repo.setBranchHead(sibling.id, assistantMessage.id);
+      repo.updateChat(id, { activeBranchId: sibling.id });
+      const response = {
+        runId: run.id,
+        messageId: assistantMessage.id,
+        branchId: sibling.id,
+        userMessageId: userMessage.id,
+        headMessageId: assistantMessage.id,
+        stateVersion: run.state_version,
+        resolution: effortSelection,
+      };
+      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+      return { runId: run.id, response };
     });
-    ctx.enqueueRun(run.id);
-    const assistantMessage = repo.appendMessage({
-      chatId: id, branchId: sibling.id, parentMessageId: userMessage.parent_message_id, role: "assistant", content: "", status: "streaming",
-      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: modelId, connectionId: connectionId ?? null, regenerated: true },
-    });
-    repo.setBranchHead(sibling.id, userMessage.id);
-    const response = { runId: run.id, messageId: assistantMessage.id, branchId: sibling.id, userMessageId: userMessage.id, resolution: toEffortSelection(resolution) };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-    return reply.code(202).send(response);
+
+    const committed = tx();
+    ctx.enqueueRun(committed.runId);
+    return reply.code(202).send(committed.response);
   });
 
   /** Continue: extend a partial answer using the recorded prefix. */
@@ -428,47 +523,101 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const userId = currentUser(request);
     const chat = repo.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const assistant = repo.getMessage(body.assistantMessageId);
-    if (!assistant || assistant.chat_id !== id) return notFound(reply, "Assistant message not found");
-    if (assistant.role !== "assistant") return unprocessable(reply, "Continue requires an assistant message");
 
+    const requestDigest = digest({ op: "continue", chatId: id, body });
     const existing = repo.findByIdempotency(userId, body.idempotencyKey);
     if (existing) {
-      if (existing.request_digest === digest(body)) return reply.code(202).send(JSON.parse(existing.response_json));
+      if (existing.request_digest === requestDigest) return reply.code(202).send(JSON.parse(existing.response_json));
       return conflict(reply, "Idempotency key reused with a different payload");
     }
 
+    const assistant = repo.getMessage(body.assistantMessageId);
+    if (!assistant || assistant.chat_id !== id) return notFound(reply, "Assistant message not found");
+    if (assistant.role !== "assistant") return unprocessable(reply, "Continue requires an assistant message");
+    if (assistant.status === "streaming") return conflict(reply, "Cannot continue an active streaming message");
+
     const branchId = assistant.branch_id;
-    // A continue message is a child of the partial answer; its run input
-    // carries the prefix so the provider extends rather than repeats.
     const settings = (assistant.settings_json ? JSON.parse(assistant.settings_json) : {}) as Record<string, unknown>;
-    const connectionId = (settings["connectionId"] as string | null) ?? (repo.listConnections(userId)[0]?.["id"] as string | undefined) ?? null;
-    const modelId = (settings["model"] as string | null) ?? null;
+    const originalRun = ctx.db
+      .prepare("SELECT connection_id, model_id, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
+      .get(assistant.id) as { connection_id: string | null; model_id: string | null; frozen_input_json: string | null } | undefined;
+    const connectionId = (settings["connectionId"] as string | null | undefined) ?? originalRun?.connection_id ?? null;
+    const modelId = (settings["model"] as string | null | undefined) ?? originalRun?.model_id ?? null;
     if (connectionId == null || modelId == null) {
       return unprocessable(reply, "The partial answer has no resolvable model; select a model and retry");
     }
-    const resolution = resolveReasoning({
-      capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
-      workScope: "chat", detail: (settings["detail"] as "adaptive") ?? "adaptive",
-      task: { complex: false }, responseAllowance: 4096,
+    const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+    if (!connection || connection["enabled"] === 0) {
+      return unprocessable(reply, "The connection used for this answer is unavailable");
+    }
+
+    const effortRes = resolveModelEffort({
+      db: ctx.db,
+      connectionId,
+      modelId,
+      connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+      detail: (settings["detail"] as "adaptive") ?? "adaptive",
+      workScope: "chat",
+      responseAllowance: null,
+      evidenceInScope: false,
     });
-    const run = repo.createRun({
-      chatId: id, branchId, parentMessageId: assistant.id, workScope: "chat",
-      connectionId, modelId, budget: defaultBudgetFor("chat"),
-      frozenInput: {
-        text: "", continueOf: assistant.id, prefix: assistant.content,
-        effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: "chat",
-      },
+    if (!effortRes.ok) {
+      return unprocessable(reply, effortRes.message, { code: effortRes.code, modelId });
+    }
+    const { selection: effortSelection, resolution } = effortRes;
+
+    const tx = ctx.db.transaction(() => {
+      const run = repo.createRun({
+        chatId: id,
+        branchId,
+        parentMessageId: assistant.id,
+        workScope: "chat",
+        connectionId,
+        modelId,
+        budget: defaultBudgetFor("chat"),
+        frozenInput: {
+          text: "",
+          continueOf: assistant.id,
+          prefix: assistant.content,
+          effortSelection,
+          detail: resolution.effectiveDetail,
+          workScope: "chat",
+        },
+      });
+      const continueMessage = repo.appendMessage({
+        chatId: id,
+        branchId,
+        parentMessageId: assistant.id,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        settings: {
+          effort: resolution.effective,
+          detail: resolution.effectiveDetail,
+          workScope: "chat",
+          model: modelId,
+          connectionId,
+          continues: assistant.id,
+        },
+      });
+      ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(continueMessage.id, run.id);
+      repo.setBranchHead(branchId, continueMessage.id);
+      const response = {
+        runId: run.id,
+        messageId: continueMessage.id,
+        branchId,
+        continues: assistant.id,
+        headMessageId: continueMessage.id,
+        stateVersion: run.state_version,
+        resolution: effortSelection,
+      };
+      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+      return { runId: run.id, response };
     });
-    ctx.enqueueRun(run.id);
-    const continueMessage = repo.appendMessage({
-      chatId: id, branchId, parentMessageId: assistant.id, role: "assistant", content: "", status: "streaming",
-      settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: modelId, connectionId, continues: assistant.id },
-    });
-    repo.setBranchHead(branchId, continueMessage.id);
-    const response = { runId: run.id, messageId: continueMessage.id, branchId, continues: assistant.id };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-    return reply.code(202).send(response);
+
+    const committed = tx();
+    ctx.enqueueRun(committed.runId);
+    return reply.code(202).send(committed.response);
   });
 
   app.post("/api/v1/chats/:id/turns", async (request, reply) => {
@@ -551,48 +700,101 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       if (!parent || parent.chat_id !== branch.chat_id) return notFound(reply, "Parent message not found");
     }
 
-    const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
-    const resolution = resolveReasoning({
-      capability, turnOverride: body.effort, workScope: "chat", detail: body.detail ?? "adaptive",
-      task: { extraction: false, explanation: false, complex: false, explicitDeep: false, evidenceInScope: body.sourceScopeIds.length > 0 },
-      responseAllowance: 4096,
-    });
     const budget = defaultBudgetFor("chat");
-    const effortSelection = toEffortSelection(resolution);
-
-    const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
-    for (const side of [
+    const sideSpecs = [
       { connectionId: body.connectionAId, modelId: body.modelAId, connection: connA },
       { connectionId: body.connectionBId, modelId: body.modelBId, connection: connB },
-    ] as const) {
-      // Isolated sibling branch sharing the same parent snapshot.
-      const sibling = repo.createBranch(branch.chat_id, branch.id, parentMessageId);
-      const userMessage = repo.appendMessage({
-        chatId: branch.chat_id, branchId: sibling.id, parentMessageId,
-        role: "user", content: body.text, status: "complete",
-        settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: "chat", compare: true },
+    ] as const;
+    type EffortOk = Extract<ReturnType<typeof resolveModelEffort>, { ok: true }>;
+    const resolvedSides: Array<{
+      connectionId: string;
+      modelId: string;
+      effortSelection: EffortOk["selection"];
+      resolution: EffortOk["resolution"];
+    }> = [];
+    for (const side of sideSpecs) {
+      const res = resolveModelEffort({
+        db: ctx.db,
+        connectionId: side.connectionId,
+        modelId: side.modelId,
+        connectionKind: (side.connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+        requestedEffort: body.effort,
+        detail: body.detail ?? "adaptive",
+        workScope: "chat",
+        responseAllowance: null,
+        evidenceInScope: body.sourceScopeIds.length > 0,
       });
-      repo.setBranchHead(sibling.id, userMessage.id);
-      const run = repo.createRun({
-        chatId: branch.chat_id, branchId: sibling.id, parentMessageId: userMessage.id, workScope: "chat",
-        connectionId: side.connectionId, modelId: side.modelId, budget,
-        frozenInput: {
-          text: body.text, attachmentIds: [], sourceScopeIds: body.sourceScopeIds,
-          effortSelection, detail: resolution.effectiveDetail, workScope: "chat",
-          liveTools: body.liveTools,
-        },
+      if (!res.ok) {
+        return unprocessable(reply, res.message, { code: res.code, modelId: side.modelId });
+      }
+      resolvedSides.push({
+        connectionId: side.connectionId,
+        modelId: side.modelId,
+        effortSelection: res.selection,
+        resolution: res.resolution,
       });
-      ctx.enqueueRun(run.id);
-      const assistantMessage = repo.appendMessage({
-        chatId: branch.chat_id, branchId: sibling.id, parentMessageId: userMessage.id, role: "assistant", content: "", status: "streaming",
-        settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: side.modelId, connectionId: side.connectionId, compare: true },
-      });
-      runs.push({ runId: run.id, messageId: assistantMessage.id, branchId: sibling.id, connectionId: side.connectionId, modelId: side.modelId });
     }
 
-    const response = { runs, resolution: effortSelection, liveTools: body.liveTools };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-    return reply.code(200).send(response);
+    const tx = ctx.db.transaction(() => {
+      const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
+      for (const side of resolvedSides) {
+        // Isolated sibling branch sharing the same parent snapshot.
+        const sibling = repo.createBranch(branch.chat_id, branch.id, parentMessageId);
+        const userMessage = repo.appendMessage({
+          chatId: branch.chat_id,
+          branchId: sibling.id,
+          parentMessageId,
+          role: "user",
+          content: body.text,
+          status: "complete",
+          settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: "chat", compare: true },
+        });
+        const run = repo.createRun({
+          chatId: branch.chat_id,
+          branchId: sibling.id,
+          parentMessageId: userMessage.id,
+          workScope: "chat",
+          connectionId: side.connectionId,
+          modelId: side.modelId,
+          budget,
+          frozenInput: {
+            text: body.text,
+            attachmentIds: [],
+            sourceScopeIds: body.sourceScopeIds,
+            effortSelection: side.effortSelection,
+            detail: side.resolution.effectiveDetail,
+            workScope: "chat",
+            liveTools: body.liveTools,
+          },
+        });
+        const assistantMessage = repo.appendMessage({
+          chatId: branch.chat_id,
+          branchId: sibling.id,
+          parentMessageId: userMessage.id,
+          role: "assistant",
+          content: "",
+          status: "streaming",
+          settings: {
+            effort: side.resolution.effective,
+            detail: side.resolution.effectiveDetail,
+            workScope: "chat",
+            model: side.modelId,
+            connectionId: side.connectionId,
+            compare: true,
+          },
+        });
+        ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
+        repo.setBranchHead(sibling.id, assistantMessage.id);
+        runs.push({ runId: run.id, messageId: assistantMessage.id, branchId: sibling.id, connectionId: side.connectionId, modelId: side.modelId });
+      }
+      const response = { runs, resolution: resolvedSides[0]!.effortSelection, liveTools: body.liveTools };
+      repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+      return { runs, response };
+    });
+
+    const committed = tx();
+    for (const r of committed.runs) ctx.enqueueRun(r.runId);
+    return reply.code(200).send(committed.response);
   });
 
   // Context exclusion: the user removes one prior message from FUTURE

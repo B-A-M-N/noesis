@@ -394,6 +394,7 @@ export class Repository {
     chatId: string;
     branchId: string;
     expectedHeadMessageId: string | null;
+    editFrom?: { sourceBranchId: string; parentMessageId: string | null } | null;
     text: string;
     settings: unknown;
     run: {
@@ -406,7 +407,7 @@ export class Repository {
     assistantSettings: unknown;
     resolution?: unknown;
     deriveTitle: boolean;
-  }): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow } | { ok: false; reason: "conflict" | "idempotency_conflict"; actualHead: string | null } | { ok: false; reason: "replayed"; response: unknown } {
+  }): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict" | "idempotency_conflict"; actualHead: string | null } | { ok: false; reason: "replayed"; response: unknown } {
     const tx = this.db.transaction(() => {
       const existing = this.findByIdempotency(input.userId, input.idempotencyKey);
       if (existing) {
@@ -415,19 +416,38 @@ export class Repository {
         }
         return { ok: false as const, reason: "idempotency_conflict" as const, actualHead: null };
       }
-      const appended = this.appendMessageAtHead({
-        chatId: input.chatId,
-        branchId: input.branchId,
-        expectedHeadMessageId: input.expectedHeadMessageId,
-        role: "user",
-        content: input.text,
-        status: "complete",
-        settings: input.settings,
-      });
-      if (!appended.ok) {
-        return { ok: false as const, reason: "conflict" as const, actualHead: appended.actualHead };
+      let targetBranchId = input.branchId;
+      let userMessage: MessageRow;
+      if (input.editFrom) {
+        // Edit-and-resend: atomically fork a sibling branch from the edited
+        // message's stored parent (including null for a root user message).
+        const sibling = this.createBranch(input.chatId, input.editFrom.sourceBranchId, input.editFrom.parentMessageId);
+        targetBranchId = sibling.id;
+        userMessage = this.appendMessage({
+          chatId: input.chatId,
+          branchId: targetBranchId,
+          parentMessageId: input.editFrom.parentMessageId,
+          role: "user",
+          content: input.text,
+          status: "complete",
+          settings: input.settings,
+        });
+        this.updateChat(input.chatId, { activeBranchId: targetBranchId });
+      } else {
+        const appended = this.appendMessageAtHead({
+          chatId: input.chatId,
+          branchId: input.branchId,
+          expectedHeadMessageId: input.expectedHeadMessageId,
+          role: "user",
+          content: input.text,
+          status: "complete",
+          settings: input.settings,
+        });
+        if (!appended.ok) {
+          return { ok: false as const, reason: "conflict" as const, actualHead: appended.actualHead };
+        }
+        userMessage = appended.message;
       }
-      const userMessage = appended.message;
       if (input.deriveTitle) {
         const chat = this.getChat(input.chatId);
         if (chat && chat.title === "New chat" && input.text.trim().length > 0) {
@@ -437,7 +457,7 @@ export class Repository {
       }
       const run = this.createRun({
         chatId: input.chatId,
-        branchId: input.branchId,
+        branchId: targetBranchId,
         parentMessageId: userMessage.id,
         workScope: input.run.workScope as WorkScope,
         connectionId: input.run.connectionId,
@@ -447,7 +467,7 @@ export class Repository {
       });
       const assistantMessage = this.appendMessage({
         chatId: input.chatId,
-        branchId: input.branchId,
+        branchId: targetBranchId,
         parentMessageId: userMessage.id,
         role: "assistant",
         content: "",
@@ -456,24 +476,24 @@ export class Repository {
       });
       // Canonical run → assistant link, written before any dispatch.
       this.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
-      this.setBranchHead(input.branchId, assistantMessage.id);
+      this.setBranchHead(targetBranchId, assistantMessage.id);
       const response = {
         userMessageId: userMessage.id,
         messageId: assistantMessage.id,
         runId: run.id,
-        branchId: input.branchId,
+        branchId: targetBranchId,
         headMessageId: assistantMessage.id,
         stateVersion: run.state_version,
         ...(input.resolution !== undefined ? { resolution: input.resolution } : {}),
       };
       this.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, response);
-      return { ok: true as const, replayed: false, response, userMessage, assistantMessage, run };
+      return { ok: true as const, replayed: false, response, userMessage, assistantMessage, run, branchId: targetBranchId };
     });
     const result = tx();
     if ("replayed" in result && result.replayed) {
       return { ok: false, reason: "replayed", response: (result as { response: unknown }).response };
     }
-    return result as { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow } | { ok: false; reason: "conflict"; actualHead: string | null };
+    return result as { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict"; actualHead: string | null };
   }
 
   // --- Runs ---

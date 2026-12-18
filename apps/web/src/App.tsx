@@ -419,31 +419,25 @@ export default function App() {
   );
 
   const handleEditResend = useCallback(
-    async (userMessageId: string, newText: string) => {
-      if (!state.activeChatId || !selectedModelRow) return;
-      const idx = state.messages.findIndex((m) => m.id === userMessageId);
-      const prevMsg = idx > 0 ? state.messages[idx - 1] : null;
+    async (userMessageId: string, newText: string): Promise<boolean> => {
+      if (!state.activeChatId || !selectedModelRow) return false;
       try {
-        let targetBranchId = state.activeBranchId;
-        if (prevMsg) {
-          const br = await api.branchFrom(state.activeChatId, prevMsg.id, `edit_${Date.now()}`, "branch");
-          targetBranchId = br.branchId;
-          await loadChat(state.activeChatId, targetBranchId);
-        }
         const res = await api.submitTurn(state.activeChatId, {
           text: newText,
-          branchId: targetBranchId ?? undefined,
-          expectedHeadMessageId: prevMsg ? prevMsg.id : null,
+          branchId: state.activeBranchId ?? undefined,
+          editMessageId: userMessageId,
           modelRefId: selectedModelRow.id,
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
         await loadChat(state.activeChatId, res.branchId);
         subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
+        return true;
       } catch (err) {
         setState((s) => ({ ...s, error: String(err) }));
+        return false;
       }
     },
-    [state.activeChatId, state.activeBranchId, state.messages, selectedModelRow, loadChat, subscribeToRun],
+    [state.activeChatId, state.activeBranchId, selectedModelRow, loadChat, subscribeToRun],
   );
 
   if (connected === null) {
@@ -729,6 +723,7 @@ export default function App() {
                         if (!state.activeChatId) return;
                         try {
                           const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`);
+                          await loadChat(state.activeChatId, r.branchId);
                           subscribeToRun(r.runId, r.messageId);
                         } catch (err) {
                           setState((s) => ({ ...s, error: String(err) }));

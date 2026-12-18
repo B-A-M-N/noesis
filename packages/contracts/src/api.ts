@@ -27,6 +27,9 @@ export const TurnRequest = z.object({
   parentMessageId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
   expectedHeadMessageId: ID.nullable().optional(),
+  // Optional user message ID to edit and resend as a new sibling branch from
+  // that message's stored parent (including null for the root user message).
+  editMessageId: ID.optional(),
   text: z.string().min(1).max(100_000),
   attachmentIds: z.array(ID).default([]),
   sourceScopeIds: z.array(ID).default([]),

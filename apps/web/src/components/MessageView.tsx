@@ -11,7 +11,7 @@ export interface MessageViewProps {
   onRegenerate: (assistantMessageId: string) => void;
   onContinue: (assistantMessageId: string) => void;
   onSaveAsDocument?: (assistantMessageId: string, content: string) => void;
-  onEditResend?: (userMessageId: string, newText: string) => void;
+  onEditResend?: (userMessageId: string, newText: string) => Promise<boolean> | boolean | void;
 }
 
 /** One conversation message: rendering, outcome details, read-aloud, edit-resend, and document save. */
@@ -90,9 +90,9 @@ export function MessageView({
               <button
                 className="btn primary"
                 disabled={!editText.trim()}
-                onClick={() => {
-                  onEditResend?.(message.id, editText.trim());
-                  setEditing(false);
+                onClick={async () => {
+                  const ok = await onEditResend?.(message.id, editText.trim());
+                  if (ok !== false) setEditing(false);
                 }}
               >
                 Save &amp; resend

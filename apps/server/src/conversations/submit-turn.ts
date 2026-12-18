@@ -54,6 +54,25 @@ export async function acceptTurn(
   const branch = repo.getBranch(branchId);
   if (!branch || branch.chat_id !== chatId) return { outcome: "not_found", message: "Branch not found" };
 
+  // Optional edit-and-resend: validate the edited user message belongs to this
+  // chat and lies on the active branch ancestry so we can atomically fork from
+  // its stored parent (including null for a root user message).
+  let editFrom: { sourceBranchId: string; parentMessageId: string | null } | null = null;
+  if (body.editMessageId) {
+    const edited = repo.getMessage(body.editMessageId);
+    if (!edited || edited.chat_id !== chatId) {
+      return { outcome: "not_found", message: "Edited message not found" };
+    }
+    if (edited.role !== "user") {
+      return { outcome: "unprocessable", message: "Only user messages can be edited and resent" };
+    }
+    const onBranch = repo.listMessages(branchId).some((m) => m.id === edited.id);
+    if (!onBranch) {
+      return { outcome: "unprocessable", message: "Edited message is not on the selected branch" };
+    }
+    editFrom = { sourceBranchId: branchId, parentMessageId: edited.parent_message_id };
+  }
+
   // Referenced sources must exist, be in scope, AND have a resolvable snapshot
   // version before any mutation. Deduplicate preserving selection order and
   // freeze explicit (sourceId, versionId) pairs — never a parallel list that
@@ -274,6 +293,7 @@ export async function acceptTurn(
     chatId,
     branchId,
     expectedHeadMessageId: expectedHead,
+    editFrom,
     text: body.text,
     settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
     run: {
@@ -316,7 +336,7 @@ export async function acceptTurn(
     outcome: "accepted",
     response: {
       ...(appended as unknown as Record<string, unknown>),
-      branchId,
+      branchId: appended.branchId,
       // Canonical resolution matches what is persisted in the idempotency record.
       resolution: effortSelection,
     },
