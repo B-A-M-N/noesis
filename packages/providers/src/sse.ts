@@ -18,37 +18,80 @@ export interface SseEvent {
 export class SseParser {
   private buffer = "";
   private decoder = new TextDecoder("utf-8");
+  /** A CR seen at the end of the last push, awaiting the next character. */
+  private pendingCr = false;
 
   push(chunk: Uint8Array): SseEvent[] {
     this.buffer += this.decoder.decode(chunk, { stream: true });
-    const out: SseEvent[] = [];
-    let idx: number;
-    // Normalize CRLF and lone CR to LF for field parsing.
-    const text = this.buffer.replace(/\r\n?/g, "\n");
-    this.buffer = "";
-    let start = 0;
-    while ((idx = text.indexOf("\n\n", start)) !== -1) {
-      const raw = text.slice(start, idx);
-      start = idx + 2;
-      const evt = this.parseEvent(raw);
-      if (evt) out.push(evt);
-    }
-    this.buffer = text.slice(start);
-    return out;
+    return this.consume(false);
   }
 
   flush(): SseEvent[] {
-    const out: SseEvent[] = [];
-    const rest = this.buffer.replace(/\r\n?/g, "\n");
-    this.buffer = "";
-    if (rest.trim().length > 0) {
-      const evt = this.parseEvent(rest);
-      if (evt) out.push(evt);
-    }
+    const out = this.consume(true);
     // Flush any decoder-held bytes.
     const tail = this.decoder.decode();
     if (tail) {
-      const evt = this.parseEvent(tail);
+      this.buffer = tail;
+      out.push(...this.consume(true));
+    }
+    return out;
+  }
+
+  /**
+   * Extract complete events from `buffer`. Normalizes CRLF and lone CR to LF,
+   * but a CR at the buffer tail is left pending until the next push confirms
+   * whether an LF follows — otherwise a `\r\n\r\n` boundary split across
+   * chunks would be split into a phantom event + a dropped newline.
+   */
+  private consume(atEof: boolean): SseEvent[] {
+    const out: SseEvent[] = [];
+    let text = this.buffer;
+    // Resolve the pending CR from the previous push with the first character
+    // now available.
+    if (this.pendingCr) {
+      if (text.length === 0 && !atEof) return out;
+      if (text.length === 0) {
+        // EOF: settle the lone CR once.
+        text = "\n";
+      }
+      // Otherwise the buffer content is a complete line awaiting its
+      // terminator; the incoming characters (including a leading LF) join it
+      // naturally. Prepending here would fabricate a blank line.
+      this.pendingCr = false;
+    }
+    this.buffer = "";
+    let idx: number;
+    let start = 0;
+    let blockStart = 0;
+    while ((idx = text.indexOf("\n", start)) !== -1) {
+      const lineEnd = idx;
+      // Normalize a following CR as part of this newline (CRLF), then require
+      // a blank line to delimit the event.
+      let next = lineEnd + 1;
+      if (text[next] === "\r") next += 1;
+      // A blank line: "\n", optional "\r", then "\n".
+      if (text[next] === "\n") {
+        let raw = text.slice(blockStart, lineEnd);
+        // The newline terminator was CRLF; the CR belongs to it, not the data.
+        if (raw.endsWith("\r")) raw = raw.slice(0, -1);
+        const evt = this.parseEvent(raw);
+        if (evt) out.push(evt);
+        start = next + 1;
+        blockStart = start;
+      } else {
+        start = next;
+      }
+    }
+    const rest = text.slice(blockStart);
+    // A trailing CR at the buffer tail stays pending unless we are at EOF.
+    if (!atEof && rest.endsWith("\r")) {
+      this.pendingCr = true;
+      this.buffer = rest.slice(0, -1);
+    } else {
+      this.buffer = rest;
+    }
+    if (atEof && rest.trim().length > 0) {
+      const evt = this.parseEvent(rest);
       if (evt) out.push(evt);
     }
     return out;
@@ -58,16 +101,19 @@ export class SseParser {
     let event: string | undefined;
     const dataLines: string[] = [];
     for (const line of raw.split("\n")) {
-      if (line.startsWith(":")) continue; // comment
-      const colon = line.indexOf(":");
+      // A CR at the end of a field line belongs to the CRLF terminator,
+      // not to the field value.
+      const fieldLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (fieldLine.startsWith(":")) continue; // comment
+      const colon = fieldLine.indexOf(":");
       let field: string;
       let value: string;
       if (colon === -1) {
-        field = line;
+        field = fieldLine;
         value = "";
       } else {
-        field = line.slice(0, colon);
-        value = line.slice(colon + 1);
+        field = fieldLine.slice(0, colon);
+        value = fieldLine.slice(colon + 1);
         if (value.startsWith(" ")) value = value.slice(1);
       }
       if (field === "event") event = value;

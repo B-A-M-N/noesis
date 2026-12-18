@@ -80,6 +80,32 @@ describe("SseParser", () => {
     expect(events[0]!.data).toBe("");
   });
 
+  it("preserves a named event at every byte split including CRLF and UTF-8", () => {
+    const data = JSON.stringify({ value: "é" });
+    const bytes = new TextEncoder().encode("event: delta\r\ndata: " + data + "\r\n\r\n");
+    for (let split = 0; split <= bytes.length; split++) {
+      const parser = new SseParser();
+      const result = [
+        ...parser.push(bytes.slice(0, split)),
+        ...parser.push(bytes.slice(split)),
+        ...parser.flush(),
+      ];
+      expect(result, "split " + split).toEqual([{ event: "delta", data }]);
+    }
+  });
+
+  it("emits one event per byte with one-byte pushes", () => {
+    const bytes = new TextEncoder().encode("event: a\ndata: x\n\ndata: y\n\n");
+    const parser = new SseParser();
+    const result: ReturnType<SseParser["push"]> = [];
+    for (const b of bytes) result.push(...parser.push(new Uint8Array([b])));
+    result.push(...parser.flush());
+    expect(result).toEqual([
+      { event: "a", data: "x" },
+      { event: undefined, data: "y" },
+    ]);
+  });
+
   it("handles [DONE] sentinel as data", () => {
     const parser = new SseParser();
     const events = parser.push(encode(["data: [DONE]\n\n"])[0]!);
