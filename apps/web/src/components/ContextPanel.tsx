@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import type { Message } from "@noesis/contracts";
 
@@ -107,14 +107,24 @@ export function ContextPanel({
     }
   };
 
+  const [pendingExcludeId, setPendingExcludeId] = useState<string | null>(null);
+  const activeBranchRef = useRef<string | null>(branchId);
+  activeBranchRef.current = branchId;
+
   const toggleExclude = async (msgId: string, currentlyExcluded: boolean) => {
-    if (!chatId) return;
+    if (!chatId || !branchId) return;
+    const originBranch = branchId;
+    setPendingExcludeId(msgId);
+    setError(null);
     try {
-      await api.setMessageExcluded(chatId, msgId, !currentlyExcluded);
+      await api.setMessageExcluded(msgId, !currentlyExcluded);
+      if (activeBranchRef.current !== originBranch) return;
       onRefreshChat();
       await load();
     } catch (err) {
-      setError(String(err));
+      if (activeBranchRef.current === originBranch) setError(String(err));
+    } finally {
+      setPendingExcludeId((cur) => (cur === msgId ? null : cur));
     }
   };
 
@@ -216,7 +226,8 @@ export function ContextPanel({
           <div className="panel-section">
             <h3 style={{ fontSize: 13, margin: "12px 0 6px" }}>Transcript inclusion</h3>
             {messages.map((m) => {
-              const excluded = Boolean((m as unknown as { contextExcluded?: boolean }).contextExcluded);
+              const excluded = Boolean(m.contextExcluded);
+              const busy = pendingExcludeId === m.id;
               return (
                 <div key={m.id} className="panel-list-row">
                   <span style={{ fontSize: 12, opacity: excluded ? 0.5 : 1 }}>
@@ -225,6 +236,7 @@ export function ContextPanel({
                   <button
                     className="btn ghost"
                     style={{ fontSize: 11, padding: "2px 6px" }}
+                    disabled={busy}
                     onClick={() => void toggleExclude(m.id, excluded)}
                   >
                     {excluded ? "Include" : "Exclude"}

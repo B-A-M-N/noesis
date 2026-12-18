@@ -34,6 +34,7 @@ export interface MessageRow {
   status: string;
   settings_json: string | null;
   usage_json: string | null;
+  context_excluded?: number;
   created_at: string;
 }
 
@@ -324,12 +325,13 @@ export class Repository {
     status: string;
     settings?: unknown;
     usage?: unknown;
+    contextExcluded?: boolean;
   }): MessageRow {
     const id = newId("msg");
     const now = new Date().toISOString();
     this.db.prepare(
-      `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.chatId,
@@ -340,6 +342,7 @@ export class Repository {
       input.status,
       input.settings != null ? JSON.stringify(input.settings) : null,
       input.usage != null ? JSON.stringify(input.usage) : null,
+      input.contextExcluded ? 1 : 0,
       now,
     );
     this.db.prepare("INSERT INTO message_fts (message_id, content) VALUES (?, ?)").run(id, input.content);

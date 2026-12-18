@@ -11,11 +11,12 @@ export interface ImportedMessage {
   role: "user" | "assistant" | "system" | "tool";
   content: string;
   status: string;
+  contextExcluded?: boolean;
 }
 
 export interface ImportedChatPayload {
   schemaVersion: 1;
-  chat: { title: string };
+  chat: { title: string; archived?: boolean; pinned?: boolean };
   branches: ImportedBranch[];
   messages: ImportedMessage[];
 }

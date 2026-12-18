@@ -43,6 +43,7 @@ export const Message = z.object({
   content: z.string(),
   status: z.enum(["streaming", "complete", "partial", "failed", "cancelled"]),
   createdAt: ISO,
+  contextExcluded: z.boolean().optional(),
   citations: z.array(Citation).default([]),
   settings: z
     .object({

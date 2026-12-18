@@ -109,11 +109,11 @@ export const api = {
     const res = await request<{ chat: unknown }>("/chats/import", { method: "POST", body: JSON.stringify(payload) });
     return { chat: normalizeChat(res.chat) };
   },
-  setMessageExcluded: (chatId: string, messageId: string, excluded: boolean) =>
-    request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ contextExcluded: excluded }),
-    }),
+  setMessageExcluded: (messageId: string, excluded: boolean) =>
+    request<{ ok: boolean; messageId: string; excluded: boolean }>(
+      `/messages/${encodeURIComponent(messageId)}/context-exclusion`,
+      { method: "PATCH", body: JSON.stringify({ excluded }) },
+    ),
 
   search: (q: string) => request<SearchResponse>(`/search?q=${encodeURIComponent(q)}`),
 

@@ -43,6 +43,7 @@ interface RawMessageRow {
   settings_json: string | null;
   usage_json: string | null;
   parts_json?: string | null;
+  context_excluded?: number;
   created_at: string;
 }
 
@@ -56,6 +57,7 @@ export function toMessageDTO(row: RawMessageRow): Record<string, unknown> {
     role: row.role,
     content: row.content,
     status: row.status,
+    contextExcluded: row.context_excluded === 1,
     settings: row.settings_json ? JSON.parse(row.settings_json) : null,
     usage: row.usage_json ? JSON.parse(row.usage_json) : null,
     createdAt: row.created_at,
@@ -238,6 +240,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         role: m["role"],
         content: m["content"],
         status: m["status"],
+        contextExcluded: Boolean(m["contextExcluded"]),
         createdAt: m["createdAt"],
       })),
     };
@@ -248,7 +251,11 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
 
   const ImportChatSchema = z.object({
     schemaVersion: z.literal(1),
-    chat: z.object({ title: z.string().min(1).max(200) }),
+    chat: z.object({
+      title: z.string().min(1).max(200),
+      archived: z.boolean().optional(),
+      pinned: z.boolean().optional(),
+    }),
     branches: z.array(z.object({ id: z.string(), parentId: z.string().nullable().optional(), headMessageId: z.string().nullable().optional() })).min(1),
     messages: z.array(
       z.object({
@@ -258,6 +265,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         role: z.enum(["user", "assistant", "system", "tool"]),
         content: z.string(),
         status: z.string().default("complete"),
+        contextExcluded: z.boolean().optional(),
       }),
     ),
   });
@@ -271,8 +279,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { orderedBranches, orderedMessages } = validated;
 
     const tx = ctx.db.transaction(() => {
-      const chat = repo.createChat(body.chat.title, null, { temporary: false });
-      const initialBranch = repo.listBranches(chat.id)[0]!;
+      const created = repo.createChat(body.chat.title, null, { temporary: false });
+      const initialBranch = repo.listBranches(created.id)[0]!;
+      if (body.chat.archived !== undefined || body.chat.pinned !== undefined) {
+        repo.updateChat(created.id, {
+          ...(body.chat.archived !== undefined ? { archived: body.chat.archived } : {}),
+          ...(body.chat.pinned !== undefined ? { pinned: body.chat.pinned } : {}),
+        });
+      }
       const branchMap = new Map<string, string>();
       // First root branch in topological order maps to the auto-created initial branch;
       // all remaining branches are created in parent-before-child dependency order.
@@ -280,7 +294,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       for (let i = 1; i < orderedBranches.length; i++) {
         const b = orderedBranches[i]!;
         const mappedParent = b.parentId != null ? branchMap.get(b.parentId)! : null;
-        const newBr = repo.createBranch(chat.id, mappedParent, null);
+        const newBr = repo.createBranch(created.id, mappedParent, null);
         branchMap.set(b.id, newBr.id);
       }
       const msgMap = new Map<string, string>();
@@ -288,12 +302,13 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         const targetBranch = branchMap.get(m.branchId)!;
         const parentId = m.parentId != null ? msgMap.get(m.parentId)! : null;
         const inserted = repo.appendMessage({
-          chatId: chat.id,
+          chatId: created.id,
           branchId: targetBranch,
           parentMessageId: parentId,
           role: m.role,
           content: m.content,
           status: m.status,
+          contextExcluded: m.contextExcluded === true,
         });
         msgMap.set(m.id, inserted.id);
       }
@@ -302,7 +317,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         const mappedHead = b.headMessageId != null ? msgMap.get(b.headMessageId)! : null;
         if (mappedHead) repo.setBranchHead(targetBranch, mappedHead);
       }
-      return chat;
+      return repo.getChat(created.id)!;
     });
     const chat = tx();
     return reply.code(201).send({ chat });
@@ -341,31 +356,35 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     }
 
     if (body.mode === "fork") {
-      // Independent fork: new chat, copied prefix through the selected message
-      // inclusive, fresh IDs with remapped parents. Blobs are content-addressed
-      // and stay shared; provenance is preserved in settings.
+      // Independent fork: new chat using its single initial branch, copied
+      // prefix through the selected message inclusive, fresh IDs with remapped
+      // parents, and preserved context_excluded flags committed atomically.
       const path = repo.ancestorPath(sourceBranch.id, body.fromMessageId);
-      const newChat = repo.createChat(body.title ?? `${chat.title} (fork)`, null);
-      const newBranch = repo.createBranch(newChat.id, null, null);
-      const idMap = new Map<string, string>();
-      for (const msg of path) {
-        const copy = repo.appendMessage({
-          chatId: newChat.id,
-          branchId: newBranch.id,
-          parentMessageId: msg.parent_message_id ? idMap.get(msg.parent_message_id) ?? null : null,
-          role: msg.role,
-          content: msg.content,
-          status: msg.status,
-          settings: msg.settings_json ? { ...(JSON.parse(msg.settings_json) as Record<string, unknown>), forkedFrom: msg.id, forkedFromChat: id } : { forkedFrom: msg.id, forkedFromChat: id },
-        });
-        idMap.set(msg.id, copy.id);
-      }
-      const newHead = idMap.get(body.fromMessageId) ?? null;
-      if (newHead) repo.setBranchHead(newBranch.id, newHead);
-      repo.updateChat(newChat.id, { activeBranchId: newBranch.id });
-      const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
-      repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-      return reply.code(201).send(response);
+      const forkTx = ctx.db.transaction(() => {
+        const newChat = repo.createChat(body.title ?? `${chat.title} (fork)`, null);
+        const newBranch = repo.listBranches(newChat.id)[0]!;
+        const idMap = new Map<string, string>();
+        for (const msg of path) {
+          const copy = repo.appendMessage({
+            chatId: newChat.id,
+            branchId: newBranch.id,
+            parentMessageId: msg.parent_message_id ? idMap.get(msg.parent_message_id) ?? null : null,
+            role: msg.role,
+            content: msg.content,
+            status: msg.status,
+            contextExcluded: msg.context_excluded === 1,
+            settings: msg.settings_json ? { ...(JSON.parse(msg.settings_json) as Record<string, unknown>), forkedFrom: msg.id, forkedFromChat: id } : { forkedFrom: msg.id, forkedFromChat: id },
+          });
+          idMap.set(msg.id, copy.id);
+        }
+        const newHead = idMap.get(body.fromMessageId) ?? null;
+        if (newHead) repo.setBranchHead(newBranch.id, newHead);
+        repo.updateChat(newChat.id, { activeBranchId: newBranch.id });
+        const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
+        repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+        return response;
+      });
+      return reply.code(201).send(forkTx());
     }
 
     // Branch here: alternate continuation within the same chat through the
@@ -890,15 +909,17 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
 
   // Context exclusion: the user removes one prior message from FUTURE
   // inference context. Originals stay in the transcript; nothing is deleted.
+  const ContextExclusionSchema = z.object({ excluded: z.boolean() });
   app.patch("/api/v1/messages/:id/context-exclusion", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const body = request.body as { excluded?: boolean };
+    const body = validate(ContextExclusionSchema, request.body, reply);
+    if (!body) return;
     const row = ctx.db.prepare("SELECT id, branch_id FROM messages WHERE id = ?").get(id) as { id: string; branch_id: string } | undefined;
     if (!row) return notFound(reply, "Message not found");
     const branch = ctx.db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(row.branch_id) as { chat_id: string } | undefined;
     if (!branch || !repo.getChat(branch.chat_id)) return notFound(reply, "Message not found");
     ctx.db.prepare("UPDATE messages SET context_excluded = ? WHERE id = ?").run(body.excluded ? 1 : 0, id);
-    return { ok: true, messageId: id, excluded: Boolean(body.excluded) };
+    return { ok: true, messageId: id, excluded: body.excluded };
   });
 
   app.get("/api/v1/settings", async (request) => {
