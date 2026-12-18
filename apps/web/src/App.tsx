@@ -185,7 +185,7 @@ export default function App() {
   useEffect(() => () => streamCleanup.current?.(), []);
 
   const handleSubmit = useCallback(
-    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = [], pickedSourceIds: string[] = []): Promise<
+    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = [], useSubagents = false): Promise<
       { outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }
     > => {
       if (!state.activeChatId) return { outcome: "rejected", message: "No chat selected." };
@@ -216,6 +216,7 @@ export default function App() {
           workScope,
           attachmentIds,
           sourceScopeIds: pickedSourceIds,
+          subagents: { enabled: useSubagents, maxChildren: 2 },
           connectionId: modelRefId ? undefined : connectionId,
           modelId: modelRefId ? undefined : modelId,
           modelRefId,
@@ -475,6 +476,8 @@ export default function App() {
           <div className="composer-inner">
             <Composer
               onSubmit={handleSubmit}
+              subagentsEnabled
+              onToggleSubagents={() => { /* per-turn opt-in lives in Composer state; the flag rides submit */ }}
               onStop={handleStop}
               isStreaming={state.runState === "running" && state.streamingMessageId != null}
               disabled={!state.activeChatId}

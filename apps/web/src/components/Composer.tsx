@@ -45,7 +45,11 @@ interface ComposerProps {
     detail: string,
     workScope: string,
     attachmentIds: string[],
+    useSubagents: boolean,
   ) => Promise<{ outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }>;
+  /** §7 optional delegation. Default Off; the toggle is the only enablement. */
+  subagentsEnabled?: boolean;
+  onToggleSubagents?: () => void;
   onStop: () => void;
   isStreaming: boolean;
   disabled: boolean;
@@ -63,11 +67,12 @@ interface ComposerProps {
 
 const draftTimers = new Map<string, number>();
 
-export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach, pickerFiles, pickedSourceIds, onTogglePickedSource, onOpenPicker }: ComposerProps) {
+export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach, pickerFiles, pickedSourceIds, onTogglePickedSource, onOpenPicker, subagentsEnabled = false, onToggleSubagents }: ComposerProps) {
   const [text, setText] = useState("");
   const [effort, setEffort] = useState("auto");
   const [detail, setDetail] = useState("adaptive");
   const [workScope, setWorkScope] = useState("chat");
+  const [subagents, setSubagents] = useState(false);
   const [showReasoning, setShowReasoning] = useState(false);
   const [showScope, setShowScope] = useState(false);
   // One branch-scoped attachment record. Removal, replacement or branch
@@ -194,7 +199,7 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
     const submittedText = trimmed;
     const submittedGeneration = attachGeneration.current;
     setSubmitPending(true);
-    void onSubmit(submittedText, effort, detail, workScope, attachmentIds)
+    void onSubmit(submittedText, effort, detail, workScope, attachmentIds, subagents && subagentsEnabled)
       .then((result) => {
         if (result.outcome === "accepted") {
           // Clear the composer only for content the server accepted, and only
@@ -361,6 +366,18 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
             </div>
           )}
         </div>
+
+        {onToggleSubagents && (
+          <button
+            className={"selector" + (subagents ? " subagents-on" : "")}
+            onClick={() => { setSubagents((v) => !v); onToggleSubagents(); }}
+            aria-pressed={subagents}
+            aria-label={`Subagents: ${subagents ? "on" : "off"}`}
+            title="Allow this turn to spawn independent subagent investigations"
+          >
+            Subagents · {subagents ? "On" : "Off"}
+          </button>
+        )}
 
         <div className="composer-spacer" />
 

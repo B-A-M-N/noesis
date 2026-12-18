@@ -178,6 +178,24 @@ export class RunWorker {
       const turnTools = this.resolveTurnTools();
       const toolAliasMap = turnTools.aliasMap;
 
+      // §7 optional delegation: expose one internal spawn/wait tool when the
+      // turn enabled subagents. The parent decides whether to use it; an
+      // enabled-but-unused turn performs zero children.
+      const frozenSubagents = (frozen as { subagents?: { enabled?: boolean; maxChildren?: number } }).subagents;
+      const delegationEnabled = frozenSubagents?.enabled === true;
+      const maxChildren = Math.min(2, frozenSubagents?.maxChildren ?? 2);
+      if (delegationEnabled) {
+        turnTools.tools.push({
+          name: "noesis_spawn_investigation",
+          description: "Spawn an independent subagent investigation with its own context window. Provide a self-contained task description. Returns concise findings, evidence references, uncertainties and limitations.",
+          inputSchema: {
+            type: "object",
+            properties: { task: { type: "string", description: "Self-contained investigation task" } },
+            required: ["task"],
+          },
+        });
+      }
+
       const dispatch: DispatchRequest = {
         messages: dispatchState.messages,
         tools: turnTools.tools,
@@ -200,6 +218,7 @@ export class RunWorker {
       const consumed = JSON.parse(run.consumed_json) as { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number };
 
       let seq = repo.nextEventSeq(runId);
+      let childCount = 0;
       let fullText = "";
       let usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null = null;
       let status = "partial";
@@ -311,6 +330,69 @@ export class RunWorker {
             });
             continue;
           }
+          // Internal delegation tool: executed inline here, not through MCP.
+          if (delegationEnabled && call.name === "noesis_spawn_investigation") {
+            let delegateParsed: Record<string, unknown> | null = null;
+            try {
+              const candidate = JSON.parse(call.args || "{}") as unknown;
+              if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) delegateParsed = candidate as Record<string, unknown>;
+            } catch {
+              delegateParsed = null;
+            }
+            if (delegateParsed === null) {
+              toolResults.push({
+                role: "tool",
+                parts: [{ kind: "tool_result", callId, content: "Error: malformed task arguments (invalid JSON).", isError: true }],
+              });
+              continue;
+            }
+            if (childCount >= maxChildren) {
+              toolResults.push({
+                role: "tool",
+                parts: [{ kind: "tool_result", callId, content: `Subagent limit reached for this turn (max ${maxChildren}). Reconcile the findings you already have and produce the final answer.`, isError: true }],
+              });
+              continue;
+            }
+            if (consumed.modelCalls >= budget.maxModelCalls) {
+              toolResults.push({
+                role: "tool",
+                parts: [{ kind: "tool_result", callId, content: "Model-call budget exhausted: no subagent can be spawned. Reconcile existing evidence.", isError: true }],
+              });
+              continue;
+            }
+            childCount += 1;
+            const childStarted = Date.now();
+            this.appendEvent(runId, seq++, "subagent.started", { callId, objective: String((delegateParsed as { task?: unknown }).task ?? "").slice(0, 500) });
+            // Child events append through the authoritative DB counter; the
+            // parent's local counter must resync so later events never collide.
+            seq = repo.nextEventSeq(runId);
+            // A child is one additional model call from the same shared
+            // budget, with an isolated context: only the task text, not the
+            // parent conversation. The adapter, accounting and cancellation
+            // signal are the parent's (one runtime, no second worker).
+            const childText = await this.runSubagent({
+              task: String((delegateParsed as { task?: unknown }).task ?? ""),
+              adapter, modelId, effortSelection, detail: (frozen.detail as "adaptive") ?? "adaptive",
+              maxOutputTokens: frozen.maxOutputTokens ?? 4096,
+              signal: controller.signal,
+              runId, repo,
+            });
+            consumed.modelCalls += 1;
+            repo.updateRunConsumed(runId, consumed);
+            seq = repo.nextEventSeq(runId);
+            this.appendEvent(runId, seq++, "subagent.finished", { callId, durationMs: Date.now() - childStarted, ok: childText != null });
+            toolResults.push({
+              role: "tool",
+              parts: [{
+                kind: "tool_result",
+                callId,
+                content: childText ?? "Subagent investigation failed or was cancelled. Note this limitation in your answer.",
+                isError: childText == null,
+              }],
+            });
+            continue;
+          }
+
           const namespaced = call.name.includes(":") ? call.name : null;
           // Resolve through the per-request alias map only. A manufactured
           // or unknown name never reaches a server.
@@ -931,6 +1013,90 @@ export class RunWorker {
   }
 
   /** Parse tool arguments; invalid JSON or non-object JSON becomes null so the call is rejected, never executed with empty arguments. */
+  /**
+   * §7 child execution: one isolated model call through the parent's adapter,
+   * cancellation signal and shared budget. The child gets only the task text
+   * — never the parent conversation. A child run row (parent_run_id/root_run_id)
+   * records the work for observation and accounting without a second runtime.
+   * The result is untrusted input for the parent to reconcile.
+   */
+  private async runSubagent(input: {
+    task: string;
+    adapter: ProviderAdapter;
+    modelId: string;
+    effortSelection: EffortSelection;
+    detail: string;
+    maxOutputTokens: number;
+    signal: AbortSignal;
+    runId: string;
+    repo: Repository;
+  }): Promise<string | null> {
+    const { task, adapter, modelId, effortSelection, detail, maxOutputTokens, signal, runId, repo } = input;
+    const run = repo.getRun(runId);
+    if (!run) return null;
+
+    // Child run row: isolated objective, parent/root references, no chat
+    // message — child text never enters the visible conversation by default.
+    const childId = newId("run");
+    const now = new Date().toISOString();
+    this.ctx.db
+      .prepare(
+        `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+          budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at,
+          parent_run_id, root_run_id, objective)
+         VALUES (?, ?, ?, NULL, 'running', 1, 'chat', ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, NULL, ?, ?, ?)`,
+      )
+      .run(
+        childId,
+        run.chat_id,
+        run.branch_id,
+        run.connection_id,
+        run.model_id,
+        // One call, no tools for children (no delegation in children).
+        JSON.stringify({ maxModelCalls: 1, maxToolReads: 0, maxWallClockMs: 120_000 }),
+        JSON.stringify({ text: task, subagents: { enabled: false, maxChildren: 0 } }),
+        JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }),
+        now, now,
+        run.parent_run_id ?? runId,
+        run.root_run_id ?? runId,
+        task.slice(0, 500),
+      );
+    this.appendEvent(runId, repo.nextEventSeq(runId), "subagent.child_run", { childRunId: childId });
+
+    try {
+      const childMessages: PortableMessage[] = [
+        { role: "user", parts: [{ kind: "text", text: task }] },
+      ];
+      const dispatch: DispatchRequest = {
+        messages: childMessages,
+        tools: [],
+        model: modelId,
+        effortSelection,
+        detail: detail as "adaptive" | "brief" | "standard" | "comprehensive",
+        maxOutputTokens: maxOutputTokens,
+      };
+      const handle = await adapter.stream(dispatch, signal);
+      let text = "";
+      for await (const chunk of handle.chunks) {
+        if (signal.aborted) break;
+        if (chunk.kind === "delta") text += chunk.text;
+      }
+      const state = signal.aborted ? "cancelled" : text ? "completed" : "failed";
+      this.ctx.db.prepare("UPDATE runs SET state = ?, state_version = state_version + 1, finished_at = ? WHERE id = ?").run(state, new Date().toISOString(), childId);
+      this.appendEvent(runId, repo.nextEventSeq(runId), "subagent.result", {
+        childRunId: childId,
+        ok: !signal.aborted && text.length > 0,
+        excerpt: text.slice(0, 2000),
+      });
+      // Treat the child's findings as untrusted input: bounded, disclosed.
+      return signal.aborted ? null : text.slice(0, 32_000) || null;
+    } catch {
+      this.ctx.db.prepare("UPDATE runs SET state = 'failed', state_version = state_version + 1, finished_at = ?, error = ? WHERE id = ?").run(new Date().toISOString(), "subagent execution failed", childId);
+      this.appendEvent(runId, repo.nextEventSeq(runId), "subagent.result", { childRunId: childId, ok: false, excerpt: null });
+      return null;
+    }
+  }
+
   private safeParseArgs(raw: string): Record<string, unknown> {
     try {
       const parsed = JSON.parse(raw || "{}") as unknown;

@@ -49,6 +49,18 @@ export const TurnSettings = z.object({
   detail: Detail.optional(),
   workScope: WorkScope.optional(),
   writeFormat: z.string().optional(),
+  // Optional bounded delegation (§7). Off by default; the composer control
+  // is the only thing that enables it for a turn. The parent decides whether
+  // to actually spawn children.
+  subagents: z
+    .object({
+      enabled: z.boolean().default(false),
+      // Same-model default; a specific authorized model reference requires
+      // owner consent for cross-provider data transfer and is validated
+      // server-side against effective settings.
+      maxChildren: z.number().int().min(1).max(2).default(2),
+    })
+    .optional(),
 });
 export type TurnSettings = z.infer<typeof TurnSettings>;
 

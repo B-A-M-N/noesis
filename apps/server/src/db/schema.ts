@@ -561,6 +561,21 @@ export const MIGRATIONS: Migration[] = [
       db.exec(`ALTER TABLE messages ADD COLUMN context_excluded INTEGER NOT NULL DEFAULT 0;`);
     },
   },
+  {
+    version: 7,
+    up: (db) => {
+      // Optional subagents (§7): a child run references its parent run and
+      // the root turn; objective is a short human-readable task statement.
+      // Nullable for ordinary runs. NULL parent = primary run.
+      db.exec(`
+        ALTER TABLE runs ADD COLUMN parent_run_id TEXT REFERENCES runs(id) ON DELETE CASCADE;
+        ALTER TABLE runs ADD COLUMN root_run_id TEXT REFERENCES runs(id) ON DELETE CASCADE;
+        ALTER TABLE runs ADD COLUMN objective TEXT;
+        CREATE INDEX idx_runs_parent ON runs(parent_run_id);
+        CREATE INDEX idx_runs_root ON runs(root_run_id);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

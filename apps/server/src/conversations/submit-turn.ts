@@ -172,6 +172,10 @@ export async function acceptTurn(
         temperature: body.temperature ?? null,
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
+        // Bounded delegation is frozen with the turn (§7.1): the composer
+        // opt-in is the authorization; the parent still decides whether to
+        // spawn. Children inherit this run as root.
+        subagents: body.subagents ?? { enabled: false, maxChildren: 2 },
       },
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },

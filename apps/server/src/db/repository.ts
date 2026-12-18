@@ -58,6 +58,10 @@ export interface RunRow {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  // §7 delegation references. Null for primary runs.
+  parent_run_id?: string | null;
+  root_run_id?: string | null;
+  objective?: string | null;
 }
 
 export class Repository {

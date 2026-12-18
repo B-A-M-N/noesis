@@ -39,6 +39,14 @@ export const TurnRequest = z.object({
   detail: Detail.optional(),
   workScope: WorkScope.default("chat"),
   writeFormat: WriteFormat.optional(),
+  // Optional bounded delegation, default Off. Validated against effective
+  // settings server-side; cross-provider child models require owner consent.
+  subagents: z
+    .object({
+      enabled: z.boolean().default(false),
+      maxChildren: z.number().int().min(1).max(2).default(2),
+    })
+    .optional(),
   // Advanced sampling controls. Nullable distinguishes "provider default"
   // (omit the field on the wire) from an explicit value. Unsupported values
   // fail validation at the trust boundary.

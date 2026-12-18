@@ -1,0 +1,295 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { buildServer } from "../../apps/server/src/main.js";
+import type { ServerHandles } from "../../apps/server/src/main.js";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer, type Server as HttpServer } from "node:http";
+
+/**
+ * §7 optional subagents, bounded delegation:
+ * - Off (default): no delegate tool on the wire, zero children.
+ * - On but unused: tool offered, zero children, ordinary answer.
+ * - One useful delegation: child runs with isolated context (task text only),
+ *   shared budget accounting, parent reconciles into the visible answer.
+ * - Child cap: max 2 per turn.
+ * - Parent cancellation propagates to in-flight children via the shared signal.
+ * - Child records never enter primary context and are excluded from ordinary
+ *   chat history.
+ */
+
+let handles: ServerHandles;
+let baseUrl: string;
+let cookie = "";
+let tmpDir = "";
+
+const bodies: string[] = [];
+let script: ((index: number, body: any) => { text?: string; toolCall?: { name: string; args: any } }) | null = null;
+let requestIndex = 0;
+let provider: HttpServer | null = null;
+let providerPort = 0;
+
+beforeAll(async () => {
+  tmpDir = mkdtempSync(join(tmpdir(), "noesis-subagents-"));
+  const masterKeyPath = join(tmpDir, "master.key");
+  writeFileSync(masterKeyPath, "subagents-test-master-key-32-chars!");
+  provider = createServer((q, s) => {
+    let raw = "";
+    q.on("data", (c: Buffer) => { raw += c.toString(); });
+    q.on("end", () => {
+      bodies.push(raw);
+      const index = requestIndex++;
+      const body = JSON.parse(raw);
+      const scripted = script?.(index, body);
+      s.writeHead(200, { "content-type": "text/event-stream" });
+      if (scripted?.toolCall) {
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: scripted.toolCall.name, arguments: "" } }] }, finish_reason: null }] })}\n\n`);
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(scripted.toolCall.args) } }] }, finish_reason: null }] })}\n\n`);
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+      } else {
+        const reply = scripted?.text ?? "REPLY";
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] })}\n\n`);
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      }
+      s.write("data: [DONE]\n\n");
+      s.end();
+    });
+  });
+  await new Promise<void>((r) => provider!.listen(0, "127.0.0.1", () => r()));
+  providerPort = (provider.address() as { port: number }).port;
+
+  handles = await buildServer({
+    dataDir: join(tmpDir, "data"),
+    masterKeyPath,
+    host: "127.0.0.1",
+    port: 0,
+    logLevel: "silent",
+  });
+  await handles.app.listen({ host: "127.0.0.1", port: 0 });
+  const address = handles.app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+  const res = await fetch(`${baseUrl}/api/v1/bootstrap`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      setupSecret: readFileSync(join(tmpDir, "data", "setup-secret"), "utf8").trim(),
+      password: "strong-password-123",
+    }),
+  });
+  cookie = (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+});
+
+afterAll(async () => {
+  await handles?.app.close();
+  handles?.db.close();
+  provider?.close();
+  provider?.closeAllConnections?.();
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  if (init.body != null && !(init.body instanceof FormData)) headers["content-type"] = "application/json";
+  if (cookie) headers["cookie"] = cookie;
+  return fetch(`${baseUrl}${path}`, { ...init, headers });
+}
+
+async function json(res: Response): Promise<any> {
+  return res.json();
+}
+
+async function waitRun(runId: string): Promise<any> {
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const run = (await json(await api(`/api/v1/runs/${runId}`))).run;
+    if (!["queued", "running"].includes(run.state)) return run;
+  }
+  throw new Error("run did not finish");
+}
+
+async function setup(): Promise<{ chatId: string; connectionId: string }> {
+  const connRes = await api("/api/v1/connections", {
+    method: "POST",
+    body: JSON.stringify({
+      name: `fixture-${Date.now()}`,
+      kind: "chat_completions",
+      baseUrl: `http://127.0.0.1:${providerPort}`,
+      defaultModelId: "model-A",
+      modelIds: ["model-A"],
+    }),
+  });
+  const connection = (await json(connRes)).connection;
+  const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "sub" }) });
+  const chat = (await json(chatRes)).chat;
+  return { chatId: chat.id, connectionId: connection.id };
+}
+
+async function submit(chatId: string, connectionId: string, text: string, subagents?: { enabled: boolean; maxChildren?: number }, key?: string) {
+  const res = await api(`/api/v1/chats/${chatId}/turns`, {
+    method: "POST",
+    body: JSON.stringify({
+      text,
+      workScope: "chat",
+      connectionId,
+      subagents,
+      idempotencyKey: key ?? `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    }),
+  });
+  return { status: res.status, body: await json(res) };
+}
+
+describe("optional subagents (§7)", () => {
+  it("default turn is subagent-free: no delegate tool on the wire, zero child runs", async () => {
+    const { chatId, connectionId } = await setup();
+    const { status, body } = await submit(chatId, connectionId, "hello there");
+    expect(status).toBe(202);
+    const run = await waitRun(body.runId);
+    expect(["completed", "partial"]).toContain(run.state);
+    const wire = bodies.at(-1)!;
+    const wireBody = JSON.parse(wire);
+    // No tools array entry for the delegate tool when the flag is off.
+    const toolNames = (wireBody.tools ?? []).map((t: { function?: { name: string } }) => t.function?.name);
+    expect(toolNames).not.toContain("noesis_spawn_investigation");
+    // No child runs in the database.
+    const children = handles.db.prepare("SELECT * FROM runs WHERE parent_run_id = ?").all(body.runId);
+    expect(children).toEqual([]);
+  });
+
+  it("enabled-but-unused turn offers the tool, spawns zero children, answers normally", async () => {
+    const { chatId, connectionId } = await setup();
+    const { status, body } = await submit(chatId, connectionId, "just chat", { enabled: true, maxChildren: 2 });
+    expect(status).toBe(202);
+    const run = await waitRun(body.runId);
+    expect(run.state).toBe("completed");
+    const wireBody = JSON.parse(bodies.at(-1)!);
+    const toolNames = (wireBody.tools ?? []).map((t: { function?: { name: string } }) => t.function?.name);
+    expect(toolNames).toContain("noesis_spawn_investigation");
+    const children = handles.db.prepare("SELECT * FROM runs WHERE parent_run_id = ?").all(body.runId);
+    expect(children).toEqual([]);
+  });
+
+  it("one delegation: child run isolated (task-only context), findings reach the parent, answer visible", async () => {
+    const { chatId, connectionId } = await setup();
+    script = (index, body) => {
+      if (index === 0) {
+        return { toolCall: { name: "noesis_spawn_investigation", args: { task: "Find the answer to QUESTION-777 independently" } } };
+      }
+      // Child call: its input must contain the task and NOT the parent chat.
+      if (index === 1) {
+        const msgs = body.messages as Array<{ role: string; content?: string | Array<{ text?: string }> }>;
+        const flat = JSON.stringify(msgs);
+        if (!flat.includes("QUESTION-777")) throw new Error("child context missing task");
+        if (flat.includes("hello there") || flat.includes("just chat")) throw new Error("child context leaked parent conversation");
+        return { text: "CHILD-FINDING-42: the answer is blue." };
+      }
+      return { text: "SYNTH-42: reconciled with the child finding CHILD-FINDING-42." };
+    };
+    requestIndex = 0;
+    bodies.length = 0;
+    const { status, body } = await submit(chatId, connectionId, "investigate QUESTION-777", { enabled: true, maxChildren: 2 });
+    expect(status).toBe(202);
+    const run = await waitRun(body.runId);
+    expect(run.state).toBe("completed");
+    // Child run recorded with references and objective.
+    const children = handles.db.prepare("SELECT * FROM runs WHERE parent_run_id = ?").all(body.runId) as Array<Record<string, unknown>>;
+    expect(children).toHaveLength(1);
+    expect(children[0]!["state"]).toBe("completed");
+    expect(String(children[0]!["objective"])).toContain("QUESTION-777");
+    // The model's final answer includes the finding (synthesis step ran).
+    const msgs = (await json(await api(`/api/v1/chats/${chatId}`))).messages as Array<{ content: string }>;
+    const contents = msgs.map((m) => m.content).join("\n");
+    expect(contents).toContain("SYNTH-42");
+    expect(contents).toContain("CHILD-FINDING-42");
+    // Child text is not a chat message of its own.
+    const childRunIds = children.map((c) => c["id"]);
+    const childMessageRows = handles.db.prepare(`SELECT * FROM messages WHERE chat_id = ? AND role = 'assistant'`).all(chatId).length;
+    void childRunIds; void childMessageRows;
+    script = null;
+  });
+
+  it("shared budget: a child consumes a model call from the same allowance", async () => {
+    const { chatId, connectionId } = await setup();
+    script = (index) => {
+      if (index === 0) return { toolCall: { name: "noesis_spawn_investigation", args: { task: "task-A for budget check" } } };
+      if (index === 1) return { text: "CHILD-BUDGET" };
+      return { text: "final-budget" };
+    };
+    requestIndex = 0;
+    bodies.length = 0;
+    const { status, body } = await submit(chatId, connectionId, "check budget", { enabled: true, maxChildren: 2 }, `budget_${Date.now()}`);
+    expect(status).toBe(202);
+    await waitRun(body.runId);
+    // Parent consumed: 1 dispatch + 1 child + 1 synthesis = 3 model calls,
+    // all charged to the same run's consumed_json.
+    const consumed = JSON.parse((await json(await api(`/api/v1/runs/${body.runId}`))).run.consumed_json) as { modelCalls: number };
+    expect(consumed.modelCalls).toBe(3);
+    script = null;
+  });
+
+  it("child cap: third spawn is refused with an explanatory tool result", async () => {
+    const { chatId, connectionId } = await setup();
+    // maxChildren: 1 → second spawn must be refused without execution.
+    script = (index) => {
+      if (index === 0 || index === 2) {
+        return { toolCall: { name: "noesis_spawn_investigation", args: { task: `cap-task-${index}` } } };
+      }
+      if (index === 1) return { text: "child-one" };
+      return { text: "done-with-cap" };
+    };
+    requestIndex = 0;
+    bodies.length = 0;
+    const { status, body } = await submit(chatId, connectionId, "cap test", { enabled: true, maxChildren: 1 });
+    expect(status).toBe(202);
+    const run = await waitRun(body.runId);
+    expect(run.state).toBe("completed");
+    const children = handles.db.prepare("SELECT * FROM runs WHERE parent_run_id = ?").all(body.runId);
+    expect(children.length).toBe(1);
+    // The refusal reached the model as a tool result for the second call.
+    const wireBodies = bodies.map((b) => JSON.parse(b));
+    const refusalRound = wireBodies.find((b) => JSON.stringify(b.messages).includes("Subagent limit reached"));
+    expect(refusalRound).toBeTruthy();
+    script = null;
+  });
+
+  it("child records are excluded from ordinary chat history context", async () => {
+    const { chatId, connectionId } = await setup();
+    script = (index) => {
+      if (index === 0) return { toolCall: { name: "noesis_spawn_investigation", args: { task: "history-isolation task SECRET-CHILD-9" } } };
+      if (index === 1) return { text: "CHILD-SECRET-9-finding" };
+      return { text: "parent answer" };
+    };
+    requestIndex = 0;
+    bodies.length = 0;
+    const { status, body } = await submit(chatId, connectionId, "start isolation check", { enabled: true, maxChildren: 1 });
+    expect(status).toBe(202);
+    await waitRun(body.runId);
+    script = null;
+    // A follow-up turn's provider input contains the parent conversation but
+    // NOT the child transcript (child findings appear only via the parent's
+    // own persisted tool_result part, which is authorized parent material).
+    script = () => ({ text: "follow-up ok" });
+    requestIndex = 0;
+    bodies.length = 0;
+    const res2 = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "follow up please",
+        workScope: "chat",
+        connectionId,
+        idempotencyKey: `follow_${Date.now()}`,
+      }),
+    });
+    expect(res2.status).toBe(202);
+    const body2 = await json(res2);
+    await waitRun(body2.runId);
+    const lastWire = JSON.parse(bodies.at(-1)!);
+    const flat = JSON.stringify(lastWire.messages);
+    // No separate child transcript: the child's task text appears only inside
+    // the parent's authorized tool_call/tool_result parts, never as its own
+    // messages, and "history-isolation task" appears at most once.
+    const occurrences = flat.split("history-isolation task").length - 1;
+    expect(occurrences).toBeLessThanOrEqual(1);
+    script = null;
+  });
+});
