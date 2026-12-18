@@ -2,7 +2,6 @@ import { z } from "zod";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { CreateConnectionRequest, TestConnectionRequest, SaveModelCatalogRequest, type ConnectionKind } from "@noesis/contracts";
 import { createAdapter } from "@noesis/providers";
-import { newId } from "@noesis/sources/util";
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { redactSecrets } from "../storage/vault.js";
@@ -117,15 +116,8 @@ export function registerConnectionRoutes(
       const models = adapter.listModels ? await adapter.listModels() : [];
       if (body.connectionId) {
         const now = new Date().toISOString();
-        for (const modelId of models) {
-          ctx.db
-            .prepare(
-              `INSERT INTO models (id, connection_id, model_id, verified_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT(connection_id, model_id) DO UPDATE SET verified_at = excluded.verified_at`,
-            )
-            .run(newId("mdl"), body.connectionId, modelId, now);
-        }
         if (models.length > 0) {
+          repo.setConnectionModels(body.connectionId, models, undefined, { mode: "merge" });
           ctx.db
             .prepare("UPDATE connections SET verified_features_json = ?, updated_at = ? WHERE id = ?")
             .run(JSON.stringify({ modelsListed: models.length, listedAt: now }), now, body.connectionId);
@@ -143,35 +135,19 @@ export function registerConnectionRoutes(
     if (!body) return;
     const conn = repo.getConnection(id) as Record<string, unknown> | null;
     if (!conn) return notFound(reply, "Connection not found");
-    if (body.defaultModelId != null && !body.modelIds.includes(body.defaultModelId)) {
-      return badRequest(reply, "Default model must be in the model catalog");
+    const owner = conn["owner_user_id"] as string | null | undefined;
+    if (owner != null && owner !== currentUser(request)) {
+      return notFound(reply, "Connection not found");
     }
-    repo.setConnectionModels(id, body.modelIds, body.defaultModelId ?? null);
-    const now = new Date().toISOString();
-    for (const cap of body.capabilities ?? []) {
-      const existing = ctx.db
-        .prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?")
-        .get(id, cap.modelId) as { id: string } | undefined;
-      const rowId = existing?.id ?? newId("mdl");
-      ctx.db
-        .prepare(
-          `INSERT INTO models (id, connection_id, model_id, context_tokens, max_output_tokens, vision, tools, structured_output, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(connection_id, model_id) DO UPDATE SET context_tokens = excluded.context_tokens, max_output_tokens = excluded.max_output_tokens,
-           vision = excluded.vision, tools = excluded.tools, structured_output = excluded.structured_output, verified_at = excluded.verified_at`,
-        )
-        .run(
-          rowId,
-          id,
-          cap.modelId,
-          cap.contextTokens ?? null,
-          cap.maxOutputTokens ?? null,
-          cap.vision == null ? null : cap.vision ? 1 : 0,
-          cap.tools == null ? null : cap.tools ? 1 : 0,
-          cap.structuredOutput == null ? null : cap.structuredOutput ? 1 : 0,
-          now,
-        );
+    try {
+      const saved = repo.setConnectionModels(id, body.modelIds, body.defaultModelId, {
+        mode: body.mode,
+        capabilities: body.capabilities,
+      });
+      return { ok: true, defaultModelId: saved.defaultModelId, models: saved.models.map(redactSecrets) };
+    } catch (err) {
+      return badRequest(reply, err instanceof Error ? err.message : String(err));
     }
-    return { ok: true, defaultModelId: body.defaultModelId ?? (conn["default_model_id"] as string | null) };
   });
 
   app.get("/api/v1/models", async () => ({

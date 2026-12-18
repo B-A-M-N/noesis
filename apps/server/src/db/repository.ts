@@ -404,6 +404,7 @@ export class Repository {
       frozenInput: unknown;
     };
     assistantSettings: unknown;
+    resolution?: unknown;
     deriveTitle: boolean;
   }): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow } | { ok: false; reason: "conflict" | "idempotency_conflict"; actualHead: string | null } | { ok: false; reason: "replayed"; response: unknown } {
     const tx = this.db.transaction(() => {
@@ -463,6 +464,7 @@ export class Repository {
         branchId: input.branchId,
         headMessageId: assistantMessage.id,
         stateVersion: run.state_version,
+        ...(input.resolution !== undefined ? { resolution: input.resolution } : {}),
       };
       this.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, response);
       return { ok: true as const, replayed: false, response, userMessage, assistantMessage, run };
@@ -794,26 +796,123 @@ export class Repository {
     this.db.prepare("DELETE FROM connections WHERE id = ?").run(id);
   }
 
-  /** Replace the connection's model catalog and default model atomically. */
-  setConnectionModels(id: string, modelIds: string[], defaultModelId: string | null): void {
+  /**
+   * Upsert the connection's model catalog, capabilities (including reasoning_json),
+   * and default model in ONE atomic transaction (§2.1).
+   * Preserves existing `models.id` for every surviving `(connection_id, model_id)`
+   * so saved header, project, and subagent references never break on refresh.
+   */
+  setConnectionModels(
+    id: string,
+    modelIds: string[],
+    defaultModelId: string | null | undefined,
+    options: {
+      mode?: "replace" | "merge";
+      capabilities?: Array<{
+        modelId: string;
+        displayName?: string | null;
+        contextTokens?: number | null;
+        maxOutputTokens?: number | null;
+        reasoning?: Record<string, unknown> | null;
+        vision?: boolean | null;
+        tools?: boolean | null;
+        structuredOutput?: boolean | null;
+        pricing?: Record<string, unknown> | null;
+      }>;
+    } = {},
+  ): { defaultModelId: string | null; models: Array<Record<string, unknown>> } {
     const now = new Date().toISOString();
+    const mode = options.mode ?? "replace";
+    const caps = options.capabilities ?? [];
+
+    // Validate no duplicate modelIds in submission.
+    const uniqueSet = new Set(modelIds);
+    if (uniqueSet.size !== modelIds.length) {
+      throw new Error("Duplicate model IDs in catalog submission");
+    }
+
     const tx = this.db.transaction(() => {
-      this.db.prepare("UPDATE connections SET model_ids_json = ?, default_model_id = ?, updated_at = ? WHERE id = ?")
-        .run(JSON.stringify(modelIds), defaultModelId, now, id);
-      if (defaultModelId != null && !modelIds.includes(defaultModelId)) {
-        throw new Error("default model must be in the catalog");
+      const conn = this.db
+        .prepare("SELECT default_model_id, model_ids_json FROM connections WHERE id = ?")
+        .get(id) as { default_model_id: string | null; model_ids_json: string } | undefined;
+      if (!conn) throw new Error("Connection not found");
+
+      const existingRows = this.db
+        .prepare("SELECT id, model_id FROM models WHERE connection_id = ?")
+        .all(id) as Array<{ id: string; model_id: string }>;
+      const existingByModelId = new Map(existingRows.map((r) => [r.model_id, r.id]));
+
+      const finalModelIds =
+        mode === "merge"
+          ? [...new Set([...existingRows.map((r) => r.model_id), ...modelIds])]
+          : [...modelIds];
+      const finalSet = new Set(finalModelIds);
+
+      // Validate capability rows target models within the resulting catalog.
+      for (const cap of caps) {
+        if (!finalSet.has(cap.modelId)) {
+          throw new Error(`Capability entry references model "${cap.modelId}" outside the submitted catalog`);
+        }
       }
-      this.db.prepare("DELETE FROM models WHERE connection_id = ?").run(id);
-      for (const modelId of modelIds) {
-        this.db
-          .prepare(
-            `INSERT INTO models (id, connection_id, model_id) VALUES (?, ?, ?)
-             ON CONFLICT(connection_id, model_id) DO NOTHING`,
-          )
-          .run(newId("mdl"), id, modelId);
+
+      // Resolve default: omitted preserves existing valid default; explicit null clears it.
+      let resolvedDefault: string | null;
+      if (defaultModelId === undefined) {
+        resolvedDefault = conn.default_model_id && finalSet.has(conn.default_model_id) ? conn.default_model_id : null;
+      } else if (defaultModelId === null) {
+        resolvedDefault = null;
+      } else {
+        if (!finalSet.has(defaultModelId)) {
+          throw new Error("Default model must be in the catalog");
+        }
+        resolvedDefault = defaultModelId;
       }
+
+      // In replace mode, remove ONLY deliberately dropped models (surviving rows keep their opaque IDs).
+      if (mode === "replace") {
+        for (const row of existingRows) {
+          if (!finalSet.has(row.model_id)) {
+            this.db.prepare("DELETE FROM models WHERE id = ?").run(row.id);
+          }
+        }
+      }
+
+      // Insert genuinely new models with fresh opaque IDs; surviving models untouched.
+      for (const modelId of finalModelIds) {
+        if (!existingByModelId.has(modelId)) {
+          this.db
+            .prepare("INSERT INTO models (id, connection_id, model_id) VALUES (?, ?, ?)")
+            .run(newId("mdl"), id, modelId);
+        }
+      }
+
+      // Apply capability updates inside the same transaction (preserving fields omitted from patch).
+      for (const cap of caps) {
+        const sets: string[] = ["verified_at = ?"];
+        const vals: unknown[] = [now];
+        if (cap.displayName !== undefined) { sets.push("display_name = ?"); vals.push(cap.displayName); }
+        if (cap.contextTokens !== undefined) { sets.push("context_tokens = ?"); vals.push(cap.contextTokens); }
+        if (cap.maxOutputTokens !== undefined) { sets.push("max_output_tokens = ?"); vals.push(cap.maxOutputTokens); }
+        if (cap.reasoning !== undefined) { sets.push("reasoning_json = ?"); vals.push(cap.reasoning ? JSON.stringify(cap.reasoning) : null); }
+        if (cap.vision !== undefined) { sets.push("vision = ?"); vals.push(cap.vision == null ? null : cap.vision ? 1 : 0); }
+        if (cap.tools !== undefined) { sets.push("tools = ?"); vals.push(cap.tools == null ? null : cap.tools ? 1 : 0); }
+        if (cap.structuredOutput !== undefined) { sets.push("structured_output = ?"); vals.push(cap.structuredOutput == null ? null : cap.structuredOutput ? 1 : 0); }
+        if (cap.pricing !== undefined) { sets.push("pricing_json = ?"); vals.push(cap.pricing ? JSON.stringify(cap.pricing) : null); }
+        vals.push(id, cap.modelId);
+        this.db.prepare(`UPDATE models SET ${sets.join(", ")} WHERE connection_id = ? AND model_id = ?`).run(...vals);
+      }
+
+      this.db
+        .prepare("UPDATE connections SET model_ids_json = ?, default_model_id = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(finalModelIds), resolvedDefault, now, id);
+
+      const persisted = this.db
+        .prepare("SELECT * FROM models WHERE connection_id = ? ORDER BY model_id")
+        .all(id) as Array<Record<string, unknown>>;
+      return { defaultModelId: resolvedDefault, models: persisted };
     });
-    tx();
+
+    return tx();
   }
 
   // --- Usage ledger ---

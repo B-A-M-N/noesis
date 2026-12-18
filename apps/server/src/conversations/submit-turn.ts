@@ -1,8 +1,9 @@
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
-import { resolveReasoning, toEffortSelection, defaultBudgetFor } from "@noesis/runtime";
-import type { TurnRequest } from "@noesis/contracts";
+import { defaultBudgetFor } from "@noesis/runtime";
+import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contracts";
 import { createHash } from "node:crypto";
+import { resolveModelEffort } from "./resolve-model-settings.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -33,6 +34,18 @@ export async function acceptTurn(
 ): Promise<AcceptTurnResult> {
   const chat = repo.getChat(chatId);
   if (!chat) return { outcome: "not_found", message: "Chat not found" };
+
+  // §2.3: Check idempotent replay BEFORE stale-head checks or recomputing
+  // defaults. Scope the digest to operation + chatId + payload so a reused key
+  // with different target or content is rejected with 409.
+  const requestDigest = digest({ op: "submit_turn", chatId, body });
+  const prior = repo.findByIdempotency(userId, body.idempotencyKey);
+  if (prior) {
+    if (prior.request_digest === requestDigest) {
+      return { outcome: "replayed", response: JSON.parse(prior.response_json) as Record<string, unknown> };
+    }
+    return { outcome: "conflict", message: "Idempotency key reused with a different payload" };
+  }
 
   // Resolve the branch before anything else. An explicit branch wins;
   // otherwise the chat's persisted active branch; otherwise the first.
@@ -193,7 +206,9 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "No model is configured; add a connection and select a model before sending" };
   }
 
-  // Merge owner-scoped Subagents defaults with explicit per-turn selection.
+  // Merge owner-scoped Subagents defaults with explicit per-turn selection (§2.2).
+  // A turn may lower the owner ceiling, NEVER raise it. Cross-provider consent
+  // requires durable owner policy — a body flag alone cannot expand authority.
   const ownerSettings = ctx.db
     .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
     .get(userId) as { subagents_json: string | null } | undefined;
@@ -208,21 +223,42 @@ export async function acceptTurn(
       })
     : {};
 
+  const ownerCap = Math.min(2, Math.max(1, ownerSub.maxChildren ?? 2));
+  const maxChildren = Math.min(ownerCap, Math.max(1, body.subagents?.maxChildren ?? ownerCap));
+  const subagentsEnabled = body.subagents?.enabled ?? ownerSub.enabledByDefault ?? false;
+  const durableCrossConsent = ownerSub.crossProviderConsent === true;
+
   const effectiveSubagents = {
-    enabled: body.subagents?.enabled ?? ownerSub.enabledByDefault ?? false,
-    maxChildren: Math.min(2, Math.max(1, body.subagents?.maxChildren ?? ownerSub.maxChildren ?? 2)),
+    enabled: subagentsEnabled,
+    maxChildren,
     modelRefId: body.subagents?.modelRefId !== undefined ? body.subagents.modelRefId : (ownerSub.modelRefId ?? null),
     effort: body.subagents?.effort !== undefined ? body.subagents.effort : (ownerSub.effort ?? null),
     allowedReadTools: body.subagents?.allowedReadTools ?? ownerSub.allowedReadTools ?? [],
-    crossProviderConsent: body.subagents?.crossProviderConsent ?? ownerSub.crossProviderConsent ?? false,
+    crossProviderConsent: durableCrossConsent,
   };
 
-  const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
-  const resolution = resolveReasoning({
-    capability, turnOverride: body.effort, workScope: body.workScope, detail: body.detail ?? "adaptive",
-    task: { extraction: false, explanation: false, complex: body.workScope !== "chat", explicitDeep: false, evidenceInScope: dedupedSourceIds.length > 0 },
-    responseAllowance: body.maxOutputTokens ?? 4096,
+  // Resolve parent reasoning capability against the actual catalog row (§2.2).
+  const parentConn = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+  const parentKind = (parentConn?.["kind"] as ConnectionKind | undefined) ?? "chat_completions";
+  const effortRes = resolveModelEffort({
+    db: ctx.db,
+    connectionId,
+    modelId,
+    connectionKind: parentKind,
+    requestedEffort: body.effort as EffortRequest | undefined,
+    detail: body.detail ?? "adaptive",
+    workScope: body.workScope,
+    responseAllowance: body.maxOutputTokens ?? null,
+    evidenceInScope: dedupedSourceIds.length > 0,
   });
+  if (!effortRes.ok) {
+    return {
+      outcome: "unprocessable",
+      message: effortRes.message,
+      details: { code: effortRes.code, modelId, requestedEffort: body.effort },
+    };
+  }
+  const { selection: effortSelection, resolution } = effortRes;
 
   const budget = body.budget
     ? { ...defaultBudgetFor(body.workScope), ...body.budget }
@@ -234,7 +270,7 @@ export async function acceptTurn(
   const appended = repo.submitTurn({
     userId,
     idempotencyKey: body.idempotencyKey,
-    requestDigest: digest(body),
+    requestDigest,
     chatId,
     branchId,
     expectedHeadMessageId: expectedHead,
@@ -253,7 +289,7 @@ export async function acceptTurn(
         // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.
         sourceRefs: frozenSourceRefs,
         sourceVersionIds: frozenSourceRefs.map((r) => r.versionId),
-        effortSelection: toEffortSelection(resolution), detail: resolution.effectiveDetail, workScope: body.workScope,
+        effortSelection, detail: resolution.effectiveDetail, workScope: body.workScope,
         writeFormat: body.writeFormat ?? null,
         temperature: body.temperature ?? null,
         topP: body.topP ?? null,
@@ -262,6 +298,7 @@ export async function acceptTurn(
       },
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
+    resolution: effortSelection,
     deriveTitle: true,
   });
   if (!appended.ok) {
@@ -280,8 +317,8 @@ export async function acceptTurn(
     response: {
       ...(appended as unknown as Record<string, unknown>),
       branchId,
-      // The client needs the resolved effort selection it displays/persists.
-      resolution: toEffortSelection(resolution),
+      // Canonical resolution matches what is persisted in the idempotency record.
+      resolution: effortSelection,
     },
   };
 }

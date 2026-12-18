@@ -206,7 +206,7 @@ export default function App() {
           workScope: payload.workScope,
           attachmentIds: payload.attachmentIds,
           sourceScopeIds: pickedSourceIds,
-          subagents: { enabled: payload.useSubagents, maxChildren: 2 },
+          subagents: { enabled: payload.useSubagents },
           modelRefId: selectedModelRow.id,
           idempotencyKey: payload.idempotencyKey,
         });

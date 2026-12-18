@@ -126,15 +126,19 @@ export const ProviderPreset = z.object({
 export const SaveModelCatalogRequest = z.object({
   modelIds: z.array(z.string().min(1).max(200)).max(500),
   defaultModelId: z.string().min(1).max(200).nullable().optional(),
+  mode: z.enum(["replace", "merge"]).default("replace"),
   capabilities: z
     .array(
       z.object({
         modelId: z.string().min(1).max(200),
+        displayName: z.string().max(200).nullable().optional(),
         contextTokens: z.number().int().positive().nullable().optional(),
         maxOutputTokens: z.number().int().positive().nullable().optional(),
+        reasoning: z.record(z.string(), z.unknown()).nullable().optional(),
         vision: z.boolean().nullable().optional(),
         tools: z.boolean().nullable().optional(),
         structuredOutput: z.boolean().nullable().optional(),
+        pricing: z.record(z.string(), z.unknown()).nullable().optional(),
       }),
     )
     .max(500)

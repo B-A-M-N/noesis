@@ -1,9 +1,9 @@
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
-import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
+import type { DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
-import { resolveReasoning, toEffortSelection } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
+import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } from "../context/assemble-turn.js";
@@ -91,17 +91,32 @@ export async function executeClaimedRun(
   const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
   const modelId = run.model_id ?? "default";
 
-  const effortSelection: EffortSelection = frozen.effortSelection
-    ? (frozen.effortSelection as EffortSelection)
-    : toEffortSelection(
-        resolveReasoning({
-          capability: { kind: "enum", levels: ["low", "medium", "high", "max"] },
-          workScope,
-          detail: (frozen.detail as "adaptive") ?? "adaptive",
-          task: { complex: workScope !== "chat" },
-          responseAllowance: frozen.maxOutputTokens ?? 4096,
-        }),
-      );
+  let effortSelection: EffortSelection;
+  if (frozen.effortSelection) {
+    effortSelection = frozen.effortSelection as EffortSelection;
+  } else {
+    const resolved = resolveModelEffort({
+      db: deps.db,
+      connectionId,
+      modelId,
+      connectionKind: kind,
+      detail: (frozen.detail as "adaptive") ?? "adaptive",
+      workScope,
+      responseAllowance: frozen.maxOutputTokens ?? null,
+    });
+    if (!resolved.ok) {
+      repo.finalizeRunFenced({
+        runId,
+        state: "failed",
+        error: resolved.message,
+        leaseOwner: lease.owner,
+        fencingGeneration: lease.fencingGeneration,
+        assistantMessageId,
+      });
+      return;
+    }
+    effortSelection = resolved.selection;
+  }
 
   // Delegate non-chat scopes to the persisted investigation pipeline.
   if (workScope !== "chat") {
@@ -181,19 +196,29 @@ export async function executeClaimedRun(
   const delegationRequested = frozen.subagents?.enabled === true;
   const delegationAffordable = budget.maxModelCalls >= 2;
   const delegationEnabled = delegationRequested && delegationAffordable;
-  const maxChildren = Math.min(2, Math.max(1, frozen.subagents?.maxChildren ?? 2));
+  // Re-check live owner ceiling & revocation at dispatch time (§2.2).
+  const liveOwnerSettings = deps.db
+    .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+    .get(userId) as { subagents_json: string | null } | undefined;
+  const liveOwnerSub = liveOwnerSettings?.subagents_json
+    ? (JSON.parse(liveOwnerSettings.subagents_json) as { maxChildren?: number; crossProviderConsent?: boolean })
+    : {};
+  const liveOwnerCap = Math.min(2, Math.max(1, liveOwnerSub.maxChildren ?? 2));
+  const maxChildren = Math.min(liveOwnerCap, Math.max(1, frozen.subagents?.maxChildren ?? liveOwnerCap));
 
-  // Resolve optional child model/adapter (respecting cross-provider consent).
+  // Resolve optional child model/adapter and independent child effort (§2.2).
   const subagentConfig = resolveSubagentConfig({
     deps,
     repo,
     parentAdapter: adapter,
     parentConnectionId: connectionId,
+    parentKind: kind,
     parentModelId: modelId,
     parentEffort: effortSelection,
     detail: (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive") ?? "adaptive",
     maxOutputTokens: frozen.maxOutputTokens ?? 4096,
     frozenSubagents: frozen.subagents,
+    liveCrossProviderConsent: liveOwnerSub.crossProviderConsent === true,
     delegationEnabled,
     maxChildren,
   });
@@ -464,35 +489,71 @@ function resolveSubagentConfig(params: {
   repo: Repository;
   parentAdapter: ProviderAdapter;
   parentConnectionId: string | null;
+  parentKind: ConnectionKind;
   parentModelId: string;
   parentEffort: EffortSelection;
   detail: "adaptive" | "brief" | "standard" | "comprehensive";
   maxOutputTokens: number;
   frozenSubagents?: FrozenTurnInput["subagents"];
+  liveCrossProviderConsent: boolean;
   delegationEnabled: boolean;
   maxChildren: number;
 }): SubagentConfig {
   let adapter = params.parentAdapter;
   let connectionId = params.parentConnectionId;
+  let kind: ConnectionKind = params.parentKind;
   let modelId = params.parentModelId;
+  let unavailableReason: string | undefined;
 
   const modelRefId = params.frozenSubagents?.modelRefId;
   if (params.delegationEnabled && modelRefId) {
+    // Explicit child model requested: NEVER silently substitute the parent model
+    // if missing, disabled, or lacking durable cross-provider consent (§2.2).
     const row = params.deps.db
       .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
       .get(modelRefId) as { connection_id: string; model_id: string } | undefined;
-    if (row) {
+    if (!row) {
+      unavailableReason = `Configured subagent model reference "${modelRefId}" no longer exists in the catalog.`;
+    } else {
       const sameConnection = row.connection_id === params.parentConnectionId;
-      if (sameConnection || params.frozenSubagents?.crossProviderConsent === true) {
+      const consented = sameConnection || (params.liveCrossProviderConsent && params.frozenSubagents?.crossProviderConsent === true);
+      if (!consented) {
+        unavailableReason = "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.";
+      } else {
         const childConn = params.repo.getConnection(row.connection_id) as Record<string, unknown> | null;
-        if (childConn && childConn["enabled"] !== 0) {
-          const childKind = childConn["kind"] as ConnectionKind;
+        if (!childConn || childConn["enabled"] === 0) {
+          unavailableReason = "Configured subagent connection is disabled or unavailable.";
+        } else {
+          kind = childConn["kind"] as ConnectionKind;
           const childKey = childConn["secret_ref"] ? params.deps.vault.decrypt(String(childConn["secret_ref"])) : undefined;
-          adapter = createAdapter(childKind, { baseUrl: String(childConn["base_url"]), apiKey: childKey });
+          adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey });
           connectionId = row.connection_id;
           modelId = row.model_id;
         }
       }
+    }
+  }
+
+  // Independently resolve child effort against the child's own catalog capability & protocol (§2.2).
+  let childEffortSelection = params.parentEffort;
+  let childMaxOut = params.maxOutputTokens;
+  if (params.delegationEnabled && !unavailableReason) {
+    const requestedChildEffort = (params.frozenSubagents?.effort ?? params.parentEffort.requested ?? "auto") as EffortRequest;
+    const childEffortRes = resolveModelEffort({
+      db: params.deps.db,
+      connectionId,
+      modelId,
+      connectionKind: kind,
+      requestedEffort: requestedChildEffort,
+      detail: params.detail,
+      workScope: "chat",
+      responseAllowance: params.maxOutputTokens,
+    });
+    if (!childEffortRes.ok) {
+      unavailableReason = `Child model "${modelId}" cannot satisfy effort "${requestedChildEffort}": ${childEffortRes.message}`;
+    } else {
+      childEffortSelection = childEffortRes.selection;
+      childMaxOut = childEffortRes.maxOutputTokens;
     }
   }
 
@@ -502,10 +563,11 @@ function resolveSubagentConfig(params: {
     adapter,
     connectionId,
     modelId,
-    effortSelection: params.parentEffort,
+    effortSelection: childEffortSelection,
     detail: params.detail,
-    maxOutputTokens: params.maxOutputTokens,
+    maxOutputTokens: childMaxOut,
     allowedReadTools: params.frozenSubagents?.allowedReadTools ?? [],
+    unavailableReason,
   };
 }
 

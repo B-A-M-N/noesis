@@ -25,6 +25,12 @@ export interface SubagentConfig {
   detail: "adaptive" | "brief" | "standard" | "comprehensive";
   maxOutputTokens: number;
   allowedReadTools: string[];
+  /**
+   * When an explicit child model was requested but is missing, disabled,
+   * unauthorized, or incompatible, set `unavailableReason` instead of silently
+   * substituting the parent model (§2.2).
+   */
+  unavailableReason?: string;
 }
 
 export interface SubagentInvocation {
@@ -72,6 +78,18 @@ export async function executeSubagentCall(params: {
   registerChildAbort?: (childRunId: string, controller: AbortController) => () => void;
 }): Promise<SubagentCallResult> {
   const repo = new Repository(params.db);
+
+  // §2.2: Never silently substitute the parent model when an explicit child
+  // model is missing, disabled, unauthorized, or has incompatible effort.
+  if (params.config.unavailableReason) {
+    return {
+      callId: params.callId,
+      ok: false,
+      outcome: "declined",
+      content: `Subagent unavailable: ${params.config.unavailableReason}`,
+      isError: true,
+    };
+  }
 
   // 1. Validate task arguments strictly (bounded non-empty string).
   const parsed = parseToolArguments(params.rawArgs);
