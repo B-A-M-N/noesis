@@ -1,5 +1,5 @@
 import type { Budget, RunState, Usage, WorkScope } from "@noesis/contracts";
-import { newId, nowIso } from "@noesis/sources";
+import { newId, nowIso } from "@noesis/sources/util";
 
 export interface RunRecord {
   id: string;

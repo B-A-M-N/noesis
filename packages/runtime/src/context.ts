@@ -1,5 +1,5 @@
 import type { ContextBreakdown, PortableMessage } from "@noesis/contracts";
-import { estimateTokens } from "@noesis/sources";
+import { estimateTokens } from "@noesis/sources/util";
 
 export interface ContextItem {
   kind: "message" | "evidence" | "decision" | "question" | "instruction" | "policy";
