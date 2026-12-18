@@ -1,6 +1,7 @@
 import type { ServerContext } from "./context.js";
 import { Repository } from "./db/repository.js";
 import { executeClaimedRun } from "./runs/execute-turn.js";
+import { executeImageRun } from "./runs/execute-image.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
 
 const DEFAULT_LEASE_MS = 30_000;
@@ -191,24 +192,37 @@ export class RunWorker {
     renewTimer.unref?.();
 
     try {
-      await executeClaimedRun(
-        {
-          db: this.ctx.db,
-          sources: this.ctx.sources,
-          mcp: this.ctx.mcp,
-          vault: this.ctx.vault,
-          blobs: this.ctx.blobs,
-          registerChildAbort: (childRunId, childCtrl) => {
-            this.activeRuns.set(childRunId, childCtrl);
-            return () => {
-              this.activeRuns.delete(childRunId);
-            };
+      const runRow = repo.getRun(runId);
+      const frozenOp = runRow?.frozen_input_json
+        ? ((JSON.parse(runRow.frozen_input_json) as { operation?: string }).operation ?? null)
+        : null;
+      if (frozenOp === "image_generate" || frozenOp === "image_edit") {
+        await executeImageRun(
+          { db: this.ctx.db, vault: this.ctx.vault, blobs: this.ctx.blobs },
+          runId,
+          controller.signal,
+          lease,
+        );
+      } else {
+        await executeClaimedRun(
+          {
+            db: this.ctx.db,
+            sources: this.ctx.sources,
+            mcp: this.ctx.mcp,
+            vault: this.ctx.vault,
+            blobs: this.ctx.blobs,
+            registerChildAbort: (childRunId, childCtrl) => {
+              this.activeRuns.set(childRunId, childCtrl);
+              return () => {
+                this.activeRuns.delete(childRunId);
+              };
+            },
           },
-        },
-        runId,
-        controller.signal,
-        lease,
-      );
+          runId,
+          controller.signal,
+          lease,
+        );
+      }
     } catch (err) {
       // Mark any still-dispatched attempt uncertain and finalize cleanly via fenced repo.
       const uncertain = this.ctx.db

@@ -2,7 +2,6 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ID, IdempotencyKey, ImageCapabilities } from "@noesis/contracts";
-import { OpenAiImagesAdapter } from "@noesis/providers";
 import { defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
 import type { ServerContext } from "../context.js";
@@ -10,17 +9,10 @@ import { Repository } from "../db/repository.js";
 import {
   boxToMaskPng,
   clampPixelBox,
-  compositeAndVerifyMaskedEdit,
   decodeAndValidateImage,
-  toOpenAiAlphaMaskPng,
   unionMasksPng,
 } from "../storage/images.js";
-import {
-  markAttemptDispatched,
-  markAttemptUncertain,
-  reserveModelAttempt,
-  settleAttemptReceipt,
-} from "../runs/dispatch-attempt.js";
+import { waitForImageRun } from "../runs/execute-image.js";
 import { conflict, notFound, unprocessable, validate } from "./http.js";
 
 function digest(obj: unknown): string {
@@ -38,7 +30,7 @@ const CreateSelectionSchema = z.object({
     height: z.number().positive(),
   }),
   geometry: z.record(z.string(), z.unknown()).default({}),
-  /** Optional base64-encoded PNG internal mask (0=protected, >0=selected) matching revision dimensions. */
+  /** Base64-encoded PNG internal mask (0=protected, >0=selected) matching revision dimensions. Required for lasso/brush. */
   maskBase64: z.string().max(15_000_000).optional(),
   chatId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
@@ -69,7 +61,6 @@ const EditImageSchema = z.object({
   sourceRevisionId: ID.optional(),
   expectedHeadRevisionId: ID.optional(),
   selectionIds: z.array(ID).max(12).default([]),
-  /** Optional inline base64 internal mask PNG (0=protected, >0=editable). */
   maskBase64: z.string().max(15_000_000).optional(),
   size: z.string().max(32).optional(),
   idempotencyKey: IdempotencyKey,
@@ -80,9 +71,7 @@ const AcceptRevisionSchema = z.object({
 });
 
 function parseImageCaps(raw: string | null | undefined): z.infer<typeof ImageCapabilities> {
-  if (!raw) {
-    return ImageCapabilities.parse({});
-  }
+  if (!raw) return ImageCapabilities.parse({});
   try {
     return ImageCapabilities.parse(JSON.parse(raw));
   } catch {
@@ -95,14 +84,7 @@ function resolveImageModel(
   repo: Repository,
   input: { modelRefId?: string; connectionId?: string; modelId?: string },
 ):
-  | {
-      ok: true;
-      connectionId: string;
-      modelId: string;
-      baseUrl: string;
-      apiKey: string | undefined;
-      capabilities: z.infer<typeof ImageCapabilities>;
-    }
+  | { ok: true; connectionId: string; modelId: string; capabilities: z.infer<typeof ImageCapabilities> }
   | { ok: false; message: string } {
   let connectionId = input.connectionId ?? null;
   let modelId = input.modelId ?? null;
@@ -131,21 +113,13 @@ function resolveImageModel(
   if (!conn || conn["enabled"] === 0) {
     return { ok: false, message: "Image provider connection is unavailable or disabled" };
   }
-  const secretRef = conn["secret_ref"] as string | null | undefined;
-  const apiKey = secretRef ? ctx.vault.decrypt(secretRef) : undefined;
-  return {
-    ok: true,
-    connectionId,
-    modelId,
-    baseUrl: String(conn["base_url"]),
-    apiKey,
-    capabilities: parseImageCaps(capJson),
-  };
+  return { ok: true, connectionId, modelId, capabilities: parseImageCaps(capJson) };
 }
 
 /**
- * Thin authenticated routes for Stage 2 (region selections & inspection) and
- * Stage 3 (image generation, masked regional editing, candidate accept/reject/restore).
+ * Thin authenticated routes for Stage 2 (region selections) and Stage 3
+ * (durable worker-owned image generation, regional editing, candidate review).
+ * Zero provider network calls occur directly inside HTTP handlers.
  */
 export function registerImageRoutes(
   app: FastifyInstance,
@@ -153,7 +127,6 @@ export function registerImageRoutes(
   repo: Repository,
   currentUser: (req: FastifyRequest) => string,
 ): void {
-  // List image assets scoped to owner (and optionally chat/project).
   app.get("/api/v1/images", async (request) => {
     const userId = currentUser(request);
     const { chatId, projectId } = request.query as { chatId?: string; projectId?: string };
@@ -179,7 +152,6 @@ export function registerImageRoutes(
     return { images: rows };
   });
 
-  // Get one image asset with all immutable revisions and selections.
   app.get("/api/v1/images/:assetId", async (request, reply) => {
     const { assetId } = request.params as { assetId: string };
     const userId = currentUser(request);
@@ -202,7 +174,6 @@ export function registerImageRoutes(
     return { asset, revisions, selections };
   });
 
-  // Serve authorized bytes for a specific immutable image revision.
   app.get("/api/v1/images/revisions/:revisionId/content", async (request, reply) => {
     const { revisionId } = request.params as { revisionId: string };
     const userId = currentUser(request);
@@ -223,7 +194,6 @@ export function registerImageRoutes(
     return reply.send(Buffer.from(bytes));
   });
 
-  // Save a region selection (point, rect, brush, lasso) tied to a specific immutable revision.
   app.post("/api/v1/images/revisions/:revisionId/selections", async (request, reply) => {
     const { revisionId } = request.params as { revisionId: string };
     const body = validate(CreateSelectionSchema, request.body, reply);
@@ -249,10 +219,35 @@ export function registerImageRoutes(
       | undefined;
     if (!rev) return notFound(reply, "Image revision not found");
 
-    if (body.bbox.x >= rev.width || body.bbox.y >= rev.height) {
+    if ((body.kind === "lasso" || body.kind === "brush") && !body.maskBase64) {
+      return unprocessable(reply, `Freehand ${body.kind} selection requires a rasterized mask PNG`);
+    }
+
+    let maskBlobRef: string | null = null;
+    let clamped = clampPixelBox(body.bbox, rev.width, rev.height);
+    if (body.maskBase64) {
+      const maskBytes = new Uint8Array(Buffer.from(body.maskBase64, "base64"));
+      const decoded = await decodeAndValidateImage(maskBytes, "image/png", "mask.png");
+      if (decoded.kind !== "valid_image") {
+        return unprocessable(reply, "Invalid selection mask PNG");
+      }
+      if (decoded.width !== rev.width || decoded.height !== rev.height) {
+        return unprocessable(
+          reply,
+          `Selection mask dimensions (${decoded.width}x${decoded.height}) must match image (${rev.width}x${rev.height})`,
+        );
+      }
+      // Derive exact bounds authoritatively from the selected mask pixels.
+      const unioned = await unionMasksPng(rev.width, rev.height, [maskBytes]);
+      if (unioned.selectedPixels === 0 || !unioned.bbox) {
+        return unprocessable(reply, "Selection mask contains no selected pixels");
+      }
+      clamped = unioned.bbox;
+      maskBlobRef = ctx.blobs.put(unioned.maskPng);
+    } else if (body.bbox.x >= rev.width || body.bbox.y >= rev.height) {
       return unprocessable(reply, "Selection bounding box is outside image bounds");
     }
-    const clamped = clampPixelBox(body.bbox, rev.width, rev.height);
+
     const normBbox = {
       x: clamped.x,
       y: clamped.y,
@@ -263,19 +258,6 @@ export function registerImageRoutes(
       nw: clamped.width / rev.width,
       nh: clamped.height / rev.height,
     };
-
-    let maskBlobRef: string | null = null;
-    if (body.maskBase64) {
-      const maskBytes = new Uint8Array(Buffer.from(body.maskBase64, "base64"));
-      const decoded = await decodeAndValidateImage(maskBytes, "image/png", "mask.png");
-      if (decoded.kind !== "valid_image") {
-        return unprocessable(reply, "Invalid selection mask PNG");
-      }
-      if (decoded.width !== rev.width || decoded.height !== rev.height) {
-        return unprocessable(reply, `Selection mask dimensions (${decoded.width}x${decoded.height}) must match image (${rev.width}x${rev.height})`);
-      }
-      maskBlobRef = ctx.blobs.put(maskBytes);
-    }
 
     const id = newId("isel");
     const now = new Date().toISOString();
@@ -338,21 +320,13 @@ export function registerImageRoutes(
     return { ok: true };
   });
 
-  // --- Stage 3: Image Generation (OpenAI Images-compatible, durable attempts & budgets) ---
+  // --- Stage 3: Worker-owned Image Generation ---
 
   app.post("/api/v1/images/generate", async (request, reply) => {
     const body = validate(GenerateImageSchema, request.body, reply);
     if (!body) return;
     const userId = currentUser(request);
     const requestDigest = digest({ op: "image_generate", body });
-
-    const replay = repo.findByIdempotency(userId, body.idempotencyKey);
-    if (replay) {
-      if (replay.request_digest === requestDigest) {
-        return reply.code(201).send(JSON.parse(replay.response_json));
-      }
-      return conflict(reply, "Idempotency key reused with a different payload");
-    }
 
     const resolved = resolveImageModel(ctx, repo, body);
     if (!resolved.ok) return unprocessable(reply, resolved.message);
@@ -367,175 +341,80 @@ export function registerImageRoutes(
       return unprocessable(reply, `Size "${size}" is not in allowed sizes (${resolved.capabilities.allowedSizes.join(", ")})`);
     }
 
-    // Create a tracked run + reserve a durable attempt BEFORE network I/O.
-    let chatId = body.chatId ?? null;
-    let branchId = body.branchId ?? null;
-    let projectId: string | null = null;
-    if (chatId) {
-      const chat = repo.getChat(chatId);
-      if (!chat) return notFound(reply, "Chat not found");
-      projectId = chat.project_id ?? null;
-      branchId = branchId ?? chat.active_branch_id ?? repo.listBranches(chatId)[0]?.id ?? null;
-    }
-
-    const runId = chatId && branchId
-      ? repo.createRun({
-          chatId,
-          branchId,
-          parentMessageId: null,
-          workScope: "chat",
-          connectionId: resolved.connectionId,
-          modelId: resolved.modelId,
-          budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
-          frozenInput: { operation: "image_generate", prompt: body.prompt, size },
-        }).id
-      : null;
-
-    let attemptId: string | null = null;
-    if (runId) {
-      const resv = reserveModelAttempt(ctx.db, { executingRunId: runId });
-      if (!resv.ok) return unprocessable(reply, resv.message);
-      attemptId = resv.attemptId;
-      markAttemptDispatched(ctx.db, attemptId);
-    }
-
-    const adapter = new OpenAiImagesAdapter({
-      baseUrl: resolved.baseUrl,
-      apiKey: resolved.apiKey,
-    });
-    const controller = new AbortController();
-    let providerOut;
-    try {
-      providerOut = await adapter.generate({ model: resolved.modelId, prompt: body.prompt, size }, controller.signal);
-    } catch (err) {
-      if (attemptId) markAttemptUncertain(ctx.db, attemptId, String(err));
-      if (runId) repo.updateRunState(runId, "failed", 0, String(err));
-      return unprocessable(reply, (err as { message?: string })?.message ?? String(err));
-    }
-
-    // Validate provider-returned image bytes through our authoritative sharp decoder.
-    const decoded = await decodeAndValidateImage(providerOut.bytes, "image/png", "generated.png");
-    if (decoded.kind !== "valid_image") {
-      if (attemptId && runId) {
-        settleAttemptReceipt(ctx.db, {
-          attemptId,
-          rootRunId: runId,
-          executingRunId: runId,
-          userId,
-          connectionId: resolved.connectionId,
-          modelId: resolved.modelId,
-          finishReason: "error",
-          usage: null,
-        });
+    // Atomically pre-claim (userId, idempotencyKey) and create the durable run BEFORE
+    // any provider I/O so overlapping same-key requests share ONE run & ONE provider call.
+    const claimTx = ctx.db.transaction(() => {
+      const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+      if (existing) {
+        if (existing.request_digest !== requestDigest) {
+          return { kind: "conflict" as const };
+        }
+        const parsed = JSON.parse(existing.response_json) as Record<string, unknown>;
+        if (parsed["pending"] && typeof parsed["runId"] === "string") {
+          return { kind: "in_flight" as const, runId: parsed["runId"] };
+        }
+        return { kind: "replayed" as const, response: parsed };
       }
-      return unprocessable(reply, decoded.kind === "invalid_image" ? decoded.message : "Provider returned invalid image data");
-    }
 
-    if (attemptId && runId) {
-      settleAttemptReceipt(ctx.db, {
-        attemptId,
-        rootRunId: runId,
-        executingRunId: runId,
-        userId,
+      let chatId = body.chatId ?? null;
+      let branchId = body.branchId ?? null;
+      let projectId: string | null = null;
+      if (chatId) {
+        const chat = repo.getChat(chatId);
+        if (!chat) return { kind: "not_found" as const, message: "Chat not found" };
+        projectId = chat.project_id ?? null;
+        branchId = branchId ?? chat.active_branch_id ?? repo.listBranches(chatId)[0]?.id ?? null;
+      } else {
+        // Standalone generation still gets a durable owning chat+branch so every
+        // provider call is tracked in runs & attempts under RunWorker.
+        const created = repo.createChat(body.title?.trim() || body.prompt.trim().slice(0, 60) || "Generated image", null, {
+          temporary: false,
+        });
+        chatId = created.id;
+        branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
+      }
+      if (!branchId) return { kind: "not_found" as const, message: "Branch not found" };
+
+      const run = repo.createRun({
+        chatId,
+        branchId,
+        parentMessageId: null,
+        workScope: "chat",
         connectionId: resolved.connectionId,
         modelId: resolved.modelId,
-        finishReason: "stop",
-        usage: providerOut.usage
-          ? {
-              inputTokens: providerOut.usage.inputTokens ?? 0,
-              outputTokens: providerOut.usage.outputTokens ?? 0,
-              reasoningTokens: null,
-            }
-          : null,
-      });
-      repo.updateRunState(runId, "completed", 0);
-    }
-
-    const blobHash = ctx.blobs.put(decoded.storedBytes);
-    const normHash = decoded.orientationApplied ? blobHash : ctx.blobs.put(decoded.normalizedPng);
-    const attachmentId = newId("att");
-    const assetId = newId("img");
-    const revisionId = newId("irev");
-    const now = new Date().toISOString();
-    const title = body.title?.trim() || body.prompt.trim().slice(0, 60) || "Generated image";
-
-    const response = {
-      assetId,
-      revisionId,
-      attachmentId,
-      runId,
-      width: decoded.width,
-      height: decoded.height,
-      mimeType: decoded.storedMimeType,
-      pixelHash: decoded.pixelHash,
-      requestId: providerOut.requestId,
-      revisedPrompt: providerOut.revisedPrompt,
-    };
-
-    const tx = ctx.db.transaction(() => {
-      ctx.db
-        .prepare(
-          `INSERT INTO attachments (
-             id, chat_id, project_id, owner_user_id, branch_id, message_id,
-             filename, mime_type, byte_size, blob_ref, source_id, source_version_id,
-             width, height, pixel_hash, normalized_blob_ref, created_at
-           ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          attachmentId,
-          chatId,
-          projectId,
+        budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
+        frozenInput: {
+          operation: "image_generate",
           userId,
+          idempotencyKey: body.idempotencyKey,
+          requestDigest,
+          connectionId: resolved.connectionId,
+          modelId: resolved.modelId,
+          prompt: body.prompt,
+          size,
+          title: body.title,
+          chatId,
           branchId,
-          `${title}.png`,
-          decoded.storedMimeType,
-          decoded.storedBytes.byteLength,
-          blobHash,
-          decoded.width,
-          decoded.height,
-          decoded.pixelHash,
-          normHash,
-          now,
-        );
-      ctx.db
-        .prepare(
-          `INSERT INTO image_assets (
-             id, owner_user_id, chat_id, project_id, branch_id, attachment_id,
-             head_revision_id, title, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(assetId, userId, chatId, projectId, branchId, attachmentId, revisionId, title, now, now);
-      ctx.db
-        .prepare(
-          `INSERT INTO image_revisions (
-             id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
-             mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
-             metadata_json, created_at
-           ) VALUES (?, ?, NULL, 'generate', 'accepted', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          revisionId,
-          assetId,
-          blobHash,
-          decoded.storedMimeType,
-          decoded.width,
-          decoded.height,
-          decoded.pixelHash,
-          body.prompt,
-          resolved.modelId,
-          resolved.connectionId,
-          runId,
-          JSON.stringify({ size, requestId: providerOut.requestId, revisedPrompt: providerOut.revisedPrompt }),
-          now,
-        );
-      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+          projectId,
+        },
+      });
+      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, { pending: true, runId: run.id });
+      return { kind: "accepted" as const, runId: run.id };
     });
-    tx();
 
-    return reply.code(201).send(response);
+    const claimed = claimTx();
+    if (claimed.kind === "conflict") return conflict(reply, "Idempotency key reused with a different payload");
+    if (claimed.kind === "not_found") return notFound(reply, claimed.message);
+    if (claimed.kind === "replayed") return reply.code(201).send(claimed.response);
+
+    if (claimed.kind === "accepted") {
+      ctx.enqueueRun(claimed.runId);
+    }
+    const outcome = await waitForImageRun(claimed.runId, ctx.db);
+    return reply.code(outcome.statusCode).send(outcome.response);
   });
 
-  // --- Stage 3: Whole-image or Regional Masked Edit (local 4-channel RGBA preservation) ---
+  // --- Stage 3: Worker-owned Whole-image or Regional Masked Edit ---
 
   app.post("/api/v1/images/:assetId/edit", async (request, reply) => {
     const { assetId } = request.params as { assetId: string };
@@ -544,14 +423,6 @@ export function registerImageRoutes(
     const userId = currentUser(request);
     const requestDigest = digest({ op: "image_edit", assetId, body });
 
-    const replay = repo.findByIdempotency(userId, body.idempotencyKey);
-    if (replay) {
-      if (replay.request_digest === requestDigest) {
-        return reply.code(201).send(JSON.parse(replay.response_json));
-      }
-      return conflict(reply, "Idempotency key reused with a different payload");
-    }
-
     const asset = ctx.db
       .prepare("SELECT * FROM image_assets WHERE id = ? AND owner_user_id = ?")
       .get(assetId, userId) as
@@ -559,6 +430,7 @@ export function registerImageRoutes(
           id: string;
           chat_id: string | null;
           branch_id: string | null;
+          project_id: string | null;
           head_revision_id: string | null;
           title: string;
         }
@@ -574,9 +446,6 @@ export function registerImageRoutes(
       | undefined;
     if (!sourceRev) return notFound(reply, "Source image revision not found");
 
-    const sourceBytes = ctx.blobs.get(sourceRev.blob_ref);
-    if (!sourceBytes) return unprocessable(reply, "Source revision bytes are missing");
-
     const resolved = resolveImageModel(ctx, repo, body);
     if (!resolved.ok) return unprocessable(reply, resolved.message);
 
@@ -588,8 +457,7 @@ export function registerImageRoutes(
       return unprocessable(reply, `Model "${resolved.modelId}" is not configured for image edits`);
     }
 
-    // Build internal source-sized mask (0 = protected, 255 = editable) if regional edit.
-    let internalMaskPng: Buffer | null = null;
+    // Build and persist unified source-sized internal mask BEFORE claiming the run.
     let maskBlobRef: string | null = null;
     if (isMasked) {
       const masks: Uint8Array[] = [];
@@ -613,6 +481,9 @@ export function registerImageRoutes(
         if (sel.kind === "point") {
           return unprocessable(reply, "A masked edit requires a non-empty area selection, not a point");
         }
+        if ((sel.kind === "lasso" || sel.kind === "brush") && !sel.mask_blob_ref) {
+          return unprocessable(reply, `Freehand ${sel.kind} selection ${selId} has no rasterized mask`);
+        }
         if (sel.mask_blob_ref) {
           const mb = ctx.blobs.get(sel.mask_blob_ref);
           if (!mb) return unprocessable(reply, `Mask bytes missing for selection ${selId}`);
@@ -626,164 +497,73 @@ export function registerImageRoutes(
       if (unioned.selectedPixels === 0) {
         return unprocessable(reply, "Masked edit requires a non-empty selected area");
       }
-      internalMaskPng = unioned.maskPng;
-      maskBlobRef = ctx.blobs.put(internalMaskPng);
+      maskBlobRef = ctx.blobs.put(unioned.maskPng);
     }
 
-    // Prepare upright source PNG + OpenAI alpha-polarity mask (alpha=0 editable, alpha=255 protected).
-    const decodedSource = await decodeAndValidateImage(sourceBytes, sourceRev.mime_type, "source.png");
-    if (decodedSource.kind !== "valid_image") {
-      return unprocessable(reply, "Source image revision could not be decoded");
-    }
-    const providerMaskPng = internalMaskPng ? await toOpenAiAlphaMaskPng(internalMaskPng) : null;
+    const claimTx = ctx.db.transaction(() => {
+      const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+      if (existing) {
+        if (existing.request_digest !== requestDigest) return { kind: "conflict" as const };
+        const parsed = JSON.parse(existing.response_json) as Record<string, unknown>;
+        if (parsed["pending"] && typeof parsed["runId"] === "string") {
+          return { kind: "in_flight" as const, runId: parsed["runId"] };
+        }
+        return { kind: "replayed" as const, response: parsed };
+      }
 
-    // Reserve durable attempt before network I/O when linked to a chat/branch.
-    const runId =
-      asset.chat_id && asset.branch_id
-        ? repo.createRun({
-            chatId: asset.chat_id,
-            branchId: asset.branch_id,
-            parentMessageId: null,
-            workScope: "chat",
-            connectionId: resolved.connectionId,
-            modelId: resolved.modelId,
-            budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
-            frozenInput: { operation: "image_edit", assetId, sourceRevisionId: sourceRev.id, prompt: body.prompt, isMasked },
-          }).id
-        : null;
+      let chatId = asset.chat_id;
+      let branchId = asset.branch_id;
+      if (!chatId || !branchId) {
+        const created = repo.createChat(asset.title || "Image edit", asset.project_id ?? null, { temporary: false });
+        chatId = created.id;
+        branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
+      }
 
-    let attemptId: string | null = null;
-    if (runId) {
-      const resv = reserveModelAttempt(ctx.db, { executingRunId: runId });
-      if (!resv.ok) return unprocessable(reply, resv.message);
-      attemptId = resv.attemptId;
-      markAttemptDispatched(ctx.db, attemptId);
-    }
-
-    const adapter = new OpenAiImagesAdapter({ baseUrl: resolved.baseUrl, apiKey: resolved.apiKey });
-    let providerOut;
-    try {
-      providerOut = await adapter.edit(
-        {
-          model: resolved.modelId,
-          prompt: body.prompt,
-          imagePng: decodedSource.normalizedPng,
-          maskPng: providerMaskPng,
-          size: body.size,
-        },
-        new AbortController().signal,
-      );
-    } catch (err) {
-      if (attemptId) markAttemptUncertain(ctx.db, attemptId, String(err));
-      if (runId) repo.updateRunState(runId, "failed", 0, String(err));
-      return unprocessable(reply, (err as { message?: string })?.message ?? String(err));
-    }
-
-    // Decode candidate and locally enforce 4-channel RGBA preservation outside mask.
-    const rawCandidate = await decodeAndValidateImage(providerOut.bytes, "image/png", "candidate.png");
-    if (rawCandidate.kind !== "valid_image") {
-      return unprocessable(reply, rawCandidate.kind === "invalid_image" ? rawCandidate.message : "Provider returned invalid candidate image");
-    }
-
-    let finalPng: Buffer;
-    let finalWidth: number;
-    let finalHeight: number;
-    let finalPixelHash: string;
-    let changedInsideMask = true;
-    let protectedPixelsVerified = false;
-
-    if (internalMaskPng) {
-      const comp = await compositeAndVerifyMaskedEdit(decodedSource.normalizedPng, rawCandidate.normalizedPng, internalMaskPng);
-      finalPng = comp.candidatePng;
-      finalWidth = comp.width;
-      finalHeight = comp.height;
-      finalPixelHash = comp.pixelHash;
-      changedInsideMask = comp.changedInsideMask;
-      protectedPixelsVerified = comp.protectedPixelsVerified;
-    } else {
-      finalPng = rawCandidate.normalizedPng;
-      finalWidth = rawCandidate.width;
-      finalHeight = rawCandidate.height;
-      finalPixelHash = rawCandidate.pixelHash;
-      changedInsideMask = finalPixelHash !== sourceRev.pixel_hash;
-    }
-
-    if (attemptId && runId) {
-      settleAttemptReceipt(ctx.db, {
-        attemptId,
-        rootRunId: runId,
-        executingRunId: runId,
-        userId,
+      const run = repo.createRun({
+        chatId,
+        branchId,
+        parentMessageId: null,
+        workScope: "chat",
         connectionId: resolved.connectionId,
         modelId: resolved.modelId,
-        finishReason: "stop",
-        usage: providerOut.usage
-          ? {
-              inputTokens: providerOut.usage.inputTokens ?? 0,
-              outputTokens: providerOut.usage.outputTokens ?? 0,
-              reasoningTokens: null,
-            }
-          : null,
-      });
-      repo.updateRunState(runId, "completed", 0);
-    }
-
-    // Publish edit result as an explicit 'candidate' revision — NEVER automatically overwrite head_revision_id!
-    const blobHash = ctx.blobs.put(finalPng);
-    const revisionId = newId("irev");
-    const now = new Date().toISOString();
-    const response = {
-      assetId,
-      revisionId,
-      parentRevisionId: sourceRev.id,
-      status: "candidate",
-      width: finalWidth,
-      height: finalHeight,
-      pixelHash: finalPixelHash,
-      changedInsideMask,
-      protectedPixelsVerified,
-      requestId: providerOut.requestId,
-    };
-
-    const tx = ctx.db.transaction(() => {
-      ctx.db
-        .prepare(
-          `INSERT INTO image_revisions (
-             id, asset_id, parent_revision_id, operation, status, blob_ref, mask_blob_ref,
-             mime_type, width, height, pixel_hash, prompt, model_id, connection_id, run_id,
-             metadata_json, created_at
-           ) VALUES (?, ?, ?, 'edit', 'candidate', ?, ?, 'image/png', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          revisionId,
+        budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
+        frozenInput: {
+          operation: "image_edit",
+          userId,
+          idempotencyKey: body.idempotencyKey,
+          requestDigest,
+          connectionId: resolved.connectionId,
+          modelId: resolved.modelId,
+          prompt: body.prompt,
+          size: body.size,
+          chatId,
+          branchId,
+          projectId: asset.project_id ?? null,
           assetId,
-          sourceRev.id,
-          blobHash,
+          sourceRevisionId: sourceRev.id,
+          sourceBlobRef: sourceRev.blob_ref,
+          sourceMimeType: sourceRev.mime_type,
+          sourcePixelHash: sourceRev.pixel_hash,
+          isMasked,
           maskBlobRef,
-          finalWidth,
-          finalHeight,
-          finalPixelHash,
-          body.prompt,
-          resolved.modelId,
-          resolved.connectionId,
-          runId,
-          JSON.stringify({
-            isMasked,
-            changedInsideMask,
-            protectedPixelsVerified,
-            requestId: providerOut.requestId,
-          }),
-          now,
-        );
-      ctx.db.prepare("UPDATE image_assets SET updated_at = ? WHERE id = ?").run(now, assetId);
-      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+        },
+      });
+      repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, { pending: true, runId: run.id });
+      return { kind: "accepted" as const, runId: run.id };
     });
-    tx();
 
-    return reply.code(201).send(response);
+    const claimed = claimTx();
+    if (claimed.kind === "conflict") return conflict(reply, "Idempotency key reused with a different payload");
+    if (claimed.kind === "replayed") return reply.code(201).send(claimed.response);
+
+    if (claimed.kind === "accepted") {
+      ctx.enqueueRun(claimed.runId);
+    }
+    const outcome = await waitForImageRun(claimed.runId, ctx.db);
+    return reply.code(outcome.statusCode).send(outcome.response);
   });
 
-  // Explicit human review: Accept a candidate revision (CAS on expectedHeadRevisionId -> 409 on race).
+  // Explicit human review: Accept an eligible candidate revision (CAS on expectedHeadRevisionId -> 409).
   app.post("/api/v1/images/:assetId/revisions/:revisionId/accept", async (request, reply) => {
     const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
     const body = validate(AcceptRevisionSchema, request.body ?? {}, reply);
@@ -799,6 +579,9 @@ export function registerImageRoutes(
         .prepare("SELECT id, status FROM image_revisions WHERE id = ? AND asset_id = ?")
         .get(revisionId, assetId) as { id: string; status: string } | undefined;
       if (!rev) return { kind: "not_found" as const, message: "Image revision not found" };
+      if (rev.status === "rejected") {
+        return { kind: "conflict" as const, message: "Rejected candidate cannot be accepted", actualHead: asset.head_revision_id };
+      }
       if (body.expectedHeadRevisionId !== undefined && asset.head_revision_id !== body.expectedHeadRevisionId) {
         return {
           kind: "conflict" as const,
@@ -818,7 +601,6 @@ export function registerImageRoutes(
     return { ok: true, assetId, headRevisionId: res.headRevisionId };
   });
 
-  // Reject a candidate revision without altering the accepted head.
   app.post("/api/v1/images/:assetId/revisions/:revisionId/reject", async (request, reply) => {
     const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
     const userId = currentUser(request);
@@ -836,21 +618,33 @@ export function registerImageRoutes(
     return { ok: true, assetId, revisionId, status: "rejected" };
   });
 
-  // Restore an earlier revision as the current head without deleting newer history.
+  // Restore ONLY previously accepted history — rejected or unaccepted candidates return 409.
   app.post("/api/v1/images/:assetId/revisions/:revisionId/restore", async (request, reply) => {
     const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
     const userId = currentUser(request);
-    const asset = ctx.db
-      .prepare("SELECT id FROM image_assets WHERE id = ? AND owner_user_id = ?")
-      .get(assetId, userId);
-    if (!asset) return notFound(reply, "Image asset not found");
-    const rev = ctx.db
-      .prepare("SELECT id FROM image_revisions WHERE id = ? AND asset_id = ?")
-      .get(revisionId, assetId);
-    if (!rev) return notFound(reply, "Image revision not found");
-    const now = new Date().toISOString();
-    ctx.db.prepare("UPDATE image_revisions SET status = 'accepted' WHERE id = ?").run(revisionId);
-    ctx.db.prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ?").run(revisionId, now, assetId);
-    return { ok: true, assetId, headRevisionId: revisionId };
+    const tx = ctx.db.transaction(() => {
+      const asset = ctx.db
+        .prepare("SELECT id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
+        .get(assetId, userId) as { id: string; head_revision_id: string | null } | undefined;
+      if (!asset) return { kind: "not_found" as const, message: "Image asset not found" };
+      const rev = ctx.db
+        .prepare("SELECT id, status FROM image_revisions WHERE id = ? AND asset_id = ?")
+        .get(revisionId, assetId) as { id: string; status: string } | undefined;
+      if (!rev) return { kind: "not_found" as const, message: "Image revision not found" };
+      if (rev.status !== "accepted") {
+        return {
+          kind: "conflict" as const,
+          message: `Cannot restore ${rev.status} revision; only previously accepted revisions can be restored`,
+        };
+      }
+      const now = new Date().toISOString();
+      ctx.db.prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ?").run(revisionId, now, assetId);
+      return { kind: "ok" as const, headRevisionId: revisionId };
+    });
+
+    const res = tx();
+    if (res.kind === "not_found") return notFound(reply, res.message);
+    if (res.kind === "conflict") return conflict(reply, res.message);
+    return { ok: true, assetId, headRevisionId: res.headRevisionId };
   });
 }
