@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
-  BootstrapRequest, LoginRequest, TurnRequest, BranchRequest, RunActionRequest,
+  BootstrapRequest, LoginRequest, TurnRequest, BranchRequest,
   CreateConnectionRequest, TestConnectionRequest, CreateSourceRequest, RefreshSourceRequest,
   McpAddServerRequest, McpToolCallRequest, CreateDocumentRequest, ReviseDocumentRequest,
   ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
@@ -15,39 +15,16 @@ import { createAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
 import { persistSource, persistSnapshot, listScopedSources } from "./db/source-store.js";
 import { acceptTurn } from "./conversations/submit-turn.js";
+import { registerRunRoutes } from "./routes/runs.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
 import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "./auth/sessions.js";
 import type { ServerContext } from "./context.js";
+import { badRequest, notFound, conflict, unauthorized, forbidden, unprocessable, validate } from "./routes/http.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
-}
-
-function badRequest(reply: FastifyReply, message: string, details?: unknown): unknown {
-  return reply.code(400).send({ error: { code: "bad_request", message, details: details ?? null } });
-}
-function notFound(reply: FastifyReply, message: string): unknown {
-  return reply.code(404).send({ error: { code: "not_found", message } });
-}
-function conflict(reply: FastifyReply, message: string, details?: unknown): unknown {
-  return reply.code(409).send({ error: { code: "conflict", message, details: details ?? null } });
-}
-function unauthorized(reply: FastifyReply, message = "Authentication required"): unknown {
-  return reply.code(401).send({ error: { code: "unauthorized", message } });
-}
-function forbidden(reply: FastifyReply, message: string): unknown {
-  return reply.code(403).send({ error: { code: "forbidden", message } });
-}
-function unprocessable(reply: FastifyReply, message: string, details?: unknown): unknown {
-  return reply.code(422).send({ error: { code: "unprocessable", message, details: details ?? null } });
-}
-function validate<T>(schema: z.ZodType<T>, data: unknown, reply: FastifyReply): T | null {
-  const result = schema.safeParse(data);
-  if (result.success) return result.data;
-  badRequest(reply, "Invalid request", result.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
-  return null;
 }
 
 interface RawMessageRow {
@@ -85,6 +62,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   const repo = new Repository(ctx.db);
   const sources = ctx.sources;
   const mcp = ctx.mcp;
+
+  registerRunRoutes(app, ctx, repo);
 
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
 
@@ -429,144 +408,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       stateVersion: appended.run.state_version,
       resolution: appended.resolution,
     });
-  });
-
-  app.get("/api/v1/runs/:id", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const run = repo.getRun(id);
-    if (!run) return notFound(reply, "Run not found");
-    return { run: redactSecrets(run) };
-  });
-
-  app.get("/api/v1/runs/:id/events", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const run = repo.getRun(id);
-    if (!run) return notFound(reply, "Run not found");
-    const lastEventIdHeader = request.headers["last-event-id"];
-    const lastEventIdQuery = (request.query as { lastEventId?: string }).lastEventId;
-    const raw = typeof lastEventIdHeader === "string" ? lastEventIdHeader : lastEventIdQuery;
-    const afterSeq = Number.parseInt(raw ?? "0", 10) || 0;
-
-    reply.header("content-type", "text/event-stream; charset=utf-8");
-    reply.header("cache-control", "no-cache");
-    reply.header("connection", "keep-alive");
-    reply.header("x-accel-buffering", "no");
-
-    const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
-    let cursor = afterSeq;
-    let closed = false;
-    const close = () => { closed = true; };
-    request.raw.on("close", close);
-
-    reply.raw.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-    });
-
-    const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
-      reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
-    };
-
-    // Replay stored events from the cursor before streaming live updates.
-    const flush = (): number => {
-      const events = repo.listEvents(id, cursor);
-      for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
-      if (events.length > 0) cursor = events[events.length - 1]!.seq;
-      return events.length;
-    };
-
-    flush();
-
-    const runRow = () => repo.getRun(id);
-    // Stream live until terminal; already-terminal runs return after replay.
-    let current = runRow();
-    if (current && TERMINAL_STATES.has(current.state)) {
-      reply.raw.write(`retry: 2000\n\n`);
-      reply.raw.end();
-      return reply;
-    }
-
-    let polls = 0;
-    const timer = setInterval(() => {
-      try {
-        if (closed) { clearInterval(timer); return; }
-        flush();
-        current = runRow();
-        if (!current || TERMINAL_STATES.has(current.state)) {
-          // Final flush catches events appended after the last poll.
-          flush();
-          clearInterval(timer);
-          reply.raw.end();
-          return;
-        }
-        polls += 1;
-        if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
-        if (polls > 7200) { clearInterval(timer); reply.raw.end(); }
-      } catch {
-        clearInterval(timer);
-        reply.raw.end();
-      }
-    }, 250);
-
-    request.raw.on("close", () => clearInterval(timer));
-    return reply;
-  });
-
-  app.post("/api/v1/runs/:id/actions", async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const body = validate(RunActionRequest, request.body, reply);
-    if (!body) return;
-    const run = repo.getRun(id);
-    if (!run) return notFound(reply, "Run not found");
-    if (run.state_version !== body.expectedStateVersion) return conflict(reply, "State version mismatch", { expected: body.expectedStateVersion, actual: run.state_version });
-
-    switch (body.action) {
-      case "pause":
-        if (run.state !== "running") return unprocessable(reply, `Cannot pause from ${run.state}`);
-        repo.updateRunState(id, "pausing", run.state_version);
-        break;
-      case "resume":
-        if (run.state !== "paused" && run.state !== "pausing") return unprocessable(reply, `Cannot resume from ${run.state}`);
-        repo.updateRunState(id, "running", run.state_version);
-        ctx.enqueueRun(id);
-        break;
-      case "steer":
-        if (!body.steerText) return unprocessable(reply, "steerText required");
-        repo.appendEvent(id, repo.nextEventSeq(id), "activity", { summary: `Steering: ${body.steerText}` });
-        ctx.db.prepare("UPDATE steps SET status = 'invalidated' WHERE run_id = ? AND status = 'pending'").run(id);
-        break;
-      case "cancel": {
-        repo.updateRunState(id, "cancelled", run.state_version, "cancelled by user");
-        // Abort any in-flight provider stream the worker holds for this run.
-        ctx.cancelRun(id);
-        // Preserve partial output: mark the streaming assistant message.
-        const assistant = ctx.db
-          .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
-          .get(run.branch_id) as { id: string } | undefined;
-        if (assistant) {
-          ctx.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
-        }
-        repo.appendEvent(id, repo.nextEventSeq(id), "terminal", { state: "cancelled", reason: "cancelled by user" });
-        break;
-      }
-      case "extend_budget": {
-        if (!body.acknowledged) return unprocessable(reply, "Budget extension requires explicit acknowledgment");
-        const consumed = JSON.parse(run.consumed_json) as Record<string, number>;
-        const budget = JSON.parse(run.budget_json) as Record<string, number>;
-        if (body.budgetExtension?.maxModelCalls != null) budget["maxModelCalls"] = body.budgetExtension.maxModelCalls;
-        if (body.budgetExtension?.maxToolReads != null) budget["maxToolReads"] = body.budgetExtension.maxToolReads;
-        if (body.budgetExtension?.maxWallClockMs != null) budget["maxWallClockMs"] = body.budgetExtension.maxWallClockMs;
-        ctx.db.prepare("UPDATE runs SET budget_json = ?, consumed_json = ? WHERE id = ?").run(JSON.stringify(budget), JSON.stringify(consumed), id);
-        break;
-      }
-      case "select_answer":
-        if (!body.selectedMessageId) return unprocessable(reply, "selectedMessageId required");
-        repo.setBranchHead(run.branch_id, body.selectedMessageId);
-        repo.updateChat(run.chat_id, { activeBranchId: run.branch_id });
-        break;
-    }
-    return { run: redactSecrets(repo.getRun(id)) };
   });
 
   app.get("/api/v1/connections", async (request) => ({ connections: repo.listConnections(currentUser(request)).map(redactSecrets) }));
