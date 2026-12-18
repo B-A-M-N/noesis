@@ -137,6 +137,11 @@ export class ResponsesAdapter extends BaseAdapter {
     const reader = res.body.getReader();
     let finished = false;
     let sawTerminal = false;
+    // Adapter-local tool-call accumulator scoped to this response. Responses
+    // identifies a function call by item id in argument-delta events but by
+    // call_id in added/done events; correlate the two here so downstream
+    // consumers see only the provider call_id.
+    const toolAccumulator = new ToolCallAccumulator();
     // eslint-disable-next-line typescript/no-this-alias -- async generator method has its own `this`
     const self = this;
     const chunks: AsyncIterable<StreamChunk> = {
@@ -159,8 +164,10 @@ export class ResponsesAdapter extends BaseAdapter {
               // EOF without a terminal indication is a partial stream.
               if (!sawTerminal) {
                 for (const evt of parser.flush()) {
-                  const chunk = self.translateEvent(evt);
-                  if (chunk) yield chunk;
+                  for (const chunk of self.translateEvent(evt, toolAccumulator)) {
+                    if (chunk.kind === "finish") sawTerminal = true;
+                    yield chunk;
+                  }
                 }
                 yield { kind: "finish", reason: "unknown" };
               }
@@ -171,8 +178,7 @@ export class ResponsesAdapter extends BaseAdapter {
               if (evt.event === "response.completed" || evt.event === "response.done" || evt.data.includes('"status":"completed"')) {
                 sawTerminal = true;
               }
-              const chunk = self.translateEvent(evt);
-              if (chunk) {
+              for (const chunk of self.translateEvent(evt, toolAccumulator)) {
                 if (chunk.kind === "finish") sawTerminal = true;
                 yield chunk;
               }
@@ -202,53 +208,62 @@ export class ResponsesAdapter extends BaseAdapter {
     };
   }
 
-  private translateEvent(evt: { event?: string; data: string }): StreamChunk | null {
-    if (evt.data.trim() === "" || evt.data === "[DONE]") return null;
+  private translateEvent(evt: { event?: string; data: string }, accumulator?: ToolCallAccumulator): StreamChunk[] {
+    if (evt.data.trim() === "" || evt.data === "[DONE]") return [];
     let obj: unknown;
     try {
       obj = JSON.parse(evt.data);
     } catch {
-      return null;
+      return [];
     }
-    if (obj == null || typeof obj !== "object") return null;
+    if (obj == null || typeof obj !== "object") return [];
     const o = obj as Record<string, unknown>;
     const type = typeof o["type"] === "string" ? (o["type"] as string) : "";
 
     switch (evt.event ?? type) {
       case "response.output_text.delta": {
         const delta = o["delta"];
-        return typeof delta === "string" && delta.length > 0 ? { kind: "delta", text: delta } : null;
+        return typeof delta === "string" && delta.length > 0 ? [{ kind: "delta", text: delta }] : [];
       }
       case "response.reasoning_text.delta":
       case "response.reasoning_summary_text.delta": {
         const delta = o["delta"] ?? o["text"];
-        return typeof delta === "string" && delta.length > 0 ? { kind: "reasoning_delta", text: delta } : null;
+        return typeof delta === "string" && delta.length > 0 ? [{ kind: "reasoning_delta", text: delta }] : [];
       }
       case "response.function_call_arguments.delta": {
+        if (!accumulator) return [];
+        // Buffer early fragments by item id until identity resolves; the
+        // accumulator remaps them to the provider call_id.
         const delta = o["delta"];
-        const itemId = o["item_id"] ?? o["output_index"];
-        return typeof delta === "string"
-          ? { kind: "tool_call_delta", callId: String(itemId ?? ""), argumentsDelta: delta }
-          : null;
+        if (typeof delta !== "string") return [];
+        accumulator.addArguments(String(o["item_id"] ?? ""), delta, String(o["item_id"] ?? ""));
+        return accumulator.drain();
       }
       case "response.output_item.added": {
         const item = o["item"] as Record<string, unknown> | undefined;
         if (item && item["type"] === "function_call") {
-          return {
-            kind: "tool_call_delta",
-            callId: String(item["call_id"] ?? item["id"] ?? ""),
-            name: typeof item["name"] === "string" ? item["name"] : null,
-            argumentsDelta: "",
-          };
+          const callId = String(item["call_id"] ?? "");
+          const itemId = String(item["id"] ?? "");
+          if (!accumulator) {
+            return [ { kind: "tool_call_delta", callId, name: typeof item["name"] === "string" ? item["name"] : null, argumentsDelta: "" } ];
+          }
+          accumulator.registerItem(itemId, callId, typeof item["name"] === "string" ? item["name"] : null);
+          return accumulator.drain();
         }
-        return null;
+        return [];
       }
       case "response.output_item.done": {
         const item = o["item"] as Record<string, unknown> | undefined;
         if (item && item["type"] === "function_call") {
-          return { kind: "tool_call_end", callId: String(item["call_id"] ?? item["id"] ?? "") };
+          const callId = String(item["call_id"] ?? "");
+          const itemId = String(item["id"] ?? "");
+          if (!accumulator) return [ { kind: "tool_call_end", callId } ];
+          // Completed arguments are the complete value; never append a
+          // duplicate full value on top of the fragments.
+          accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null);
+          return accumulator.drain();
         }
-        return null;
+        return [];
       }
       case "response.completed":
       case "response.done": {
@@ -267,9 +282,9 @@ export class ResponsesAdapter extends BaseAdapter {
             },
             { kind: "finish", reason },
           ];
-          return this.pendingTail[0] ?? null;
+          return [this.pendingTail[0]!];
         }
-        return { kind: "finish", reason };
+        return [{ kind: "finish", reason }];
       }
       case "response.failed":
       case "response.incomplete": {
@@ -287,7 +302,7 @@ export class ResponsesAdapter extends BaseAdapter {
         } satisfies ProviderError;
       }
       default:
-        return null;
+        return [];
     }
   }
 
@@ -302,6 +317,94 @@ export class ResponsesAdapter extends BaseAdapter {
     return data
       .map((m) => (m && typeof m === "object" && typeof (m as Record<string, unknown>)["id"] === "string" ? ((m as Record<string, unknown>)["id"] as string) : null))
       .filter((x): x is string => x !== null);
+  }
+}
+
+/**
+ * Adapter-local correlation of Responses tool-call identities. Wire facts:
+ * - `response.output_item.added` carries both item `id` and provider `call_id`.
+ * - `response.function_call_arguments.delta` carries only `item_id`.
+ * - `response.output_item.done` carries both plus the complete `arguments`.
+ * Downstream consumers must see only the provider `call_id`.
+ */
+export class ToolCallAccumulator {
+  private items = new Map<string, { callId: string | null; name: string | null; args: string; completeArgs: string | null; announced: boolean }>();
+  private byItem = new Map<string, string>(); // item id -> internal key
+  private nextKey = 0;
+
+  private keyFor(itemId: string, callId: string | null): string {
+    if (callId) {
+      // Any earlier buffered fragments under this item id rejoin here.
+      const existingByItem = itemId ? this.byItem.get(itemId) : undefined;
+      if (existingByItem != null) {
+        const entry = this.items.get(existingByItem);
+        if (entry && (entry.callId == null || entry.callId === callId)) {
+          entry.callId = callId;
+          return existingByItem;
+        }
+        // Conflicting completion for the same item: keep the original.
+        return existingByItem;
+      }
+      // A call_id-keyed entry may already exist (added arrived twice).
+      for (const [key, entry] of this.items) {
+        if (entry.callId === callId) return key;
+      }
+    }
+    if (itemId) {
+      const existing = this.byItem.get(itemId);
+      if (existing != null) return existing;
+    }
+    const key = `k${this.nextKey++}`;
+    if (!this.items.has(key)) this.items.set(key, { callId, name: null, args: "", completeArgs: null, announced: false });
+    if (itemId) this.byItem.set(itemId, key);
+    return key;
+  }
+
+  /** An added item: fixes the item id to call id mapping and name. */
+  registerItem(itemId: string, callId: string, name: string | null): void {
+    const key = this.keyFor(itemId, callId || null);
+    const entry = this.items.get(key);
+    if (entry) {
+      if (entry.callId == null) entry.callId = callId || null;
+      if (name != null) entry.name = name;
+    }
+  }
+
+  /** Argument fragments. Identity may be item id before call id is known. */
+  addArguments(itemId: string, delta: string, _outputIndex?: string): void {
+    const key = this.keyFor(itemId, null);
+    const entry = this.items.get(key);
+    if (entry) entry.args += delta;
+  }
+
+  /**
+   * A done item: finalize. Completed arguments are the complete value when
+   * fragments were absent; never a duplicate appended on top of them.
+   */
+  completeItem(itemId: string, callId: string, completeArgs: string | null): void {
+    const key = this.keyFor(itemId, callId || null);
+    const entry = this.items.get(key);
+    if (!entry) return;
+    if (entry.callId == null) entry.callId = callId || null;
+    if (completeArgs != null) entry.completeArgs = completeArgs;
+  }
+
+  /**
+   * Emit exactly-once normalized chunks. A call emits one complete delta and
+   * one end only when its `done` item has arrived; fragments or identity
+   * alone never execute. Incomplete calls at stream end are dropped, so
+   * partial fragments cannot trigger side effects.
+   */
+  drain(): StreamChunk[] {
+    const out: StreamChunk[] = [];
+    for (const [key, entry] of [...this.items]) {
+      if (entry.callId == null) continue; // identity not yet resolved: buffer
+      if (entry.completeArgs == null) continue; // not done: buffer
+      out.push({ kind: "tool_call_delta", callId: entry.callId, name: entry.name, argumentsDelta: entry.completeArgs ?? entry.args });
+      out.push({ kind: "tool_call_end", callId: entry.callId });
+      this.items.delete(key);
+    }
+    return out;
   }
 }
 

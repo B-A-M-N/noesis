@@ -205,6 +205,8 @@ export class ChatCompletionsAdapter extends BaseAdapter {
   }
 
   private lastToolCallId = "";
+  /** choice:tool index -> revealed call id for this response. */
+  private toolSlots = new Map<string, string>();
 
   private translateEvent(evt: { data: string }): StreamChunk | null {
     if (evt.data.trim() === "") return null;
@@ -246,16 +248,22 @@ export class ChatCompletionsAdapter extends BaseAdapter {
       for (const tc of toolCalls) {
         if (tc == null || typeof tc !== "object" || Array.isArray(tc)) continue;
         const t: Record<string, unknown> = tc;
+        // Chat Completions keys a fragment by choice index + tool index until
+        // the true tool_calls[].id arrives. Index 0 is a real key, not absence.
+        const choiceIndex = typeof choice["index"] === "number" ? choice["index"] : 0;
+        const toolIndex = typeof t["index"] === "number" ? t["index"] : 0;
+        const slotKey = `${choiceIndex}:${toolIndex}`;
         const fn = typeof t["function"] === "object" && t["function"] !== null ? (t["function"] as Record<string, unknown>) : undefined;
-        const id = typeof t["id"] === "string" ? t["id"] : "";
+        const id = typeof t["id"] === "string" && t["id"].length > 0 ? t["id"] : "";
         const name = fn && typeof fn["name"] === "string" ? fn["name"] : null;
         const args = fn && typeof fn["arguments"] === "string" ? fn["arguments"] : "";
-        // Continuation fragments omit id/name; they belong to the most
-        // recently seen call in this delta stream. Falling back to that id
-        // keeps argument assembly on one call instead of spawning an empty
-        // second call.
-        const effectiveId = id || this.lastToolCallId;
-        if (effectiveId) this.lastToolCallId = effectiveId;
+        if (id) {
+          // Identity revealed: bind the slot to this id; later fragments in
+          // the same slot join it.
+          this.toolSlots.set(slotKey, id);
+          this.lastToolCallId = id;
+        }
+        const effectiveId = id || this.toolSlots.get(slotKey) || this.lastToolCallId;
         if (effectiveId || name || args) {
           out.push({ kind: "tool_call_delta", callId: effectiveId, name, argumentsDelta: args });
         }

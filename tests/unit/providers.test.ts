@@ -207,3 +207,120 @@ it("scopes Noesis identity to both gateway paths for discovery and inference", a
     expect(seen).toEqual([baseUrl + "/models", baseUrl + "/chat/completions"]);
   }
 });
+
+describe("Responses tool-call identity correlation", () => {
+  // Synthetic wire trace: argument deltas carry item_id; added/done carry
+  // call_id. Downstream must see only call_A.
+  const trace = [
+    JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } }),
+    JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":' }),
+    JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '"blue"}' }),
+    JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } }),
+  ];
+
+  function responsesStream(traceEvents: string[], splits: number[]): Uint8Array[] {
+    const enc = new TextEncoder();
+    const frames = traceEvents.map((e) => "event: response.output_item.added\ndata: " + e + "\n\n");
+    // Build one stream, then split at the given byte offsets.
+    const full = frames.join("");
+    const bytes = enc.encode(full);
+    return splits.map((n) => bytes.slice(0, n)).concat([bytes]);
+  }
+
+  it("correlates item_id fragments to call_A with no duplicate arguments", async () => {
+    const seen: StreamChunk[] = [];
+    const body = trace.map((e) => "data: " + e + "\n\n").join("") + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" + "data: [DONE]\n\n";
+    const adapter = new ResponsesAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const handle = await adapter.stream(makeRequest({ tools: [{ name: "lookup", description: "d", inputSchema: {} }] }), new AbortController().signal);
+    for await (const chunk of handle.chunks) seen.push(chunk);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]).toMatchObject({ callId: "call_A", name: "lookup" });
+    // Arguments emitted exactly once with the complete value.
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toEqual([{ kind: "tool_call_end", callId: "call_A" }]);
+  });
+
+  it("buffers early argument fragments until call identity resolves", async () => {
+    // Fragments arrive BEFORE the added event (early-fragment ordering).
+    const reordered = [
+      JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":' }),
+      JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } }),
+      JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '"blue"}' }),
+      JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } }),
+    ];
+    const body = reordered.map((e) => "data: " + e + "\n\n").join("") + "data: [DONE]\n\n";
+    const adapter = new ResponsesAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const seen: StreamChunk[] = [];
+    const handle = await adapter.stream(makeRequest({ tools: [{ name: "lookup", description: "d", inputSchema: {} }] }), new AbortController().signal);
+    for await (const chunk of handle.chunks) seen.push(chunk);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]).toMatchObject({ callId: "call_A" });
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+  });
+});
+
+describe("Chat Completions interleaved tool-call assembly", () => {
+  function ccAdapter(body: string): ChatCompletionsAdapter {
+    return new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+  }
+
+  it("isolates two interleaved calls keyed by tool index", async () => {
+    const frames = [
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_x", type: "function", function: { name: "lookup", arguments: "" } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_y", type: "function", function: { name: "describe", arguments: "" } }] } }] },
+      // Interleaved fragments omit id; slot keys keep them apart.
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"q":"blue"}' } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: '{"z":1}' } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "" } }] }, finish_reason: "tool_calls" }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ];
+    const body = frames.map((f) => "data: " + JSON.stringify(f) + "\n\n").join("") + "data: [DONE]\n\n";
+    const adapter = ccAdapter(body);
+    const handle = await adapter.stream(makeRequest({ tools: [{ name: "lookup", description: "d", inputSchema: {} }] }), new AbortController().signal);
+    const seen: StreamChunk[] = [];
+    for await (const chunk of handle.chunks) seen.push(chunk);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const argsByCall = new Map<string, { name: string | null; args: string }>();
+    for (const d of deltas) {
+      if (d.kind !== "tool_call_delta") continue;
+      const prev = argsByCall.get(d.callId) ?? { name: null as string | null, args: "" };
+      if (d.name) prev.name = d.name;
+      prev.args += d.argumentsDelta;
+      argsByCall.set(d.callId, prev);
+    }
+    expect(argsByCall.get("call_x")).toEqual({ name: "lookup", args: '{"q":"blue"}' });
+    expect(argsByCall.get("call_y")).toEqual({ name: "describe", args: '{"z":1}' });
+  });
+
+  it("does not treat tool index zero as absent", async () => {
+    const frames = [
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_first", function: { name: "a", arguments: '{"x":' } }] } }] },
+      // Fragment without index defaults to slot 0, joining call_first.
+      { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '1}' } }] } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ];
+    const body = frames.map((f) => "data: " + JSON.stringify(f) + "\n\n").join("") + "data: [DONE]\n\n";
+    const adapter = ccAdapter(body);
+    const handle = await adapter.stream(makeRequest(), new AbortController().signal);
+    const seen: StreamChunk[] = [];
+    for await (const chunk of handle.chunks) seen.push(chunk);
+    const args = seen
+      .filter((c) => c.kind === "tool_call_delta")
+      .map((c) => (c.kind === "tool_call_delta" ? c.argumentsDelta : ""))
+      .join("");
+    expect(args).toBe('{"x":1}');
+    expect(seen.some((c) => c.kind === "tool_call_delta" && c.callId === "call_first")).toBe(true);
+  });
+});
