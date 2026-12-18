@@ -455,12 +455,14 @@ export default function App() {
         }));
         subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0);
         void refreshChats();
-        return { outcome: "accepted" };
+        return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(message);
         setState((s) => ({ ...s, error: message }));
-        return uncertain ? { outcome: "uncertain", message } : { outcome: "rejected", message };
+        return uncertain
+          ? { outcome: "uncertain", message, resolvedBranchId: targetBranchId }
+          : { outcome: "rejected", message, resolvedBranchId: targetBranchId };
       }
     },
     [
@@ -932,6 +934,7 @@ export default function App() {
                   disabled={false}
                   chatId={state.activeChatId}
                   branchId={state.activeBranchId}
+                  modelRefId={selectedModelRow?.id ?? null}
                   onAttach={handleAttach}
                   onOpenImage={(assetId) => setImageWorkspace({ mode: "inspect", assetId })}
                   onCreateImage={() => setImageWorkspace({ mode: "create", assetId: null })}

@@ -44,9 +44,9 @@ export interface ComposerDraftSnapshot {
 }
 
 export type ComposerSubmitResult =
-  | { outcome: "accepted" }
-  | { outcome: "rejected"; message: string }
-  | { outcome: "uncertain"; message: string };
+  | { outcome: "accepted"; resolvedBranchId?: string | null }
+  | { outcome: "rejected"; message: string; resolvedBranchId?: string | null }
+  | { outcome: "uncertain"; message: string; resolvedBranchId?: string | null };
 
 interface ComposerProps {
   onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
@@ -59,6 +59,8 @@ interface ComposerProps {
   disabled: boolean;
   chatId?: string | null;
   branchId?: string | null;
+  /** Currently targeted model catalog row ID so changing model mints a fresh retry key. */
+  modelRefId?: string | null;
   onAttach?: (file: File) => Promise<{ attachmentId?: string; assetId?: string; width?: number; height?: number } | void>;
   /** Open the lazy ImageWorkspace to inspect/select/edit an attached image asset. */
   onOpenImage?: (assetId: string) => void;
@@ -79,6 +81,24 @@ interface ComposerProps {
 }
 
 const draftTimers = new Map<string, number>();
+const draftQueues = new Map<string, Promise<void>>();
+
+function cancelDraftTimer(branchId: string | null | undefined): void {
+  if (!branchId) return;
+  const prev = draftTimers.get(branchId);
+  if (prev !== undefined) {
+    window.clearTimeout(prev);
+    draftTimers.delete(branchId);
+  }
+}
+
+function enqueueDraftSave(branchId: string, value: string): void {
+  const prev = draftQueues.get(branchId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() => api.saveDraft(branchId, value).then(() => undefined, () => undefined));
+  draftQueues.set(branchId, next);
+}
 
 function newIdempotencyKey(): string {
   return `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -91,6 +111,7 @@ export function Composer({
   isStreaming,
   disabled,
   branchId,
+  modelRefId = null,
   onAttach,
   onOpenImage,
   onCreateImage,
@@ -130,10 +151,11 @@ export function Composer({
   const [pickerOpen, setPickerOpen] = useState(false);
   const composing = useRef(false);
 
-  // §1 B / §6.1: Hold ONE idempotency key per submitted draft snapshot across
-  // uncertain network retries. Changing any part of the snapshot (or server
-  // acceptance) mints a fresh key.
-  const pendingKeyRef = useRef<{ snapshot: string; key: string } | null>(null);
+  // §1 B / §6.1: Hold ONE idempotency key per submitted draft intent across
+  // uncertain network retries, binding null -> real branch transitions cleanly
+  // while refusing reuse across genuinely different branches or edited intents.
+  const pendingKeyRef = useRef<{ baseSnapshot: string; boundBranchId: string | null; key: string } | null>(null);
+  const draftVersionRef = useRef<number>(0);
 
   // Expose the live draft snapshot (text, ready attachment IDs, settings) to
   // the shell so the Context panel previews the exact unsent turn.
@@ -148,26 +170,32 @@ export function Composer({
   // Apply external draft seed (e.g. example chip or prompt preset) for editing without auto-sending.
   useEffect(() => {
     if (!draftSeed) return;
+    draftVersionRef.current += 1;
     setText(draftSeed.text);
     textareaRef.current?.focus();
   }, [draftSeed]);
 
   // Restore the saved draft when switching between real branches.
   // When transitioning from empty state (null) to a newly created branch,
-  // preserve any text the user already typed before the branch arrived.
+  // preserve any text the user already typed and bind any pending first-send key.
   const prevBranchIdRef = useRef<string | null | undefined>(branchId);
   useEffect(() => {
     const prev = prevBranchIdRef.current;
     prevBranchIdRef.current = branchId;
     let cancelled = false;
     if (prev != null && prev !== branchId) {
+      cancelDraftTimer(prev);
       pendingKeyRef.current = null;
+      draftVersionRef.current += 1;
+    } else if (prev == null && branchId != null && pendingKeyRef.current?.boundBranchId === null) {
+      pendingKeyRef.current.boundBranchId = branchId;
     }
     if (!branchId) return;
+    const loadVersion = draftVersionRef.current;
     api
       .listDrafts()
       .then((res) => {
-        if (!cancelled) {
+        if (!cancelled && draftVersionRef.current === loadVersion) {
           const mine = res.drafts.find((d) => d.branch_id === branchId);
           if (prev != null && prev !== branchId) {
             setText(mine?.text ?? "");
@@ -184,14 +212,18 @@ export function Composer({
 
   const setTextWithDraft = useCallback(
     (value: string) => {
+      draftVersionRef.current += 1;
+      const versionAtEdit = draftVersionRef.current;
       setText(value);
       if (!branchId) return;
-      const prev = draftTimers.get(branchId);
-      if (prev) window.clearTimeout(prev);
+      cancelDraftTimer(branchId);
+      const targetBranch = branchId;
       draftTimers.set(
-        branchId,
+        targetBranch,
         window.setTimeout(() => {
-          void api.saveDraft(branchId, value).catch(() => {});
+          draftTimers.delete(targetBranch);
+          if (draftVersionRef.current !== versionAtEdit) return;
+          enqueueDraftSave(targetBranch, value);
         }, 500),
       );
     },
@@ -208,23 +240,40 @@ export function Composer({
       .map((a) => a.attachmentId!);
     const useSubagents = subagentsAvailable && subagents;
     const submittedText = trimmed;
+    const submittedVersion = draftVersionRef.current;
     const submittedGeneration = snapshotGeneration();
 
-    const snapshot = JSON.stringify({
-      branchId: branchId ?? null,
+    // Cancel any pending debounced draft save immediately so a stale timer
+    // cannot fire after submission and restore the sent text.
+    cancelDraftTimer(branchId);
+
+    const baseSnapshot = JSON.stringify({
       text: submittedText,
       effort,
       detail,
       workScope,
       attachmentIds,
       pickedSourceIds: pickedSourceIds ?? [],
+      imageSelections: imageSelections.map((s) => ({
+        selectionId: s.selectionId,
+        revisionId: s.revisionId,
+        delivery: s.delivery,
+      })),
+      modelRefId: modelRefId ?? null,
       useSubagents,
     });
-    const idempotencyKey =
-      pendingKeyRef.current && pendingKeyRef.current.snapshot === snapshot
-        ? pendingKeyRef.current.key
-        : newIdempotencyKey();
-    pendingKeyRef.current = { snapshot, key: idempotencyKey };
+    const currentBranch = branchId ?? null;
+    const canReusePending = Boolean(
+      pendingKeyRef.current
+      && pendingKeyRef.current.baseSnapshot === baseSnapshot
+      && (pendingKeyRef.current.boundBranchId === null || pendingKeyRef.current.boundBranchId === currentBranch),
+    );
+    const idempotencyKey = canReusePending ? pendingKeyRef.current!.key : newIdempotencyKey();
+    pendingKeyRef.current = {
+      baseSnapshot,
+      boundBranchId: canReusePending ? (pendingKeyRef.current!.boundBranchId ?? currentBranch) : currentBranch,
+      key: idempotencyKey,
+    };
 
     setSubmitPending(true);
     void onSubmit({
@@ -239,15 +288,24 @@ export function Composer({
       .then((result) => {
         if (result.outcome === "accepted") {
           pendingKeyRef.current = null;
-          setText((current) => (current === submittedText ? "" : current));
+          const effectiveBranch = result.resolvedBranchId ?? branchId ?? null;
+          cancelDraftTimer(branchId);
+          if (effectiveBranch && effectiveBranch !== branchId) cancelDraftTimer(effectiveBranch);
+          if (draftVersionRef.current === submittedVersion) {
+            draftVersionRef.current += 1;
+            setText("");
+            if (effectiveBranch) enqueueDraftSave(effectiveBranch, "");
+          }
           clearIfUnchanged(submittedGeneration);
-          if (branchId) void api.saveDraft(branchId, "").catch(() => {});
           if (textareaRef.current) textareaRef.current.style.height = "auto";
         } else if (result.outcome === "rejected") {
           // Definitive server rejection (4xx): clear key so next edited send gets a fresh one.
           pendingKeyRef.current = null;
+        } else if (result.outcome === "uncertain" && result.resolvedBranchId && pendingKeyRef.current) {
+          // Bind the uncertain first-send key to the lazily created branch so an
+          // unchanged retry replays with the exact same idempotency key.
+          pendingKeyRef.current.boundBranchId = result.resolvedBranchId;
         }
-        // outcome === "uncertain": keep pendingKeyRef so identical retry reuses the same key!
       })
       .finally(() => setSubmitPending(false));
   }, [
@@ -260,8 +318,10 @@ export function Composer({
     submitPending,
     onSubmit,
     branchId,
+    modelRefId,
     attachments,
     pickedSourceIds,
+    imageSelections,
     subagents,
     subagentsAvailable,
     snapshotGeneration,
