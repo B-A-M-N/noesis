@@ -5,7 +5,7 @@ interface SettingsPanelProps {
   onClose: () => void;
 }
 
-type Tab = "connections" | "models" | "mcp" | "appearance" | "usage";
+type Tab = "connections" | "subagents" | "mcp" | "usage";
 
 export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [tab, setTab] = useState<Tab>("connections");
@@ -18,10 +18,19 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 
   // New connection form.
   const [connName, setConnName] = useState("");
-  const [connKind, setConnKind] = useState<"chat_completions" | "responses">("chat_completions");
+  const [connKind, setConnKind] = useState<"chat_completions" | "responses" | "anthropic_messages">("chat_completions");
   const [connUrl, setConnUrl] = useState("");
   const [connKey, setConnKey] = useState("");
   const [connModel, setConnModel] = useState("");
+
+  // Owner-scoped Subagents settings (§5).
+  const [subEnabledByDefault, setSubEnabledByDefault] = useState(false);
+  const [subModelRefId, setSubModelRefId] = useState<string>("");
+  const [subEffort, setSubEffort] = useState<string>("");
+  const [subMaxChildren, setSubMaxChildren] = useState<number>(2);
+  const [subCrossProviderConsent, setSubCrossProviderConsent] = useState(false);
+  const [subAllowedReadTools, setSubAllowedReadTools] = useState<string>("");
+  const [subSaved, setSubSaved] = useState<string | null>(null);
 
   // New MCP form.
   const [mcpName, setMcpName] = useState("");
@@ -31,16 +40,61 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 
   const load = async () => {
     try {
-      const [conns, mcps, use, models] = await Promise.all([
+      const [conns, mcps, use, models, settingsRes] = await Promise.all([
         api.listConnections(),
         api.listMcpServers(),
         api.getUsage(),
         api.listModels(),
+        api.getSettings(),
       ]);
       setConnections(conns.connections as Array<Record<string, unknown>>);
       setMcpServers(mcps.servers as Array<Record<string, unknown>>);
       setUsage(use.usage);
       setModelRows(models.models as Array<Record<string, unknown>>);
+      const rawSub = settingsRes.settings?.["subagents_json"];
+      if (typeof rawSub === "string" && rawSub.length > 0) {
+        try {
+          const parsed = JSON.parse(rawSub) as {
+            enabledByDefault?: boolean;
+            modelRefId?: string | null;
+            effort?: string | null;
+            maxChildren?: number;
+            crossProviderConsent?: boolean;
+            allowedReadTools?: string[];
+          };
+          setSubEnabledByDefault(Boolean(parsed.enabledByDefault));
+          setSubModelRefId(parsed.modelRefId ?? "");
+          setSubEffort(parsed.effort ?? "");
+          setSubMaxChildren(parsed.maxChildren === 1 ? 1 : 2);
+          setSubCrossProviderConsent(Boolean(parsed.crossProviderConsent));
+          setSubAllowedReadTools((parsed.allowedReadTools ?? []).join(", "));
+        } catch {
+          // ignore malformed stored JSON
+        }
+      }
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const saveSubagents = async () => {
+    try {
+      const tools = subAllowedReadTools
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api.updateSettings({
+        subagents: {
+          enabledByDefault: subEnabledByDefault,
+          modelRefId: subModelRefId || null,
+          effort: subEffort || null,
+          maxChildren: subMaxChildren === 1 ? 1 : 2,
+          crossProviderConsent: subCrossProviderConsent,
+          allowedReadTools: tools,
+        },
+      });
+      setSubSaved("Subagent preferences saved.");
       setError(null);
     } catch (err) {
       setError(String(err));
@@ -153,13 +207,13 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         </div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
-          {(["connections", "mcp", "usage"] as Tab[]).map((t) => (
+          {(["connections", "subagents", "mcp", "usage"] as Tab[]).map((t) => (
             <button
               key={t}
               className={`btn ${tab === t ? "primary" : "ghost"}`}
               onClick={() => setTab(t)}
             >
-              {t === "connections" ? "Connections" : t === "mcp" ? "MCP" : "Usage"}
+              {t === "connections" ? "Connections" : t === "subagents" ? "Subagents" : t === "mcp" ? "MCP" : "Usage"}
             </button>
           ))}
         </div>
@@ -237,6 +291,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
               <select id="conn-kind" value={connKind} onChange={(e) => setConnKind(e.target.value as typeof connKind)}>
                 <option value="chat_completions">OpenAI-compatible (Chat Completions)</option>
                 <option value="responses">Native (Responses API)</option>
+                <option value="anthropic_messages">Native (Anthropic Messages)</option>
               </select>
             </div>
             <div className="field">
@@ -252,6 +307,74 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
               <input id="conn-model" value={connModel} onChange={(e) => setConnModel(e.target.value)} placeholder="gpt-4o" />
             </div>
             <button className="btn primary" onClick={addConnection}>Add connection</button>
+          </div>
+        )}
+
+        {tab === "subagents" && (
+          <div>
+            <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
+              Bounded subagents are off by default. Children run isolated subtasks under the same turn budget, with no nesting.
+            </p>
+            {subSaved && <div className="info-banner">{subSaved}</div>}
+            <div className="field">
+              <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={subEnabledByDefault}
+                  onChange={(e) => setSubEnabledByDefault(e.target.checked)}
+                />
+                Enable subagents by default for new turns
+              </label>
+            </div>
+            <div className="field">
+              <label htmlFor="sub-model">Child model</label>
+              <select id="sub-model" value={subModelRefId} onChange={(e) => setSubModelRefId(e.target.value)}>
+                <option value="">Same as primary model (default)</option>
+                {modelRows.map((m) => (
+                  <option key={String(m["id"])} value={String(m["id"])}>
+                    {String(m["model_id"])} ({String(m["connection_id"])})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="sub-effort">Child reasoning effort</label>
+              <select id="sub-effort" value={subEffort} onChange={(e) => setSubEffort(e.target.value)}>
+                <option value="">Inherit from turn</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="sub-max">Maximum children per turn</label>
+              <select id="sub-max" value={String(subMaxChildren)} onChange={(e) => setSubMaxChildren(Number(e.target.value))}>
+                <option value="1">1</option>
+                <option value="2">2</option>
+              </select>
+            </div>
+            <div className="field">
+              <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={subCrossProviderConsent}
+                  onChange={(e) => setSubCrossProviderConsent(e.target.checked)}
+                />
+                Allow cross-provider child model dispatch (explicit owner consent)
+              </label>
+            </div>
+            <div className="field">
+              <label htmlFor="sub-tools">Permitted read tools (comma-separated, default none)</label>
+              <input
+                id="sub-tools"
+                value={subAllowedReadTools}
+                onChange={(e) => setSubAllowedReadTools(e.target.value)}
+                placeholder="None (tool-free children)"
+              />
+            </div>
+            <button className="btn primary" onClick={() => void saveSubagents()}>
+              Save subagent preferences
+            </button>
           </div>
         )}
 

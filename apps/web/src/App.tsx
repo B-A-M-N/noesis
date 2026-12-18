@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api.js";
 import type { Chat, Message } from "@noesis/contracts";
-import { Composer } from "./components/Composer.js";
+import { Composer, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
 import { MessageView } from "./components/MessageView.js";
-import { useRunStream } from "./hooks/useRunStream.js";
+import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
+import { useModelPicker } from "./hooks/useModelPicker.js";
+import { useChatFiles } from "./hooks/useChatFiles.js";
 import { Sidebar } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
@@ -21,6 +23,7 @@ interface AppState {
   activeRunId: string | null;
   runState: string;
   runStateVersion: number;
+  subagentActivity: SubagentActivityItem[];
   error: string | null;
   showSettings: boolean;
   sidebarOpen: boolean;
@@ -42,50 +45,40 @@ export default function App() {
     activeRunId: null,
     runState: "idle",
     runStateVersion: 0,
+    subagentActivity: [],
     error: null,
     showSettings: false,
     sidebarOpen: false,
     theme: (localStorage.getItem(THEME_KEY) as AppState["theme"]) ?? "system",
   });
 
-  // Read-only mirror for callbacks that need current state without a dep.
   const stateRef = useRef(state);
   stateRef.current = state;
 
   const [connected, setConnected] = useState<boolean | null>(null);
-  const [connectionsLoaded, setConnectionsLoaded] = useState(false);
-  const [hasConnection, setHasConnection] = useState(false);
-  const [models, setModels] = useState<Array<Record<string, unknown>>>([]);
-  const [selectedModel, setSelectedModel] = useState<string>("");
   const [connectDismissed, setConnectDismissed] = useState(
     () => localStorage.getItem("noesis-connect-dismissed") === "1",
   );
-  // Connection id → name, for provider-disambiguated model labels.
-  const [connectionNameById, setConnectionNameById] = useState<Map<string, string>>(new Map());
 
-  const loadModelPicker = useCallback(async () => {
-    try {
-      const [connRes, modelRes] = await Promise.all([api.listConnections(), api.listModels()]);
-      const conns = connRes.connections as Array<Record<string, unknown>>;
-      setHasConnection(conns.length > 0);
-      setConnectionNameById(new Map(conns.map((c) => [String(c["id"]), String(c["name"])])));
-      setModels(modelRes.models as Array<Record<string, unknown>>);
-      // Effective target: last used (localStorage) if still valid, else the
-      // connection's default, else nothing — never an implicit first row.
-      const lastUsed = localStorage.getItem("noesis-model");
-      const identity = (m: Record<string, unknown>) => `${m["connection_id"]}:${m["model_id"]}`;
-      const valid = lastUsed && modelRes.models.some((m) => identity(m) === lastUsed)
-        ? lastUsed
-        : (() => {
-            const conn = conns.find((c) => c["default_model_id"] != null);
-            return conn ? `${conn["id"]}:${conn["default_model_id"]}` : "";
-          })();
-      setSelectedModel(valid ?? "");
-      setConnectionsLoaded(true);
-    } catch {
-      setConnectionsLoaded(true);
-    }
-  }, []);
+  const {
+    connectionsLoaded,
+    hasConnection,
+    models,
+    selectedModelId,
+    selectedModelRow,
+    connectionNameById,
+    selectModel,
+    loadModelPicker,
+  } = useModelPicker();
+
+  const {
+    pickerFiles,
+    pickedSourceIds,
+    loadPickerFiles,
+    togglePickedSource,
+    clearPickedSources,
+    handleAttach,
+  } = useChatFiles(state.activeChatId);
 
   // Theme application.
   useEffect(() => {
@@ -109,30 +102,47 @@ export default function App() {
     }
   }, []);
 
-  const loadChat = useCallback(async (chatId: string, branchId?: string) => {
-    try {
-      const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
-      setState((s) => ({
-        ...s,
-        activeChatId: chatId,
-        activeBranchId: res.activeBranchId ?? res.branches[0]?.id ?? null,
-        branchCount: res.branches.length,
-        messages: res.messages,
-        streamingMessageId: null,
-        streamingText: "",
-        activeRunId: null,
-        runState: "idle",
-        error: null,
-        sidebarOpen: false,
-      }));
-    } catch (err) {
-      setState((s) => ({ ...s, error: String(err) }));
-    }
-  }, []);
+  const stream = useRunStream({
+    patch: (updater) => setState((s) => ({ ...s, ...updater(s) })),
+    setMessages: (fn) => setState((s) => ({ ...s, messages: fn(s.messages) })),
+    getChatId: () => stateRef.current.activeChatId,
+    getBranchId: () => stateRef.current.activeBranchId,
+  });
+  const { subscribeToRun } = stream;
+  const streamCleanup = stream.cleanupRef;
+
+  const loadChat = useCallback(
+    async (chatId: string, branchId?: string) => {
+      try {
+        streamCleanup.current?.();
+        streamCleanup.current = null;
+        clearPickedSources();
+        const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
+        setState((s) => ({
+          ...s,
+          activeChatId: chatId,
+          activeBranchId: res.activeBranchId ?? res.branches[0]?.id ?? null,
+          branchCount: res.branches.length,
+          messages: res.messages,
+          streamingMessageId: null,
+          streamingText: "",
+          activeRunId: null,
+          runState: "idle",
+          subagentActivity: [],
+          error: null,
+          sidebarOpen: false,
+        }));
+      } catch (err) {
+        setState((s) => ({ ...s, error: String(err) }));
+      }
+    },
+    [clearPickedSources, streamCleanup],
+  );
 
   // Initial health check.
   useEffect(() => {
-    api.health()
+    api
+      .health()
       .then((h) => {
         setState((s) => ({ ...s, bootstrapped: h.bootstrapped }));
         setConnected(h.bootstrapped);
@@ -144,18 +154,7 @@ export default function App() {
       .catch(() => setConnected(false));
   }, [refreshChats, loadModelPicker]);
 
-  const stream = useRunStream({
-    patch: (updater) => setState((s) => ({ ...s, ...updater(s) })),
-    setMessages: (fn) => setState((s) => ({ ...s, messages: fn(s.messages) })),
-    getChatId: () => stateRef.current.activeChatId,
-    getBranchId: () => stateRef.current.activeBranchId,
-  });
-  const { subscribeToRun } = stream;
-  const streamCleanup = stream.cleanupRef;
-
-  // Flush streaming text into the message list when a run ends. When no
-  // streamed text arrived (deltas missed, stream closed early), reload the
-  // chat so the persisted answer wins over the empty placeholder.
+  // Flush streaming text into the message list when a run ends.
   useEffect(() => {
     if (state.runState === "idle" || state.runState === "running") return;
     if (!state.streamingMessageId) return;
@@ -165,9 +164,7 @@ export default function App() {
     if (!text) {
       const chatId = state.activeChatId;
       const branchId = state.activeBranchId;
-      if (chatId) {
-        void loadChat(chatId, branchId ?? undefined);
-      }
+      if (chatId) void loadChat(chatId, branchId ?? undefined);
       return;
     }
     setState((s) => ({
@@ -182,48 +179,37 @@ export default function App() {
     }));
   }, [state.runState, state.streamingMessageId, state.streamingText, state.activeChatId, state.activeBranchId, loadChat]);
 
-  useEffect(() => () => streamCleanup.current?.(), []);
+  useEffect(() => () => streamCleanup.current?.(), [streamCleanup]);
 
   const handleSubmit = useCallback(
-    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = [], useSubagents = false): Promise<
-      { outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }
-    > => {
+    async (payload: ComposerSubmitPayload): Promise<ComposerSubmitResult> => {
       if (!state.activeChatId) return { outcome: "rejected", message: "No chat selected." };
-      if (hasConnection && !selectedModel) {
+      if (hasConnection && !selectedModelRow) {
         const message = "Choose a model in the header before sending.";
         setState((s) => ({ ...s, error: message }));
         return { outcome: "rejected", message };
       }
-      setState((s) => ({ ...s, error: null }));
-      const selected = models.find((m) => m["connection_id"] + ":" + m["model_id"] === selectedModel);
-      if (!selected) {
+      if (!selectedModelRow) {
         const message = "Select a configured model before sending.";
         setState((s) => ({ ...s, error: message }));
         return { outcome: "rejected", message };
       }
-      const connectionId = String(selected["connection_id"]);
-      const modelId = String(selected["model_id"]);
+      setState((s) => ({ ...s, error: null }));
       try {
         const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
-        // Opaque catalog row identity when available; structured pair otherwise.
-        const modelRefId = selected["id"] != null ? String(selected["id"]) : undefined;
         const res = await api.submitTurn(state.activeChatId, {
-          text,
+          text: payload.text,
           branchId: state.activeBranchId ?? undefined,
           expectedHeadMessageId: head,
-          effort: effort === "auto" ? undefined : effort,
-          detail,
-          workScope,
-          attachmentIds,
+          effort: payload.effort === "auto" ? undefined : payload.effort,
+          detail: payload.detail,
+          workScope: payload.workScope,
+          attachmentIds: payload.attachmentIds,
           sourceScopeIds: pickedSourceIds,
-          subagents: { enabled: useSubagents, maxChildren: 2 },
-          connectionId: modelRefId ? undefined : connectionId,
-          modelId: modelRefId ? undefined : modelId,
-          modelRefId,
-          idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+          subagents: { enabled: payload.useSubagents, maxChildren: 2 },
+          modelRefId: selectedModelRow.id,
+          idempotencyKey: payload.idempotencyKey,
         });
-        // The server acknowledged: only now does the composer clear (the
-        // caller clears on the "accepted" result), and the optimistic row lands.
         setState((s) => ({
           ...s,
           messages: [
@@ -234,7 +220,7 @@ export default function App() {
               branchId: res.branchId ?? s.activeBranchId ?? "",
               parentId: null,
               role: "user",
-              content: text,
+              content: payload.text,
               status: "complete",
               createdAt: new Date().toISOString(),
             } as Message,
@@ -246,26 +232,29 @@ export default function App() {
         return { outcome: "accepted" };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        // A lost response after the request may have been accepted: the
-        // caller keeps the draft and offers a retry with the same key.
-        const uncertain = /network|failed to fetch|aborted/i.test(message);
+        const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(message);
         setState((s) => ({ ...s, error: message }));
         return uncertain ? { outcome: "uncertain", message } : { outcome: "rejected", message };
       }
     },
-    [state.activeChatId, state.activeBranchId, state.messages, hasConnection, selectedModel, models, refreshChats, subscribeToRun],
+    [
+      state.activeChatId,
+      state.activeBranchId,
+      state.messages,
+      hasConnection,
+      selectedModelRow,
+      pickedSourceIds,
+      refreshChats,
+      subscribeToRun,
+    ],
   );
 
   const handleStop = useCallback(async () => {
     if (!state.activeRunId) return;
     try {
-      // Track the version the server last reported; a conflict reloads and
-      // reconciles already-terminal runs instead of failing silently.
       await api.runAction(state.activeRunId, { action: "cancel", expectedStateVersion: state.runStateVersion });
       setState((s) => ({ ...s, runState: "cancelled", activeRunId: null }));
     } catch (err) {
-      // 409: the run already reached a terminal state. Reload so the
-      // persisted answer replaces the streaming placeholder.
       const chatId = state.activeChatId;
       const branchId = state.activeBranchId;
       setState((s) => ({ ...s, runState: "idle", activeRunId: null }));
@@ -274,19 +263,27 @@ export default function App() {
     }
   }, [state.activeRunId, state.runStateVersion, state.activeChatId, state.activeBranchId, loadChat]);
 
-  const handleNewChat = useCallback(async (temporary = false) => {
+  const handleCancelChild = useCallback(async (childRunId: string) => {
     try {
-      const res = await api.createChat("New chat", temporary);
-      await refreshChats();
-      if (!temporary) await loadChat(res.chat.id);
-      else {
-        // Temporary chats are not in the sidebar list; still load and use it.
-        await loadChat(res.chat.id);
-      }
-    } catch (err) {
-      setState((s) => ({ ...s, error: String(err) }));
+      const r = await api.getRun(childRunId);
+      await api.runAction(childRunId, { action: "cancel", expectedStateVersion: r.run.stateVersion });
+    } catch {
+      // Child may already be terminal.
     }
-  }, [refreshChats, loadChat]);
+  }, []);
+
+  const handleNewChat = useCallback(
+    async (temporary = false) => {
+      try {
+        const res = await api.createChat("New chat", temporary);
+        await refreshChats();
+        await loadChat(res.chat.id);
+      } catch (err) {
+        setState((s) => ({ ...s, error: String(err) }));
+      }
+    },
+    [refreshChats, loadChat],
+  );
 
   const handleDeleteChat = useCallback(async (chatId: string) => {
     try {
@@ -302,40 +299,12 @@ export default function App() {
     }
   }, []);
 
-  // Library files scoped to the active chat, loaded on demand for the picker.
-  const [pickerFiles, setPickerFiles] = useState<Array<{ id: string; title: string; kind: string; locator: string; byteSize: number; extractionStatus: string; versionId: string; contentHash: string }>>([]);
-  const [pickedSourceIds, setPickedSourceIds] = useState<string[]>([]);
-  const loadPickerFiles = useCallback(async () => {
-    if (!state.activeChatId) return;
-    try {
-      const res = await api.listSources(state.activeChatId);
-      setPickerFiles(
-        (res.sources as Array<Record<string, unknown>>).map((r) => ({
-          id: String(r["id"]),
-          title: String(r["title"] ?? r["locator"] ?? "Untitled"),
-          kind: String(r["kind"] ?? "text"),
-          locator: String(r["locator"] ?? ""),
-          byteSize: Number(r["byte_size"] ?? 0),
-          extractionStatus: String(r["extraction_status"] ?? "unknown"),
-          versionId: String(r["version_id"] ?? ""),
-          contentHash: String(r["content_hash"] ?? ""),
-        })),
-      );
-    } catch {
-      setPickerFiles([]);
-    }
-  }, [state.activeChatId]);
-  const togglePickedSource = useCallback((id: string) => {
-    setPickedSourceIds((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]));
-  }, []);
-
-  const handleAttach = useCallback(async (file: File) => {
-    const res = await api.uploadSource(file, state.activeChatId ?? undefined);
-    return { attachmentId: (res as { attachmentId?: string }).attachmentId };
-  }, [state.activeChatId]);
-
   if (connected === null) {
-    return <div className="empty-state"><p>Connecting…</p></div>;
+    return (
+      <div className="empty-state">
+        <p>Connecting…</p>
+      </div>
+    );
   }
 
   if (!state.bootstrapped) {
@@ -346,8 +315,6 @@ export default function App() {
     return <SetupScreen onDone={() => window.location.reload()} loginOnly />;
   }
 
-  // After owner setup: offer "Connect a model" before first use. The skip
-  // choice persists so a reload does not force the screen again.
   if (connectionsLoaded && !hasConnection && !connectDismissed) {
     return (
       <ConnectModelScreen
@@ -380,29 +347,31 @@ export default function App() {
       />
       <div className="main-area">
         <header className="topbar">
-          <button className="icon-btn" aria-label="Toggle sidebar" onClick={() => setState((s) => ({ ...s, sidebarOpen: !s.sidebarOpen }))}>☰</button>
-          <span className="brand" style={{ fontWeight: 650 }}>Noesis</span>
+          <button
+            className="icon-btn"
+            aria-label="Toggle sidebar"
+            onClick={() => setState((s) => ({ ...s, sidebarOpen: !s.sidebarOpen }))}
+          >
+            ☰
+          </button>
+          <span className="brand" style={{ fontWeight: 650 }}>
+            Noesis
+          </span>
           {activeChat && <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{activeChat.title}</span>}
           <div style={{ flex: 1 }} />
           {hasConnection && (
             <select
               className="model-picker"
               aria-label="Model"
-              value={selectedModel}
-              onChange={(e) => {
-                setSelectedModel(e.target.value);
-                if (e.target.value) localStorage.setItem("noesis-model", e.target.value);
-              }}
+              value={selectedModelId}
+              onChange={(e) => selectModel(e.target.value)}
             >
               {models.length === 0 && <option value="">No models configured</option>}
               {models.map((m) => {
-                const identity = `${m["connection_id"]}:${m["model_id"]}`;
-                // Equal model IDs across connections stay distinguishable:
-                // the label always names the provider.
-                const connName = String(connectionNameById.get(String(m["connection_id"])) ?? m["connection_id"]);
+                const connName = connectionNameById.get(m.connection_id) ?? m.connection_id;
                 return (
-                  <option key={identity} value={identity}>
-                    {`${String(m["model_id"])} — ${connName}`}
+                  <option key={m.id} value={m.id}>
+                    {`${m.model_id} — ${connName}`}
                   </option>
                 );
               })}
@@ -411,12 +380,63 @@ export default function App() {
           <span className={`status-dot ${state.error ? "err" : "ok"}`} aria-label={state.error ? "Error" : "Connected"} />
         </header>
 
-        {state.error && <div className="error-banner" role="alert">{state.error}</div>}
+        {state.error && (
+          <div className="error-banner" role="alert">
+            {state.error}
+          </div>
+        )}
 
         <main className="transcript" aria-label="Conversation">
           <div className="reading-column">
+            {state.subagentActivity.length > 0 && (
+              <details className="activity-panel" aria-label="Subagent activity">
+                <summary>
+                  Subagent activity ({state.subagentActivity.length}) ·{" "}
+                  {state.subagentActivity.some((a) => a.status === "running") ? "running" : "settled"}
+                </summary>
+                <div className="activity-list">
+                  {state.subagentActivity.map((item) => (
+                    <div key={item.callId} className="activity-item">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
+                        <strong>{item.objective}</strong>
+                        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                          {item.modelId ?? "inherited"} · {item.status}
+                          {item.durationMs != null ? ` · ${item.durationMs}ms` : ""}
+                          {item.usage ? ` · ${item.usage.inputTokens}+${item.usage.outputTokens} tok` : ""}
+                        </span>
+                        {item.status === "running" && item.childRunId && (
+                          <button
+                            className="btn ghost"
+                            onClick={() => void handleCancelChild(item.childRunId!)}
+                            aria-label={`Cancel subagent ${item.callId}`}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                      {item.excerpt && (
+                        <pre style={{ fontSize: 12, whiteSpace: "pre-wrap", marginTop: 4 }}>{item.excerpt}</pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+
             {state.messages.length === 0 && !state.streamingMessageId ? (
-              <EmptyState onExample={(t) => handleSubmit(t, "auto", "adaptive", "chat", [])} />
+              <EmptyState
+                onExample={(t) =>
+                  void handleSubmit({
+                    text: t,
+                    effort: "auto",
+                    detail: "adaptive",
+                    workScope: "chat",
+                    attachmentIds: [],
+                    useSubagents: false,
+                    idempotencyKey: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+                  })
+                }
+              />
             ) : (
               state.messages.map((message) => (
                 <MessageView
@@ -445,7 +465,6 @@ export default function App() {
                   }}
                   onRegenerate={async (assistantId) => {
                     if (!state.activeChatId) return;
-                    // The regenerate target is the user turn preceding this answer.
                     const idx = state.messages.findIndex((m) => m.id === assistantId);
                     const userMsg = state.messages.slice(0, idx).reverse().find((m) => m.role === "user");
                     if (!userMsg) return;
@@ -476,8 +495,7 @@ export default function App() {
           <div className="composer-inner">
             <Composer
               onSubmit={handleSubmit}
-              subagentsEnabled
-              onToggleSubagents={() => { /* per-turn opt-in lives in Composer state; the flag rides submit */ }}
+              subagentsAvailable
               onStop={handleStop}
               isStreaming={state.runState === "running" && state.streamingMessageId != null}
               disabled={!state.activeChatId}
@@ -494,7 +512,12 @@ export default function App() {
       </div>
 
       {state.showSettings && (
-        <SettingsPanel onClose={() => setState((s) => ({ ...s, showSettings: false }))} />
+        <SettingsPanel
+          onClose={() => {
+            setState((s) => ({ ...s, showSettings: false }));
+            void loadModelPicker();
+          }}
+        />
       )}
     </div>
   );
@@ -520,4 +543,3 @@ function EmptyState({ onExample }: { onExample: (text: string) => void }) {
     </div>
   );
 }
-

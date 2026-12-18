@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
-import { FilePicker } from "./FilePicker";
+import { FilePicker, type PickerFile } from "./FilePicker";
+import { useBranchAttachments } from "../hooks/useBranchAttachments.js";
 
 const EFFORT_OPTIONS = [
   { value: "auto", label: "Auto" },
@@ -24,32 +25,25 @@ const SCOPE_OPTIONS = [
   { value: "write", label: "Write" },
 ];
 
-interface AttachedFile {
-  /** Stable client-side id; survives re-render and identifies one item. */
-  clientId: string;
-  /** Monotonic upload generation; invalidated on remove/replace/branch change. */
-  generation: number;
-  file: File;
-  phase: "uploading" | "ready" | "error";
-  attachmentId: string | null;
-  error?: string;
+export interface ComposerSubmitPayload {
+  text: string;
+  effort: string;
+  detail: string;
+  workScope: string;
+  attachmentIds: string[];
+  useSubagents: boolean;
+  idempotencyKey: string;
 }
 
-/** Ordered list replaces the single-item record; send uses ready items only. */
-type AttachedList = AttachedFile[];
+export type ComposerSubmitResult =
+  | { outcome: "accepted" }
+  | { outcome: "rejected"; message: string }
+  | { outcome: "uncertain"; message: string };
 
 interface ComposerProps {
-  onSubmit: (
-    text: string,
-    effort: string,
-    detail: string,
-    workScope: string,
-    attachmentIds: string[],
-    useSubagents: boolean,
-  ) => Promise<{ outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }>;
-  /** §7 optional delegation. Default Off; the toggle is the only enablement. */
-  subagentsEnabled?: boolean;
-  onToggleSubagents?: () => void;
+  onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
+  /** Whether the Subagents toggle is available in the composer (default Off per turn). */
+  subagentsAvailable?: boolean;
   onStop: () => void;
   isStreaming: boolean;
   disabled: boolean;
@@ -57,7 +51,7 @@ interface ComposerProps {
   branchId?: string | null;
   onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>;
   /** Library files offered by the optional picker (already scoped server-side). */
-  pickerFiles?: import("./FilePicker").PickerFile[];
+  pickerFiles?: PickerFile[];
   /** Library sources the user explicitly included from the picker. */
   pickedSourceIds?: string[];
   onTogglePickedSource?: (id: string) => void;
@@ -67,7 +61,23 @@ interface ComposerProps {
 
 const draftTimers = new Map<string, number>();
 
-export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach, pickerFiles, pickedSourceIds, onTogglePickedSource, onOpenPicker, subagentsEnabled = false, onToggleSubagents }: ComposerProps) {
+function newIdempotencyKey(): string {
+  return `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function Composer({
+  onSubmit,
+  onStop,
+  isStreaming,
+  disabled,
+  branchId,
+  onAttach,
+  pickerFiles,
+  pickedSourceIds,
+  onTogglePickedSource,
+  onOpenPicker,
+  subagentsAvailable = false,
+}: ComposerProps) {
   const [text, setText] = useState("");
   const [effort, setEffort] = useState("auto");
   const [detail, setDetail] = useState("adaptive");
@@ -75,94 +85,35 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
   const [subagents, setSubagents] = useState(false);
   const [showReasoning, setShowReasoning] = useState(false);
   const [showScope, setShowScope] = useState(false);
-  // One branch-scoped attachment record. Removal, replacement or branch
-  // switching bumps the generation; a late upload completion whose
-  // generation no longer matches is discarded, never reinserted.
-  const [attachments, setAttachments] = useState<AttachedList>([]);
-  const attachGeneration = useRef(0);
-  const [attachError, setAttachError] = useState<string | null>(null);
-  // True from submit() until the server acknowledges (or rejects) the turn.
-  // Blocks duplicate submits; the composer clears only on acceptance.
   const [submitPending, setSubmitPending] = useState(false);
 
-  // Shared multi-file intake for the file input, paste and drag/drop.
-  // Bounded concurrency (2), per-item retry, late completions ignored by
-  // branch generation AND client id AND attempt number.
-  const intakeFiles = useCallback(
-    async (files: File[]) => {
-      const baseGeneration = attachGeneration.current;
-      const items: AttachedFile[] = files.map((file) => ({
-        clientId: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        generation: baseGeneration,
-        file,
-        phase: "uploading",
-        attachmentId: null,
-      }));
-      setAttachments((list) => [...list, ...items]);
-      const attempts = new Map<string, number>();
-      const uploadOne = async (item: AttachedFile): Promise<void> => {
-        const attempt = (attempts.get(item.clientId) ?? 0) + 1;
-        attempts.set(item.clientId, attempt);
-        try {
-          const result = await onAttach!(item.file);
-          // Keep the item only if: same branch generation, still in the list,
-          // and this is the latest attempt for it.
-          setAttachments((list) => {
-            if (attachGeneration.current !== baseGeneration) return list;
-            if (!list.some((a) => a.clientId === item.clientId)) return list;
-            return list.map((a) =>
-              a.clientId === item.clientId && (attempts.get(item.clientId) ?? 0) === attempt
-                ? { ...a, phase: result?.attachmentId ? "ready" : "error", attachmentId: result?.attachmentId ?? null, error: result?.attachmentId ? undefined : "Upload produced no attachment ID" }
-                : a,
-            );
-          });
-          if (!result?.attachmentId) setAttachError(`Upload failed: ${item.file.name}`);
-        } catch (err) {
-          setAttachments((list) => {
-            if (attachGeneration.current !== baseGeneration) return list;
-            if (!list.some((a) => a.clientId === item.clientId)) return list;
-            return list.map((a) =>
-              a.clientId === item.clientId && (attempts.get(item.clientId) ?? 0) === attempt
-                ? { ...a, phase: "error", attachmentId: null, error: String(err) }
-                : a,
-            );
-          });
-          setAttachError(`${item.file.name}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      };
-      // Bounded concurrency: two uploads at a time.
-      const queue = [...items];
-      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
-        while (queue.length > 0) {
-          const item = queue.shift();
-          if (!item) break;
-          await uploadOne(item);
-        }
-      });
-      await Promise.all(workers);
-    },
-    [onAttach],
-  );
-  // The composer only renders upload affordances when onAttach is provided;
-  // intake without it is a no-op.
-  const intake = onAttach ? intakeFiles : undefined;
+  const {
+    attachments,
+    attachError,
+    intakeFiles: intake,
+    removeAttachment,
+    retryAttachment,
+    snapshotGeneration,
+    clearIfUnchanged,
+  } = useBranchAttachments(branchId, onAttach);
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const composing = useRef(false);
 
-  // Restore the saved draft when the branch changes. Drafts restore text
-  // only — a hidden attachment ID is never reinstated from a draft; the
-  // attachment record itself stays branch-scoped in memory.
+  // §1 B / §6.1: Hold ONE idempotency key per submitted draft snapshot across
+  // uncertain network retries. Changing any part of the snapshot (or server
+  // acceptance) mints a fresh key.
+  const pendingKeyRef = useRef<{ snapshot: string; key: string } | null>(null);
+
+  // Restore the saved draft when the branch changes.
   useEffect(() => {
     let cancelled = false;
-    // Switching branches invalidates any pending upload: bump the generation
-    // and drop the record so a late completion can never reinsert it.
-    attachGeneration.current += 1;
-    setAttachments([]);
-    setAttachError(null);
+    pendingKeyRef.current = null;
     if (!branchId) return;
-    api.listDrafts()
+    api
+      .listDrafts()
       .then((res) => {
         if (!cancelled) {
           const mine = res.drafts.find((d) => d.branch_id === branchId);
@@ -170,56 +121,100 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
         }
       })
       .catch(() => {});
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [branchId]);
 
-  // Debounced draft save per branch (text only).
-  const setTextWithDraft = useCallback((value: string) => {
-    setText(value);
-    if (!branchId) return;
-    const timers = draftTimers;
-    const prev = timers.get(branchId);
-    if (prev) window.clearTimeout(prev);
-    timers.set(branchId, window.setTimeout(() => {
-      void api.saveDraft(branchId, value).catch(() => {});
-    }, 500));
-  }, [branchId]);
+  const setTextWithDraft = useCallback(
+    (value: string) => {
+      setText(value);
+      if (!branchId) return;
+      const prev = draftTimers.get(branchId);
+      if (prev) window.clearTimeout(prev);
+      draftTimers.set(
+        branchId,
+        window.setTimeout(() => {
+          void api.saveDraft(branchId, value).catch(() => {});
+        }, 500),
+      );
+    },
+    [branchId],
+  );
 
   const submit = useCallback(() => {
     const trimmed = text.trim();
-    // Send is blocked while an upload is pending or failed, while a previous
-    // submit is in flight, while streaming, or while disabled.
     if (!trimmed || isStreaming || disabled || submitPending) return;
-    // Block send while ANY included item is pending or failed; ready items
-    // go out in their displayed order.
     if (attachments.some((a) => a.phase !== "ready")) return;
+
     const attachmentIds = attachments
       .filter((a) => a.phase === "ready" && a.attachmentId)
-      .map((a) => a.attachmentId!) as string[];
+      .map((a) => a.attachmentId!);
+    const useSubagents = subagentsAvailable && subagents;
     const submittedText = trimmed;
-    const submittedGeneration = attachGeneration.current;
+    const submittedGeneration = snapshotGeneration();
+
+    const snapshot = JSON.stringify({
+      branchId: branchId ?? null,
+      text: submittedText,
+      effort,
+      detail,
+      workScope,
+      attachmentIds,
+      pickedSourceIds: pickedSourceIds ?? [],
+      useSubagents,
+    });
+    const idempotencyKey =
+      pendingKeyRef.current && pendingKeyRef.current.snapshot === snapshot
+        ? pendingKeyRef.current.key
+        : newIdempotencyKey();
+    pendingKeyRef.current = { snapshot, key: idempotencyKey };
+
     setSubmitPending(true);
-    void onSubmit(submittedText, effort, detail, workScope, attachmentIds, subagents && subagentsEnabled)
+    void onSubmit({
+      text: submittedText,
+      effort,
+      detail,
+      workScope,
+      attachmentIds,
+      useSubagents,
+      idempotencyKey,
+    })
       .then((result) => {
         if (result.outcome === "accepted") {
-          // Clear the composer only for content the server accepted, and only
-          // if the user has not typed a new draft since sending.
+          pendingKeyRef.current = null;
           setText((current) => (current === submittedText ? "" : current));
-          if (attachGeneration.current === submittedGeneration) {
-            attachGeneration.current += 1;
-            setAttachments([]);
-          }
+          clearIfUnchanged(submittedGeneration);
           if (branchId) void api.saveDraft(branchId, "").catch(() => {});
           if (textareaRef.current) textareaRef.current.style.height = "auto";
+        } else if (result.outcome === "rejected") {
+          // Definitive server rejection (4xx): clear key so next edited send gets a fresh one.
+          pendingKeyRef.current = null;
         }
-        // rejected/uncertain: text, attachments and draft stay for retry.
+        // outcome === "uncertain": keep pendingKeyRef so identical retry reuses the same key!
       })
       .finally(() => setSubmitPending(false));
-  }, [text, effort, detail, workScope, isStreaming, disabled, submitPending, onSubmit, branchId, attachments]);
+  }, [
+    text,
+    effort,
+    detail,
+    workScope,
+    isStreaming,
+    disabled,
+    submitPending,
+    onSubmit,
+    branchId,
+    attachments,
+    pickedSourceIds,
+    subagents,
+    subagentsAvailable,
+    snapshotGeneration,
+    clearIfUnchanged,
+  ]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (composing.current) return; // Respect IME composition.
+      if (composing.current) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         submit();
@@ -232,7 +227,6 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
     [submit],
   );
 
-  // Auto-resize textarea.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -240,7 +234,6 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [text]);
 
-  // Close popovers on outside click.
   useEffect(() => {
     const handler = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
@@ -258,22 +251,22 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
         value={text}
         onChange={(e) => setTextWithDraft(e.target.value)}
         onKeyDown={handleKeyDown}
-        onCompositionStart={() => { composing.current = true; }}
-        onCompositionEnd={() => { composing.current = false; }}
+        onCompositionStart={() => {
+          composing.current = true;
+        }}
+        onCompositionEnd={() => {
+          composing.current = false;
+        }}
         onPaste={(e) => {
-          // Clipboard attachments (screenshots, files) use the same intake;
-          // plain text paste stays native.
           const files = Array.from(e.clipboardData?.files ?? []);
           if (files.length === 0) return;
           e.preventDefault();
-          setAttachError(null);
           void intake?.(files);
         }}
         onDrop={(e) => {
           const files = Array.from(e.dataTransfer?.files ?? []);
           if (files.length === 0) return;
           e.preventDefault();
-          setAttachError(null);
           void intake?.(files);
         }}
         onDragOver={(e) => {
@@ -290,15 +283,15 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
             <span key={item.clientId} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               📎 {item.file.name}
               {item.phase === "uploading" ? " (uploading…)" : item.phase === "error" ? " (failed)" : ""}
+              {item.phase === "error" && (
+                <button className="icon-btn" aria-label={`Retry upload ${item.file.name}`} onClick={() => retryAttachment(item)}>
+                  ↻
+                </button>
+              )}
               <button
                 className="icon-btn"
                 aria-label={`Remove attachment ${item.file.name}`}
-                onClick={() => {
-                  // Invalidate the item's generation so a completion landing
-                  // after removal is discarded even if state lags a frame.
-                  attachGeneration.current += 1;
-                  setAttachments((list) => list.filter((a) => a.clientId !== item.clientId));
-                }}
+                onClick={() => removeAttachment(item.clientId)}
               >
                 ✕
               </button>
@@ -306,7 +299,11 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
           ))}
         </div>
       )}
-      {attachError && <div className="error-banner" role="alert">{attachError}</div>}
+      {attachError && (
+        <div className="error-banner" role="alert">
+          {attachError}
+        </div>
+      )}
       <div className="composer-controls">
         <div style={{ position: "relative" }}>
           <button
@@ -323,7 +320,9 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
                 <span className="popover-label">Effort</span>
                 <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Reasoning effort">
                   {EFFORT_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>{o.label}</option>
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -331,7 +330,9 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
                 <span className="popover-label">Response detail</span>
                 <select value={detail} onChange={(e) => setDetail(e.target.value)} aria-label="Response detail">
                   {DETAIL_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>{o.label}</option>
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -358,7 +359,10 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
                   key={o.value}
                   className="btn ghost"
                   style={{ width: "100%", justifyContent: "flex-start" }}
-                  onClick={() => { setWorkScope(o.value); setShowScope(false); }}
+                  onClick={() => {
+                    setWorkScope(o.value);
+                    setShowScope(false);
+                  }}
                 >
                   {o.label}
                 </button>
@@ -367,10 +371,10 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
           )}
         </div>
 
-        {onToggleSubagents && (
+        {subagentsAvailable && (
           <button
             className={"selector" + (subagents ? " subagents-on" : "")}
-            onClick={() => { setSubagents((v) => !v); onToggleSubagents(); }}
+            onClick={() => setSubagents((v) => !v)}
             aria-pressed={subagents}
             aria-label={`Subagents: ${subagents ? "on" : "off"}`}
             title="Allow this turn to spawn independent subagent investigations"
@@ -392,7 +396,6 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
               onChange={(e) => {
                 const files = Array.from(e.target.files ?? []);
                 if (files.length === 0) return;
-                setAttachError(null);
                 void intake?.(files);
                 if (fileInputRef.current) fileInputRef.current.value = "";
               }}

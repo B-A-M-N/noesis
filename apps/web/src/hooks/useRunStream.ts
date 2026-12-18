@@ -2,12 +2,25 @@ import { useRef, useCallback } from "react";
 import { openRunStream } from "../api.js";
 import type { RunEvent, Message } from "@noesis/contracts";
 
+export interface SubagentActivityItem {
+  callId: string;
+  childRunId?: string;
+  objective: string;
+  modelId?: string | null;
+  status: "running" | "completed" | "declined" | "interrupted" | "timed_out" | "truncated" | "failed" | "cancelled";
+  startedAt: number;
+  durationMs?: number;
+  excerpt?: string | null;
+  usage?: { inputTokens: number; outputTokens: number } | null;
+}
+
 export interface RunStreamSlice {
   streamingMessageId: string | null;
   streamingText: string;
   activeRunId: string | null;
   runState: string;
   runStateVersion: number;
+  subagentActivity: SubagentActivityItem[];
 }
 
 export interface RunStreamOptions {
@@ -21,87 +34,199 @@ export interface RunStreamOptions {
 
 /**
  * One owner for the open run stream: placeholder insertion, delta append,
- * status/version reconciliation, terminal close and cleanup. Each
- * subscribeToRun call closes the previous stream first, so a late event from
- * chat A cannot alter chat B.
+ * subagent activity tracking, status/version reconciliation, terminal close
+ * and cleanup. Each subscribeToRun call closes the previous stream first and
+ * pins the subscribed chatId so a late event from chat A can never alter chat B.
  */
 export function useRunStream(options: RunStreamOptions) {
   const { patch, setMessages, getChatId, getBranchId } = options;
   const cleanupRef = useRef<(() => void) | null>(null);
 
-  const subscribeToRun = useCallback((runId: string, messageId: string, stateVersion = 0) => {
-    cleanupRef.current?.();
-    patch((s) => ({
-      ...s,
-      streamingMessageId: messageId,
-      streamingText: "",
-      activeRunId: runId,
-      runState: "running",
-      runStateVersion: stateVersion,
-    }));
-    setMessages((messages) =>
-      messages.some((m) => m.id === messageId)
-        ? messages
-        : [
-            ...messages,
-            {
-              id: messageId,
-              chatId: getChatId() ?? "",
-              branchId: getBranchId() ?? "",
-              parentId: null,
-              role: "assistant",
-              content: "",
-              status: "streaming",
-              createdAt: new Date().toISOString(),
-            } as Message,
-          ],
-    );
+  const subscribeToRun = useCallback(
+    (runId: string, messageId: string, stateVersion = 0) => {
+      cleanupRef.current?.();
+      const subscribedChatId = getChatId();
 
-    const cleanup = openRunStream(
-      runId,
-      (event: RunEvent) => {
-        switch (event.type) {
-          case "response.delta":
-            patch((s) => ({ ...s, streamingText: s.streamingText + (event as { text: string }).text }));
-            break;
-          case "status":
-            patch((s) => ({
-              ...s,
-              runState: (event as { state: string }).state,
-              runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0),
-            }));
-            break;
-          case "terminal": {
-            const terminal = event as { state: string; finalMessageId?: string | null };
-            cleanupRef.current?.();
-            cleanupRef.current = null;
-            patch((s) => {
-              const finalId = terminal.finalMessageId ?? s.streamingMessageId;
-              const finalText = finalId === s.streamingMessageId ? s.streamingText : null;
-              if (finalId != null && finalText != null && finalText.length > 0) {
-                setMessages((messages) =>
-                  messages.map((m) =>
-                    m.id === finalId
-                      ? { ...m, content: finalText, status: terminal.state === "completed" ? "complete" : terminal.state === "cancelled" ? "cancelled" : "partial" }
-                      : m,
-                  ),
+      patch((s) => ({
+        ...s,
+        streamingMessageId: messageId,
+        streamingText: "",
+        activeRunId: runId,
+        runState: "running",
+        runStateVersion: stateVersion,
+        subagentActivity: [],
+      }));
+      setMessages((messages) =>
+        messages.some((m) => m.id === messageId)
+          ? messages
+          : [
+              ...messages,
+              {
+                id: messageId,
+                chatId: subscribedChatId ?? "",
+                branchId: getBranchId() ?? "",
+                parentId: null,
+                role: "assistant",
+                content: "",
+                status: "streaming",
+                createdAt: new Date().toISOString(),
+              } as Message,
+            ],
+      );
+
+      const cleanup = openRunStream(
+        runId,
+        (event: RunEvent) => {
+          // Reject late events if the user navigated to a different chat.
+          if (subscribedChatId && getChatId() !== subscribedChatId) return;
+
+          switch (event.type) {
+            case "response.delta":
+              patch((s) => ({ ...s, streamingText: s.streamingText + (event as { text: string }).text }));
+              break;
+            case "status":
+              patch((s) => ({
+                ...s,
+                runState: (event as { state: string }).state,
+                runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0),
+              }));
+              break;
+            case "subagent.started": {
+              const ev = event as { callId: string; objective: string; modelId?: string | null };
+              patch((s) => {
+                if (s.subagentActivity.some((a) => a.callId === ev.callId)) return s;
+                return {
+                  ...s,
+                  subagentActivity: [
+                    ...s.subagentActivity,
+                    {
+                      callId: ev.callId,
+                      objective: ev.objective,
+                      modelId: ev.modelId ?? null,
+                      status: "running",
+                      startedAt: Date.now(),
+                    },
+                  ],
+                };
+              });
+              break;
+            }
+            case "subagent.child_run": {
+              const ev = event as { callId?: string; childRunId: string; modelId?: string | null; objective?: string };
+              patch((s) => {
+                const idx = s.subagentActivity.findIndex(
+                  (a) => (ev.callId && a.callId === ev.callId) || (!a.childRunId && a.status === "running"),
                 );
-              }
-              return { ...s, runState: terminal.state, activeRunId: null };
-            });
-            break;
+                if (idx === -1) {
+                  return {
+                    ...s,
+                    subagentActivity: [
+                      ...s.subagentActivity,
+                      {
+                        callId: ev.callId ?? ev.childRunId,
+                        childRunId: ev.childRunId,
+                        objective: ev.objective ?? "Subagent task",
+                        modelId: ev.modelId ?? null,
+                        status: "running",
+                        startedAt: Date.now(),
+                      },
+                    ],
+                  };
+                }
+                const next = [...s.subagentActivity];
+                next[idx] = { ...next[idx]!, childRunId: ev.childRunId, modelId: ev.modelId ?? next[idx]!.modelId };
+                return { ...s, subagentActivity: next };
+              });
+              break;
+            }
+            case "subagent.result": {
+              const ev = event as {
+                callId?: string;
+                childRunId: string;
+                ok: boolean;
+                outcome?: SubagentActivityItem["status"];
+                excerpt?: string | null;
+                usage?: { inputTokens: number; outputTokens: number } | null;
+              };
+              patch((s) => ({
+                ...s,
+                subagentActivity: s.subagentActivity.map((a) =>
+                  a.childRunId === ev.childRunId || (ev.callId && a.callId === ev.callId)
+                    ? {
+                        ...a,
+                        childRunId: ev.childRunId,
+                        status: ev.outcome ?? (ev.ok ? "completed" : "failed"),
+                        excerpt: ev.excerpt ?? a.excerpt,
+                        usage: ev.usage ?? a.usage,
+                      }
+                    : a,
+                ),
+              }));
+              break;
+            }
+            case "subagent.finished": {
+              const ev = event as {
+                callId: string;
+                childRunId?: string;
+                durationMs: number;
+                ok: boolean;
+                outcome?: SubagentActivityItem["status"];
+              };
+              patch((s) => ({
+                ...s,
+                subagentActivity: s.subagentActivity.map((a) =>
+                  a.callId === ev.callId || (ev.childRunId && a.childRunId === ev.childRunId)
+                    ? {
+                        ...a,
+                        status: ev.outcome ?? (ev.ok ? "completed" : "failed"),
+                        durationMs: ev.durationMs,
+                      }
+                    : a,
+                ),
+              }));
+              break;
+            }
+            case "terminal": {
+              const terminal = event as { state: string; finalMessageId?: string | null };
+              cleanupRef.current?.();
+              cleanupRef.current = null;
+              patch((s) => {
+                const finalId = terminal.finalMessageId ?? s.streamingMessageId;
+                const finalText = finalId === s.streamingMessageId ? s.streamingText : null;
+                if (finalId != null && finalText != null && finalText.length > 0) {
+                  setMessages((messages) =>
+                    messages.map((m) =>
+                      m.id === finalId
+                        ? {
+                            ...m,
+                            content: finalText,
+                            status:
+                              terminal.state === "completed"
+                                ? "complete"
+                                : terminal.state === "cancelled"
+                                  ? "cancelled"
+                                  : "partial",
+                          }
+                        : m,
+                    ),
+                  );
+                }
+                return { ...s, runState: terminal.state, activeRunId: null };
+              });
+              break;
+            }
+            default:
+              break;
           }
-          default:
-            break;
-        }
-      },
-      () => {
-        // Reconnect is attempted internally; a permanent failure surfaces a
-        // soft error without clearing the partial answer.
-      },
-    );
-    cleanupRef.current = cleanup;
-  }, [patch, setMessages, getChatId, getBranchId]);
+        },
+        () => {
+          // Reconnect is attempted internally; a permanent failure preserves partial answer.
+        },
+      );
+      cleanupRef.current = cleanup;
+    },
+    [patch, setMessages, getChatId, getBranchId],
+  );
 
   return { subscribeToRun, cleanupRef };
 }

@@ -1,0 +1,126 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+export interface AttachedFile {
+  /** Stable client-side id; survives re-render and identifies one item. */
+  clientId: string;
+  /** Monotonic upload generation; invalidated on remove/replace/branch change. */
+  generation: number;
+  file: File;
+  phase: "uploading" | "ready" | "error";
+  attachmentId: string | null;
+  error?: string;
+}
+
+/**
+ * Branch-scoped attachment upload lifecycle extracted from Composer (§6.1).
+ * Bounded concurrency (2), per-item retry, late completions discarded by
+ * branch generation + clientId + attempt counter.
+ */
+export function useBranchAttachments(
+  branchId: string | null | undefined,
+  onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>,
+) {
+  const [attachments, setAttachments] = useState<AttachedFile[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const attachGeneration = useRef(0);
+
+  // Switching branches invalidates any in-flight upload.
+  useEffect(() => {
+    attachGeneration.current += 1;
+    setAttachments([]);
+    setAttachError(null);
+  }, [branchId]);
+
+  const intakeFiles = useCallback(
+    async (files: File[]) => {
+      if (!onAttach || files.length === 0) return;
+      const baseGeneration = attachGeneration.current;
+      const items: AttachedFile[] = files.map((file) => ({
+        clientId: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        generation: baseGeneration,
+        file,
+        phase: "uploading",
+        attachmentId: null,
+      }));
+      setAttachments((list) => [...list, ...items]);
+      const attempts = new Map<string, number>();
+
+      const uploadOne = async (item: AttachedFile): Promise<void> => {
+        const attempt = (attempts.get(item.clientId) ?? 0) + 1;
+        attempts.set(item.clientId, attempt);
+        try {
+          const result = await onAttach(item.file);
+          setAttachments((list) => {
+            if (attachGeneration.current !== baseGeneration) return list;
+            if (!list.some((a) => a.clientId === item.clientId)) return list;
+            return list.map((a) =>
+              a.clientId === item.clientId && (attempts.get(item.clientId) ?? 0) === attempt
+                ? {
+                    ...a,
+                    phase: result?.attachmentId ? "ready" : "error",
+                    attachmentId: result?.attachmentId ?? null,
+                    error: result?.attachmentId ? undefined : "Upload produced no attachment ID",
+                  }
+                : a,
+            );
+          });
+          if (!result?.attachmentId) setAttachError(`Upload failed: ${item.file.name}`);
+        } catch (err) {
+          setAttachments((list) => {
+            if (attachGeneration.current !== baseGeneration) return list;
+            if (!list.some((a) => a.clientId === item.clientId)) return list;
+            return list.map((a) =>
+              a.clientId === item.clientId && (attempts.get(item.clientId) ?? 0) === attempt
+                ? { ...a, phase: "error", attachmentId: null, error: String(err) }
+                : a,
+            );
+          });
+          setAttachError(`${item.file.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      };
+
+      const queue = [...items];
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          await uploadOne(item);
+        }
+      });
+      await Promise.all(workers);
+    },
+    [onAttach],
+  );
+
+  const removeAttachment = useCallback((clientId: string) => {
+    setAttachments((list) => list.filter((a) => a.clientId !== clientId));
+    setAttachError(null);
+  }, []);
+
+  const retryAttachment = useCallback(
+    (item: AttachedFile) => {
+      setAttachments((list) => list.filter((a) => a.clientId !== item.clientId));
+      void intakeFiles([item.file]);
+    },
+    [intakeFiles],
+  );
+
+  const snapshotGeneration = useCallback(() => attachGeneration.current, []);
+
+  const clearIfUnchanged = useCallback((submittedGeneration: number) => {
+    if (attachGeneration.current === submittedGeneration) {
+      attachGeneration.current += 1;
+      setAttachments([]);
+    }
+  }, []);
+
+  return {
+    attachments,
+    attachError,
+    intakeFiles: onAttach ? intakeFiles : undefined,
+    removeAttachment,
+    retryAttachment,
+    snapshotGeneration,
+    clearIfUnchanged,
+  };
+}

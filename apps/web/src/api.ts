@@ -1,4 +1,4 @@
-import type { Chat, Message, RunEvent, RunView, EffortSelection } from "@noesis/contracts";
+import { RUN_EVENT_TYPES, type Chat, type Message, type RunEvent, type RunView, type EffortSelection } from "@noesis/contracts";
 
 const BASE = "/api/v1";
 
@@ -110,6 +110,9 @@ export const api = {
 
   listConnections: () => request<ConnectionListResponse>("/connections"),
   createConnection: (body: Record<string, unknown>) => request<{ connection: Record<string, unknown> }>("/connections", { method: "POST", body: JSON.stringify(body) }),
+  updateConnection: (id: string, patch: Record<string, unknown>) =>
+    request<{ connection: Record<string, unknown> }>(`/connections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteConnection: (id: string) => request<{ ok: boolean }>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listProviderPresets: () => request<{ presets: Array<{ id: string; label: string; kind: string; baseUrl: string; requiresKey: boolean; local: boolean; hint: string }> }>("/provider-presets"),
   testConnection: (body: Record<string, unknown>) => request<{ ok: boolean; models?: string[]; error?: string; inferenceTested?: boolean }>("/connections/test", { method: "POST", body: JSON.stringify(body) }),
   saveConnectionModels: (id: string, body: Record<string, unknown>) =>
@@ -141,20 +144,22 @@ export const api = {
   getDocuments: (id: string) => request<{ document: Record<string, unknown>; revisions: Array<Record<string, unknown>> }>(`/documents/${encodeURIComponent(id)}`),
   exportDocument: (id: string, format: string) => request<Record<string, unknown>>(`/documents/${encodeURIComponent(id)}/export?format=${format}`),
 
-  getContext: (chatId: string) => request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context`),
+  getContext: (chatId: string, branchId?: string) =>
+    request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
+  previewContext: (chatId: string, body: Record<string, unknown>) =>
+    request<{ preview: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context/preview`, { method: "POST", body: JSON.stringify(body) }),
+
+  listPromptPresets: () => request<{ presets: Array<{ id: string; name: string; content: string }> }>("/prompt-presets"),
+  createPromptPreset: (name: string, content: string) =>
+    request<{ preset: { id: string; name: string; content: string } }>("/prompt-presets", { method: "POST", body: JSON.stringify({ name, content }) }),
+  deletePromptPreset: (id: string) => request<{ ok: boolean }>(`/prompt-presets/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 /** Open an EventSource for a run, reconnecting with Last-Event-ID.
  * The server emits named frames (`event: <type>`) whose data is one validated
- * event object `{ seq, type, at, payload }`. Listeners are registered for
- * every contract event name plus the default channel; one cursor per run;
- * replay is deduplicated by seq; the stream closes on terminal, navigation
- * or permanent errors. */
-const RUN_EVENT_NAMES = [
-  "status", "response.delta", "tool.started", "tool.finished", "evidence.added",
-  "question.added", "claim.added", "decision.recorded", "usage", "input.required",
-  "document.revised", "activity", "terminal",
-] as const;
+ * event object `{ seq, type, at, payload }`. Listeners are derived directly
+ * from the public contract (`RUN_EVENT_TYPES`) so client and server never drift. */
+export const RUN_EVENT_NAMES = RUN_EVENT_TYPES;
 
 export function openRunStream(runId: string, onEvent: (event: RunEvent) => void, onError?: () => void): () => void {
   let lastSeq = 0;
