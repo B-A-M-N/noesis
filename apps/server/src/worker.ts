@@ -165,6 +165,9 @@ export class RunWorker {
             }),
           );
 
+      // Per-request alias map: model-visible names to exact server+tool.
+      const toolAliasMap = this.buildToolAliasMap();
+
       const dispatch: DispatchRequest = {
         messages,
         tools: this.dispatchTools(run.branch_id),
@@ -249,7 +252,8 @@ export class RunWorker {
           }
         }
 
-        this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ?, usage_json = ? WHERE id = ?").run(new Date().toISOString(), JSON.stringify(usage), attemptId);
+        // Receipt: clears the unknown flag — this call's outcome is known.
+        this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ?, usage_json = ?, outcome_unknown = 0 WHERE id = ?").run(new Date().toISOString(), JSON.stringify(usage), attemptId);
 
         // A user cancellation wins over a provider completion: keep the
         // partial output visible and schedule nothing further.
@@ -267,18 +271,17 @@ export class RunWorker {
 
         // Persist the assistant tool-call turn before execution so results
         // correlate by ID across restarts.
-        convo.push({
-          role: "assistant",
-          parts: [
-            ...(roundText ? [{ kind: "text" as const, text: roundText }] : []),
-            ...[...pendingCalls].map(([callId, call]) => ({
-              kind: "tool_call" as const,
-              id: callId,
-              name: call.name,
-              arguments: this.safeParseArgs(call.args),
-            })),
-          ],
-        });
+        const assistantParts = [
+          ...(roundText ? [{ kind: "text" as const, text: roundText }] : []),
+          ...[...pendingCalls].map(([callId, call]) => ({
+            kind: "tool_call" as const,
+            id: callId,
+            name: call.name,
+            arguments: this.safeParseArgs(call.args),
+          })),
+        ];
+        convo.push({ role: "assistant", parts: assistantParts });
+        this.persistMessageParts(assistantMessageId, assistantParts);
 
         // Execute approved tool calls; grant recheck happens inside callTool.
         let executed = 0;
@@ -295,8 +298,11 @@ export class RunWorker {
             continue;
           }
           const namespaced = call.name.includes(":") ? call.name : null;
-          const serverId = namespaced ? namespaced.slice(0, namespaced.indexOf(":")) : null;
-          const toolName = namespaced ? namespaced.slice(namespaced.indexOf(":") + 1) : call.name;
+          // Resolve through the per-request alias map only. A manufactured
+          // or unknown name never reaches a server.
+          const resolved = namespaced ? toolAliasMap.get(namespaced) : null;
+          const serverId = resolved?.serverId ?? null;
+          const toolName = resolved?.toolName ?? (namespaced ? namespaced.slice(namespaced.indexOf(":") + 1) : call.name);
           // Malformed arguments are rejected, never executed with empty
           // arguments. The model sees the rejection as the tool result.
           let parsed: Record<string, unknown> | null = null;
@@ -319,9 +325,11 @@ export class RunWorker {
           }
           const startedAt = Date.now();
           this.appendEvent(runId, seq++, "tool.started", { callId, tool: toolName, serverId, argumentsDigest: sha256(call.args).slice(0, 16) });
+          // Single atomic reservation per call: the alias-map resolution IS
+          // the authorization to execute. No second counting path.
           const result = serverId
             ? await this.ctx.mcp.callTool(serverId, toolName, parsed, controller.signal)
-            : { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `Tool "${toolName}" has no resolvable server; approve it through MCP discovery` };
+            : { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `Tool "${toolName}" has no resolvable approved server; approve it through MCP discovery` };
           consumed.toolReads += 1;
           executed += 1;
           repo.updateRunConsumed(runId, consumed);
@@ -336,6 +344,9 @@ export class RunWorker {
           });
         }
         convo.push(...toolResults);
+        // Results persist against the same assistant message part list, keyed
+        // by call ID, so a restart never re-executes a settled call.
+        this.appendMessageParts(assistantMessageId, toolResults.flatMap((m) => m.parts));
         // Invalid JSON can poison provider protocol state; re-dispatch only
         // if every call was either valid or budget-blocked (both carry a
         // usable tool result), and there is budget left for synthesis.
@@ -894,28 +905,58 @@ export class RunWorker {
 
   /** Approved MCP tools bound to this branch's chat scope, as dispatch tool schemas. */
   private dispatchTools(_branchId: string): DispatchRequest["tools"] {
-    // Discovery is connection-scoped, not per-branch, in this release; only
-    // approved tools are exposed. Bounded to the approved set.
+    // Only the public approvedTools() surface is used; the private discovery
+    // cache is never cast into. Disabled servers are excluded.
     const tools: DispatchRequest["tools"] = [];
     try {
       for (const config of this.ctx.mcp.listConfigs()) {
         if (config.disabled) continue;
-        const cached = this.ctx.mcp.getConfig(config.id);
-        void cached;
-        // Discovery may not be cached yet; only expose previously discovered
-        // and approved tools. The synchronous path cannot await discovery
-        // here, so tools discovered earlier are included.
-        const discovery = (this.ctx.mcp as unknown as { discoveryCache?: Map<string, { tools: Array<{ name: string; approved: boolean; description: string; inputSchema: Record<string, unknown> }> }> }).discoveryCache?.get(config.id);
-        if (!discovery) continue;
-        for (const tool of discovery.tools) {
-          if (!tool.approved) continue;
-          tools.push({ name: `${config.id}:${tool.name}`, description: tool.description, inputSchema: tool.inputSchema });
+        for (const tool of this.ctx.mcp.approvedTools(config.id)) {
+          tools.push({ name: tool.namespacedName, description: tool.description, inputSchema: tool.inputSchema });
         }
       }
     } catch {
       // MCP unavailable: dispatch without tools.
     }
     return tools;
+  }
+
+  /**
+   * Build the per-request alias map for this dispatch: provider-safe aliases
+   * (namespaced names) to the exact server and tool. The model can only
+   * select among these; it can never choose a server by manufacturing a name.
+   */
+  private buildToolAliasMap(): Map<string, { serverId: string; toolName: string }> {
+    const map = new Map<string, { serverId: string; toolName: string }>();
+    try {
+      for (const config of this.ctx.mcp.listConfigs()) {
+        if (config.disabled) continue;
+        for (const tool of this.ctx.mcp.approvedTools(config.id)) {
+          // Collision check: identical namespaced names across configs must
+          // not silently alias to one server.
+          if (map.has(tool.namespacedName)) continue;
+          map.set(tool.namespacedName, { serverId: config.id, toolName: tool.name });
+        }
+      }
+    } catch {
+      // MCP unavailable: empty map.
+    }
+    return map;
+  }
+
+  /** Store or replace the structured tool-call parts of the assistant message. */
+  private persistMessageParts(messageId: string, parts: Array<Record<string, unknown>>): void {
+    this.ctx.db
+      .prepare("UPDATE messages SET parts_json = ? WHERE id = ?")
+      .run(JSON.stringify(parts), messageId);
+  }
+
+  /** Append parts (tool results) to an assistant message's part list. */
+  private appendMessageParts(messageId: string, extra: Array<Record<string, unknown>>): void {
+    if (extra.length === 0) return;
+    const row = this.ctx.db.prepare("SELECT parts_json FROM messages WHERE id = ?").get(messageId) as { parts_json: string | null } | undefined;
+    const existing = row?.parts_json ? (JSON.parse(row.parts_json) as Array<Record<string, unknown>>) : [];
+    this.persistMessageParts(messageId, [...existing, ...extra]);
   }
 
   private primaryUserId(): string {

@@ -317,6 +317,12 @@ describe("MCP tool loop", () => {
       // Final answer is rendered on the message, not raw tool output.
       const msgs = handles.db.prepare("SELECT content FROM messages WHERE chat_id = ? AND role = 'assistant' ORDER BY created_at").all(chat.id) as Array<{ content: string }>;
       expect(msgs.some((m) => m.content.includes("TOOLANSWER"))).toBe(true);
+      // The correlated call/result pair is persisted by ID for restart recovery.
+      const partsRows = handles.db
+        .prepare("SELECT parts_json FROM messages WHERE chat_id = ? AND parts_json IS NOT NULL").all(chat.id) as Array<{ parts_json: string }>;
+      const allParts = partsRows.map((m) => m.parts_json).join("");
+      expect(allParts.includes("tool_call"), "assistant tool_call part persisted").toBe(true);
+      expect(allParts.includes("tool_result"), "matching tool_result part persisted").toBe(true);
     } finally {
       child.kill("SIGTERM");
       await handles.mcp.disconnectAll();

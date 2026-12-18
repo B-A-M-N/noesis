@@ -544,6 +544,15 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    up: (db) => {
+      // Correlated tool-call/tool-result parts persist on messages so a run
+      // can resume across restarts and the transcript can show tool activity
+      // without reconstructing from events.
+      db.exec(`ALTER TABLE messages ADD COLUMN parts_json TEXT;`);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */
