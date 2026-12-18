@@ -1,11 +1,13 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
 import { createHash } from "node:crypto";
-import type { z } from "zod";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   BootstrapRequest, LoginRequest, TurnRequest, BranchRequest, RunActionRequest,
   CreateConnectionRequest, TestConnectionRequest, CreateSourceRequest, RefreshSourceRequest,
   McpAddServerRequest, McpToolCallRequest, CreateDocumentRequest, ReviseDocumentRequest,
   ExportDocumentRequest, EffortPreferenceRequest, CompareRequest, SearchRequest, PinRequest, CreateChatRequest,
+  GrantRequest, CreateProjectRequest,
+  EffortRequest, Detail,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
 import { createAdapter } from "@noesis/providers";
@@ -192,12 +194,34 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const branch = repo.getBranch(branchId);
     if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
 
+    // Referenced objects must exist: a turn naming missing attachments or
+    // sources would freeze a run that cannot honor its declared inputs.
+    for (const sourceId of body.sourceScopeIds) {
+      if (!ctx.sources.getSource(sourceId)) return notFound(reply, `Source ${sourceId} not found`);
+    }
+    for (const attachmentId of body.attachmentIds) {
+      const row = ctx.db.prepare("SELECT id FROM attachments WHERE id = ?").get(attachmentId);
+      if (!row) return notFound(reply, `Attachment ${attachmentId} not found`);
+    }
+
     const parentMessageId = body.parentMessageId ?? branch.head_message_id;
-    const userMessage = repo.appendMessage({
-      chatId: id, branchId, parentMessageId, role: "user", content: body.text, status: "complete",
+    // Atomically check the expected head, append, and advance the head.
+    const appended = repo.appendMessageAtHead({
+      chatId: id,
+      branchId,
+      expectedHeadMessageId: body.expectedHeadMessageId ?? parentMessageId,
+      role: "user",
+      content: body.text,
+      status: "complete",
       settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
     });
-    repo.setBranchHead(branchId, userMessage.id);
+    if (!appended.ok) {
+      return conflict(reply, "Branch head changed; reload and resubmit against the current head", {
+        expectedHead: body.expectedHeadMessageId ?? null,
+        actualHead: appended.actualHead,
+      });
+    }
+    const userMessage = appended.message;
 
     const connectionId = body.connectionId ?? (repo.listConnections()[0]?.["id"] as string | undefined) ?? null;
     const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
@@ -210,7 +234,9 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       responseAllowance: 4096,
     });
 
-    const budget = defaultBudgetFor(body.workScope);
+    const budget = body.budget
+      ? { ...defaultBudgetFor(body.workScope), ...body.budget }
+      : defaultBudgetFor(body.workScope);
     const run = repo.createRun({
       chatId: id, branchId, parentMessageId: userMessage.id, workScope: body.workScope,
       connectionId: connectionId ?? null, modelId, budget,
@@ -239,10 +265,75 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { id } = request.params as { id: string };
     const run = repo.getRun(id);
     if (!run) return notFound(reply, "Run not found");
-    const lastEventId = request.headers["last-event-id"];
-    const afterSeq = typeof lastEventId === "string" ? parseInt(lastEventId, 10) || 0 : 0;
-    const events = repo.listEvents(id, afterSeq);
-    return { events: events.map((e) => ({ seq: e.seq, type: e.type, at: e.at, payload: JSON.parse(e.payload_json) })), lastSeq: events.length > 0 ? events[events.length - 1]!.seq : afterSeq, hasMore: false };
+    const lastEventIdHeader = request.headers["last-event-id"];
+    const lastEventIdQuery = (request.query as { lastEventId?: string }).lastEventId;
+    const raw = typeof lastEventIdHeader === "string" ? lastEventIdHeader : lastEventIdQuery;
+    const afterSeq = Number.parseInt(raw ?? "0", 10) || 0;
+
+    reply.header("content-type", "text/event-stream; charset=utf-8");
+    reply.header("cache-control", "no-cache");
+    reply.header("connection", "keep-alive");
+    reply.header("x-accel-buffering", "no");
+
+    const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
+    let cursor = afterSeq;
+    let closed = false;
+    const close = () => { closed = true; };
+    request.raw.on("close", close);
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+
+    const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
+      reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
+    };
+
+    // Replay stored events from the cursor before streaming live updates.
+    const flush = (): number => {
+      const events = repo.listEvents(id, cursor);
+      for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
+      if (events.length > 0) cursor = events[events.length - 1]!.seq;
+      return events.length;
+    };
+
+    flush();
+
+    const runRow = () => repo.getRun(id);
+    // Stream live until terminal; already-terminal runs return after replay.
+    let current = runRow();
+    if (current && TERMINAL_STATES.has(current.state)) {
+      reply.raw.write(`retry: 2000\n\n`);
+      reply.raw.end();
+      return reply;
+    }
+
+    let polls = 0;
+    const timer = setInterval(() => {
+      try {
+        if (closed) { clearInterval(timer); return; }
+        flush();
+        current = runRow();
+        if (!current || TERMINAL_STATES.has(current.state)) {
+          // Final flush catches events appended after the last poll.
+          flush();
+          clearInterval(timer);
+          reply.raw.end();
+          return;
+        }
+        polls += 1;
+        if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
+        if (polls > 7200) { clearInterval(timer); reply.raw.end(); }
+      } catch {
+        clearInterval(timer);
+        reply.raw.end();
+      }
+    }, 250);
+
+    request.raw.on("close", () => clearInterval(timer));
+    return reply;
   });
 
   app.post("/api/v1/runs/:id/actions", async (request, reply) => {
@@ -268,9 +359,20 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         repo.appendEvent(id, repo.nextEventSeq(id), "activity", { summary: `Steering: ${body.steerText}` });
         ctx.db.prepare("UPDATE steps SET status = 'invalidated' WHERE run_id = ? AND status = 'pending'").run(id);
         break;
-      case "cancel":
+      case "cancel": {
         repo.updateRunState(id, "cancelled", run.state_version, "cancelled by user");
+        // Abort any in-flight provider stream the worker holds for this run.
+        ctx.cancelRun(id);
+        // Preserve partial output: mark the streaming assistant message.
+        const assistant = ctx.db
+          .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
+          .get(run.branch_id) as { id: string } | undefined;
+        if (assistant) {
+          ctx.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+        }
+        repo.appendEvent(id, repo.nextEventSeq(id), "terminal", { state: "cancelled", reason: "cancelled by user" });
         break;
+      }
       case "extend_budget": {
         if (!body.acknowledged) return unprocessable(reply, "Budget extension requires explicit acknowledgment");
         const consumed = JSON.parse(run.consumed_json) as Record<string, number>;
@@ -289,14 +391,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return { run: redactSecrets(repo.getRun(id)) };
   });
 
-  app.get("/api/v1/connections", async () => ({ connections: repo.listConnections().map(redactSecrets) }));
+  app.get("/api/v1/connections", async (request) => ({ connections: repo.listConnections(currentUser(request)).map(redactSecrets) }));
 
   app.post("/api/v1/connections", async (request, reply) => {
     const body = validate(CreateConnectionRequest, request.body, reply);
     if (!body) return;
     let secretRef: string | null = null;
     if (body.apiKey) secretRef = ctx.vault.encrypt(body.apiKey);
-    const id = repo.createConnection({ name: body.name, kind: body.kind, baseUrl: body.baseUrl, secretRef, modelIds: body.modelIds, defaultModelId: body.defaultModelId ?? null });
+    const id = repo.createConnection({ name: body.name, kind: body.kind, baseUrl: body.baseUrl, secretRef, modelIds: body.modelIds, defaultModelId: body.defaultModelId ?? null, ownerUserId: currentUser(request) });
     return reply.code(201).send({ connection: redactSecrets(repo.getConnection(id)) });
   });
 
@@ -357,7 +459,21 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     persistSource(ctx.db, record);
     const snapshot = await sources.ingest({ sourceId: record.id, bytes });
     persistSnapshot(ctx.db, ctx.blobs, snapshot);
-    return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues });
+    // Register the upload as a first-class attachment so turns can reference it.
+    const attachmentId = newId("att");
+    ctx.db.prepare(
+      "INSERT INTO attachments (id, chat_id, branch_id, message_id, filename, mime_type, byte_size, blob_ref, source_id, created_at) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      attachmentId,
+      (request.query as { chatId?: string }).chatId ?? null,
+      filename,
+      data.mimetype ?? null,
+      bytes.length,
+      snapshot.contentHash,
+      record.id,
+      new Date().toISOString(),
+    );
+    return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues, attachmentId });
   });
 
   app.post("/api/v1/sources/:id/refresh", async (request, reply) => {
@@ -366,10 +482,33 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     if (!body) return;
     const record = sources.getSource(id);
     if (!record) return notFound(reply, "Source not found");
-    return { source: record, refreshed: true };
+    const before = sources.latestSnapshot(id);
+    try {
+      const after = await sources.refresh(id, undefined, body.text ?? undefined, body.revision ?? null);
+      persistSnapshot(ctx.db, ctx.blobs, after);
+      const changed = !before || before.contentHash !== after.contentHash;
+      const versions = ctx.db.prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at").all(id) as Array<Record<string, unknown>>;
+      return {
+        source: { ...record, versions },
+        changed,
+        contentChanged: changed,
+        previousHash: before?.contentHash ?? null,
+        newHash: after.contentHash,
+      };
+    } catch (err) {
+      return unprocessable(reply, `Refresh failed: ${String(err)}`);
+    }
   });
 
   app.get("/api/v1/sources", async () => ({ sources: sources.listSources() }));
+
+  app.get("/api/v1/sources/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const record = sources.getSource(id);
+    if (!record) return notFound(reply, "Source not found");
+    const versions = ctx.db.prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at").all(id) as Array<Record<string, unknown>>;
+    return { source: { ...record, versions } };
+  });
 
   app.get("/api/v1/evidence/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -473,7 +612,74 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.post("/api/v1/compare", async (request, reply) => {
     const body = validate(CompareRequest, request.body, reply);
     if (!body) return;
-    return unprocessable(reply, "Compare requires a chat context; use POST /chats/:id/turns with two connections");
+    const userId = currentUser(request);
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(200).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+    if (body.connectionAId === body.connectionBId) {
+      return unprocessable(reply, "Compare requires two distinct connections");
+    }
+
+    const connA = repo.getConnection(body.connectionAId) as Record<string, unknown> | null;
+    const connB = repo.getConnection(body.connectionBId) as Record<string, unknown> | null;
+    if (!connA) return notFound(reply, "Connection A not found");
+    if (!connB) return notFound(reply, "Connection B not found");
+
+    // Resolve the shared parent snapshot: both sides fork from the same message.
+    if (!body.branchId) return notFound(reply, "Branch not found");
+    const branch = repo.getBranch(body.branchId);
+    if (!branch) return notFound(reply, "Branch not found");
+    const parentMessageId = body.parentMessageId ?? branch.head_message_id;
+    if (parentMessageId) {
+      const parent = repo.getMessage(parentMessageId);
+      if (!parent || parent.chat_id !== branch.chat_id) return notFound(reply, "Parent message not found");
+    }
+
+    const capability = { kind: "enum" as const, levels: ["low" as const, "medium" as const, "high" as const, "max" as const] };
+    const resolution = resolveReasoning({
+      capability, turnOverride: body.effort, workScope: "chat", detail: body.detail ?? "adaptive",
+      task: { extraction: false, explanation: false, complex: false, explicitDeep: false, evidenceInScope: body.sourceScopeIds.length > 0 },
+      responseAllowance: 4096,
+    });
+    const budget = defaultBudgetFor("chat");
+    const effortSelection = toEffortSelection(resolution);
+
+    const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
+    for (const side of [
+      { connectionId: body.connectionAId, modelId: body.modelAId, connection: connA },
+      { connectionId: body.connectionBId, modelId: body.modelBId, connection: connB },
+    ] as const) {
+      // Isolated sibling branch sharing the same parent snapshot.
+      const sibling = repo.createBranch(branch.chat_id, branch.id, parentMessageId);
+      const userMessage = repo.appendMessage({
+        chatId: branch.chat_id, branchId: sibling.id, parentMessageId,
+        role: "user", content: body.text, status: "complete",
+        settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: "chat", compare: true },
+      });
+      repo.setBranchHead(sibling.id, userMessage.id);
+      const run = repo.createRun({
+        chatId: branch.chat_id, branchId: sibling.id, parentMessageId: userMessage.id, workScope: "chat",
+        connectionId: side.connectionId, modelId: side.modelId, budget,
+        frozenInput: {
+          text: body.text, attachmentIds: [], sourceScopeIds: body.sourceScopeIds,
+          effortSelection, detail: resolution.effectiveDetail, workScope: "chat",
+          liveTools: body.liveTools,
+        },
+      });
+      ctx.enqueueRun(run.id);
+      const assistantMessage = repo.appendMessage({
+        chatId: branch.chat_id, branchId: sibling.id, parentMessageId: userMessage.id, role: "assistant", content: "", status: "streaming",
+        settings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: "chat", model: side.modelId, connectionId: side.connectionId, compare: true },
+      });
+      runs.push({ runId: run.id, messageId: assistantMessage.id, branchId: sibling.id, connectionId: side.connectionId, modelId: side.modelId });
+    }
+
+    const response = { runs, resolution: effortSelection, liveTools: body.liveTools };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(200).send(response);
   });
 
   app.post("/api/v1/pins", async (request, reply) => {
@@ -490,15 +696,27 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     return { settings: row ? redactSecrets(row) : null };
   });
 
-  app.put("/api/v1/settings", async (request) => {
-    const userId = currentUser(request); const body = request.body as Record<string, unknown>; const now = new Date().toISOString();
+  const SettingsUpdate = z.object({
+    theme: z.enum(["dark", "light", "system"]).optional(),
+    personalInstructions: z.string().max(50_000).optional(),
+    defaultEffort: EffortRequest.nullable().optional(),
+    defaultDetail: Detail.optional(),
+    sendOnEnter: z.boolean().optional(),
+    usageCapTokensPerDay: z.number().int().nonnegative().nullable().optional(),
+  });
+
+  app.put("/api/v1/settings", async (request, reply) => {
+    const userId = currentUser(request);
+    const body = validate(SettingsUpdate, request.body, reply);
+    if (!body) return;
+    const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"]; const values: unknown[] = [now];
-    if (body["theme"] != null) { fields.push("theme = ?"); values.push(body["theme"]); }
-    if (body["personalInstructions"] != null) { fields.push("personal_instructions = ?"); values.push(body["personalInstructions"]); }
-    if (body["defaultEffort"] !== undefined) { fields.push("default_effort = ?"); values.push(body["defaultEffort"]); }
-    if (body["defaultDetail"] != null) { fields.push("default_detail = ?"); values.push(body["defaultDetail"]); }
-    if (body["sendOnEnter"] != null) { fields.push("send_on_enter = ?"); values.push(body["sendOnEnter"] ? 1 : 0); }
-    if (body["usageCapTokensPerDay"] !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body["usageCapTokensPerDay"]); }
+    if (body.theme != null) { fields.push("theme = ?"); values.push(body.theme); }
+    if (body.personalInstructions != null) { fields.push("personal_instructions = ?"); values.push(body.personalInstructions); }
+    if (body.defaultEffort !== undefined) { fields.push("default_effort = ?"); values.push(body.defaultEffort); }
+    if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
+    if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
+    if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
     values.push(userId);
     ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
     return { ok: true };
@@ -513,7 +731,17 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.get("/api/v1/grants", async () => ({ grants: (ctx.db.prepare("SELECT * FROM grants ORDER BY granted_at DESC").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
 
   app.post("/api/v1/grants", async (request, reply) => {
-    const body = request.body as { subjectKind: string; subjectId: string; scope: string; scopeId: string; note?: string };
+    const body = validate(GrantRequest, request.body, reply);
+    if (!body) return;
+    // Referenced scope object must exist: grants silently pointing at
+    // nonexistent chats would authorize nothing while appearing active.
+    if (body.scope === "chat") {
+      const chat = repo.getChat(body.scopeId);
+      if (!chat) return notFound(reply, "Chat not found for grant scope");
+    } else if (body.scope === "project") {
+      const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId);
+      if (!project) return notFound(reply, "Project not found for grant scope");
+    }
     const id = newId("grant");
     ctx.db.prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at, revoked_at, note) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)").run(id, body.subjectKind, body.subjectId, body.scope, body.scopeId, new Date().toISOString(), body.note ?? null);
     return reply.code(201).send({ grant: { id } });
@@ -528,7 +756,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   app.get("/api/v1/projects", async () => ({ projects: (ctx.db.prepare("SELECT * FROM projects ORDER BY created_at").all() as Array<Record<string, unknown>>).map(redactSecrets) }));
 
   app.post("/api/v1/projects", async (request, reply) => {
-    const body = request.body as { name: string; instructions?: string };
+    const body = validate(CreateProjectRequest, request.body, reply);
+    if (!body) return;
     const id = newId("proj"); const now = new Date().toISOString();
     ctx.db.prepare("INSERT INTO projects (id, name, instructions, allowed_connection_ids, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)").run(id, body.name, body.instructions ?? "", now, now);
     return reply.code(201).send({ project: { id, name: body.name } });

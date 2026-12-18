@@ -43,6 +43,8 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   hydrateSources(db, blobs, sources);
   const mcp = new McpClientManager();
 
+  const cancelRun: (runId: string) => boolean = (runId) => worker.abortRun(runId);
+
   const ctx: ServerContext = {
     db,
     sources,
@@ -52,6 +54,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     enqueueRun: () => {
       // The worker polls for queued runs; enqueue is a no-op signal.
     },
+    cancelRun,
     backup: async (path) => {
       try {
         mkdirSync(join(path, "blobs"), { recursive: true });
@@ -85,6 +88,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     logger: { level: config.logLevel },
     trustProxy: config.trustProxy,
   });
+
 
   await app.register(cookie);
   await app.register(multipart, { limits: { fileSize: 25 * 1024 * 1024, files: 10 } });

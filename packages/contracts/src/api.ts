@@ -10,6 +10,7 @@ export const CreateChatRequest = z.object({
 export const TurnRequest = z.object({
   parentMessageId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
+  expectedHeadMessageId: ID.nullable().optional(),
   text: z.string().min(1).max(100_000),
   attachmentIds: z.array(ID).default([]),
   sourceScopeIds: z.array(ID).default([]),
@@ -81,6 +82,7 @@ export const CreateSourceRequest = z.object({
 export const RefreshSourceRequest = z.object({
   revision: z.string().nullable().optional(),
   force: z.boolean().default(false),
+  text: z.string().max(5_000_000).nullable().optional(),
 });
 
 export const McpAddServerRequest = z.object({
@@ -170,6 +172,19 @@ export const PinRequest = z.object({
   scope: z.enum(["branch", "chat", "project"]),
   scopeId: ID,
   text: z.string().min(1).max(5000),
+});
+
+export const GrantRequest = z.object({
+  subjectKind: z.enum(["connection", "mcp_server"]),
+  subjectId: ID,
+  scope: z.enum(["chat", "project", "global"]),
+  scopeId: ID,
+  note: z.string().max(2000).optional(),
+});
+
+export const CreateProjectRequest = z.object({
+  name: z.string().min(1).max(200),
+  instructions: z.string().max(50_000).optional(),
 });
 
 export const BootstrapRequest = z.object({

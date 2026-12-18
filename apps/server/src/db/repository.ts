@@ -148,7 +148,35 @@ export class Repository {
   }
 
   deleteChat(id: string): void {
+    // Remove FTS rows explicitly: message_fts is not FK-linked to messages,
+    // so cascading deletes would leave searchable ghosts behind.
+    this.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(id);
     this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+  }
+
+  /** In a single transaction: atomically verify the expected branch head, append a message, advance the head. */
+  appendMessageAtHead(input: {
+    chatId: string;
+    branchId: string;
+    expectedHeadMessageId: string | null;
+    role: string;
+    content: string;
+    status: string;
+    settings?: unknown;
+  }): { ok: true; message: MessageRow } | { ok: false; actualHead: string | null } {
+    const tx = this.db.transaction(() => {
+      const branch = this.getBranch(input.branchId);
+      if (!branch || branch.chat_id !== input.chatId) throw new Error("branch_not_found");
+      const actual = branch.head_message_id;
+      if ((input.expectedHeadMessageId ?? null) !== actual) return { ok: false as const, actualHead: actual };
+      const message = this.appendMessage({
+        chatId: input.chatId, branchId: input.branchId, parentMessageId: actual,
+        role: input.role, content: input.content, status: input.status, settings: input.settings,
+      });
+      this.setBranchHead(input.branchId, message.id);
+      return { ok: true as const, message };
+    });
+    return tx();
   }
 
   // --- Branches ---
@@ -292,12 +320,14 @@ export class Repository {
   updateRunState(id: string, state: string, expectedVersion: number, error?: string | null): boolean {
     const now = new Date().toISOString();
     const terminal = state === "completed" || state === "partial" || state === "failed" || state === "cancelled";
+    // A run already in a terminal state never transitions again: late worker
+    // completions must not reopen or relabel a cancelled/failed run.
     const result = this.db
       .prepare(
         `UPDATE runs SET state = ?, state_version = state_version + 1, error = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END,
          lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
          lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
-         WHERE id = ? AND state_version = ?`,
+         WHERE id = ? AND state_version = ? AND state NOT IN ('completed','partial','failed','cancelled')`,
       )
       .run(state, error ?? null, terminal ? 1 : 0, now, terminal ? 1 : 0, terminal ? 1 : 0, id, expectedVersion);
     return result.changes > 0;
@@ -356,13 +386,14 @@ export class Repository {
     secretRef: string | null;
     modelIds: string[];
     defaultModelId: string | null;
+    ownerUserId?: string | null;
   }): string {
     const id = newId("conn");
     const now = new Date().toISOString();
     this.db.prepare(
-      `INSERT INTO connections (id, name, kind, base_url, secret_ref, model_ids_json, default_model_id, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-    ).run(id, input.name, input.kind, input.baseUrl, input.secretRef, JSON.stringify(input.modelIds), input.defaultModelId, now, now);
+      `INSERT INTO connections (id, name, kind, base_url, secret_ref, model_ids_json, default_model_id, enabled, owner_user_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(id, input.name, input.kind, input.baseUrl, input.secretRef, JSON.stringify(input.modelIds), input.defaultModelId, input.ownerUserId ?? null, now, now);
     return id;
   }
 
@@ -370,7 +401,10 @@ export class Repository {
     return this.db.prepare("SELECT * FROM connections WHERE id = ?").get(id) as Record<string, unknown> | null;
   }
 
-  listConnections(): Array<Record<string, unknown>> {
+  listConnections(userId?: string): Array<Record<string, unknown>> {
+    if (userId != null) {
+      return this.db.prepare("SELECT * FROM connections WHERE owner_user_id = ? OR owner_user_id IS NULL ORDER BY created_at").all(userId) as Array<Record<string, unknown>>;
+    }
     return this.db.prepare("SELECT * FROM connections ORDER BY created_at").all() as Array<Record<string, unknown>>;
   }
 

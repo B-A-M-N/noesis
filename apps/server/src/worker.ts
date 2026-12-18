@@ -39,6 +39,14 @@ export class RunWorker {
     this.activeRuns.clear();
   }
 
+  /** Abort an in-flight provider stream for a run. Returns false when not active here. */
+  abortRun(runId: string): boolean {
+    const controller = this.activeRuns.get(runId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
   private schedule(delayMs: number): void {
     if (!this.running) return;
     this.timer = setTimeout(() => this.loop(), delayMs);
@@ -158,7 +166,7 @@ export class RunWorker {
       }
 
       // Insert attempt and mark dispatch intent before external I/O.
-      const attemptId = `att_${runId}_${Date.now()}`;
+      const attemptId = newId("att");
       this.ctx.db.prepare(
         "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)"
       ).run(attemptId, runId, new Date().toISOString());
@@ -226,14 +234,28 @@ export class RunWorker {
 
       this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ?, usage_json = ? WHERE id = ?").run(new Date().toISOString(), JSON.stringify(usage), attemptId);
 
+      // A user cancellation wins over a provider completion: the run closes as
+      // cancelled and its partial output stays visible on the message.
+      const closed = repo.getRun(runId);
+      if (closed && ["cancelled", "failed"].includes(closed.state)) {
+        this.appendEvent(runId, seq++, "terminal", { state: closed.state, finalMessageId: this.assistantMessageIdForRun(run) });
+        return;
+      }
+
       // Close with a single terminal record.
       const terminalState = status === "complete" ? "completed" : "partial";
       repo.updateRunState(runId, terminalState, repo.getRun(runId)?.state_version ?? 1);
       this.appendEvent(runId, seq++, "terminal", { state: terminalState, finalMessageId: this.assistantMessageIdForRun(run) });
     } catch (err) {
       // A crash between intent and receipt produces an uncertain attempt.
-      this.ctx.db.prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?").run(`att_${runId}_${Date.now()}`);
-      this.failRun(runId, String(err));
+      // The last reserved/dispatched attempt for this run is the uncertain one.
+      const uncertain = this.ctx.db
+        .prepare("SELECT id FROM attempts WHERE run_id = ? AND state IN ('reserved','dispatched') ORDER BY created_at DESC LIMIT 1")
+        .get(runId) as { id: string } | undefined;
+      if (uncertain) {
+        this.ctx.db.prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?").run(uncertain.id);
+      }
+      this.failRun(runId, this.safeErrorMessage(err));
     } finally {
       this.activeRuns.delete(runId);
     }
@@ -320,10 +342,17 @@ export class RunWorker {
       this.ctx.db
         .prepare("INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)")
         .run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
+      // Journal the dispatch intent before the network call; reconciled below.
+      const attemptId = newId("att");
+      this.ctx.db.prepare(
+        "INSERT INTO attempts (id, run_id, state, kind, usage_json, outcome_unknown, created_at, dispatched_at, received_at) VALUES (?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL)",
+      ).run(attemptId, runId, new Date().toISOString());
+      this.ctx.db.prepare("UPDATE attempts SET state = 'dispatched', dispatched_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
       const result = await this.runStage(runId, adapter, effortSelection, template, input, controller, repo, consumed, budget);
       this.ctx.db
         .prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?")
         .run(result.ok ? "complete" : "unverified", result.ok ? sha256(result.raw).slice(0, 32) : null, stepId);
+      this.ctx.db.prepare("UPDATE attempts SET state = 'received', received_at = ? WHERE id = ?").run(new Date().toISOString(), attemptId);
       consumed.modelCalls += 1;
       repo.updateRunConsumed(runId, consumed);
       consumed.activeWallClockMs = Date.now() - startedAt;
@@ -554,6 +583,18 @@ export class RunWorker {
     if (!run) return;
     repo.updateRunState(runId, "failed", run.state_version, error);
     this.appendEvent(runId, repo.nextEventSeq(runId), "terminal", { state: "failed", reason: error });
+  }
+
+  /** Extract a safe, actionable message from a thrown provider error. */
+  private safeErrorMessage(err: unknown): string {
+    if (err && typeof err === "object" && "code" in err && "message" in err) {
+      const pe = err as { code?: string; message?: string };
+      if (typeof pe.code === "string" && typeof pe.message === "string") {
+        // Never leak raw secrets or URLs from provider payloads.
+        return `${pe.code}: ${pe.message}`.slice(0, 500);
+      }
+    }
+    return String(err).slice(0, 500);
   }
 
   private appendEvent(runId: string, seq: number, type: string, payload: unknown): void {

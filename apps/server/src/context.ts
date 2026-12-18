@@ -10,6 +10,7 @@ export interface ServerContext {
   vault: SecretVault;
   blobs: BlobStore;
   enqueueRun: (runId: string) => void;
+  cancelRun: (runId: string) => boolean;
   backup: (path: string) => Promise<{ ok: boolean; message: string }>;
   restore: (path: string) => Promise<{ ok: boolean; message: string }>;
 }

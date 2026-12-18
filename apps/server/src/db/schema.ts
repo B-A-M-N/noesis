@@ -469,6 +469,31 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 2,
+    up: (db) => {
+      // Connections are owned by their creator; single-user instances get the
+      // primary user backfilled so existing rows remain visible.
+      db.exec(`
+        ALTER TABLE connections ADD COLUMN owner_user_id TEXT REFERENCES users(id);
+
+        CREATE TABLE IF NOT EXISTS attachments (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT,
+          message_id TEXT,
+          filename TEXT NOT NULL,
+          mime_type TEXT,
+          byte_size INTEGER NOT NULL DEFAULT 0,
+          blob_ref TEXT NOT NULL,
+          source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_chat ON attachments(chat_id);
+        CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+      `);
+    },
+  },
 ];
 
 export function blobPathFor(dataDir: string, hash: string): string {

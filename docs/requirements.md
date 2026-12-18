@@ -74,7 +74,7 @@ One row per observable requirement from Part II. Status: `implemented`, `tested`
 | R-068 | Docker multi-stage, loopback, non-root, health | Dockerfile, compose.yaml | docker compose up | tested | image builds; stack healthy, restart persistence verified |
 | R-069 | README install/config/troubleshoot/upgrade/backup/restore/uninstall | README.md | manual | tested | README.md written |
 | R-070 | pnpm test unit suite | tests/unit/ | pnpm test | tested | 102 passed |
-| R-071 | pnpm test:integration | tests/integration/ | pnpm test:integration | tested | 60 passed |
+| R-071 | pnpm test:integration | tests/integration/ | pnpm test:integration | tested | 75 passed (incl. 15 remediation regressions) |
 | R-072 | pnpm test:e2e browser | tests/e2e/ | pnpm test:e2e | tested | 16 passed (desktop+mobile) |
 | R-073 | pnpm test:performance 10k messages p95 | tests/performance/ | pnpm test:performance | tested | 2 passed |
 | R-074 | pnpm test:restore | scripts/restore-test.ts | pnpm test:restore | tested | passed |

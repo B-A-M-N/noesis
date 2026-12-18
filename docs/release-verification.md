@@ -130,3 +130,15 @@ This proves the browser-to-provider path, reasoning-effort fidelity in the persi
 | Investigation loop | Implemented, integration tested (multi-step, evidence validation) |
 | Source persistence | Implemented, restart hydration tested |
 | File upload | Implemented, integration tested |
+
+## Remediation round (2026-12-17)
+
+Spec-vs-implementation audit produced 13 verified defects; each was reproduced as a failing test in `tests/integration/remediation.test.ts` before the fix. See `docs/progress.md` for the full list (SSE transport, cancel semantics, stale-head 409, compare runs, source refresh versions, input validation, connection ownership, attachment validation, attempt journaling, error redaction, FTS deletion).
+
+| Gate | Result |
+|---|---|
+| `pnpm test` | 102 unit passed |
+| `pnpm test:integration` | 75 passed (8 files) |
+| `pnpm test:e2e` | 16 passed |
+| `pnpm test:restore` | passed |
+| typecheck / lint / build | 0 errors / 0 warnings / success |

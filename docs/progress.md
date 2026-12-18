@@ -49,3 +49,23 @@ pnpm eval:reasoning              # reasoning eval dry-run
 ## Reproducible failures
 
 - None currently. All smoke tests pass.
+
+## Remediation round (2026-12-17, spec audit)
+
+Reproduced 13 of 15 audit findings as failing tests, then fixed all:
+
+- **F1**: run events endpoint returned JSON, not SSE — browser `EventSource` could never connect. Now real `text/event-stream` with `id:`/`event:`/`data:` frames, Last-Event-ID replay, keepalives, terminal close.
+- **F2**: cancel never aborted in-flight provider streams and a late completion could overwrite `cancelled`. Now: cancel aborts via `worker.abortRun`, marks message `partial`, appends terminal event; `updateRunState` refuses terminal→terminal transitions; worker checks closed state before its own terminal close.
+- **F3**: turns endpoint had no stale-head protection and non-atomic idempotency. Added `appendMessageAtHead` transaction (head check + append + head update) and 409 on `expectedHeadMessageId` mismatch; contract gained `expectedHeadMessageId`; user `budget` now honored.
+- **F4**: compare was a 422 stub. Now creates two isolated sibling branches sharing the parent snapshot, distinct runs per connection, idempotent, rejects identical connections.
+- **F5**: source refresh was a no-op. Now creates a new immutable version (content-hash change detection), persists it, returns full version list + `changed`/`contentChanged`.
+- **F6/F11**: grants, projects, settings accepted unvalidated raw bodies. Added Zod schemas (`GrantRequest`, `CreateProjectRequest`, settings update) and scope-reference existence checks.
+- **F7**: connections had no owner scoping. Migration 2 adds `connections.owner_user_id`; create stamps owner, list filters by it.
+- **F8**: turns referencing nonexistent sources/attachments were accepted. Now 404 before append; `attachments` table added in migration 2; uploads create attachment rows.
+- **F9**: investigation stages had no attempt journaling. Each stage now reserves/dispatches/receives an attempt row; error path journals the correct uncertain attempt (previously inserted a bogus id).
+- **F10**: `failRun` now maps provider errors through `safeErrorMessage` (code+message, no raw payload/URL leakage).
+- **F12**: chat deletion left FTS rows (searchable ghosts). `deleteChat` now removes them explicitly.
+
+Also added `GET /api/v1/sources/:id` (was missing; refresh test needed it).
+
+Regression tests: `tests/integration/remediation.test.ts` (15 tests). Gates: 102 unit, 75 integration (was 60), 16 e2e, restore, build, typecheck (0 errors), lint (0 warnings) — all green.
