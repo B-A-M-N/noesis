@@ -99,3 +99,15 @@ Executed the Noesis-Implementation-and-HI-Port brief (§1, §4, §5, §6, §10) 
 Gates at be67151: typecheck 0, lint 0, build ok, unit 111, integration 118, e2e 20/20, restore PASS (5 fixtures), performance p95 ≈ 28 ms, Noesis-227e2694-check 15/15 exit 0. Commits 1af6618…be67151.
 
 Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture exists, no live claim), image/voice modalities (declared unavailable in UI), live provider inference (opt-in only), Anthropic Messages adapter (not started — marked unavailable rather than routed through Chat).
+
+## §2A extraction + §7 subagents (2026-12-18, continuing)
+
+- **§2A boundary check** (arch commit + lint fix commit): tests/unit/arch-boundaries.test.ts — contracts never import implementations, packages never import apps/*, web never imports server/db internals, workspace graph acyclic. Verified with an injected violation (fails) then reverted.
+- **§2A dependency decoupling**: sources gains a lightweight `./util` subpath export; runtime's estimateTokens/newId/nowIso imports no longer pull the full sources package (MCP SDK, fflate).
+- **§2A.2 turn acceptance**: apps/server/src/conversations/submit-turn.ts owns reference checks, scope eligibility, model resolution, reasoning resolution, version freeze and the repository transaction. Route keeps HTTP concerns. Behavior preserved (replay, idempotency conflict, stale-head 409, 422-before-mutation, resolution in response).
+- **§2A.3 route groups**: routes/runs.ts (run state, SSE replay, actions) and routes/http.ts (shared error envelopes/validate); routes.ts 1,121→962 lines.
+- **§2A.7 tool resolution**: resolveTurnTools() is the single authorized enumeration producing wire definitions and the per-request alias map (replaces dispatchTools/buildToolAliasMap duplication).
+- **§2A frontend**: components/MessageView.tsx (rendering, outcome details, actions) and hooks/useRunStream.ts (placeholder, deltas, seq/state-version reconciliation, terminal close, cleanup) extracted from App.tsx; composition unchanged.
+- **§7 subagents**: TurnRequest.subagents {enabled, maxChildren≤2} default Off, frozen with the turn; composer toggle; worker exposes one internal noesis_spawn_investigation tool only when enabled. Child = one isolated model call (task text only) through the parent's adapter/signal/budget. Migration 7: runs.parent_run_id/root_run_id/objective. Child events resync the parent seq; child rows excluded from chat history. Tests: off, on-but-unused, child-context isolation (no parent leak), shared budget (3 model calls charged), cap refusal with explanatory tool result, history isolation.
+- **Verification**: Noesis-443a0f4-check.mjs absent — recorded as not run; nine-check equivalents live in remediation/round3 suites (26 pass) and Noesis-227e2694-check.mjs exits 0.
+- **Live/external**: local gateway probes for qwen4-35b-a3b returned model_not_routed (gateway-side); no local-gateway use in tests or claims per owner instruction.
