@@ -155,8 +155,16 @@ describe("§2 request output/input budget clamping", () => {
     expect(r3.ok).toBe(false);
     if (!r3.ok) expect(r3.reason).toBe("token_limit_exceeded");
 
-    // Simulate settled 7 out of 9 (mark r1 & r2 settled and set consumed.outputTokens=7) -> allows at most 2
+    // Simulate received attempt WITHOUT usage_json -> unresolved hold stays at 9, blocking further dispatch!
     handles.db.prepare("UPDATE attempts SET state = 'received' WHERE root_run_id = ?").run(run.id);
+    const rNoUsage = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 1 });
+    expect(rNoUsage.ok).toBe(false);
+    if (!rNoUsage.ok) expect(rNoUsage.reason).toBe("token_limit_exceeded");
+
+    // Simulate settled 7 out of 9 WITH reported usage_json -> releases holds and allows at most 2
+    handles.db
+      .prepare("UPDATE attempts SET usage_json = ? WHERE root_run_id = ?")
+      .run(JSON.stringify({ inputTokens: 0, outputTokens: 0 }), run.id);
     handles.db.prepare("UPDATE runs SET consumed_json = ? WHERE id = ?").run(
       JSON.stringify({ modelCalls: 2, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 7 }),
       run.id,

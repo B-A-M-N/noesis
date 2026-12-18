@@ -164,8 +164,8 @@ describe("B: branch, fork, regenerate, continue", () => {
   it("continue enqueues a run carrying the recorded prefix", async () => {
     const { chatId } = await setupChatWithTurns();
     const detail = await json(await api(`/api/v1/chats/${chatId}`));
-    const assistant = detail.messages.find((m: { id: string; role: string; status: string }) => m.role === "assistant");
-    // Mark it partial so the flow resembles a stopped answer.
+    const assistant = [...detail.messages].reverse().find((m: { id: string; role: string; status: string }) => m.role === "assistant");
+    // Mark the current branch tip partial so the flow resembles a stopped answer.
     handles.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
     const res = await api(`/api/v1/chats/${chatId}/continue`, {
       method: "POST",
