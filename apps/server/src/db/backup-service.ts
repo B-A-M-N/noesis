@@ -79,6 +79,10 @@ export async function sanitizeSnapshot(
   const snap = new Database(snapshotPath);
   try {
     snap.pragma("journal_mode = DELETE");
+    // Enable foreign keys BEFORE deleting temporary chats so ON DELETE CASCADE
+    // removes all temporary branches, messages, runs, attachments, image_assets,
+    // image_revisions, and image_selections atomically.
+    snap.pragma("foreign_keys = ON");
     const tempChatIds = (snap.prepare("SELECT id FROM chats WHERE temporary = 1").all() as Array<{ id: string }>).map(
       (r) => r.id,
     );

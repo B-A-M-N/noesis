@@ -67,8 +67,61 @@ const EditImageSchema = z.object({
 });
 
 const AcceptRevisionSchema = z.object({
-  expectedHeadRevisionId: ID.nullable().optional(),
+  expectedHeadRevisionId: ID,
 });
+
+const RestoreRevisionSchema = z.object({
+  expectedHeadRevisionId: ID,
+});
+
+function resolveOwnedChatAndBranch(
+  repo: Repository,
+  chatId: string | null | undefined,
+  branchId: string | null | undefined,
+):
+  | { ok: true; chatId: string | null; branchId: string | null; projectId: string | null }
+  | { ok: false; code: 404 | 409 | 422; message: string } {
+  if (!chatId && branchId) {
+    return { ok: false, code: 422, message: "Branch requires a valid owning chat" };
+  }
+  if (!chatId) {
+    return { ok: true, chatId: null, branchId: null, projectId: null };
+  }
+  const chat = repo.getChat(chatId);
+  if (!chat) return { ok: false, code: 404, message: "Chat not found" };
+  if (chat.temporary && chat.temporary_expires_at && chat.temporary_expires_at <= new Date().toISOString()) {
+    return { ok: false, code: 404, message: "Temporary chat has expired" };
+  }
+  const branches = repo.listBranches(chatId);
+  let resolvedBranchId = branchId ?? chat.active_branch_id ?? branches[0]?.id ?? null;
+  if (branchId && !branches.some((b) => b.id === branchId)) {
+    return { ok: false, code: 409, message: "Branch does not belong to the specified chat" };
+  }
+  if (!resolvedBranchId) {
+    return { ok: false, code: 404, message: "Branch not found" };
+  }
+  return {
+    ok: true,
+    chatId: chat.id,
+    branchId: resolvedBranchId,
+    projectId: chat.project_id ?? null,
+  };
+}
+
+function isAssetAccessible(
+  db: ServerContext["db"],
+  chatId: string | null,
+): boolean {
+  if (!chatId) return true;
+  const chat = db
+    .prepare("SELECT id, temporary, temporary_expires_at FROM chats WHERE id = ?")
+    .get(chatId) as { id: string; temporary: number; temporary_expires_at: string | null } | undefined;
+  if (!chat) return false;
+  if (chat.temporary === 1 && chat.temporary_expires_at && chat.temporary_expires_at <= new Date().toISOString()) {
+    return false;
+  }
+  return true;
+}
 
 function parseImageCaps(raw: string | null | undefined): z.infer<typeof ImageCapabilities> {
   if (!raw) return ImageCapabilities.parse({});
@@ -130,11 +183,19 @@ export function registerImageRoutes(
   app.get("/api/v1/images", async (request) => {
     const userId = currentUser(request);
     const { chatId, projectId } = request.query as { chatId?: string; projectId?: string };
+    const nowIso = new Date().toISOString();
     const where = ["a.owner_user_id = ?"];
     const params: unknown[] = [userId];
     if (chatId) {
+      // Explicit chat-scoped query: allowed for the originating unexpired temporary chat too.
       where.push("a.chat_id = ?");
-      params.push(chatId);
+      where.push("c.id IS NOT NULL");
+      where.push("(c.temporary = 0 OR c.temporary_expires_at IS NULL OR c.temporary_expires_at > ?)");
+      params.push(chatId, nowIso);
+    } else {
+      // Ordinary global or project history: exclude temporary chats AND any orphaned
+      // asset whose non-null chat_id no longer exists, while keeping standalone (chat_id IS NULL).
+      where.push("(a.chat_id IS NULL OR (c.id IS NOT NULL AND c.temporary = 0))");
     }
     if (projectId) {
       where.push("a.project_id = ?");
@@ -144,6 +205,7 @@ export function registerImageRoutes(
       .prepare(
         `SELECT a.*, r.width, r.height, r.mime_type, r.operation AS head_operation, r.status AS head_status
          FROM image_assets a
+         LEFT JOIN chats c ON c.id = a.chat_id
          LEFT JOIN image_revisions r ON r.id = a.head_revision_id
          WHERE ${where.join(" AND ")}
          ORDER BY a.updated_at DESC`,
@@ -158,7 +220,9 @@ export function registerImageRoutes(
     const asset = ctx.db
       .prepare("SELECT * FROM image_assets WHERE id = ? AND owner_user_id = ?")
       .get(assetId, userId) as Record<string, unknown> | undefined;
-    if (!asset) return notFound(reply, "Image asset not found");
+    if (!asset || !isAssetAccessible(ctx.db, (asset["chat_id"] as string | null) ?? null)) {
+      return notFound(reply, "Image asset not found");
+    }
     const revisions = ctx.db
       .prepare("SELECT * FROM image_revisions WHERE asset_id = ? ORDER BY created_at ASC")
       .all(assetId) as Array<Record<string, unknown>>;
@@ -179,13 +243,13 @@ export function registerImageRoutes(
     const userId = currentUser(request);
     const row = ctx.db
       .prepare(
-        `SELECT r.blob_ref, r.mime_type
+        `SELECT r.blob_ref, r.mime_type, a.chat_id
          FROM image_revisions r
          JOIN image_assets a ON a.id = r.asset_id
          WHERE r.id = ? AND a.owner_user_id = ?`,
       )
-      .get(revisionId, userId) as { blob_ref: string; mime_type: string } | undefined;
-    if (!row) return notFound(reply, "Image revision not found");
+      .get(revisionId, userId) as { blob_ref: string; mime_type: string; chat_id: string | null } | undefined;
+    if (!row || !isAssetAccessible(ctx.db, row.chat_id)) return notFound(reply, "Image revision not found");
     const bytes = ctx.blobs.get(row.blob_ref);
     if (!bytes) return notFound(reply, "Image bytes missing");
     reply.header("content-type", row.mime_type);
@@ -217,7 +281,21 @@ export function registerImageRoutes(
           attachment_id: string | null;
         }
       | undefined;
-    if (!rev) return notFound(reply, "Image revision not found");
+    if (!rev || !isAssetAccessible(ctx.db, rev.chat_id)) return notFound(reply, "Image revision not found");
+
+    const requestedChatId = body.chatId ?? rev.chat_id;
+    const requestedBranchId = body.branchId ?? (requestedChatId === rev.chat_id ? rev.branch_id : null);
+    if (requestedChatId || requestedBranchId) {
+      const scope = resolveOwnedChatAndBranch(repo, requestedChatId, requestedBranchId);
+      if (!scope.ok) {
+        if (scope.code === 404) return notFound(reply, scope.message);
+        if (scope.code === 409) return conflict(reply, scope.message);
+        return unprocessable(reply, scope.message);
+      }
+      if (rev.chat_id && scope.chatId && rev.chat_id !== scope.chatId) {
+        return notFound(reply, "Selection chat does not match image asset scope");
+      }
+    }
 
     if ((body.kind === "lasso" || body.kind === "brush") && !body.maskBase64) {
       return unprocessable(reply, `Freehand ${body.kind} selection requires a rasterized mask PNG`);
@@ -328,6 +406,21 @@ export function registerImageRoutes(
     const userId = currentUser(request);
     const requestDigest = digest({ op: "image_generate", body });
 
+    // Check idempotency replay FIRST (before mutable model capability checks so
+    // settled replays always return the original result without paying again).
+    const preExisting = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (preExisting) {
+      if (preExisting.request_digest !== requestDigest) {
+        return conflict(reply, "Idempotency key reused with a different payload");
+      }
+      const parsed = JSON.parse(preExisting.response_json) as Record<string, unknown>;
+      if (parsed["pending"] && typeof parsed["runId"] === "string") {
+        const outcome = await waitForImageRun(parsed["runId"], ctx.db);
+        return reply.code(outcome.statusCode).send(outcome.response);
+      }
+      return reply.code(201).send(parsed);
+    }
+
     const resolved = resolveImageModel(ctx, repo, body);
     if (!resolved.ok) return unprocessable(reply, resolved.message);
     if (!resolved.capabilities.generate) {
@@ -347,7 +440,7 @@ export function registerImageRoutes(
       const existing = repo.findByIdempotency(userId, body.idempotencyKey);
       if (existing) {
         if (existing.request_digest !== requestDigest) {
-          return { kind: "conflict" as const };
+          return { kind: "conflict" as const, message: "Idempotency key reused with a different payload" };
         }
         const parsed = JSON.parse(existing.response_json) as Record<string, unknown>;
         if (parsed["pending"] && typeof parsed["runId"] === "string") {
@@ -359,11 +452,14 @@ export function registerImageRoutes(
       let chatId = body.chatId ?? null;
       let branchId = body.branchId ?? null;
       let projectId: string | null = null;
-      if (chatId) {
-        const chat = repo.getChat(chatId);
-        if (!chat) return { kind: "not_found" as const, message: "Chat not found" };
-        projectId = chat.project_id ?? null;
-        branchId = branchId ?? chat.active_branch_id ?? repo.listBranches(chatId)[0]?.id ?? null;
+      if (chatId || branchId) {
+        const scope = resolveOwnedChatAndBranch(repo, chatId, branchId);
+        if (!scope.ok) {
+          return { kind: "scope_error" as const, code: scope.code, message: scope.message };
+        }
+        chatId = scope.chatId;
+        branchId = scope.branchId;
+        projectId = scope.projectId;
       } else {
         // Standalone generation still gets a durable owning chat+branch so every
         // provider call is tracked in runs & attempts under RunWorker.
@@ -373,7 +469,7 @@ export function registerImageRoutes(
         chatId = created.id;
         branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
       }
-      if (!branchId) return { kind: "not_found" as const, message: "Branch not found" };
+      if (!chatId || !branchId) return { kind: "scope_error" as const, code: 404 as const, message: "Branch not found" };
 
       const run = repo.createRun({
         chatId,
@@ -403,8 +499,12 @@ export function registerImageRoutes(
     });
 
     const claimed = claimTx();
-    if (claimed.kind === "conflict") return conflict(reply, "Idempotency key reused with a different payload");
-    if (claimed.kind === "not_found") return notFound(reply, claimed.message);
+    if (claimed.kind === "conflict") return conflict(reply, claimed.message);
+    if (claimed.kind === "scope_error") {
+      if (claimed.code === 404) return notFound(reply, claimed.message);
+      if (claimed.code === 409) return conflict(reply, claimed.message);
+      return unprocessable(reply, claimed.message);
+    }
     if (claimed.kind === "replayed") return reply.code(201).send(claimed.response);
 
     if (claimed.kind === "accepted") {
@@ -435,7 +535,28 @@ export function registerImageRoutes(
           title: string;
         }
       | undefined;
-    if (!asset) return notFound(reply, "Image asset not found");
+    if (!asset || !isAssetAccessible(ctx.db, asset.chat_id)) return notFound(reply, "Image asset not found");
+
+    // Check idempotency replay FIRST (after owner authorization, BEFORE mutable
+    // head freshness or capability checks so settled replays never fail or pay again).
+    const preExisting = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (preExisting) {
+      if (preExisting.request_digest !== requestDigest) {
+        return conflict(reply, "Idempotency key reused with a different payload");
+      }
+      const parsed = JSON.parse(preExisting.response_json) as Record<string, unknown>;
+      if (parsed["pending"] && typeof parsed["runId"] === "string") {
+        const outcome = await waitForImageRun(parsed["runId"], ctx.db);
+        return reply.code(outcome.statusCode).send(outcome.response);
+      }
+      return reply.code(201).send(parsed);
+    }
+
+    if (body.expectedHeadRevisionId !== undefined && asset.head_revision_id !== body.expectedHeadRevisionId) {
+      return conflict(reply, "Image head revision changed; reload before editing", {
+        actualHeadRevisionId: asset.head_revision_id,
+      });
+    }
 
     const sourceRevId = body.sourceRevisionId ?? asset.head_revision_id;
     if (!sourceRevId) return unprocessable(reply, "Image asset has no source revision");
@@ -503,7 +624,9 @@ export function registerImageRoutes(
     const claimTx = ctx.db.transaction(() => {
       const existing = repo.findByIdempotency(userId, body.idempotencyKey);
       if (existing) {
-        if (existing.request_digest !== requestDigest) return { kind: "conflict" as const };
+        if (existing.request_digest !== requestDigest) {
+          return { kind: "conflict" as const, message: "Idempotency key reused with a different payload", actualHead: null as string | null };
+        }
         const parsed = JSON.parse(existing.response_json) as Record<string, unknown>;
         if (parsed["pending"] && typeof parsed["runId"] === "string") {
           return { kind: "in_flight" as const, runId: parsed["runId"] };
@@ -511,10 +634,27 @@ export function registerImageRoutes(
         return { kind: "replayed" as const, response: parsed };
       }
 
-      let chatId = asset.chat_id;
-      let branchId = asset.branch_id;
+      // Re-read authoritative asset head inside the claim transaction before creating a run.
+      const freshAsset = ctx.db
+        .prepare("SELECT id, chat_id, branch_id, project_id, head_revision_id, title FROM image_assets WHERE id = ? AND owner_user_id = ?")
+        .get(assetId, userId) as
+        | { id: string; chat_id: string | null; branch_id: string | null; project_id: string | null; head_revision_id: string | null; title: string }
+        | undefined;
+      if (!freshAsset) {
+        return { kind: "not_found" as const, message: "Image asset not found" };
+      }
+      if (body.expectedHeadRevisionId !== undefined && freshAsset.head_revision_id !== body.expectedHeadRevisionId) {
+        return {
+          kind: "conflict" as const,
+          message: "Image head revision changed; reload before editing",
+          actualHead: freshAsset.head_revision_id,
+        };
+      }
+
+      let chatId = freshAsset.chat_id;
+      let branchId = freshAsset.branch_id;
       if (!chatId || !branchId) {
-        const created = repo.createChat(asset.title || "Image edit", asset.project_id ?? null, { temporary: false });
+        const created = repo.createChat(freshAsset.title || "Image edit", freshAsset.project_id ?? null, { temporary: false });
         chatId = created.id;
         branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
       }
@@ -538,7 +678,7 @@ export function registerImageRoutes(
           size: body.size,
           chatId,
           branchId,
-          projectId: asset.project_id ?? null,
+          projectId: freshAsset.project_id ?? null,
           assetId,
           sourceRevisionId: sourceRev.id,
           sourceBlobRef: sourceRev.blob_ref,
@@ -553,7 +693,14 @@ export function registerImageRoutes(
     });
 
     const claimed = claimTx();
-    if (claimed.kind === "conflict") return conflict(reply, "Idempotency key reused with a different payload");
+    if (claimed.kind === "not_found") return notFound(reply, claimed.message);
+    if (claimed.kind === "conflict") {
+      return conflict(
+        reply,
+        claimed.message,
+        claimed.actualHead ? { actualHeadRevisionId: claimed.actualHead } : undefined,
+      );
+    }
     if (claimed.kind === "replayed") return reply.code(201).send(claimed.response);
 
     if (claimed.kind === "accepted") {
@@ -563,7 +710,7 @@ export function registerImageRoutes(
     return reply.code(outcome.statusCode).send(outcome.response);
   });
 
-  // Explicit human review: Accept an eligible candidate revision (CAS on expectedHeadRevisionId -> 409).
+  // Explicit human review: Accept an eligible candidate revision (required CAS on expectedHeadRevisionId -> 409).
   app.post("/api/v1/images/:assetId/revisions/:revisionId/accept", async (request, reply) => {
     const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
     const body = validate(AcceptRevisionSchema, request.body ?? {}, reply);
@@ -572,17 +719,25 @@ export function registerImageRoutes(
 
     const tx = ctx.db.transaction(() => {
       const asset = ctx.db
-        .prepare("SELECT id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
-        .get(assetId, userId) as { id: string; head_revision_id: string | null } | undefined;
-      if (!asset) return { kind: "not_found" as const, message: "Image asset not found" };
+        .prepare("SELECT id, chat_id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
+        .get(assetId, userId) as { id: string; chat_id: string | null; head_revision_id: string | null } | undefined;
+      if (!asset || !isAssetAccessible(ctx.db, asset.chat_id)) {
+        return { kind: "not_found" as const, message: "Image asset not found" };
+      }
       const rev = ctx.db
         .prepare("SELECT id, status FROM image_revisions WHERE id = ? AND asset_id = ?")
         .get(revisionId, assetId) as { id: string; status: string } | undefined;
       if (!rev) return { kind: "not_found" as const, message: "Image revision not found" };
-      if (rev.status === "rejected") {
-        return { kind: "conflict" as const, message: "Rejected candidate cannot be accepted", actualHead: asset.head_revision_id };
+      if (rev.status !== "candidate") {
+        return {
+          kind: "conflict" as const,
+          message: rev.status === "rejected"
+            ? "Rejected candidate cannot be accepted"
+            : "Only candidate revisions can be accepted",
+          actualHead: asset.head_revision_id,
+        };
       }
-      if (body.expectedHeadRevisionId !== undefined && asset.head_revision_id !== body.expectedHeadRevisionId) {
+      if (asset.head_revision_id !== body.expectedHeadRevisionId) {
         return {
           kind: "conflict" as const,
           message: "Image head revision changed; reload before accepting",
@@ -590,8 +745,18 @@ export function registerImageRoutes(
         };
       }
       const now = new Date().toISOString();
-      ctx.db.prepare("UPDATE image_revisions SET status = 'accepted' WHERE id = ?").run(revisionId);
-      ctx.db.prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ?").run(revisionId, now, assetId);
+      const revUpd = ctx.db
+        .prepare("UPDATE image_revisions SET status = 'accepted' WHERE id = ? AND asset_id = ? AND status = 'candidate'")
+        .run(revisionId, assetId);
+      if (revUpd.changes !== 1) {
+        return { kind: "conflict" as const, message: "Revision is no longer a candidate", actualHead: asset.head_revision_id };
+      }
+      const headUpd = ctx.db
+        .prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ? AND head_revision_id = ?")
+        .run(revisionId, now, assetId, body.expectedHeadRevisionId);
+      if (headUpd.changes !== 1) {
+        return { kind: "conflict" as const, message: "Image head revision changed; reload before accepting", actualHead: asset.head_revision_id };
+      }
       return { kind: "ok" as const, headRevisionId: revisionId };
     });
 
@@ -601,32 +766,55 @@ export function registerImageRoutes(
     return { ok: true, assetId, headRevisionId: res.headRevisionId };
   });
 
+  // Reject ONLY a candidate revision — accepted history (current or historical) remains immutable & restorable.
   app.post("/api/v1/images/:assetId/revisions/:revisionId/reject", async (request, reply) => {
-    const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
-    const userId = currentUser(request);
-    const asset = ctx.db
-      .prepare("SELECT id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
-      .get(assetId, userId) as { id: string; head_revision_id: string | null } | undefined;
-    if (!asset) return notFound(reply, "Image asset not found");
-    if (asset.head_revision_id === revisionId) {
-      return conflict(reply, "Cannot reject the currently accepted head revision; restore an earlier revision instead");
-    }
-    const upd = ctx.db
-      .prepare("UPDATE image_revisions SET status = 'rejected' WHERE id = ? AND asset_id = ?")
-      .run(revisionId, assetId);
-    if (upd.changes === 0) return notFound(reply, "Image revision not found");
-    return { ok: true, assetId, revisionId, status: "rejected" };
-  });
-
-  // Restore ONLY previously accepted history — rejected or unaccepted candidates return 409.
-  app.post("/api/v1/images/:assetId/revisions/:revisionId/restore", async (request, reply) => {
     const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
     const userId = currentUser(request);
     const tx = ctx.db.transaction(() => {
       const asset = ctx.db
-        .prepare("SELECT id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
-        .get(assetId, userId) as { id: string; head_revision_id: string | null } | undefined;
-      if (!asset) return { kind: "not_found" as const, message: "Image asset not found" };
+        .prepare("SELECT id, chat_id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
+        .get(assetId, userId) as { id: string; chat_id: string | null; head_revision_id: string | null } | undefined;
+      if (!asset || !isAssetAccessible(ctx.db, asset.chat_id)) {
+        return { kind: "not_found" as const, message: "Image asset not found" };
+      }
+      const rev = ctx.db
+        .prepare("SELECT id, status FROM image_revisions WHERE id = ? AND asset_id = ?")
+        .get(revisionId, assetId) as { id: string; status: string } | undefined;
+      if (!rev) return { kind: "not_found" as const, message: "Image revision not found" };
+      if (rev.status !== "candidate") {
+        return {
+          kind: "conflict" as const,
+          message: "Only candidate revisions can be rejected; accepted history remains restorable",
+          actualHead: asset.head_revision_id,
+        };
+      }
+      const upd = ctx.db
+        .prepare("UPDATE image_revisions SET status = 'rejected' WHERE id = ? AND asset_id = ? AND status = 'candidate'")
+        .run(revisionId, assetId);
+      if (upd.changes !== 1) {
+        return { kind: "conflict" as const, message: "Revision is no longer a candidate", actualHead: asset.head_revision_id };
+      }
+      return { kind: "ok" as const };
+    });
+    const res = tx();
+    if (res.kind === "not_found") return notFound(reply, res.message);
+    if (res.kind === "conflict") return conflict(reply, res.message, { actualHeadRevisionId: res.actualHead });
+    return { ok: true, assetId, revisionId, status: "rejected" };
+  });
+
+  // Restore ONLY previously accepted history with required expectedHeadRevisionId CAS guard.
+  app.post("/api/v1/images/:assetId/revisions/:revisionId/restore", async (request, reply) => {
+    const { assetId, revisionId } = request.params as { assetId: string; revisionId: string };
+    const body = validate(RestoreRevisionSchema, request.body ?? {}, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const tx = ctx.db.transaction(() => {
+      const asset = ctx.db
+        .prepare("SELECT id, chat_id, head_revision_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
+        .get(assetId, userId) as { id: string; chat_id: string | null; head_revision_id: string | null } | undefined;
+      if (!asset || !isAssetAccessible(ctx.db, asset.chat_id)) {
+        return { kind: "not_found" as const, message: "Image asset not found" };
+      }
       const rev = ctx.db
         .prepare("SELECT id, status FROM image_revisions WHERE id = ? AND asset_id = ?")
         .get(revisionId, assetId) as { id: string; status: string } | undefined;
@@ -635,16 +823,29 @@ export function registerImageRoutes(
         return {
           kind: "conflict" as const,
           message: `Cannot restore ${rev.status} revision; only previously accepted revisions can be restored`,
+          actualHead: asset.head_revision_id,
+        };
+      }
+      if (asset.head_revision_id !== body.expectedHeadRevisionId) {
+        return {
+          kind: "conflict" as const,
+          message: "Image head revision changed; reload before restoring",
+          actualHead: asset.head_revision_id,
         };
       }
       const now = new Date().toISOString();
-      ctx.db.prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ?").run(revisionId, now, assetId);
+      const headUpd = ctx.db
+        .prepare("UPDATE image_assets SET head_revision_id = ?, updated_at = ? WHERE id = ? AND head_revision_id = ?")
+        .run(revisionId, now, assetId, body.expectedHeadRevisionId);
+      if (headUpd.changes !== 1) {
+        return { kind: "conflict" as const, message: "Image head revision changed; reload before restoring", actualHead: asset.head_revision_id };
+      }
       return { kind: "ok" as const, headRevisionId: revisionId };
     });
 
     const res = tx();
     if (res.kind === "not_found") return notFound(reply, res.message);
-    if (res.kind === "conflict") return conflict(reply, res.message);
+    if (res.kind === "conflict") return conflict(reply, res.message, { actualHeadRevisionId: res.actualHead });
     return { ok: true, assetId, headRevisionId: res.headRevisionId };
   });
 }

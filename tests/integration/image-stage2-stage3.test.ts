@@ -321,10 +321,11 @@ describe("Stages 2 & 3: Region crop isolation, image generation, RGBA masked edi
     });
     expect(acc2.status).toBe(409);
 
-    // Restore earlier revision without deleting newer candidate history
+    // Restore earlier revision without deleting newer candidate history (explicit CAS head)
     const rest = await fetch(`${baseUrl}/api/v1/images/${genJson.assetId}/revisions/${genJson.revisionId}/restore`, {
       method: "POST",
-      headers: { cookie },
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ expectedHeadRevisionId: editJson.revisionId }),
     });
     expect(rest.status).toBe(200);
     const detail = (await (await fetch(`${baseUrl}/api/v1/images/${genJson.assetId}`, { headers: { cookie } })).json()) as {
