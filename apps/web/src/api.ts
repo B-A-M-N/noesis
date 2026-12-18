@@ -206,7 +206,17 @@ export const api = {
   deleteImageSelection: (id: string) =>
     request<{ ok: boolean }>(`/images/selections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   generateImage: (body: Record<string, unknown>) =>
-    request<{ assetId: string; revisionId: string; attachmentId: string; width: number; height: number }>("/images/generate", {
+    request<{
+      assetId: string;
+      revisionId: string;
+      attachmentId: string;
+      runId: string;
+      chatId: string | null;
+      branchId: string | null;
+      projectId: string | null;
+      width: number;
+      height: number;
+    }>("/images/generate", {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -215,7 +225,7 @@ export const api = {
       `/images/${encodeURIComponent(assetId)}/edit`,
       { method: "POST", body: JSON.stringify(body) },
     ),
-  acceptImageRevision: (assetId: string, revisionId: string, expectedHeadRevisionId?: string | null) =>
+  acceptImageRevision: (assetId: string, revisionId: string, expectedHeadRevisionId: string) =>
     request<{ ok: boolean; headRevisionId: string }>(
       `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/accept`,
       { method: "POST", body: JSON.stringify({ expectedHeadRevisionId }) },
@@ -225,10 +235,10 @@ export const api = {
       `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/reject`,
       { method: "POST" },
     ),
-  restoreImageRevision: (assetId: string, revisionId: string) =>
+  restoreImageRevision: (assetId: string, revisionId: string, expectedHeadRevisionId: string) =>
     request<{ ok: boolean; headRevisionId: string }>(
       `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/restore`,
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify({ expectedHeadRevisionId }) },
     ),
 
   listMcpServers: () => request<{ servers: Array<Record<string, unknown>> }>("/mcp/servers"),

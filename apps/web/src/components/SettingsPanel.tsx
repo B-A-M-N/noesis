@@ -1,13 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 
 interface SettingsPanelProps {
   onClose: () => void;
+  onModelsChanged?: () => void;
 }
 
 type Tab = "connections" | "subagents" | "memory" | "mcp" | "usage";
 
-export function SettingsPanel({ onClose }: SettingsPanelProps) {
+export function SettingsPanel({ onClose, onModelsChanged }: SettingsPanelProps) {
   const [tab, setTab] = useState<Tab>("connections");
   const [connections, setConnections] = useState<Array<Record<string, unknown>>>([]);
   const [mcpServers, setMcpServers] = useState<Array<Record<string, unknown>>>([]);
@@ -15,6 +16,22 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
+  const [failedCapRows, setFailedCapRows] = useState<Record<string, string>>({});
+
+  // Per-row serialized & coalesced capability save queues (§7): prevents delayed
+  // responses from overwriting newer toggles and survives closing Settings.
+  const desiredCapsRef = useRef(
+    new Map<string, { connId: string; modelId: string; vision: boolean; caps: Record<string, unknown> }>(),
+  );
+  const inFlightRowsRef = useRef(new Set<string>());
+  const dirtyRowsRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // New connection form.
   const [connName, setConnName] = useState("");
@@ -286,58 +303,112 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                   {(() => {
                     const connModelRows = (modelRows as Array<Record<string, unknown>>).filter((m) => m["connection_id"] === conn["id"]);
                     if (connModelRows.length === 0) return null;
-                    const toggleImgCap = async (
+                    const flushRowCaps = async (rowId: string, connId: string, modelIdsList: string[]) => {
+                      if (inFlightRowsRef.current.has(rowId)) return;
+                      inFlightRowsRef.current.add(rowId);
+                      try {
+                        while (dirtyRowsRef.current.has(rowId)) {
+                          dirtyRowsRef.current.delete(rowId);
+                          const desired = desiredCapsRef.current.get(rowId);
+                          if (!desired) break;
+                          await api.saveConnectionModels(connId, {
+                            modelIds: modelIdsList,
+                            mode: "merge",
+                            capabilities: [
+                              {
+                                modelId: desired.modelId,
+                                vision: desired.vision,
+                                imageCapabilities: desired.caps,
+                              },
+                            ],
+                          });
+                          if (mountedRef.current) {
+                            setFailedCapRows((prev) => {
+                              if (!(rowId in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[rowId];
+                              return next;
+                            });
+                          }
+                        }
+                        desiredCapsRef.current.delete(rowId);
+                        onModelsChanged?.();
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        if (mountedRef.current) {
+                          setError(msg);
+                          setFailedCapRows((prev) => ({ ...prev, [rowId]: msg }));
+                        }
+                      } finally {
+                        inFlightRowsRef.current.delete(rowId);
+                        // Re-sync from server only once all in-flight row saves settle so
+                        // a stale reload never overwrites an active coalesced toggle.
+                        if (mountedRef.current && inFlightRowsRef.current.size === 0 && dirtyRowsRef.current.size === 0 && desiredCapsRef.current.size === 0) {
+                          await load();
+                        }
+                      }
+                    };
+                    const toggleImgCap = (
                       modelRow: Record<string, unknown>,
                       field: "vision" | "generate" | "edit" | "maskedEdit",
                       checked: boolean,
                     ) => {
-                      const curRaw = typeof modelRow["image_capabilities_json"] === "string" ? modelRow["image_capabilities_json"] : null;
-                      let cur: Record<string, unknown> = { input: modelRow["vision"] === 1, generate: false, edit: false, maskedEdit: false, allowedSizes: ["1024x1024", "1024x1536", "1536x1024"], allowedFormats: ["png"] };
-                      if (curRaw) {
-                        try {
-                          cur = { ...cur, ...(JSON.parse(curRaw) as Record<string, unknown>) };
-                        } catch {
-                          // ignore parse errors
+                      const rowId = String(modelRow["id"]);
+                      const connId = String(conn["id"]);
+                      const modelId = String(modelRow["model_id"]);
+                      const existingDesired = desiredCapsRef.current.get(rowId);
+                      let baseVision = existingDesired ? existingDesired.vision : modelRow["vision"] === 1;
+                      let baseCaps: Record<string, unknown>;
+                      if (existingDesired) {
+                        baseCaps = { ...existingDesired.caps };
+                      } else {
+                        const curRaw = typeof modelRow["image_capabilities_json"] === "string" ? modelRow["image_capabilities_json"] : null;
+                        baseCaps = {
+                          input: baseVision,
+                          generate: false,
+                          edit: false,
+                          maskedEdit: false,
+                          allowedSizes: ["1024x1024", "1024x1536", "1536x1024"],
+                          allowedFormats: ["png"],
+                        };
+                        if (curRaw) {
+                          try {
+                            baseCaps = { ...baseCaps, ...(JSON.parse(curRaw) as Record<string, unknown>) };
+                          } catch {
+                            // ignore parse errors
+                          }
                         }
                       }
+                      const nextVision = field === "vision" ? checked : baseVision;
                       const nextCaps = {
-                        ...cur,
+                        ...baseCaps,
                         ...(field === "vision" ? { input: checked } : { [field]: checked }),
                       };
-                      // Optimistically reflect the toggled capability immediately so the controlled checkbox updates without lag.
+                      desiredCapsRef.current.set(rowId, { connId, modelId, vision: nextVision, caps: nextCaps });
+                      dirtyRowsRef.current.add(rowId);
+
                       const nextCapsJson = JSON.stringify(nextCaps);
                       setModelRows((prev) =>
                         prev.map((row) =>
-                          row["id"] === modelRow["id"]
-                            ? {
-                                ...row,
-                                ...(field === "vision" ? { vision: checked ? 1 : 0 } : {}),
-                                image_capabilities_json: nextCapsJson,
-                              }
+                          String(row["id"]) === rowId
+                            ? { ...row, vision: nextVision ? 1 : 0, image_capabilities_json: nextCapsJson }
                             : row,
                         ),
                       );
-                      try {
-                        await api.saveConnectionModels(String(conn["id"]), {
-                          modelIds: connModels,
-                          mode: "merge",
-                          capabilities: [
-                            {
-                              modelId: String(modelRow["model_id"]),
-                              ...(field === "vision" ? { vision: checked } : {}),
-                              imageCapabilities: nextCaps,
-                            },
-                          ],
-                        });
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        await load();
-                      }
+                      void flushRowCaps(rowId, connId, connModels);
                     };
                     return (
-                      <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
-                        {connModelRows.slice(0, 6).map((m) => {
+                      <div
+                        style={{
+                          marginTop: 8,
+                          fontSize: 12,
+                          color: "var(--text-muted)",
+                          maxHeight: connModelRows.length > 8 ? 360 : undefined,
+                          overflowY: connModelRows.length > 8 ? "auto" : undefined,
+                        }}
+                      >
+                        {connModelRows.map((m) => {
+                          const rowId = String(m["id"]);
                           const caps: string[] = [];
                           caps.push(m["context_tokens"] != null ? `${m["context_tokens"]} ctx` : "ctx unknown");
                           if (m["vision"] === 1) caps.push("vision");
@@ -353,18 +424,18 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                             }
                           }
                           return (
-                            <div key={String(m["id"])} style={{ marginBottom: 6 }}>
+                            <div key={rowId} style={{ marginBottom: 6 }}>
                               <div>
                                 {String(m["model_id"])} — {caps.join(" · ")} · {verified}
                                 {m["pricing_json"] == null ? " · pricing unknown" : ""}
                               </div>
-                              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 2 }}>
+                              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 2, alignItems: "center" }}>
                                 <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                                   <input
                                     type="checkbox"
                                     aria-label={`Vision input for ${String(m["model_id"])}`}
                                     checked={m["vision"] === 1}
-                                    onChange={(e) => void toggleImgCap(m, "vision", e.target.checked)}
+                                    onChange={(e) => toggleImgCap(m, "vision", e.target.checked)}
                                   />
                                   Vision
                                 </label>
@@ -373,7 +444,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                                     type="checkbox"
                                     aria-label={`Image generation for ${String(m["model_id"])}`}
                                     checked={Boolean(imgCaps.generate)}
-                                    onChange={(e) => void toggleImgCap(m, "generate", e.target.checked)}
+                                    onChange={(e) => toggleImgCap(m, "generate", e.target.checked)}
                                   />
                                   Image generation
                                 </label>
@@ -382,7 +453,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                                     type="checkbox"
                                     aria-label={`Image edit for ${String(m["model_id"])}`}
                                     checked={Boolean(imgCaps.edit)}
-                                    onChange={(e) => void toggleImgCap(m, "edit", e.target.checked)}
+                                    onChange={(e) => toggleImgCap(m, "edit", e.target.checked)}
                                   />
                                   Edit
                                 </label>
@@ -391,15 +462,27 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                                     type="checkbox"
                                     aria-label={`Masked edit for ${String(m["model_id"])}`}
                                     checked={Boolean(imgCaps.maskedEdit)}
-                                    onChange={(e) => void toggleImgCap(m, "maskedEdit", e.target.checked)}
+                                    onChange={(e) => toggleImgCap(m, "maskedEdit", e.target.checked)}
                                   />
                                   Masked edit
                                 </label>
+                                {failedCapRows[rowId] && (
+                                  <button
+                                    type="button"
+                                    className="btn ghost"
+                                    style={{ fontSize: 11, padding: "1px 6px" }}
+                                    onClick={() => {
+                                      dirtyRowsRef.current.add(rowId);
+                                      void flushRowCaps(rowId, String(conn["id"]), connModels);
+                                    }}
+                                  >
+                                    Retry save
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
                         })}
-                        {connModelRows.length > 6 && <div>… {connModelRows.length - 6} more</div>}
                         <div style={{ marginTop: 4 }}>Voice and realtime audio are not available in this release.</div>
                       </div>
                     );

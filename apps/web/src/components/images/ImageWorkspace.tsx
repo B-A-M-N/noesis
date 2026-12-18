@@ -39,8 +39,18 @@ export interface ImageWorkspaceProps {
       delivery: "crop" | "crop_and_overview" | "full";
     }>;
     promptSeed: string;
+    assetChatId: string | null;
+    assetBranchId: string | null;
   }) => void;
-  onImageCreated?: (info: { assetId: string; revisionId: string; attachmentId: string }) => void;
+  onImageCreated?: (info: {
+    assetId: string;
+    revisionId: string;
+    attachmentId: string;
+    chatId: string | null;
+    branchId: string | null;
+    projectId: string | null;
+  }) => void;
+  onOpenChat?: (chatId: string, branchId: string | null) => void;
   onClose: () => void;
 }
 
@@ -54,11 +64,14 @@ export default function ImageWorkspace({
   models,
   onAskAboutSelections,
   onImageCreated,
+  onOpenChat,
   onClose,
 }: ImageWorkspaceProps) {
   const [mode, setMode] = useState<"inspect" | "create">(initialMode);
   const [assetId, setAssetId] = useState<string | null>(initialAssetId);
   const [assetAttachmentId, setAssetAttachmentId] = useState<string | null>(null);
+  const [assetChatId, setAssetChatId] = useState<string | null>(chatId);
+  const [assetBranchId, setAssetBranchId] = useState<string | null>(branchId);
   const [title, setTitle] = useState("");
   const [headRevisionId, setHeadRevisionId] = useState<string | null>(null);
   const [revisions, setRevisions] = useState<ImageRevisionItem[]>([]);
@@ -81,6 +94,13 @@ export default function ImageWorkspace({
   const [genSize, setGenSize] = useState("1024x1024");
   const [editPrompt, setEditPrompt] = useState("");
   const [selectedModelRefId, setSelectedModelRefId] = useState<string>("");
+
+  // Scope-bound immutable pending actions for lost-reply safe retry (§2).
+  const inFlightRef = useRef(false);
+  const pendingGenRef = useRef<{ key: string; snapshot: string } | null>(null);
+  const pendingEditRef = useRef<{ key: string; snapshot: string } | null>(null);
+  const [hasRetryableGen, setHasRetryableGen] = useState(false);
+  const [hasRetryableEdit, setHasRetryableEdit] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
 
@@ -109,6 +129,8 @@ export default function ImageWorkspace({
       const a = res.asset as Record<string, unknown>;
       setTitle(String(a["title"] ?? "Image"));
       setAssetAttachmentId((a["attachment_id"] as string | null) ?? null);
+      setAssetChatId((a["chat_id"] as string | null) ?? null);
+      setAssetBranchId((a["branch_id"] as string | null) ?? null);
       const head = (a["head_revision_id"] as string | null) ?? null;
       setHeadRevisionId(head);
       const revs: ImageRevisionItem[] = (res.revisions ?? []).map((r) => ({
@@ -291,56 +313,115 @@ export default function ImageWorkspace({
   };
 
   const handleGenerate = async () => {
-    if (!genPrompt.trim() || !selectedModelRefId) return;
+    if (inFlightRef.current || !genPrompt.trim() || !selectedModelRefId) return;
+    inFlightRef.current = true;
     setBusy(true);
     setError(null);
+    const trimmed = genPrompt.trim();
+    const snapshot = JSON.stringify({
+      op: "generate",
+      modelRefId: selectedModelRefId,
+      prompt: trimmed,
+      size: genSize,
+      chatId,
+      branchId,
+    });
+    let key: string;
+    if (pendingGenRef.current && pendingGenRef.current.snapshot === snapshot) {
+      key = pendingGenRef.current.key;
+    } else {
+      key = `imggen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      pendingGenRef.current = { key, snapshot };
+    }
     try {
       const res = await api.generateImage({
         modelRefId: selectedModelRefId,
-        prompt: genPrompt.trim(),
+        prompt: trimmed,
         size: genSize,
         chatId,
         branchId,
-        idempotencyKey: `imggen_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        idempotencyKey: key,
       });
+      pendingGenRef.current = null;
+      setHasRetryableGen(false);
       setAssetId(res.assetId);
+      setAssetChatId(res.chatId ?? chatId);
+      setAssetBranchId(res.branchId ?? branchId);
       setMode("inspect");
-      onImageCreated?.({ assetId: res.assetId, revisionId: res.revisionId, attachmentId: res.attachmentId });
+      onImageCreated?.({
+        assetId: res.assetId,
+        revisionId: res.revisionId,
+        attachmentId: res.attachmentId,
+        chatId: res.chatId ?? chatId,
+        branchId: res.branchId ?? branchId,
+        projectId: res.projectId ?? null,
+      });
       await loadAsset(res.assetId);
     } catch (err) {
+      setHasRetryableGen(true);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEdit = async () => {
-    if (!assetId || !activeRevId || !editPrompt.trim() || !selectedModelRefId) return;
+    if (inFlightRef.current || !assetId || !activeRevId || !editPrompt.trim() || !selectedModelRefId) return;
+    inFlightRef.current = true;
     setBusy(true);
     setError(null);
+    const trimmed = editPrompt.trim();
+    const areaSelIds = revSelections.filter((s) => s.kind !== "point").map((s) => s.id);
+    const snapshot = JSON.stringify({
+      op: "edit",
+      assetId,
+      modelRefId: selectedModelRefId,
+      prompt: trimmed,
+      sourceRevisionId: activeRevId,
+      expectedHeadRevisionId: headRevisionId ?? null,
+      selectionIds: areaSelIds,
+    });
+    let key: string;
+    if (pendingEditRef.current && pendingEditRef.current.snapshot === snapshot) {
+      key = pendingEditRef.current.key;
+    } else {
+      key = `imgedit_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      pendingEditRef.current = { key, snapshot };
+    }
     try {
-      const areaSelIds = revSelections.filter((s) => s.kind !== "point").map((s) => s.id);
       const res = await api.editImage(assetId, {
         modelRefId: selectedModelRefId,
-        prompt: editPrompt.trim(),
+        prompt: trimmed,
         sourceRevisionId: activeRevId,
         expectedHeadRevisionId: headRevisionId ?? undefined,
         selectionIds: areaSelIds,
-        idempotencyKey: `imgedit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        idempotencyKey: key,
       });
+      pendingEditRef.current = null;
+      setHasRetryableEdit(false);
       setEditPrompt("");
       await loadAsset(assetId);
       setActiveRevId(res.revisionId);
       setCompareRevId(activeRevId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/head revision changed|409/i.test(msg)) {
+        pendingEditRef.current = null;
+        setHasRetryableEdit(false);
+        await loadAsset(assetId);
+      } else {
+        setHasRetryableEdit(true);
+      }
+      setError(msg);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
 
   const handleAccept = async (revId: string) => {
-    if (!assetId) return;
+    if (!assetId || !headRevisionId) return;
     setBusy(true);
     setError(null);
     try {
@@ -349,6 +430,7 @@ export default function ImageWorkspace({
       setCompareRevId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      await loadAsset(assetId);
     } finally {
       setBusy(false);
     }
@@ -371,15 +453,16 @@ export default function ImageWorkspace({
   };
 
   const handleRestore = async (revId: string) => {
-    if (!assetId) return;
+    if (!assetId || !headRevisionId) return;
     setBusy(true);
     setError(null);
     try {
-      await api.restoreImageRevision(assetId, revId);
+      await api.restoreImageRevision(assetId, revId, headRevisionId);
       await loadAsset(assetId);
       setActiveRevId(revId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      await loadAsset(assetId);
     } finally {
       setBusy(false);
     }
@@ -478,13 +561,20 @@ export default function ImageWorkspace({
                 style={{ width: "100%", marginTop: 4, padding: 8 }}
               />
             </label>
-            <button
-              className="btn primary"
-              disabled={busy || !genPrompt.trim() || !selectedModelRefId}
-              onClick={() => void handleGenerate()}
-            >
-              {busy ? "Generating…" : "Generate image"}
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                className="btn primary"
+                disabled={busy || !genPrompt.trim() || !selectedModelRefId}
+                onClick={() => void handleGenerate()}
+              >
+                {busy ? "Generating…" : "Generate image"}
+              </button>
+              {hasRetryableGen && !busy && (
+                <button className="btn ghost" onClick={() => void handleGenerate()}>
+                  Retry
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div style={{ display: "flex", flexWrap: "wrap", flex: 1, minHeight: 0, overflowY: "auto" }}>
@@ -727,12 +817,26 @@ export default function ImageWorkspace({
                             delivery,
                           })),
                           promptSeed: `Review ${revSelections.map((s) => s.label).join(", ")}: `,
+                          assetChatId,
+                          assetBranchId,
                         });
                         onClose();
                       }}
                     >
                       Ask about selection
                     </button>
+                    {assetChatId && chatId && assetChatId !== chatId && onOpenChat && (
+                      <button
+                        className="btn ghost"
+                        style={{ fontSize: 11 }}
+                        onClick={() => {
+                          onOpenChat(assetChatId, assetBranchId);
+                          onClose();
+                        }}
+                      >
+                        Open in original chat
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -748,14 +852,21 @@ export default function ImageWorkspace({
                     aria-label="Image edit prompt"
                     style={{ width: "100%", marginTop: 4, fontSize: 12, padding: 6 }}
                   />
-                  <button
-                    className="btn ghost"
-                    style={{ width: "100%", marginTop: 4, fontSize: 12 }}
-                    disabled={busy || !editPrompt.trim() || !selectedModelRefId}
-                    onClick={() => void handleEdit()}
-                  >
-                    {busy ? "Editing…" : "Generate edit candidate"}
-                  </button>
+                  <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                    <button
+                      className="btn ghost"
+                      style={{ flex: 1, fontSize: 12 }}
+                      disabled={busy || !editPrompt.trim() || !selectedModelRefId}
+                      onClick={() => void handleEdit()}
+                    >
+                      {busy ? "Editing…" : "Generate edit candidate"}
+                    </button>
+                    {hasRetryableEdit && !busy && (
+                      <button className="btn ghost" style={{ fontSize: 12 }} onClick={() => void handleEdit()}>
+                        Retry
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

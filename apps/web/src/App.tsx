@@ -976,6 +976,7 @@ export default function App() {
 
       {state.showSettings && (
         <SettingsPanel
+          onModelsChanged={() => void loadModelPicker()}
           onClose={() => {
             setState((s) => ({ ...s, showSettings: false }));
             void loadModelPicker();
@@ -1005,14 +1006,24 @@ export default function App() {
             chatId={state.activeChatId}
             branchId={state.activeBranchId}
             models={models}
-            onAskAboutSelections={({ selections, promptSeed }) => {
-              setPendingImageSelections(selections);
+            onAskAboutSelections={({ selections, promptSeed, assetChatId, assetBranchId }) => {
+              if (assetChatId && !state.activeChatId) {
+                const adoptedScope = `${state.activeProjectId ?? ""}|${assetChatId}|${assetBranchId ?? ""}`;
+                setSelectionsByScope((map) => ({ ...map, [adoptedScope]: selections }));
+                void loadChat(assetChatId, assetBranchId ?? undefined, true);
+              } else {
+                setPendingImageSelections(selections);
+              }
               setDraftSeed({ text: promptSeed, seq: ++draftSeedSeq.current });
             }}
-            onImageCreated={() => {
+            onImageCreated={(info) => {
               void refreshSavedImages();
               void refreshChats();
+              if (!state.activeChatId && info.chatId) {
+                void loadChat(info.chatId, info.branchId ?? undefined, true);
+              }
             }}
+            onOpenChat={(cid, bid) => void loadChat(cid, bid ?? undefined)}
             onClose={() => setImageWorkspace(null)}
           />
         </Suspense>
