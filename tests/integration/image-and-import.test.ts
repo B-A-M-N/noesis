@@ -170,4 +170,61 @@ describe("PNG/JPEG binary image input and validated chat import", () => {
     const afterChats = ((await (await fetch(`${baseUrl}/api/v1/chats`, { headers: { cookie } })).json()) as { chats: unknown[] }).chats.length;
     expect(afterChats).toBe(beforeChats);
   });
+
+  it("rejects truncated 8-byte PNG signature with 422 without creating attachment or blob", async () => {
+    const chatRes = await fetch(`${baseUrl}/api/v1/chats`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ title: "Truncated PNG test" }),
+    });
+    const chatId = ((await chatRes.json()) as { chat: { id: string } }).chat.id;
+
+    const form = new FormData();
+    form.append("file", new Blob([TINY_PNG.subarray(0, 8)], { type: "image/png" }), "bad.png");
+    const upRes = await fetch(`${baseUrl}/api/v1/sources/upload?chatId=${chatId}`, {
+      method: "POST",
+      headers: { cookie },
+      body: form,
+    });
+    expect(upRes.status).toBe(422);
+    const count = (handles.db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE chat_id = ?").get(chatId) as { n: number }).n;
+    expect(count).toBe(0);
+  });
+
+  it("imports child-before-parent message arrays preserving ancestry and rejects invalid branch graphs atomically", async () => {
+    const reordered = await fetch(`${baseUrl}/api/v1/chats/import`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({
+        schemaVersion: 1,
+        chat: { title: "Reordered Graph" },
+        branches: [{ id: "a", parentId: null, headMessageId: "m2" }],
+        messages: [
+          { id: "m2", parentId: "m1", branchId: "a", role: "assistant", content: "answer", status: "complete" },
+          { id: "m1", parentId: null, branchId: "a", role: "user", content: "question", status: "complete" },
+        ],
+      }),
+    });
+    expect(reordered.status).toBe(201);
+    const chatId = ((await reordered.json()) as { chat: { id: string } }).chat.id;
+    const detail = (await (await fetch(`${baseUrl}/api/v1/chats/${chatId}`, { headers: { cookie } })).json()) as {
+      messages: Array<{ content: string }>;
+    };
+    expect(detail.messages.map((m) => m.content)).toEqual(["question", "answer"]);
+
+    for (const branches of [
+      [{ id: "a", parentId: "b" }, { id: "b", parentId: "a" }],
+      [{ id: "a", parentId: "does_not_exist" }],
+    ]) {
+      const before = ((await (await fetch(`${baseUrl}/api/v1/chats`, { headers: { cookie } })).json()) as { chats: unknown[] }).chats.length;
+      const bad = await fetch(`${baseUrl}/api/v1/chats/import`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ schemaVersion: 1, chat: { title: "Bad Branch" }, branches, messages: [] }),
+      });
+      expect(bad.status).toBe(422);
+      const after = ((await (await fetch(`${baseUrl}/api/v1/chats`, { headers: { cookie } })).json()) as { chats: unknown[] }).chats.length;
+      expect(after).toBe(before);
+    }
+  });
 });

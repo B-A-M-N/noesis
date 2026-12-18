@@ -4,6 +4,7 @@ import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
 
 /** The server issues a one-time setup secret into its data dir at startup. */
 function issuedSetupSecret(dataDir: string): string {
@@ -101,40 +102,88 @@ describe("F1: run events endpoint must speak real SSE", () => {
 });
 
 describe("F2: cancel terminates runs and prevents late terminal overwrite", () => {
-  it("cancelled run transitions to cancelled and stays cancelled", async () => {
-    const { chatId } = await setupChat();
-    const conn = await api("/api/v1/connections", {
-      method: "POST",
-      body: JSON.stringify({
-        name: "cancel-conn", kind: "chat_completions", baseUrl: "http://127.0.0.1:9",
-        modelIds: ["cancel-model"], defaultModelId: "cancel-model",
-      }),
+  it("rejects stale expectedStateVersion with 409, cancels cleanly on current version, and ignores late completion", async () => {
+    let dispatchedResolve!: () => void;
+    const dispatched = new Promise<void>((r) => {
+      dispatchedResolve = r;
     });
-    const connBody = await json(conn);
-    const turn = await api(`/api/v1/chats/${chatId}/turns`, {
-      method: "POST",
-      body: JSON.stringify({ text: "long running", workScope: "chat", connectionId: connBody.connection.id, idempotencyKey: "cancel-turn-1" }),
+    let releaseResolve!: () => void;
+    const release = new Promise<void>((r) => {
+      releaseResolve = r;
     });
-    const turnBody = await json(turn);
-    const runId: string = turnBody.runId;
-    const run0 = (await json(await api(`/api/v1/runs/${runId}`))).run;
 
-    const act = await api(`/api/v1/runs/${runId}/actions`, {
-      method: "POST",
-      body: JSON.stringify({ action: "cancel", expectedStateVersion: run0.stateVersion ?? run0.state_version }),
+    const latchServer = createServer((_req, res) => {
+      dispatchedResolve();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "PARTIAL" }, finish_reason: null }] })}\n\n`);
+      void release.then(() => {
+        try {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "LATE" }, finish_reason: "stop" }] })}\n\n`);
+          res.end("data: [DONE]\n\n");
+        } catch {
+          // client already aborted
+        }
+      });
     });
-    expect(act.status).toBe(200);
-    const run1 = (await json(await api(`/api/v1/runs/${runId}`))).run;
-    expect(run1.state).toBe("cancelled");
+    await new Promise<void>((r) => latchServer.listen(0, "127.0.0.1", r));
+    const latchPort = (latchServer.address() as { port: number }).port;
 
-    // A terminal event must exist for the cancel; the endpoint is SSE now.
-    const sseRes = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, {
-      headers: { cookie, accept: "text/event-stream" },
-    });
-    const sseText = await sseRes.text();
-    const dataLines = sseText.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-    const events = dataLines.map((d) => JSON.parse(d) as { type: string });
-    expect(events.some((e) => e.type === "terminal")).toBe(true);
+    try {
+      const { chatId } = await setupChat();
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "cancel-conn-latch", kind: "chat_completions", baseUrl: `http://127.0.0.1:${latchPort}/v1`,
+          modelIds: ["cancel-model"], defaultModelId: "cancel-model",
+        }),
+      });
+      const connBody = await json(conn);
+      const turn = await api(`/api/v1/chats/${chatId}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "long running", workScope: "chat", connectionId: connBody.connection.id, idempotencyKey: "cancel-turn-latch-1" }),
+      });
+      const turnBody = await json(turn);
+      const runId: string = turnBody.runId;
+
+      // Deterministic barrier: wait until provider confirms dispatch (run is strictly 'running').
+      await dispatched;
+      const run0 = (await json(await api(`/api/v1/runs/${runId}`))).run;
+      const runningVersion: number = run0.stateVersion ?? run0.state_version;
+      expect(run0.state).toBe("running");
+
+      // Intentionally stale expectedStateVersion MUST return 409 without cancelling.
+      const staleAct = await api(`/api/v1/runs/${runId}/actions`, {
+        method: "POST",
+        body: JSON.stringify({ action: "cancel", expectedStateVersion: Math.max(0, runningVersion - 1) }),
+      });
+      expect(staleAct.status).toBe(409);
+
+      // Exact running version cancels cleanly with 200.
+      const act = await api(`/api/v1/runs/${runId}/actions`, {
+        method: "POST",
+        body: JSON.stringify({ action: "cancel", expectedStateVersion: runningVersion }),
+      });
+      expect(act.status).toBe(200);
+
+      // Release late provider completion and confirm cancelled remains terminal.
+      releaseResolve();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const run1 = (await json(await api(`/api/v1/runs/${runId}`))).run;
+      expect(run1.state).toBe("cancelled");
+
+      const sseRes = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, {
+        headers: { cookie, accept: "text/event-stream" },
+      });
+      const sseText = await sseRes.text();
+      const dataLines = sseText.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+      const events = dataLines.map((d) => JSON.parse(d) as { type: string });
+      expect(events.filter((e) => e.type === "terminal")).toHaveLength(1);
+    } finally {
+      releaseResolve();
+      latchServer.close();
+      latchServer.closeAllConnections?.();
+    }
   });
 });
 

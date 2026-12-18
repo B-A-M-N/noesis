@@ -204,4 +204,77 @@ describe("Regenerate, Continue, and Root Message Edit", () => {
       ["assistant", "REPLY_1"],
     ]);
   });
+
+  it("regenerate inherits explicit output cap, inherited user edit succeeds, and stale Continue is rejected", async () => {
+    const conn = await api("/connections", "POST", {
+      name: "Fake",
+      kind: "chat_completions",
+      baseUrl: `http://127.0.0.1:${fakePort}/v1`,
+      apiKey: "k",
+      modelIds: ["model-A", "local:8b"],
+      defaultModelId: "model-A",
+    });
+    const connId = (conn.json["connection"] as { id: string }).id;
+    const chat = await api("/chats", "POST", { title: "Cap & Continue test" });
+    const chatId = (chat.json["chat"] as { id: string }).id;
+
+    // Initial turn with explicit maxOutputTokens: 9
+    const t1 = await api(`/chats/${chatId}/turns`, "POST", {
+      text: "ALPHA",
+      connectionId: connId,
+      modelId: "local:8b",
+      budget: { maxOutputTokens: 9, maxModelCalls: 1, maxToolReads: 0, maxWallClockMs: 60000 },
+      idempotencyKey: "k_cap_turn_1",
+    });
+    expect(t1.status).toBe(202);
+    await waitRun(String(t1.json["runId"]));
+    expect(capturedBodies[0]?.["max_tokens"]).toBe(9);
+
+    // Regenerate inherits local:8b AND max_tokens <= 9
+    const regen = await api(`/chats/${chatId}/regenerate`, "POST", {
+      userMessageId: t1.json["userMessageId"],
+      idempotencyKey: "k_cap_regen_1",
+    });
+    expect(regen.status).toBe(202);
+    await waitRun(String(regen.json["runId"]));
+    expect(capturedBodies[1]?.["model"]).toBe("local:8b");
+    expect(Number(capturedBodies[1]?.["max_tokens"])).toBeLessThanOrEqual(9);
+
+    // Edit the inherited user message visible on the regenerated sibling branch -> 202
+    const ed = await api(`/chats/${chatId}/turns`, "POST", {
+      text: "REVISED_ALPHA",
+      branchId: regen.json["branchId"],
+      expectedHeadMessageId: regen.json["messageId"],
+      editMessageId: t1.json["userMessageId"],
+      connectionId: connId,
+      modelId: "local:8b",
+      idempotencyKey: "k_inherited_edit_1",
+    });
+    expect(ed.status).toBe(202);
+    await waitRun(String(ed.json["runId"]));
+
+    // Follow-up on original branch, then attempt stale Continue on the older completed assistant
+    const t2 = await api(`/chats/${chatId}/turns`, "POST", {
+      text: "BETA",
+      branchId: t1.json["branchId"],
+      expectedHeadMessageId: t1.json["messageId"],
+      connectionId: connId,
+      modelId: "local:8b",
+      idempotencyKey: "k_followup_beta",
+    });
+    expect(t2.status).toBe(202);
+    await waitRun(String(t2.json["runId"]));
+    const wireCountBefore = capturedBodies.length;
+
+    const staleContinue = await api(`/chats/${chatId}/continue`, "POST", {
+      assistantMessageId: t1.json["messageId"],
+      idempotencyKey: "k_stale_continue_1",
+    });
+    expect([409, 422]).toContain(staleContinue.status);
+    expect(capturedBodies).toHaveLength(wireCountBefore);
+
+    const afterDetail = await api(`/chats/${chatId}?branchId=${String(t1.json["branchId"])}`);
+    const afterMsgs = afterDetail.json["messages"] as Array<{ content: string }>;
+    expect(afterMsgs.some((m) => m.content === "BETA")).toBe(true);
+  });
 });

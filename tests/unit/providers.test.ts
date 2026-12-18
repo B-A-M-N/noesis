@@ -447,4 +447,56 @@ describe("Stream framing, terminal preservation, and per-stream isolation", () =
     expect(incomplete.find((c) => c.kind === "delta")).toEqual({ kind: "delta", text: "HALF" });
     expect(incomplete.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
   });
+
+  it("buffers pre-ID tool argument fragments by slot until IDs arrive in reverse order", async () => {
+    const body =
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\\"n\\":"}},{"index":1,"function":{"name":"read","arguments":"{\\"m\\":"}}]}}]}\n\n' +
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"arguments":"2}"}},{"index":0,"id":"a","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+      "data: [DONE]\n\n";
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const chunks = await drain(adapter);
+    const toolDeltas = chunks.filter((c) => c.kind === "tool_call_delta");
+    expect(toolDeltas.every((c) => c.kind === "tool_call_delta" && c.callId.length > 0)).toBe(true);
+    const collect = (id: string) =>
+      toolDeltas
+        .filter((c) => c.kind === "tool_call_delta" && c.callId === id)
+        .map((c) => (c.kind === "tool_call_delta" ? c.argumentsDelta : ""))
+        .join("");
+    expect(collect("a")).toBe('{"n":1}');
+    expect(collect("b")).toBe('{"m":2}');
+  });
+
+  it("ends iteration immediately on [DONE] even when transport stream stays open", async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+        c.enqueue(
+          new TextEncoder().encode(
+            'data: {"choices":[{"index":0,"delta":{"content":"X"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+          ),
+        );
+      },
+    });
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://fixture/v1",
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    } as never);
+    const handle = await adapter.stream(makeRequest(), new AbortController().signal);
+    const seen: StreamChunk[] = [];
+    const pump = (async () => {
+      for await (const c of handle.chunks) seen.push(c);
+      return true;
+    })();
+    const ended = await Promise.race([pump, new Promise<boolean>((r) => setTimeout(() => r(false), 400))]);
+    if (!ended) {
+      controller.close();
+      await pump;
+    }
+    expect(ended).toBe(true);
+    expect(seen.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
+  });
 });
