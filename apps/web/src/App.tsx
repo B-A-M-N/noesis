@@ -732,11 +732,12 @@ export default function App() {
                     onExample={(t) => setDraftSeed({ text: t, seq: ++draftSeedSeq.current })}
                   />
                 ) : (
-                  state.messages.map((message) => (
+                  state.messages.map((message, messageIdx) => (
                     <MessageView
                       key={message.id}
                       message={message}
                       isStreaming={message.id === state.streamingMessageId}
+                      isTip={messageIdx === state.messages.length - 1}
                       streamingText={state.streamingText}
                       onBranch={async (msgId) => {
                         if (!state.activeChatId) return;
@@ -763,7 +764,7 @@ export default function App() {
                         const userMsg = state.messages.slice(0, idx).reverse().find((m) => m.role === "user");
                         if (!userMsg) return;
                         try {
-                          const r = await api.regenerate(state.activeChatId, userMsg.id, `regen_${Date.now()}`);
+                          const r = await api.regenerate(state.activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId);
                           await loadChat(state.activeChatId, r.branchId);
                           subscribeToRun(r.runId, r.messageId);
                         } catch (err) {
@@ -773,7 +774,10 @@ export default function App() {
                       onContinue={async (assistantId) => {
                         if (!state.activeChatId) return;
                         try {
-                          const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`);
+                          const r = await api.continueMessage(state.activeChatId, assistantId, `cont_${Date.now()}`, {
+                            branchId: state.activeBranchId,
+                            expectedHeadMessageId: assistantId,
+                          });
                           await loadChat(state.activeChatId, r.branchId);
                           subscribeToRun(r.runId, r.messageId);
                         } catch (err) {

@@ -5,6 +5,8 @@ import { Markdown } from "./Markdown.js";
 export interface MessageViewProps {
   message: Message;
   isStreaming: boolean;
+  /** True only for the current tip message on the active branch. */
+  isTip?: boolean;
   streamingText: string;
   onBranch: (messageId: string) => void;
   onFork: (messageId: string) => void;
@@ -18,6 +20,7 @@ export interface MessageViewProps {
 export function MessageView({
   message,
   isStreaming,
+  isTip = false,
   streamingText,
   onBranch,
   onFork,
@@ -173,7 +176,7 @@ export function MessageView({
                 {speaking ? "⏹" : "🔊"}
               </button>
             )}
-            {(message.status === "partial" || settings?.finishReason === "length") && (
+            {isTip && (message.status === "partial" || message.status === "cancelled" || settings?.finishReason === "length") && (
               <button
                 className={"icon-btn" + (settings?.finishReason === "length" ? " continue-hint" : "")}
                 aria-label="Continue this answer"

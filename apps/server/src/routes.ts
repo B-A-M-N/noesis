@@ -13,6 +13,7 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
 import { acceptTurn } from "./conversations/submit-turn.js";
 import { resolveModelEffort } from "./conversations/resolve-model-settings.js";
+import { validateAndOrderImport } from "./conversations/import-chat.js";
 import { assembleTurnContext } from "./context/assemble-turn.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerConnectionRoutes } from "./routes/connections.js";
@@ -263,52 +264,27 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const body = validate(ImportChatSchema, request.body, reply);
     if (!body) return;
 
-    // Validate graph integrity atomically BEFORE any DB write:
-    // reject duplicate IDs, dangling branch/parent/head refs, or cycles.
-    const branchIds = new Set<string>();
-    for (const b of body.branches) {
-      if (branchIds.has(b.id)) return unprocessable(reply, `Duplicate branch ID in import: ${b.id}`);
-      branchIds.add(b.id);
-    }
-    const msgById = new Map<string, (typeof body.messages)[number]>();
-    for (const m of body.messages) {
-      if (msgById.has(m.id)) return unprocessable(reply, `Duplicate message ID in import: ${m.id}`);
-      if (!branchIds.has(m.branchId)) return unprocessable(reply, `Message ${m.id} references unknown branch ${m.branchId}`);
-      msgById.set(m.id, m);
-    }
-    for (const m of body.messages) {
-      if (m.parentId != null && !msgById.has(m.parentId)) {
-        return unprocessable(reply, `Message ${m.id} references unknown parent ${m.parentId}`);
-      }
-      const seen = new Set<string>([m.id]);
-      let cur = m.parentId ?? null;
-      while (cur != null) {
-        if (seen.has(cur)) return unprocessable(reply, `Cycle detected in imported message graph at ${cur}`);
-        seen.add(cur);
-        cur = msgById.get(cur)?.parentId ?? null;
-      }
-    }
-    for (const b of body.branches) {
-      if (b.headMessageId != null && !msgById.has(b.headMessageId)) {
-        return unprocessable(reply, `Branch ${b.id} references unknown head message ${b.headMessageId}`);
-      }
-    }
+    const validated = validateAndOrderImport(body);
+    if (!validated.ok) return unprocessable(reply, validated.message);
+    const { orderedBranches, orderedMessages } = validated;
 
     const tx = ctx.db.transaction(() => {
       const chat = repo.createChat(body.chat.title, null, { temporary: false });
       const initialBranch = repo.listBranches(chat.id)[0]!;
       const branchMap = new Map<string, string>();
-      // First imported branch maps to the auto-created initial branch; additional branches get fresh IDs.
-      branchMap.set(body.branches[0]!.id, initialBranch.id);
-      for (let i = 1; i < body.branches.length; i++) {
-        const b = body.branches[i]!;
-        const newBr = repo.createBranch(chat.id, b.parentId ? (branchMap.get(b.parentId) ?? initialBranch.id) : initialBranch.id, null);
+      // First root branch in topological order maps to the auto-created initial branch;
+      // all remaining branches are created in parent-before-child dependency order.
+      branchMap.set(orderedBranches[0]!.id, initialBranch.id);
+      for (let i = 1; i < orderedBranches.length; i++) {
+        const b = orderedBranches[i]!;
+        const mappedParent = b.parentId != null ? branchMap.get(b.parentId)! : null;
+        const newBr = repo.createBranch(chat.id, mappedParent, null);
         branchMap.set(b.id, newBr.id);
       }
       const msgMap = new Map<string, string>();
-      for (const m of body.messages) {
-        const targetBranch = branchMap.get(m.branchId) ?? initialBranch.id;
-        const parentId = m.parentId ? (msgMap.get(m.parentId) ?? null) : null;
+      for (const m of orderedMessages) {
+        const targetBranch = branchMap.get(m.branchId)!;
+        const parentId = m.parentId != null ? msgMap.get(m.parentId)! : null;
         const inserted = repo.appendMessage({
           chatId: chat.id,
           branchId: targetBranch,
@@ -319,10 +295,10 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         });
         msgMap.set(m.id, inserted.id);
       }
-      for (const b of body.branches) {
-        const targetBranch = branchMap.get(b.id);
-        const mappedHead = b.headMessageId ? msgMap.get(b.headMessageId) ?? null : null;
-        if (targetBranch && mappedHead) repo.setBranchHead(targetBranch, mappedHead);
+      for (const b of orderedBranches) {
+        const targetBranch = branchMap.get(b.id)!;
+        const mappedHead = b.headMessageId != null ? msgMap.get(b.headMessageId)! : null;
+        if (mappedHead) repo.setBranchHead(targetBranch, mappedHead);
       }
       return chat;
     });
@@ -422,20 +398,40 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const sourceBranch = repo.getBranch(userMessage.branch_id);
     if (!sourceBranch) return notFound(reply, "Branch not found");
 
-    // Preserve the original turn's model, connection, and frozen inputs when
-    // omitted — never silently fall back to connection row 0.
-    const originalRun = ctx.db
-      .prepare(
-        "SELECT connection_id, model_id, work_scope, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
-      )
-      .get(id, userMessage.id) as
-      | { connection_id: string | null; model_id: string | null; work_scope: string; frozen_input_json: string | null }
+    // Preserve the original turn's model, connection, budget, and frozen inputs
+    // when omitted — never silently fall back to connection row 0 or raise caps.
+    const originalRun = (
+      body.assistantMessageId
+        ? ctx.db
+            .prepare(
+              "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND assistant_message_id = ? LIMIT 1",
+            )
+            .get(id, body.assistantMessageId)
+        : ctx.db
+            .prepare(
+              "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+            )
+            .get(id, userMessage.id)
+    ) as
+      | {
+          connection_id: string | null;
+          model_id: string | null;
+          work_scope: string;
+          budget_json: string | null;
+          frozen_input_json: string | null;
+        }
       | undefined;
-    const originalAssistant = ctx.db
-      .prepare(
-        "SELECT settings_json FROM messages WHERE chat_id = ? AND parent_message_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
-      )
-      .get(id, userMessage.id) as { settings_json: string | null } | undefined;
+    const originalAssistant = (
+      body.assistantMessageId
+        ? ctx.db
+            .prepare("SELECT settings_json FROM messages WHERE chat_id = ? AND id = ? AND role = 'assistant' LIMIT 1")
+            .get(id, body.assistantMessageId)
+        : ctx.db
+            .prepare(
+              "SELECT settings_json FROM messages WHERE chat_id = ? AND parent_message_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
+            )
+            .get(id, userMessage.id)
+    ) as { settings_json: string | null } | undefined;
     const originalAssistantSettings = originalAssistant?.settings_json
       ? (JSON.parse(originalAssistant.settings_json) as Record<string, unknown>)
       : {};
@@ -470,6 +466,9 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     }
 
     const workScope = ((originalRun?.work_scope ?? userSettings["workScope"] ?? "chat") as WorkScope);
+    const inheritedBudget = originalRun?.budget_json
+      ? { ...defaultBudgetFor(workScope), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
+      : defaultBudgetFor(workScope);
     const detail = ((originalFrozen["detail"] ?? userSettings["detail"] ?? "adaptive") as "adaptive" | "brief" | "standard" | "comprehensive");
     const requestedEffort = (userSettings["effort"] as z.infer<typeof EffortRequest> | null | undefined) ?? undefined;
     const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
@@ -501,7 +500,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         workScope,
         connectionId,
         modelId,
-        budget: defaultBudgetFor(workScope),
+        budget: inheritedBudget,
         frozenInput: {
           ...originalFrozen,
           text: userMessage.content,
@@ -569,11 +568,45 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     if (assistant.role !== "assistant") return unprocessable(reply, "Continue requires an assistant message");
     if (assistant.status === "streaming") return conflict(reply, "Cannot continue an active streaming message");
 
-    const branchId = assistant.branch_id;
     const settings = (assistant.settings_json ? JSON.parse(assistant.settings_json) : {}) as Record<string, unknown>;
+    const resumableStatus =
+      assistant.status === "partial" ||
+      assistant.status === "cancelled" ||
+      assistant.status === "interrupted" ||
+      settings["finishReason"] === "length";
+    if (!resumableStatus) {
+      return unprocessable(reply, "Only partial, interrupted, or cancelled answers can be continued");
+    }
+
+    // Resolve target branch and enforce head equality so continuing an older
+    // answer can NEVER displace a newer exchange on the active branch.
+    const branchId = body.branchId ?? assistant.branch_id;
+    const branch = repo.getBranch(branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+    if (body.expectedHeadMessageId && branch.head_message_id !== body.expectedHeadMessageId) {
+      return conflict(reply, "Branch head changed; reload before continuing", {
+        expectedHead: body.expectedHeadMessageId,
+        actualHead: branch.head_message_id,
+      });
+    }
+    if (branch.head_message_id !== assistant.id) {
+      return conflict(reply, "Only the current branch tip can be continued; use Branch from this message for older answers", {
+        expectedHead: assistant.id,
+        actualHead: branch.head_message_id,
+      });
+    }
+
     const originalRun = ctx.db
-      .prepare("SELECT connection_id, model_id, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
-      .get(assistant.id) as { connection_id: string | null; model_id: string | null; frozen_input_json: string | null } | undefined;
+      .prepare("SELECT connection_id, model_id, budget_json, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
+      .get(assistant.id) as
+      | { connection_id: string | null; model_id: string | null; budget_json: string | null; frozen_input_json: string | null }
+      | undefined;
+    const originalFrozen = originalRun?.frozen_input_json
+      ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
+      : {};
+    const inheritedBudget = originalRun?.budget_json
+      ? { ...defaultBudgetFor("chat"), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
+      : defaultBudgetFor("chat");
     const connectionId = (settings["connectionId"] as string | null | undefined) ?? originalRun?.connection_id ?? null;
     const modelId = (settings["model"] as string | null | undefined) ?? originalRun?.model_id ?? null;
     if (connectionId == null || modelId == null) {
@@ -591,8 +624,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
       detail: (settings["detail"] as "adaptive") ?? "adaptive",
       workScope: "chat",
-      responseAllowance: null,
-      evidenceInScope: false,
+      responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,
+      evidenceInScope: Array.isArray(originalFrozen["sourceScopeIds"]) && originalFrozen["sourceScopeIds"].length > 0,
     });
     if (!effortRes.ok) {
       return unprocessable(reply, effortRes.message, { code: effortRes.code, modelId });
@@ -600,6 +633,20 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const { selection: effortSelection, resolution } = effortRes;
 
     const tx = ctx.db.transaction(() => {
+      // Replay check and atomic CAS inside the transaction so racing Continue
+      // requests cannot both start inference or displace a newer head.
+      const replay = repo.findByIdempotency(userId, body.idempotencyKey);
+      if (replay) {
+        if (replay.request_digest === requestDigest) {
+          return { kind: "replayed" as const, response: JSON.parse(replay.response_json) as Record<string, unknown> };
+        }
+        return { kind: "idempotency_conflict" as const };
+      }
+      const freshBranch = repo.getBranch(branchId);
+      if (!freshBranch || freshBranch.head_message_id !== assistant.id) {
+        return { kind: "stale_head" as const, actualHead: freshBranch?.head_message_id ?? null };
+      }
+
       const run = repo.createRun({
         chatId: id,
         branchId,
@@ -607,8 +654,9 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         workScope: "chat",
         connectionId,
         modelId,
-        budget: defaultBudgetFor("chat"),
+        budget: inheritedBudget,
         frozenInput: {
+          ...originalFrozen,
           text: "",
           continueOf: assistant.id,
           prefix: assistant.content,
@@ -645,10 +693,18 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         resolution: effortSelection,
       };
       repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
-      return { runId: run.id, response };
+      return { kind: "accepted" as const, runId: run.id, response };
     });
 
     const committed = tx();
+    if (committed.kind === "replayed") return reply.code(202).send(committed.response);
+    if (committed.kind === "idempotency_conflict") return conflict(reply, "Idempotency key reused with a different payload");
+    if (committed.kind === "stale_head") {
+      return conflict(reply, "Branch head changed; reload before continuing", {
+        expectedHead: assistant.id,
+        actualHead: committed.actualHead,
+      });
+    }
     ctx.enqueueRun(committed.runId);
     return reply.code(202).send(committed.response);
   });

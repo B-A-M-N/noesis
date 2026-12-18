@@ -161,8 +161,21 @@ export async function executeClaimedRun(
         userId,
       },
     );
+    // History-only assembly: strip the synthetic empty user draft appended by assembleRequest
+    // when text === "" so the model receives the clean prior ancestry, the visible partial prefix
+    // once, and the continuation instruction.
+    const historyWithoutEmptyDraft = assembled.messages.filter(
+      (m, idx) =>
+        !(
+          idx === assembled.messages.length - 1 &&
+          m.role === "user" &&
+          m.parts.length === 1 &&
+          m.parts[0]?.kind === "text" &&
+          m.parts[0].text === ""
+        ),
+    );
     initialMessages = [
-      ...assembled.messages,
+      ...historyWithoutEmptyDraft,
       { role: "assistant", parts: [{ kind: "text", text: frozen.prefix }] },
       { role: "user", parts: [{ kind: "text", text: "Continue exactly where the previous answer stopped. Do not repeat text already written." }] },
     ];

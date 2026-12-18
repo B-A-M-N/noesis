@@ -59,6 +59,13 @@ export async function acceptTurn(
   // its stored parent (including null for a root user message).
   let editFrom: { sourceBranchId: string; parentMessageId: string | null } | null = null;
   if (body.editMessageId) {
+    if (body.expectedHeadMessageId !== undefined && body.expectedHeadMessageId !== branch.head_message_id) {
+      return {
+        outcome: "conflict",
+        message: "Branch head changed; reload and retry edit against the current head",
+        details: { expectedHead: body.expectedHeadMessageId, actualHead: branch.head_message_id },
+      };
+    }
     const edited = repo.getMessage(body.editMessageId);
     if (!edited || edited.chat_id !== chatId) {
       return { outcome: "not_found", message: "Edited message not found" };
@@ -66,7 +73,9 @@ export async function acceptTurn(
     if (edited.role !== "user") {
       return { outcome: "unprocessable", message: "Only user messages can be edited and resent" };
     }
-    const onBranch = repo.listMessages(branchId).some((m) => m.id === edited.id);
+    // Check visible ancestor path (includes inherited messages from parent branches,
+    // e.g. after Regenerate or Branch, while still rejecting cousins/unrelated chats).
+    const onBranch = repo.ancestorPath(branchId).some((m) => m.id === edited.id);
     if (!onBranch) {
       return { outcome: "unprocessable", message: "Edited message is not on the selected branch" };
     }

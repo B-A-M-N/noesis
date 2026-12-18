@@ -82,6 +82,7 @@ export const BranchRequest = z.object({
 
 export const RegenerateRequest = z.object({
   userMessageId: ID,
+  assistantMessageId: ID.optional(),
   connectionId: ID.optional(),
   modelId: z.string().optional(),
   idempotencyKey: IdempotencyKey,
@@ -89,6 +90,8 @@ export const RegenerateRequest = z.object({
 
 export const ContinueRequest = z.object({
   assistantMessageId: ID,
+  branchId: ID.optional(),
+  expectedHeadMessageId: ID.optional(),
   idempotencyKey: IdempotencyKey,
 });
 

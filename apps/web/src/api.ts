@@ -126,16 +126,26 @@ export const api = {
       body: JSON.stringify({ fromMessageId, idempotencyKey, mode, title }),
     }),
 
-  regenerate: (chatId: string, userMessageId: string, idempotencyKey: string) =>
+  regenerate: (chatId: string, userMessageId: string, idempotencyKey: string, assistantMessageId?: string) =>
     request<{ runId: string; messageId: string; branchId: string; userMessageId: string }>(`/chats/${encodeURIComponent(chatId)}/regenerate`, {
       method: "POST",
-      body: JSON.stringify({ userMessageId, idempotencyKey }),
+      body: JSON.stringify({ userMessageId, idempotencyKey, ...(assistantMessageId ? { assistantMessageId } : {}) }),
     }),
 
-  continueMessage: (chatId: string, assistantMessageId: string, idempotencyKey: string) =>
+  continueMessage: (
+    chatId: string,
+    assistantMessageId: string,
+    idempotencyKey: string,
+    opts?: { branchId?: string | null; expectedHeadMessageId?: string | null },
+  ) =>
     request<{ runId: string; messageId: string; branchId: string; continues: string }>(`/chats/${encodeURIComponent(chatId)}/continue`, {
       method: "POST",
-      body: JSON.stringify({ assistantMessageId, idempotencyKey }),
+      body: JSON.stringify({
+        assistantMessageId,
+        idempotencyKey,
+        ...(opts?.branchId ? { branchId: opts.branchId } : {}),
+        ...(opts?.expectedHeadMessageId ? { expectedHeadMessageId: opts.expectedHeadMessageId } : {}),
+      }),
     }),
 
   /** Sibling branches sharing the same parent branch: for prev/next navigation. */
