@@ -552,3 +552,38 @@ button {
   color: var(--text);
   font-size: 13px;
 }
+
+/* --- File picker --- */
+.picker-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+}
+.picker-dialog {
+  background: var(--surface, #fff);
+  color: var(--fg, #111);
+  border: 1px solid var(--border, #ddd);
+  border-radius: 10px;
+  width: min(520px, 92vw);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+  gap: 8px;
+}
+.picker-head { display: flex; align-items: center; gap: 8px; }
+.picker-count { color: var(--muted, #666); font-size: 0.85em; flex: 1; }
+.picker-toolbar { display: flex; gap: 8px; align-items: center; }
+.picker-search { flex: 1; padding: 6px 8px; border: 1px solid var(--border, #ddd); border-radius: 6px; }
+.picker-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+.picker-row { display: flex; align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; }
+.picker-name { font-weight: 500; }
+.picker-meta { color: var(--muted, #666); font-size: 0.8em; flex: 1; text-align: right; }
+.picker-empty { color: var(--muted, #666); padding: 16px 0; text-align: center; }
+.picker-preview { border-top: 1px solid var(--border, #ddd); padding-top: 8px; max-height: 30vh; overflow: auto; }
+.picker-preview pre { white-space: pre-wrap; word-break: break-word; margin: 0; font-size: 0.8em; }
+.picker-truncated { color: var(--muted, #666); font-size: 0.75em; display: block; margin-top: 4px; }

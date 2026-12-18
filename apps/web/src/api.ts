@@ -116,7 +116,8 @@ export const api = {
     request<{ ok: boolean; defaultModelId: string | null }>(`/connections/${encodeURIComponent(id)}/models`, { method: "POST", body: JSON.stringify(body) }),
   listModels: () => request<{ models: Array<Record<string, unknown>> }>("/models"),
 
-  listSources: () => request<{ sources: Array<Record<string, unknown>> }>("/sources"),
+  listSources: (chatId?: string) =>
+    request<{ sources: Array<Record<string, unknown>> }>(`/sources${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ""}`),
   createSource: (body: Record<string, unknown>) => request<{ source: Record<string, unknown> }>("/sources", { method: "POST", body: JSON.stringify(body) }),
   uploadSource: (file: File, chatId?: string) => {
     const form = new FormData();

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
+import { FilePicker } from "./FilePicker";
 
 const EFFORT_OPTIONS = [
   { value: "auto", label: "Auto" },
@@ -51,11 +52,18 @@ interface ComposerProps {
   chatId?: string | null;
   branchId?: string | null;
   onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>;
+  /** Library files offered by the optional picker (already scoped server-side). */
+  pickerFiles?: import("./FilePicker").PickerFile[];
+  /** Library sources the user explicitly included from the picker. */
+  pickedSourceIds?: string[];
+  onTogglePickedSource?: (id: string) => void;
+  /** Called when the picker dialog opens so scope can load lazily. */
+  onOpenPicker?: () => void;
 }
 
 const draftTimers = new Map<string, number>();
 
-export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach }: ComposerProps) {
+export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, onAttach, pickerFiles, pickedSourceIds, onTogglePickedSource, onOpenPicker }: ComposerProps) {
   const [text, setText] = useState("");
   const [effort, setEffort] = useState("auto");
   const [detail, setDetail] = useState("adaptive");
@@ -135,6 +143,7 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
   const intake = onAttach ? intakeFiles : undefined;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const composing = useRef(false);
 
   // Restore the saved draft when the branch changes. Drafts restore text
@@ -380,7 +389,30 @@ export function Composer({ onSubmit, onStop, isStreaming, disabled, branchId, on
             >
               📎
             </button>
+            {pickerFiles && pickerFiles.length > 0 && (
+              <button
+                className="icon-btn"
+                aria-label="Browse files"
+                title="Include a file from the library"
+                disabled={disabled || isStreaming}
+                onClick={() => {
+                  onOpenPicker?.();
+                  setPickerOpen(true);
+                }}
+              >
+                🗂
+              </button>
+            )}
           </>
+        )}
+        {pickerOpen && pickerFiles && onTogglePickedSource && (
+          <FilePicker
+            files={pickerFiles}
+            selectedIds={new Set(pickedSourceIds ?? [])}
+            onToggle={onTogglePickedSource}
+            onClose={() => setPickerOpen(false)}
+            scopeLabel="This chat's library"
+          />
         )}
 
         {isStreaming ? (

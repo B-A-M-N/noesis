@@ -13,7 +13,7 @@ import {
 import { resolveReasoning, toEffortSelection, defaultBudgetFor, buildContext } from "@noesis/runtime";
 import { createAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
-import { persistSource, persistSnapshot } from "./db/source-store.js";
+import { persistSource, persistSnapshot, listScopedSources } from "./db/source-store.js";
 import { Repository } from "./db/repository.js";
 import { redactSecrets } from "./storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "./auth/password.js";
@@ -376,7 +376,17 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     // missing attachments or sources would freeze a run that cannot honor
     // its declared inputs.
     for (const sourceId of body.sourceScopeIds) {
-      if (!ctx.sources.getSource(sourceId)) return notFound(reply, `Source ${sourceId} not found`);
+      const record = ctx.sources.getSource(sourceId);
+      if (!record) return notFound(reply, `Source ${sourceId} not found`);
+      // Scope ownership: a source is eligible for this chat only if it is
+      // chat-owned, owner-library scope, or project-scoped to the chat's
+      // project. A matching ID alone never grants access.
+      const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(id) as { project_id: string | null } | undefined;
+      const eligible =
+        record.chatId === id ||
+        record.accessScope === "owner" ||
+        (record.accessScope === "project" && record.projectId != null && record.projectId === chatRow?.project_id);
+      if (!eligible) return notFound(reply, `Source ${sourceId} is not in scope for this chat`);
     }
     for (const attachmentId of body.attachmentIds) {
       const row = ctx.db.prepare("SELECT id FROM attachments WHERE id = ?").get(attachmentId);
@@ -830,7 +840,14 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     }
   });
 
-  app.get("/api/v1/sources", async () => ({ sources: sources.listSources() }));
+  // Scoped listing for the file picker: chat-owned, owner-library and
+  // project-scoped sources for the chat's project. The unfiltered
+  // listSources() service method stays internal (hydration, backup).
+  app.get("/api/v1/sources", async (request) => {
+    const chatId = (request.query as { chatId?: string }).chatId ?? null;
+    const rows = listScopedSources(ctx.db, chatId);
+    return { sources: rows };
+  });
 
   app.get("/api/v1/sources/:id", async (request, reply) => {
     const { id } = request.params as { id: string };

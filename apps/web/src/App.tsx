@@ -240,7 +240,7 @@ export default function App() {
   useEffect(() => () => streamCleanup.current?.(), []);
 
   const handleSubmit = useCallback(
-    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = []): Promise<
+    async (text: string, effort: string, detail: string, workScope: string, attachmentIds: string[] = [], pickedSourceIds: string[] = []): Promise<
       { outcome: "accepted" } | { outcome: "rejected"; message: string } | { outcome: "uncertain"; message: string }
     > => {
       if (!state.activeChatId) return { outcome: "rejected", message: "No chat selected." };
@@ -270,6 +270,7 @@ export default function App() {
           detail,
           workScope,
           attachmentIds,
+          sourceScopeIds: pickedSourceIds,
           connectionId: modelRefId ? undefined : connectionId,
           modelId: modelRefId ? undefined : modelId,
           modelRefId,
@@ -353,6 +354,33 @@ export default function App() {
     } catch (err) {
       setState((s) => ({ ...s, error: String(err) }));
     }
+  }, []);
+
+  // Library files scoped to the active chat, loaded on demand for the picker.
+  const [pickerFiles, setPickerFiles] = useState<Array<{ id: string; title: string; kind: string; locator: string; byteSize: number; extractionStatus: string; versionId: string; contentHash: string }>>([]);
+  const [pickedSourceIds, setPickedSourceIds] = useState<string[]>([]);
+  const loadPickerFiles = useCallback(async () => {
+    if (!state.activeChatId) return;
+    try {
+      const res = await api.listSources(state.activeChatId);
+      setPickerFiles(
+        (res.sources as Array<Record<string, unknown>>).map((r) => ({
+          id: String(r["id"]),
+          title: String(r["title"] ?? r["locator"] ?? "Untitled"),
+          kind: String(r["kind"] ?? "text"),
+          locator: String(r["locator"] ?? ""),
+          byteSize: Number(r["byte_size"] ?? 0),
+          extractionStatus: String(r["extraction_status"] ?? "unknown"),
+          versionId: String(r["version_id"] ?? ""),
+          contentHash: String(r["content_hash"] ?? ""),
+        })),
+      );
+    } catch {
+      setPickerFiles([]);
+    }
+  }, [state.activeChatId]);
+  const togglePickedSource = useCallback((id: string) => {
+    setPickedSourceIds((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]));
   }, []);
 
   const handleAttach = useCallback(async (file: File) => {
@@ -508,6 +536,10 @@ export default function App() {
               chatId={state.activeChatId}
               branchId={state.activeBranchId}
               onAttach={handleAttach}
+              pickerFiles={pickerFiles}
+              pickedSourceIds={pickedSourceIds}
+              onTogglePickedSource={togglePickedSource}
+              onOpenPicker={() => void loadPickerFiles()}
             />
           </div>
         </div>

@@ -122,3 +122,48 @@ export function hydrateSources(db: Database.Database, blobs: BlobStore, sources:
   sources.restore({ sources: records, snapshots, evidence: evidenceRecords });
   return { sources: records.length, versions: snapshots.length, evidence: evidenceRecords.length };
 }
+
+export interface ScopedSourceRow {
+  id: string;
+  chat_id: string | null;
+  project_id: string | null;
+  title: string;
+  kind: string;
+  locator: string;
+  byte_size: number;
+  line_count: number | null;
+  extraction_status: string;
+  version_id: string;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Scoped source listing for the file picker: only sources the given chat can
+ * legitimately see — the chat's own sources, owner-scope (library) sources,
+ * and project-scope sources for the chat's project. A matching ID alone is
+ * insufficient; scoping is applied here, never filtered client-side.
+ */
+export function listScopedSources(
+  db: Database.Database,
+  chatId: string | null,
+): ScopedSourceRow[] {
+  return db
+    .prepare(
+      `SELECT s.id, s.chat_id, s.project_id, s.title, s.kind, s.locator,
+              v.byte_size, v.line_count, v.extraction_status,
+              v.id AS version_id, v.content_hash, s.created_at, s.updated_at
+       FROM sources s
+       JOIN source_versions v ON v.id = (
+         SELECT v2.id FROM source_versions v2 WHERE v2.source_id = s.id
+         ORDER BY v2.observed_at DESC LIMIT 1
+       )
+       WHERE (? IS NULL OR s.chat_id = ? OR s.access_scope = 'owner'
+              OR (s.access_scope = 'project' AND s.project_id = (
+                    SELECT project_id FROM chats WHERE id = ?
+                 )))
+       ORDER BY s.updated_at DESC`,
+    )
+    .all(chatId ?? null, chatId ?? null, chatId ?? null) as ScopedSourceRow[];
+}

@@ -98,7 +98,7 @@ afterAll(async () => {
 
 async function api(path: string, init: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
-  if (init.body != null) headers["content-type"] = "application/json";
+  if (init.body != null && !(init.body instanceof FormData)) headers["content-type"] = "application/json";
   if (cookie) headers["cookie"] = cookie;
   return fetch(`${baseUrl}${path}`, { ...init, headers });
 }
@@ -327,5 +327,55 @@ describe("MCP tool loop", () => {
       child.kill("SIGTERM");
       await handles.mcp.disconnectAll();
     }
+  });
+});
+
+describe("scoped source listing", () => {
+  it("returns chat-owned, library and project sources; never another chat's sources", async () => {
+    const chatA = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "chatA" }) }))).chat;
+    const chatB = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "chatB" }) }))).chat;
+
+    // Upload one source scoped to chatA (same filename as B's to prove IDs matter).
+    async function upload(chatId: string, name: string, content: string) {
+      const form = new FormData();
+      form.append("file", new Blob([content]), name);
+      const res = await api(`/api/v1/sources/upload?chatId=${chatId}`, { method: "POST", body: form });
+      expect(res.status).toBe(201);
+      return (await json(res)).source.id as string;
+    }
+    const aSource = await upload(chatA.id, "notes.txt", "SCOPEA111 content");
+    await upload(chatB.id, "notes.txt", "SCOPEB222 content");
+
+    // chatA sees its own source.
+    const listA = (await json(await api(`/api/v1/sources?chatId=${chatA.id}`))).sources as Array<{ id: string }>;
+    expect(listA.some((s) => s.id === aSource)).toBe(true);
+
+    // Create a second chat in the SAME session without a chatId: owner library.
+    const scopedB = (await json(await api(`/api/v1/sources?chatId=${chatB.id}`))).sources as Array<{ id: string }>;
+    expect(scopedB.some((s) => s.id === aSource), "chatA's source is not chatB's").toBe(false);
+    expect(scopedB.some((s) => s.id !== aSource), "chatB sees its own upload").toBe(true);
+
+    // Every returned row carries picker metadata.
+    const first = scopedB[0] as unknown as Record<string, unknown>;
+    expect(first).toHaveProperty("byte_size");
+    expect(first).toHaveProperty("version_id");
+    expect(first).toHaveProperty("extraction_status");
+  });
+
+  it("turn submission with a picked source fails before provider I/O when the source is foreign", async () => {
+    const conn = await addConnection();
+    const chatA = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "foreign-src" }) }))).chat;
+    const form = new FormData();
+    form.append("file", new Blob(["FOREIGNMARK333"]), "f.txt");
+    const src = (await json(await api(`/api/v1/sources/upload?chatId=${chatA.id}`, { method: "POST", body: form }))).source.id as string;
+
+    const chatB = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "consumer" }) }))).chat;
+    bodies.length = 0;
+    const res = await api(`/api/v1/chats/${chatB.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "use it", workScope: "chat", connectionId: conn.id, sourceScopeIds: [src], idempotencyKey: "r3foreign01" }),
+    });
+    expect(res.status).toBe(404);
+    expect(bodies.length, "no provider I/O for an unauthorized scope").toBe(0);
   });
 });
