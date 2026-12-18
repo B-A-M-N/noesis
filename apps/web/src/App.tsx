@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
@@ -13,6 +13,10 @@ import { SettingsPanel } from "./components/SettingsPanel.js";
 import { ContextPanel } from "./components/ContextPanel.js";
 import { DocumentPanel } from "./components/DocumentPanel.js";
 import { CommandPalette } from "./components/CommandPalette.js";
+
+// Lazily loaded only when the user opens an image or clicks Create image so
+// ordinary text conversations never fetch or parse the visual workspace bundle.
+const LazyImageWorkspace = lazy(() => import("./components/images/ImageWorkspace.js"));
 
 interface BranchRow {
   id: string;
@@ -103,6 +107,10 @@ export default function App() {
     workScope: "chat",
   });
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [imageWorkspace, setImageWorkspace] = useState<{ mode: "inspect" | "create"; assetId: string | null } | null>(null);
+  const [pendingImageSelections, setPendingImageSelections] = useState<
+    Array<{ selectionId: string; revisionId: string; label: string; delivery: "crop" | "crop_and_overview" | "full" }>
+  >([]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -310,6 +318,7 @@ export default function App() {
 
       try {
         const head = state.messages.length > 0 ? state.messages[state.messages.length - 1]!.id : null;
+        const hasCropSelections = pendingImageSelections.length > 0;
         const res = await api.submitTurn(targetChatId, {
           text: payload.text,
           branchId: targetBranchId ?? undefined,
@@ -317,13 +326,21 @@ export default function App() {
           effort: payload.effort === "auto" ? undefined : payload.effort,
           detail: payload.detail,
           workScope: payload.workScope,
-          attachmentIds: payload.attachmentIds,
+          // When crop-only image selections are queued, omit ordinary attachmentIds
+          // so the full uncropped parent image is never appended by accident.
+          attachmentIds: hasCropSelections ? [] : payload.attachmentIds,
+          imageSelections: pendingImageSelections.map((s) => ({
+            selectionId: s.selectionId,
+            revisionId: s.revisionId,
+            delivery: s.delivery,
+          })),
           sourceScopeIds: pickedSourceIds,
           subagents: { enabled: payload.useSubagents },
           modelRefId: selectedModelRow.id,
           idempotencyKey: payload.idempotencyKey,
         });
         lazyChatRef.current = null;
+        if (hasCropSelections) setPendingImageSelections([]);
         setState((s) => ({
           ...s,
           activeChatId: targetChatId,
@@ -362,6 +379,7 @@ export default function App() {
       hasConnection,
       selectedModelRow,
       pickedSourceIds,
+      pendingImageSelections,
       refreshChats,
       subscribeToRun,
     ],
@@ -779,6 +797,12 @@ export default function App() {
                   chatId={state.activeChatId}
                   branchId={state.activeBranchId}
                   onAttach={handleAttach}
+                  onOpenImage={(assetId) => setImageWorkspace({ mode: "inspect", assetId })}
+                  onCreateImage={() => setImageWorkspace({ mode: "create", assetId: null })}
+                  imageSelections={pendingImageSelections}
+                  onRemoveImageSelection={(id) =>
+                    setPendingImageSelections((prev) => prev.filter((s) => s.selectionId !== id))
+                  }
                   pickerFiles={pickerFiles}
                   pickedSourceIds={pickedSourceIds}
                   onTogglePickedSource={togglePickedSource}
@@ -838,9 +862,27 @@ export default function App() {
           { id: "temp-chat", label: "⏱ Temp chat", keywords: "temporary private ephemeral", run: () => void handleNewChat(true, null) },
           { id: "context", label: "Toggle Context", keywords: "inspector tokens preview", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "context" ? null : "context" })) },
           { id: "docs", label: "Toggle Docs", keywords: "documents deliverables", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "documents" ? null : "documents" })) },
+          { id: "create-image", label: "🖼 Create image", keywords: "generate draw picture", run: () => setImageWorkspace({ mode: "create", assetId: null }) },
           { id: "settings", label: "Settings", keywords: "connections models preferences", run: () => setState((s) => ({ ...s, showSettings: true })) },
         ]}
       />
+
+      {imageWorkspace && (
+        <Suspense fallback={null}>
+          <LazyImageWorkspace
+            mode={imageWorkspace.mode}
+            assetId={imageWorkspace.assetId}
+            chatId={state.activeChatId}
+            branchId={state.activeBranchId}
+            models={models}
+            onAskAboutSelections={({ selections, promptSeed }) => {
+              setPendingImageSelections(selections);
+              setDraftSeed({ text: promptSeed, seq: ++draftSeedSeq.current });
+            }}
+            onClose={() => setImageWorkspace(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

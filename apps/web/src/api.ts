@@ -173,8 +173,63 @@ export const api = {
     const form = new FormData();
     form.append("file", file);
     const qs = chatId ? `?chatId=${encodeURIComponent(chatId)}` : "";
-    return request<{ source: Record<string, unknown>; extractionStatus: string }>(`/sources/upload${qs}`, { method: "POST", body: form });
+    return request<{
+      source: Record<string, unknown> | null;
+      extractionStatus: string;
+      attachmentId?: string;
+      assetId?: string;
+      revisionId?: string;
+      width?: number;
+      height?: number;
+    }>(`/sources/upload${qs}`, { method: "POST", body: form });
   },
+
+  // --- Images (Stages 2 & 3) ---
+  listImages: (chatId?: string) =>
+    request<{ images: Array<Record<string, unknown>> }>(`/images${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ""}`),
+  getImage: (assetId: string) =>
+    request<{
+      asset: Record<string, unknown>;
+      revisions: Array<Record<string, unknown>>;
+      selections: Array<Record<string, unknown>>;
+    }>(`/images/${encodeURIComponent(assetId)}`),
+  createImageSelection: (revisionId: string, body: Record<string, unknown>) =>
+    request<{ selection: Record<string, unknown> }>(`/images/revisions/${encodeURIComponent(revisionId)}/selections`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateImageSelection: (id: string, patch: { label?: string; note?: string }) =>
+    request<{ selection: Record<string, unknown> }>(`/images/selections/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteImageSelection: (id: string) =>
+    request<{ ok: boolean }>(`/images/selections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  generateImage: (body: Record<string, unknown>) =>
+    request<{ assetId: string; revisionId: string; attachmentId: string; width: number; height: number }>("/images/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  editImage: (assetId: string, body: Record<string, unknown>) =>
+    request<{ assetId: string; revisionId: string; status: string; changedInsideMask: boolean; protectedPixelsVerified: boolean }>(
+      `/images/${encodeURIComponent(assetId)}/edit`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  acceptImageRevision: (assetId: string, revisionId: string, expectedHeadRevisionId?: string | null) =>
+    request<{ ok: boolean; headRevisionId: string }>(
+      `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/accept`,
+      { method: "POST", body: JSON.stringify({ expectedHeadRevisionId }) },
+    ),
+  rejectImageRevision: (assetId: string, revisionId: string) =>
+    request<{ ok: boolean }>(
+      `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/reject`,
+      { method: "POST" },
+    ),
+  restoreImageRevision: (assetId: string, revisionId: string) =>
+    request<{ ok: boolean; headRevisionId: string }>(
+      `/images/${encodeURIComponent(assetId)}/revisions/${encodeURIComponent(revisionId)}/restore`,
+      { method: "POST" },
+    ),
 
   listMcpServers: () => request<{ servers: Array<Record<string, unknown>> }>("/mcp/servers"),
   addMcpServer: (body: Record<string, unknown>) => request<{ server: Record<string, unknown> }>("/mcp/servers", { method: "POST", body: JSON.stringify(body) }),

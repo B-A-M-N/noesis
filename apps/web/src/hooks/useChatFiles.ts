@@ -41,7 +41,13 @@ export function useChatFiles(activeChatId: string | null) {
   const handleAttach = useCallback(
     async (file: File) => {
       const res = await api.uploadSource(file, activeChatId ?? undefined);
-      return { attachmentId: (res as unknown as { attachmentId?: string }).attachmentId };
+      return {
+        attachmentId: res.attachmentId,
+        assetId: res.assetId,
+        revisionId: res.revisionId,
+        width: res.width,
+        height: res.height,
+      };
     },
     [activeChatId],
   );

@@ -59,7 +59,14 @@ interface ComposerProps {
   disabled: boolean;
   chatId?: string | null;
   branchId?: string | null;
-  onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>;
+  onAttach?: (file: File) => Promise<{ attachmentId?: string; assetId?: string; width?: number; height?: number } | void>;
+  /** Open the lazy ImageWorkspace to inspect/select/edit an attached image asset. */
+  onOpenImage?: (assetId: string) => void;
+  /** Open the lazy ImageWorkspace in Create image mode. */
+  onCreateImage?: () => void;
+  /** Selected image regions queued via "Ask about selection". */
+  imageSelections?: Array<{ selectionId: string; revisionId: string; label: string; delivery: "crop" | "crop_and_overview" | "full" }>;
+  onRemoveImageSelection?: (selectionId: string) => void;
   /** Library files offered by the optional picker (already scoped server-side). */
   pickerFiles?: PickerFile[];
   /** Library sources the user explicitly included from the picker. */
@@ -85,6 +92,10 @@ export function Composer({
   disabled,
   branchId,
   onAttach,
+  onOpenImage,
+  onCreateImage,
+  imageSelections = [],
+  onRemoveImageSelection,
   pickerFiles,
   pickedSourceIds,
   onTogglePickedSource,
@@ -326,8 +337,28 @@ export function Composer({
         <div className="attach-chip" role="status">
           {attachments.map((item) => (
             <span key={item.clientId} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              📎 {item.file.name}
+              {item.previewUrl ? (
+                <img
+                  src={item.previewUrl}
+                  alt={item.file.name}
+                  style={{ width: 22, height: 22, objectFit: "cover", borderRadius: 3 }}
+                />
+              ) : (
+                "📎"
+              )}
+              {item.file.name}
+              {item.width && item.height ? ` (${item.width}×${item.height})` : ""}
               {item.phase === "uploading" ? " (uploading…)" : item.phase === "error" ? " (failed)" : ""}
+              {item.phase === "ready" && item.assetId && onOpenImage && (
+                <button
+                  className="btn ghost"
+                  style={{ fontSize: 11, padding: "1px 5px" }}
+                  onClick={() => onOpenImage(item.assetId!)}
+                  aria-label={`Inspect image ${item.file.name}`}
+                >
+                  Inspect
+                </button>
+              )}
               {item.phase === "error" && (
                 <button className="icon-btn" aria-label={`Retry upload ${item.file.name}`} onClick={() => retryAttachment(item)}>
                   ↻
@@ -336,10 +367,31 @@ export function Composer({
               <button
                 className="icon-btn"
                 aria-label={`Remove attachment ${item.file.name}`}
-                onClick={() => removeAttachment(item.clientId)}
+                onClick={() => {
+                  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+                  removeAttachment(item.clientId);
+                }}
               >
                 ✕
               </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {imageSelections.length > 0 && (
+        <div className="attach-chip" role="status" aria-label="Selected image regions">
+          {imageSelections.map((sel) => (
+            <span key={sel.selectionId} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              🎯 {sel.label} ({sel.delivery === "crop" ? "crop only" : sel.delivery})
+              {onRemoveImageSelection && (
+                <button
+                  className="icon-btn"
+                  aria-label={`Remove selection ${sel.label}`}
+                  onClick={() => onRemoveImageSelection(sel.selectionId)}
+                >
+                  ✕
+                </button>
+              )}
             </span>
           ))}
         </div>
@@ -503,6 +555,17 @@ export function Composer({
         </div>
 
         <div className="composer-spacer" />
+
+        {onCreateImage && (
+          <button
+            className="icon-btn"
+            aria-label="Create image"
+            title="Create or edit an image"
+            onClick={onCreateImage}
+          >
+            🖼
+          </button>
+        )}
 
         {onAttach && (
           <>

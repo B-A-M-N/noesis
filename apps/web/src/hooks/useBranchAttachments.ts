@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+export interface AttachUploadResult {
+  attachmentId?: string;
+  assetId?: string;
+  revisionId?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface AttachedFile {
   /** Stable client-side id; survives re-render and identifies one item. */
   clientId: string;
@@ -8,6 +16,10 @@ export interface AttachedFile {
   file: File;
   phase: "uploading" | "ready" | "error";
   attachmentId: string | null;
+  assetId?: string | null;
+  width?: number;
+  height?: number;
+  previewUrl?: string;
   error?: string;
 }
 
@@ -18,7 +30,7 @@ export interface AttachedFile {
  */
 export function useBranchAttachments(
   branchId: string | null | undefined,
-  onAttach?: (file: File) => Promise<{ attachmentId?: string } | void>,
+  onAttach?: (file: File) => Promise<AttachUploadResult | void>,
 ) {
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -48,6 +60,7 @@ export function useBranchAttachments(
         file,
         phase: "uploading",
         attachmentId: null,
+        previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
       }));
       setAttachments((list) => [...list, ...items]);
       const attempts = new Map<string, number>();
@@ -66,6 +79,9 @@ export function useBranchAttachments(
                     ...a,
                     phase: result?.attachmentId ? "ready" : "error",
                     attachmentId: result?.attachmentId ?? null,
+                    assetId: result?.assetId ?? null,
+                    width: result?.width,
+                    height: result?.height,
                     error: result?.attachmentId ? undefined : "Upload produced no attachment ID",
                   }
                 : a,
