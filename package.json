@@ -11,7 +11,7 @@
   "scripts": {
     "lint": "oxlint .",
     "typecheck": "tsc --build",
-    "build": "pnpm --filter @noesis/web build && pnpm --filter @noesis/server build",
+    "build": "pnpm --filter @noesis/server build && pnpm --filter @noesis/web build",
     "dev": "node scripts/dev.mjs",
     "start": "node --enable-source-maps apps/server/dist/main.js",
     "test": "vitest run --config vitest.unit.config.ts",

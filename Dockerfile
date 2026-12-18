@@ -18,9 +18,8 @@ COPY tsconfig.base.json tsconfig.json ./
 COPY vitest.unit.config.ts vitest.integration.config.ts ./
 
 RUN pnpm install --frozen-lockfile
+RUN pnpm build
 RUN pnpm typecheck
-RUN pnpm --filter @noesis/web build
-RUN pnpm --filter @noesis/server build
 # Build a production-only node_modules by reinstalling with --prod in a
 # separate prefix. pnpm workspace prune does not support --filter, so we
 # deploy the server package with its workspace dependencies instead.
