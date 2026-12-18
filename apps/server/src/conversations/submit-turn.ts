@@ -197,6 +197,49 @@ export function resolveTurnImageSelections(
   };
 }
 
+export interface FrozenSourceRef {
+  sourceId: string;
+  versionId: string;
+}
+
+export type ResolveFrozenSourcesResult =
+  | { ok: true; refs: FrozenSourceRef[] }
+  | { ok: false; outcome: "not_found" | "unprocessable"; message: string; details?: Record<string, unknown> };
+
+/**
+ * Shared read-only source eligibility, deduplication, and immutable snapshot
+ * version resolution reused by both `acceptTurn` and `POST /api/v1/compare`.
+ */
+export function resolveFrozenSources(
+  ctx: Pick<ServerContext, "db" | "sources">,
+  input: { chatId: string; projectId: string | null; sourceScopeIds: string[] },
+): ResolveFrozenSourcesResult {
+  const dedupedSourceIds = [...new Set(input.sourceScopeIds)];
+  const refs: FrozenSourceRef[] = [];
+  for (const sourceId of dedupedSourceIds) {
+    const record = ctx.sources.getSource(sourceId);
+    if (!record) return { ok: false, outcome: "not_found", message: `Source ${sourceId} not found` };
+    const eligible =
+      record.chatId === input.chatId ||
+      record.accessScope === "owner" ||
+      (record.accessScope === "project" && record.projectId != null && record.projectId === input.projectId);
+    if (!eligible) return { ok: false, outcome: "not_found", message: `Source ${sourceId} is not in scope for this chat` };
+    const verRow = ctx.db
+      .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
+      .get(sourceId) as { id: string } | undefined;
+    if (!verRow) {
+      return {
+        ok: false,
+        outcome: "unprocessable",
+        message: `Source ${sourceId} has no indexed snapshot version and cannot be frozen for this turn`,
+        details: { sourceId },
+      };
+    }
+    refs.push({ sourceId, versionId: verRow.id });
+  }
+  return { ok: true, refs };
+}
+
 export async function acceptTurn(
   repo: Repository,
   ctx: Pick<ServerContext, "db" | "sources">,
@@ -259,28 +302,20 @@ export async function acceptTurn(
   // freeze explicit (sourceId, versionId) pairs — never a parallel list that
   // can shift when a snapshot is missing (§1 F, §4).
   const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
-  const dedupedSourceIds = [...new Set(body.sourceScopeIds)];
-  const frozenSourceRefs: Array<{ sourceId: string; versionId: string }> = [];
-  for (const sourceId of dedupedSourceIds) {
-    const record = ctx.sources.getSource(sourceId);
-    if (!record) return { outcome: "not_found", message: `Source ${sourceId} not found` };
-    const eligible =
-      record.chatId === chatId ||
-      record.accessScope === "owner" ||
-      (record.accessScope === "project" && record.projectId != null && record.projectId === chatRow?.project_id);
-    if (!eligible) return { outcome: "not_found", message: `Source ${sourceId} is not in scope for this chat` };
-    const verRow = ctx.db
-      .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
-      .get(sourceId) as { id: string } | undefined;
-    if (!verRow) {
-      return {
-        outcome: "unprocessable",
-        message: `Source ${sourceId} has no indexed snapshot version and cannot be frozen for this turn`,
-        details: { sourceId },
-      };
-    }
-    frozenSourceRefs.push({ sourceId, versionId: verRow.id });
+  const sourceRes = resolveFrozenSources(ctx, {
+    chatId,
+    projectId: chatRow?.project_id ?? null,
+    sourceScopeIds: body.sourceScopeIds,
+  });
+  if (!sourceRes.ok) {
+    return {
+      outcome: sourceRes.outcome,
+      message: sourceRes.message,
+      ...(sourceRes.details ? { details: sourceRes.details } : {}),
+    };
   }
+  const frozenSourceRefs = sourceRes.refs;
+  const dedupedSourceIds = frozenSourceRefs.map((s) => s.sourceId);
 
   // Validate attachment existence AND scope (owner / chat / project) before any
   // mutation, and freeze immutable version/blob references (§1 I, §4).
@@ -372,15 +407,49 @@ export async function acceptTurn(
     connectionId = distinct[0]!;
     modelId = body.modelId;
   } else {
-    // Fall back to the persisted per-chat model (from the last turn) then the connection default.
-    const lastAssistant = ctx.db.prepare(
-      `SELECT settings_json FROM messages WHERE chat_id = ? AND role = 'assistant' AND settings_json IS NOT NULL ORDER BY created_at DESC LIMIT 1`,
-    ).get(chatId) as { settings_json: string } | undefined;
-    if (lastAssistant) {
-      const settings = JSON.parse(lastAssistant.settings_json) as { connectionId?: string | null; model?: string | null };
+    // Precedence when no explicit override is supplied:
+    // 1. Most recent eligible assistant turn on the SELECTED BRANCH PATH (not chat-wide).
+    // 2. Valid project default_model_ref_id (rejecting stale references rather than silently switching).
+    // 3. Single unambiguous enabled connection default.
+    const relevantPath = editFrom != null
+      ? (editFrom.parentMessageId != null ? repo.ancestorPath(branchId, editFrom.parentMessageId) : [])
+      : repo.ancestorPath(branchId);
+    for (let i = relevantPath.length - 1; i >= 0; i--) {
+      const ancestor = relevantPath[i]!;
+      if (ancestor.role !== "assistant" || !ancestor.settings_json) continue;
+      const settings = JSON.parse(ancestor.settings_json) as { connectionId?: string | null; model?: string | null };
       if (settings.connectionId && settings.model) {
+        const savedConn = repo.getConnection(settings.connectionId) as Record<string, unknown> | null;
+        if (!savedConn || savedConn["enabled"] === 0) {
+          return {
+            outcome: "unprocessable",
+            message: "The previous model connection on this branch is unavailable; select a model explicitly",
+            details: { connectionId: settings.connectionId, modelId: settings.model },
+          };
+        }
         connectionId = settings.connectionId;
         modelId = settings.model;
+        break;
+      }
+    }
+    if (modelId == null && chatRow?.project_id != null) {
+      const projRow = ctx.db
+        .prepare("SELECT default_model_ref_id FROM projects WHERE id = ?")
+        .get(chatRow.project_id) as { default_model_ref_id: string | null } | undefined;
+      if (projRow?.default_model_ref_id) {
+        const catalogRow = ctx.db
+          .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+          .get(projRow.default_model_ref_id) as { connection_id: string; model_id: string } | undefined;
+        const projConn = catalogRow ? (repo.getConnection(catalogRow.connection_id) as Record<string, unknown> | null) : null;
+        if (!catalogRow || !projConn || projConn["enabled"] === 0) {
+          return {
+            outcome: "unprocessable",
+            message: "Project default model is unavailable; select a model or update the project default",
+            details: { defaultModelRefId: projRow.default_model_ref_id },
+          };
+        }
+        connectionId = catalogRow.connection_id;
+        modelId = catalogRow.model_id;
       }
     }
     if (modelId == null) {

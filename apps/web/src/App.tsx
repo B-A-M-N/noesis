@@ -209,6 +209,13 @@ export default function App() {
   // Lazily created chat ID for an uncreated empty thread; reused across retries so zero empty-chat pileup occurs (§3.1).
   const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
 
+  const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
+  const activeProjectDefaultModelRefId =
+    (selectedProject as (ProjectSummary & { default_model_ref_id?: string | null; defaultModelRefId?: string | null }) | null)
+      ?.default_model_ref_id
+    ?? (selectedProject as (ProjectSummary & { defaultModelRefId?: string | null }) | null)?.defaultModelRefId
+    ?? null;
+
   const {
     connectionsLoaded,
     hasConnection,
@@ -217,8 +224,9 @@ export default function App() {
     selectedModelRow,
     connectionNameById,
     selectModel,
+    clearDeliberateModel,
     loadModelPicker,
-  } = useModelPicker();
+  } = useModelPicker(activeProjectDefaultModelRefId);
 
   const {
     pickerFiles,
@@ -616,6 +624,7 @@ export default function App() {
         open={state.sidebarOpen}
         onSelect={(id, br) => void loadChat(id, br)}
         onSelectProject={(pid) => {
+          clearDeliberateModel();
           setState((s) => ({ ...s, activeProjectId: pid, activeChatId: null, activeBranchId: null, messages: [], branches: [] }));
           syncUrl(null, null, pid);
         }}

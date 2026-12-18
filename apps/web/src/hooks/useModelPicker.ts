@@ -19,16 +19,22 @@ export interface ModelCatalogRow {
  * value and persisted reference (never splitting on `:`), migrating legacy
  * `connection_id:model_id` localStorage entries once when unambiguous.
  */
-export function useModelPicker() {
+export function useModelPicker(projectDefaultModelRefId?: string | null) {
   const [connectionsLoaded, setConnectionsLoaded] = useState(false);
   const [hasConnection, setHasConnection] = useState(false);
   const [models, setModels] = useState<ModelCatalogRow[]>([]);
-  const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const [autoSelectedModelId, setAutoSelectedModelId] = useState<string>("");
+  const [deliberateModelId, setDeliberateModelId] = useState<string>("");
   const [connectionNameById, setConnectionNameById] = useState<Map<string, string>>(new Map());
 
   const selectModel = useCallback((opaqueId: string) => {
-    setSelectedModelId(opaqueId);
+    setDeliberateModelId(opaqueId);
     if (opaqueId) localStorage.setItem(STORAGE_KEY, opaqueId);
+    else localStorage.removeItem(STORAGE_KEY);
+  }, []);
+
+  const clearDeliberateModel = useCallback(() => {
+    setDeliberateModelId("");
   }, []);
 
   const loadModelPicker = useCallback(async () => {
@@ -52,12 +58,10 @@ export function useModelPicker() {
       const saved = localStorage.getItem(STORAGE_KEY);
       let resolved = "";
       if (saved) {
-        // Direct opaque models.id match (preferred).
         const byOpaque = rows.find((r) => r.id === saved);
         if (byOpaque) {
           resolved = byOpaque.id;
         } else {
-          // One-time migration from legacy `connection_id:model_id` without splitting on `:`.
           const byLegacy = rows.find((r) => `${r.connection_id}:${r.model_id}` === saved);
           if (byLegacy) {
             resolved = byLegacy.id;
@@ -66,7 +70,7 @@ export function useModelPicker() {
         }
       }
       if (!resolved) {
-        const defaultConn = conns.find((c) => c["default_model_id"] != null);
+        const defaultConn = conns.find((c) => c["default_model_id"] != null && c["enabled"] !== 0);
         if (defaultConn) {
           const match = rows.find(
             (r) => r.connection_id === String(defaultConn["id"]) && r.model_id === String(defaultConn["default_model_id"]),
@@ -74,13 +78,20 @@ export function useModelPicker() {
           if (match) resolved = match.id;
         }
       }
-      setSelectedModelId(resolved);
+      setAutoSelectedModelId(resolved);
       setConnectionsLoaded(true);
     } catch {
       setConnectionsLoaded(true);
     }
   }, []);
 
+  // Precedence: deliberate explicit pick -> valid project default -> saved/auto default.
+  const validDeliberate = deliberateModelId && models.some((m) => m.id === deliberateModelId) ? deliberateModelId : "";
+  const validProjectDefault =
+    projectDefaultModelRefId && models.some((m) => m.id === projectDefaultModelRefId)
+      ? projectDefaultModelRefId
+      : "";
+  const selectedModelId = validDeliberate || validProjectDefault || autoSelectedModelId;
   const selectedModelRow = models.find((m) => m.id === selectedModelId) ?? null;
 
   return {
@@ -91,6 +102,7 @@ export function useModelPicker() {
     selectedModelRow,
     connectionNameById,
     selectModel,
+    clearDeliberateModel,
     loadModelPicker,
   };
 }

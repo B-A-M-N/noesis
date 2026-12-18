@@ -11,7 +11,7 @@ import {
 } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import { newId } from "@noesis/sources";
-import { acceptTurn, resolveTurnImageSelections } from "./conversations/submit-turn.js";
+import { acceptTurn, resolveTurnImageSelections, resolveFrozenSources } from "./conversations/submit-turn.js";
 import { resolveModelEffort } from "./conversations/resolve-model-settings.js";
 import { validateAndOrderImport } from "./conversations/import-chat.js";
 import { assembleTurnContext } from "./context/assemble-turn.js";
@@ -799,16 +799,37 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const connB = repo.getConnection(body.connectionBId) as Record<string, unknown> | null;
     if (!connA) return notFound(reply, "Connection A not found");
     if (!connB) return notFound(reply, "Connection B not found");
+    if (connA["enabled"] === 0) return unprocessable(reply, "Connection A is disabled");
+    if (connB["enabled"] === 0) return unprocessable(reply, "Connection B is disabled");
 
-    // Resolve the shared parent snapshot: both sides fork from the same message.
+    // Resolve the shared parent snapshot: validate membership strictly against
+    // the path computed from the selected branch's OWN head (never starting
+    // from an untrusted proposed parentMessageId).
     if (!body.branchId) return notFound(reply, "Branch not found");
     const branch = repo.getBranch(body.branchId);
     if (!branch) return notFound(reply, "Branch not found");
-    const parentMessageId = body.parentMessageId ?? branch.head_message_id;
-    if (parentMessageId) {
-      const parent = repo.getMessage(parentMessageId);
-      if (!parent || parent.chat_id !== branch.chat_id) return notFound(reply, "Parent message not found");
+    const chat = repo.getChat(branch.chat_id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branchPath = repo.ancestorPath(branch.id);
+    const parentMessageId = body.parentMessageId !== undefined ? body.parentMessageId : branch.head_message_id;
+    if (parentMessageId != null) {
+      if (!branchPath.some((m) => m.id === parentMessageId)) {
+        return unprocessable(reply, "Parent message is not on the selected branch path");
+      }
     }
+
+    // Validate, deduplicate, and freeze immutable source versions once across both sides.
+    const sourceRes = resolveFrozenSources(ctx, {
+      chatId: branch.chat_id,
+      projectId: chat.project_id,
+      sourceScopeIds: body.sourceScopeIds,
+    });
+    if (!sourceRes.ok) {
+      if (sourceRes.outcome === "not_found") return notFound(reply, sourceRes.message);
+      return unprocessable(reply, sourceRes.message, sourceRes.details);
+    }
+    const frozenSourceRefs = sourceRes.refs;
+    const frozenSourceIds = frozenSourceRefs.map((s) => s.sourceId);
 
     const budget = defaultBudgetFor("chat");
     const sideSpecs = [
@@ -832,7 +853,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         detail: body.detail ?? "adaptive",
         workScope: "chat",
         responseAllowance: null,
-        evidenceInScope: body.sourceScopeIds.length > 0,
+        evidenceInScope: frozenSourceIds.length > 0,
       });
       if (!res.ok) {
         return unprocessable(reply, res.message, { code: res.code, modelId: side.modelId });
@@ -870,7 +891,8 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
           frozenInput: {
             text: body.text,
             attachmentIds: [],
-            sourceScopeIds: body.sourceScopeIds,
+            sourceScopeIds: frozenSourceIds,
+            frozenSourceRefs,
             effortSelection: side.effortSelection,
             detail: side.resolution.effectiveDetail,
             workScope: "chat",

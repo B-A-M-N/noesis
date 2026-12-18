@@ -4,7 +4,7 @@ import { CreateProjectRequest, MemoryRequest, PinRequest } from "@noesis/contrac
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { redactSecrets } from "../storage/vault.js";
-import { validate, notFound } from "./http.js";
+import { validate, notFound, unprocessable } from "./http.js";
 
 function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
@@ -75,6 +75,10 @@ export function registerProjectAndMemoryRoutes(
   app.post("/api/v1/projects", async (request, reply) => {
     const body = validate(CreateProjectRequest, request.body, reply);
     if (!body) return;
+    if (body.defaultModelRefId != null) {
+      const modelRow = ctx.db.prepare("SELECT id FROM models WHERE id = ?").get(body.defaultModelRefId);
+      if (!modelRow) return unprocessable(reply, "Referenced default model does not exist in the catalog");
+    }
     const id = newId("proj");
     const now = new Date().toISOString();
     ctx.db
@@ -100,7 +104,14 @@ export function registerProjectAndMemoryRoutes(
     if (body.instructions !== undefined) { fields.push("instructions = ?"); values.push(body.instructions); }
     if (body.icon !== undefined) { fields.push("icon = ?"); values.push(body.icon); }
     if (body.color !== undefined) { fields.push("color = ?"); values.push(body.color); }
-    if (body.defaultModelRefId !== undefined) { fields.push("default_model_ref_id = ?"); values.push(body.defaultModelRefId); }
+    if (body.defaultModelRefId !== undefined) {
+      if (body.defaultModelRefId != null) {
+        const modelRow = ctx.db.prepare("SELECT id FROM models WHERE id = ?").get(body.defaultModelRefId);
+        if (!modelRow) return unprocessable(reply, "Referenced default model does not exist in the catalog");
+      }
+      fields.push("default_model_ref_id = ?");
+      values.push(body.defaultModelRefId);
+    }
     if (body.archived !== undefined) { fields.push("archived = ?"); values.push(body.archived ? 1 : 0); }
     values.push(id);
     ctx.db.prepare(`UPDATE projects SET ${fields.join(", ")} WHERE id = ?`).run(...values);
