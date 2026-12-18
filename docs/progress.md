@@ -69,3 +69,15 @@ Reproduced 13 of 15 audit findings as failing tests, then fixed all:
 Also added `GET /api/v1/sources/:id` (was missing; refresh test needed it).
 
 Regression tests: `tests/integration/remediation.test.ts` (15 tests). Gates: 102 unit, 75 integration (was 60), 16 e2e, restore, build, typecheck (0 errors), lint (0 warnings) — all green.
+
+## Addendum implementation rounds (2026-12-17)
+
+General-purpose WebUI addendum (A-E), implemented and verified on top of the remediation round:
+
+- **A — Provider setup**: preset catalog endpoint (OpenAI, Anthropic, Google, OpenRouter, Ollama, LM Studio, vLLM, llama.cpp, custom); Connect-a-model screen after bootstrap (preset → credential → discovered/manual model); model catalog endpoint with atomic default-model persistence; test-connection populates catalog (listing ≠ inference test); no implicit first-row routing (422 when no model resolvable); worker investigation stages use the run's real model (was literal "investigation"); header model picker with (connectionId, modelId) identity.
+- **B — Branching**: branch here / fork into new chat (independent copies with fresh IDs, provenance, survives original deletion); branch-scoped chat detail returns exactly one ordered ancestor path; regenerate (sibling assistant child of the same user turn); continue (extends partial answers via replayed prefix); message actions wired in UI.
+- **C — Everyday**: temporary chats (excluded from history/search, TTL purge); user memories (inspectable, scoped, deletable); per-branch composer drafts (debounced save/restore); automatic local titles; connect-screen dismissal persists.
+- **D — Capability gating**: settings show per-model capabilities with verification state and unknown pricing flagged; unavailable features (voice, image generation, realtime audio) explicitly declared unavailable, not advertised.
+- **E — Verification**: full DoD exercise script ran clean-install → preset connection → 3-turn chat (provider saw exactly the selected model + credential) → branch/fork → temp/memory/draft → graceful restart (messages, branches, fork, session, memory all survive).
+
+New tests: addendum-a (5), addendum-b (5), addendum-c (6). E2E updated for the connect flow: 16/16 pass. Suite totals: 102 unit, 91 integration, 16 e2e, performance 2, restore passed.

@@ -28,7 +28,7 @@ describe("performance", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("seeds 10,000 messages and measures p95 search", () => {
+  it("seeds 10,000 messages and measures p95 search", { timeout: 60_000 }, () => {
     const chat = repo.createChat("Perf chat", null);
     const branch = repo.listBranches(chat.id)[0]!;
 

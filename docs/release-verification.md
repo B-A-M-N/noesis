@@ -142,3 +142,16 @@ Spec-vs-implementation audit produced 13 verified defects; each was reproduced a
 | `pnpm test:e2e` | 16 passed |
 | `pnpm test:restore` | passed |
 | typecheck / lint / build | 0 errors / 0 warnings / success |
+
+## Addendum rounds (2026-12-17)
+
+| Gate | Result |
+|---|---|
+| `pnpm test` | 102 unit passed |
+| `pnpm test:integration` | 91 passed (11 files) |
+| `pnpm test:e2e` | 16 passed (after connect-flow update) |
+| `pnpm test:performance` | 2 passed (10k seed, p95 ≈ 40 ms) |
+| `pnpm test:restore` | passed |
+| typecheck / lint / build | 0 / 0 / success |
+
+DoD exercise (controlled local provider, real HTTP): provider received the selected model id and `Bearer` credential on every call; auto-title, branch, fork, temporary chat, memory, draft all persisted across a graceful restart.

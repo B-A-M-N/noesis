@@ -14,6 +14,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [usage, setUsage] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
 
   // New connection form.
   const [connName, setConnName] = useState("");
@@ -30,14 +31,16 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 
   const load = async () => {
     try {
-      const [conns, mcps, use] = await Promise.all([
+      const [conns, mcps, use, models] = await Promise.all([
         api.listConnections(),
         api.listMcpServers(),
         api.getUsage(),
+        api.listModels(),
       ]);
       setConnections(conns.connections as Array<Record<string, unknown>>);
       setMcpServers(mcps.servers as Array<Record<string, unknown>>);
       setUsage(use.usage);
+      setModelRows(models.models as Array<Record<string, unknown>>);
       setError(null);
     } catch (err) {
       setError(String(err));
@@ -197,6 +200,30 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                       </label>
                     )}
                   </div>
+                  {(() => {
+                    const connModelRows = (modelRows as Array<Record<string, unknown>>).filter((m) => m["connection_id"] === conn["id"]);
+                    if (connModelRows.length === 0) return null;
+                    return (
+                      <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
+                        {connModelRows.slice(0, 6).map((m) => {
+                          const caps: string[] = [];
+                          caps.push(m["context_tokens"] != null ? `${m["context_tokens"]} ctx` : "ctx unknown");
+                          if (m["vision"] === 1) caps.push("vision");
+                          if (m["tools"] === 1) caps.push("tools");
+                          if (m["structured_output"] === 1) caps.push("structured");
+                          const verified = m["verified_at"] ? "verified" : "unverified";
+                          return (
+                            <div key={String(m["id"])}>
+                              {String(m["model_id"])} — {caps.join(" · ")} · {verified}
+                              {m["pricing_json"] == null ? " · pricing unknown" : ""}
+                            </div>
+                          );
+                        })}
+                        {connModelRows.length > 6 && <div>… {connModelRows.length - 6} more</div>}
+                        <div style={{ marginTop: 4 }}>Voice, image generation and realtime audio are not available in this release.</div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
