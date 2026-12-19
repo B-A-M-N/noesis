@@ -47,14 +47,19 @@ export function lookupEffortPreference(
 ): EffortRequest | null {
   const row = db
     .prepare(
-      `SELECT effort FROM effort_preferences
-       WHERE user_id = ? AND effort IS NOT NULL
-         AND (
+      `WITH ranked AS (
+         SELECT scope, effort, ROW_NUMBER() OVER (
+           PARTITION BY scope ORDER BY updated_at DESC, rowid DESC
+         ) AS rn
+         FROM effort_preferences
+         WHERE user_id = ? AND (
            (scope = 'chat' AND chat_id = ?)
-           OR (scope = 'model' AND connection_id IS NOT NULL AND connection_id = ? AND model_id IS NOT NULL AND model_id = ?)
+           OR (scope = 'model' AND connection_id = ? AND model_id = ?)
            OR scope = 'user'
          )
-       ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
+       )
+       SELECT effort FROM ranked WHERE rn = 1 AND effort IS NOT NULL
+       ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END
        LIMIT 1`,
     )
     .get(input.userId, input.chatId, input.connectionId, input.modelId) as

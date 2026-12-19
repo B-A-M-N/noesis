@@ -514,6 +514,208 @@ describe("F6: crashed worker leaves durable recovery, not a zombie", () => {
     expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n).toBe(1);
   });
 
+  describe("5f38969/7777008 two-connection recovery schedules", () => {
+    /** One expired claimed root with a dispatched attempt; returns {runId, attemptId}. */
+    const expiredWithAttempt = async (title: string) => {
+      const { chatId, branchId, connectionId } = await setupChatWithConnection(title);
+      const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+      const attemptId = `att_${Date.now()}_${randomUUID().slice(0, 6)}`;
+      handles.db
+        .prepare("INSERT INTO attempts (id, run_id, kind, state, outcome_unknown, created_at) VALUES (?, ?, 'model', 'dispatched', 0, ?)")
+        .run(attemptId, runId, new Date().toISOString());
+      return { runId, attemptId };
+    };
+    const terminals = (runId: string) =>
+      (handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n;
+
+    it("attempt with an intervening receipt is not marked uncertain; run still finalizes once", async () => {
+      const { runId, attemptId } = await expiredWithAttempt("sched-receipt");
+      // The original worker's receipt arrives on a second connection before recovery runs.
+      handles.db
+        .prepare("UPDATE attempts SET state = 'received', received_at = ?, outcome_unknown = 0 WHERE id = ?")
+        .run(new Date().toISOString(), attemptId);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      const a = handles.db.prepare("SELECT state, outcome_unknown, received_at IS NOT NULL AS hasReceipt FROM attempts WHERE id = ?").get(attemptId) as { state: string; outcome_unknown: number; hasReceipt: number };
+      expect(a.state).toBe("received");
+      expect(a.outcome_unknown).toBe(0);
+      expect(a.hasReceipt).toBe(1);
+      const run = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string };
+      expect(run.state).toBe("failed");
+      expect(terminals(runId)).toBe(1);
+    });
+
+    it("attempt survives a lease renewal between discovery and write; run untouched", async () => {
+      const { runId, attemptId } = await expiredWithAttempt("sched-renew");
+      const repo = new Repository(handles.db);
+      // Renewal (real store, same connection semantics as a live worker) lands first.
+      expect(repo.runs.renewLease(runId, "dead_worker", 60_000, 1)).toBe(true);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      const a = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(attemptId) as { state: string; outcome_unknown: number };
+      expect(a.state).toBe("dispatched");
+      expect(a.outcome_unknown).toBe(0);
+      const run = handles.db.prepare("SELECT state, lease_owner FROM runs WHERE id = ?").get(runId) as { state: string; lease_owner: string };
+      expect(run.state).toBe("running");
+      expect(run.lease_owner).toBe("dead_worker");
+      expect(terminals(runId)).toBe(0);
+    });
+
+    it("attempt survives a replacement claim between discovery and write", async () => {
+      const { runId, attemptId } = await expiredWithAttempt("sched-replace");
+      const repo = new Repository(handles.db);
+      expect(repo.runs.claimRun(runId, "next", 60_000)).toBe(true);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      const a = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(attemptId) as { state: string; outcome_unknown: number };
+      expect(a.state).toBe("dispatched");
+      expect(a.outcome_unknown).toBe(0);
+      const run = handles.db.prepare("SELECT state, lease_owner, fencing_generation FROM runs WHERE id = ?").get(runId) as { state: string; lease_owner: string; fencing_generation: number };
+      expect(run.state).toBe("running");
+      expect(run.lease_owner).toBe("next");
+      expect(run.fencing_generation).toBe(2);
+      expect(terminals(runId)).toBe(0);
+    });
+
+    it("positive control: genuinely expired run with no intervening write recovers", async () => {
+      const { runId, attemptId } = await expiredWithAttempt("sched-control");
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      const a = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(attemptId) as { state: string; outcome_unknown: number };
+      expect(a.state).toBe("uncertain");
+      expect(a.outcome_unknown).toBe(1);
+      expect(terminals(runId)).toBe(1);
+    });
+
+    it("child recovery: renewal cancels own-expiry recovery; parent terminal rechecked; late receipt preserved", async () => {
+      const insertChild = async (title: string, parentState: "running" | "failed") => {
+        const { chatId, branchId, connectionId } = await setupChatWithConnection(title);
+        const parent = `run_${Date.now()}_p_${randomUUID().slice(0, 6)}`;
+        handles.db
+          .prepare(
+            `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+              budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at)
+             VALUES (?, ?, ?, NULL, ?, 2, 'chat', ?, 'zombie-model', '{}', '{}', '{}', NULL, NULL, 0, NULL, ?)`,
+          )
+          .run(parent, chatId, branchId, parentState, connectionId, new Date().toISOString());
+        const child = `run_${Date.now()}_c_${randomUUID().slice(0, 6)}`;
+        handles.db
+          .prepare(
+            `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+              budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at,
+              parent_run_id, root_run_id)
+             VALUES (?, ?, ?, NULL, 'running', 2, 'chat', ?, 'zombie-model', '{}', '{}', '{}', 'dead_worker', ?, 1, NULL, ?, ?, ?)`,
+          )
+          .run(child, chatId, branchId, connectionId, Date.now() - 60_000, new Date().toISOString(), parent, parent);
+        const attemptId = `att_${Date.now()}_c_${randomUUID().slice(0, 6)}`;
+        handles.db
+          .prepare("INSERT INTO attempts (id, run_id, kind, state, outcome_unknown, created_at) VALUES (?, ?, 'model', 'dispatched', 0, ?)")
+          .run(attemptId, child, new Date().toISOString());
+        return { parent, child, attemptId };
+      };
+
+      // Renewal between discovery and write: child stays running, attempt dispatched.
+      const renewed = await insertChild("child-renew", "running");
+      const repo = new Repository(handles.db);
+      expect(repo.runs.renewLease(renewed.child, "dead_worker", 60_000, 1)).toBe(true);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(renewed.child) as { state: string }).state).toBe("running");
+      expect((handles.db.prepare("SELECT state FROM attempts WHERE id = ?").get(renewed.attemptId) as { state: string }).state).toBe("dispatched");
+
+      // Parent-terminal child is recovered without touching its receipted attempt.
+      const fromParent = await insertChild("child-parent", "failed");
+      handles.db
+        .prepare("UPDATE attempts SET state = 'received', received_at = ?, outcome_unknown = 0 WHERE id = ?")
+        .run(new Date().toISOString(), fromParent.attemptId);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(fromParent.child) as { state: string }).state).toBe("failed");
+      expect((handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(fromParent.attemptId) as { state: string; outcome_unknown: number })).toEqual({ state: "received", outcome_unknown: 0 });
+      expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(fromParent.child) as { n: number }).n).toBe(1);
+      // No user-visible message was created for the child.
+      const childRun = handles.db.prepare("SELECT chat_id FROM runs WHERE id = ?").get(fromParent.child) as { chat_id: string };
+      expect((handles.db.prepare("SELECT count(*) AS n FROM messages WHERE chat_id = ? AND role = 'assistant' AND status IN ('failed','partial') AND parent_message_id IS NULL").get(childRun.chat_id) as { n: number }).n).toBe(0);
+    });
+  });
+
+  describe("7777008 unlinked image recovery", () => {
+    it("expired image run fails itself without touching a live chat's streaming message; terminal reason matches the row", async () => {
+      const { chatId, branchId, connectionId } = await setupChatWithConnection("image-shared-branch");
+      // Live chat run still owns its streaming assistant message.
+      const liveRun = await insertCrashedRunningRun(chatId, branchId, connectionId);
+      const repo = new Repository(handles.db);
+      expect(repo.runs.renewLease(liveRun, "dead_worker", 60_000, 1)).toBe(true);
+      const msgId = `msg_${Date.now()}_live_${randomUUID().slice(0, 6)}`;
+      handles.db
+        .prepare(
+          `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, created_at)
+           VALUES (?, ?, ?, NULL, 'assistant', 'still streaming', 'streaming', ?)`,
+        )
+        .run(msgId, chatId, branchId, new Date().toISOString());
+      handles.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(msgId, liveRun);
+
+      // Unlinked image run on the SAME branch with an expired lease.
+      const imageRun = `run_${Date.now()}_img_${randomUUID().slice(0, 6)}`;
+      handles.db
+        .prepare(
+          `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+            budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at)
+           VALUES (?, ?, ?, NULL, 'running', 2, 'image', ?, 'zombie-model', '{}', '{"operation":"image_generate"}', '{}', 'dead_worker', ?, 1, NULL, ?)`,
+        )
+        .run(imageRun, chatId, branchId, connectionId, Date.now() - 60_000, new Date().toISOString());
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+
+      const img = handles.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(imageRun) as { state: string; error: string };
+      expect(img.state).toBe("failed");
+      expect(img.error).toBe("Worker lease expired during image operation; outcome unknown");
+      // Terminal event carries the row's persisted reason.
+      const evt = JSON.parse(
+        (handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'terminal'").get(imageRun) as { payload_json: string }).payload_json,
+      ) as { reason: string };
+      expect(evt.reason).toBe(img.error);
+      // The live chat's streaming message was not modified.
+      const live = handles.db.prepare("SELECT status FROM messages WHERE id = ?").get(msgId) as { status: string };
+      expect(live.status).toBe("streaming");
+      expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(liveRun) as { state: string }).state).toBe("running");
+    });
+
+    it("image edit variant recovers identically; a linked placeholder is terminal while an unrelated terminal message is untouched", async () => {
+      const { chatId, branchId, connectionId } = await setupChatWithConnection("image-edit-variant");
+      const imageRun = `run_${Date.now()}_ie_${randomUUID().slice(0, 6)}`;
+      handles.db
+        .prepare(
+          `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+            budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at)
+           VALUES (?, ?, ?, NULL, 'running', 2, 'image', ?, 'zombie-model', '{}', '{"operation":"image_edit"}', '{}', 'dead_worker', ?, 1, NULL, ?)`,
+        )
+        .run(imageRun, chatId, branchId, connectionId, Date.now() - 60_000, new Date().toISOString());
+      // Linked EMPTY placeholder → failed; already-terminal message stays as-is.
+      const emptyId = `msg_${Date.now()}_empty_${randomUUID().slice(0, 6)}`;
+      const terminalId = `msg_${Date.now()}_term_${randomUUID().slice(0, 6)}`;
+      handles.db
+        .prepare(
+          `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, created_at)
+           VALUES (?, ?, ?, NULL, 'assistant', '', 'streaming', ?)`,
+        )
+        .run(emptyId, chatId, branchId, new Date().toISOString());
+      handles.db
+        .prepare(
+          `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, created_at)
+           VALUES (?, ?, ?, NULL, 'assistant', 'done answer', 'complete', ?)`,
+        )
+        .run(terminalId, chatId, branchId, new Date().toISOString());
+      handles.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(emptyId, imageRun);
+
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+
+      const img = handles.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(imageRun) as { state: string; error: string };
+      expect(img.state).toBe("failed");
+      expect((handles.db.prepare("SELECT status FROM messages WHERE id = ?").get(emptyId) as { status: string }).status).toBe("failed");
+      // Already-terminal message never mutated.
+      expect((handles.db.prepare("SELECT status FROM messages WHERE id = ?").get(terminalId) as { status: string }).status).toBe("complete");
+      // Edit variant keeps the image-specific error too.
+      const evt = JSON.parse(
+        (handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'terminal'").get(imageRun) as { payload_json: string }).payload_json,
+      ) as { reason: string };
+      expect(evt.reason).toBe("Worker lease expired during image operation; outcome unknown");
+      void connectionId;
+    });
+  });
   it("recovered chat assistant message is terminal (partial or failed), never streaming", async () => {
     const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-message");
     const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
@@ -694,6 +896,75 @@ describe("F7: stored effort preference applies when the turn is auto", () => {
       // chat scope without chatId is rejected explicitly.
       const missing = await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "chat", effort: "high" }) });
       expect(missing.status).toBe(422);
+    } finally {
+      prov.close();
+      prov.closeAllConnections?.();
+    }
+  });
+
+  it("7777008 legacy clears: pre-upgrade nullable-key rows rank newest-first per scope, a latest clear silences the scope", async () => {
+    const bodies: string[] = [];
+    const prov = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        bodies.push(raw);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => prov.listen(0, "127.0.0.1", r));
+    const provPort = (prov.address() as { port: number }).port;
+    try {
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "legacy-conn", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`,
+          modelIds: ["legacy-model"], defaultModelId: "legacy-model",
+        }),
+      });
+      const connectionId = (await json(conn)).connection.id;
+      const chatId = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "legacy-clear" }) }))).chat.id;
+      const userId = (handles.db.prepare("SELECT id FROM users LIMIT 1").get() as { id: string }).id;
+      // Seed the pre-upgrade nullable-key upsert exactly as 5f38969 wrote it.
+      const oldPut = handles.db.prepare(
+        "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, scope, chat_id, connection_id, model_id) DO UPDATE SET effort = excluded.effort, updated_at = excluded.updated_at",
+      );
+      const older = new Date(Date.now() - 20_000).toISOString();
+      const newer = new Date(Date.now() - 10_000).toISOString();
+      oldPut.run(randomUUID(), userId, "user", null, null, null, "medium", older);
+      oldPut.run(randomUUID(), userId, "chat", chatId, null, null, "high", older);
+      oldPut.run(randomUUID(), userId, "chat", chatId, null, null, null, newer); // legacy clear
+      const seeded = (handles.db.prepare("SELECT effort FROM effort_preferences WHERE chat_id = ? ORDER BY updated_at").all(chatId) as Array<{ effort: string | null }>).map((r) => r.effort);
+      expect(seeded).toEqual(["high", null]);
+
+      const wire = async (key: string, extra: Record<string, unknown> = {}): Promise<string> => {
+        bodies.length = 0;
+        const t = await api(`/api/v1/chats/${chatId}/turns`, {
+          method: "POST",
+          body: JSON.stringify({ text: "auto", workScope: "chat", connectionId, idempotencyKey: key, ...extra }),
+        });
+        expect(t.status).toBe(202);
+        await waitRunTerminal(((await json(t)) as { runId: string }).runId);
+        const hit = bodies.find((b) => b.includes("reasoning_effort"));
+        return hit ? ((JSON.parse(hit) as { reasoning_effort?: string }).reasoning_effort ?? "(unset)") : "(unset)";
+      };
+
+      // The chat scope's latest record is a clear → scope ignored → user
+      // default (medium) reaches the wire, not the stale high.
+      expect(await wire("legacy-1")).toBe("medium");
+
+      // Equal timestamps: newest rowid wins within a scope.
+      const tie = new Date().toISOString();
+      oldPut.run(randomUUID(), userId, "chat", chatId, null, null, "high", tie);
+      oldPut.run(randomUUID(), userId, "chat", chatId, null, null, null, tie);
+      expect(await wire("legacy-2")).toBe("medium");
+
+      // An explicit per-turn effort still overrides everything (frozen intent).
+      expect(await wire("legacy-3", { effort: "low" })).toBe("low");
     } finally {
       prov.close();
       prov.closeAllConnections?.();

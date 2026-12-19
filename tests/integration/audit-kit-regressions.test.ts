@@ -159,6 +159,23 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
                 receipt: "STRUCTURED_711",
               },
             };
+          } else if (chainScen === "extraNL" || chainScen === "skipLine") {
+            const off = args.offset ?? 1;
+            if (chainScen === "extraNL") {
+              // Page 1 ends with its own terminator; page 2 is terminal.
+              result = {
+                content: [{ type: "text", text: off === 1 ? policyRemoteMarker + "\n" : policyPageTwoB }],
+                structuredContent: { truncated: off === 1, returnedLines: 1, nextOffset: off === 1 ? 2 : null, receipt: "STRUCTURED_711" },
+              };
+            } else {
+              // Numbered lines: page 1 advertises 3 and page 3 is read; line 2
+              // is never covered.
+              const texts = [policyRemoteMarker, "CHAIN_LINE_TWO_313", policyPageTwoB];
+              result = {
+                content: [{ type: "text", text: texts[off - 1] ?? "" }],
+                structuredContent: { truncated: off < 3, returnedLines: 1, nextOffset: off < 3 ? (off === 1 ? 3 : null) : null, receipt: "STRUCTURED_711" },
+              };
+            }
           } else if (chainScen === "tools" || chainScen === "refs") {
             // Page 1 (offset 1) of read/dev is truncated; whatever the second
             // call is (grep or read with ref=prod), it serves a page that can
@@ -254,7 +271,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           .join(" ");
         const toolMsgs = (b["messages"] as Array<{ role: string }>).filter((m) => m.role === "tool").length;
         const scen = (globalThis as { __chainScenario?: string }).__chainScenario ?? "three";
-        const maxCalls = scen === "three" ? 3 : 2;
+        const maxCalls = scen === "three" || scen === "skipLine" ? 3 : 2;
         if (/frame engineering/.test(sys) && toolMsgs < maxCalls) {
           const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
             `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -263,7 +280,11 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
             ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).find(
               (t) => t.function?.name?.endsWith(suffix),
             )?.function?.name ?? "read";
-          const args: Record<string, unknown> = { path: "remote.ts", limit: 1, offset: toolMsgs + 1 };
+          const args: Record<string, unknown> = {
+            path: "remote.ts",
+            limit: 1,
+            offset: scen === "skipLine" && toolMsgs === 1 ? 3 : toolMsgs + 1,
+          };
           if (scen === "refs" && toolMsgs === 1) args["ref"] = "prod";
           const call = {
             index: 0,
@@ -276,7 +297,14 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           return;
         }
         const evPacket = {
-          evidence: scen === "three" ? [{ sourceLocator: "remote.ts", excerpt: policyPageTwoB, claim: "page two", claimType: "observation", supportsOrConflicts: "supports" }] : [],
+          evidence:
+            scen === "three"
+              ? [{ sourceLocator: "remote.ts", excerpt: policyPageTwoB, claim: "page two", claimType: "observation", supportsOrConflicts: "supports" }]
+              : scen === "extraNL"
+                ? // A quote that could only exist if a blank line was manufactured
+                  // across the page boundary (page 1 already ends in "\n").
+                  [{ sourceLocator: "remote.ts", excerpt: policyRemoteMarker + "\n\n" + policyPageTwoB, claim: "blank-line quote", claimType: "observation", supportsOrConflicts: "supports" }]
+                : [],
           inaccessibleSources: [],
           coverageLimits: [],
         };
@@ -552,6 +580,47 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
 
     // Resource keys never leak into user-facing text.
     expect(tools.answer.includes("\u0000")).toBe(false);
+  });
+
+  it("7777008 evidence boundaries: terminated page joins without inventing a blank line; skipped line stays partial", async () => {
+    const { connection } = await api("connections", {
+      name: "Fake4",
+      kind: "chat_completions",
+      baseUrl: `${base}/v1`,
+      modelIds: ["fixture"],
+      defaultModelId: "fixture",
+    });
+    const { chat } = await api("chats", { title: "Boundary" });
+    const chainRun = async (scenario: string) => {
+      (globalThis as { __chainScenario?: string }).__chainScenario = scenario;
+      mode = "pagedchain";
+      const { runId } = await api(`chats/${chat.id}/turns`, {
+        text: "Read all lines of remote.ts using pagination and quote only observed text.",
+        workScope: "investigate",
+        detail: "comprehensive",
+        connectionId: connection.id,
+        modelId: "fixture",
+        sourceScopeIds: [],
+        idempotencyKey: randomUUID(),
+      });
+      const outcome = await waitRun(runId);
+      (globalThis as { __chainScenario?: string }).__chainScenario = undefined;
+      mode = "chat";
+      return outcome;
+    };
+
+    // Page 1 ends with its own newline: the join must not insert another, so a
+    // quote containing a manufactured blank line is rejected (0 evidence).
+    const extraNL = await chainRun("extraNL");
+    expect(extraNL.state).toBe("partial");
+    expect(extraNL.events.filter((t) => t === "evidence.added").length).toBe(0);
+
+    // Numbered lines: page 1 advertises line 3 but line 2 was never read —
+    // the cursor arithmetic must require start + returnedLines === nextOffset,
+    // so the run stays partial with a coverage disclosure.
+    const skipLine = await chainRun("skipLine");
+    expect(skipLine.state).toBe("partial");
+    expect(skipLine.answer).toContain("remote.ts");
   });
   it("differentiates Chat Brief vs Comprehensive and fixes Review/Investigate/Write evidence, tail, retry, cap, partial, and edit array", async () => {
     const { connection } = await api("connections", {

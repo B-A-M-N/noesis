@@ -455,7 +455,19 @@ for (const scenario of lateCompletionScenarios) {
       await selectChatViaDrawer(page, betaTitle, betaId);
       await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
 
-      const delivered = page.waitForResponse((r) => r.request().method() === scenario.method);
+      // Match the exact parked request (the routed endpoint), not any
+      // response of the method — an unrelated background request cannot
+      // satisfy the delivery assertion.
+      const parkedPath =
+        scenario.name === "next branch"
+          ? `/api/v1/chats/${alphaId}?branchId=`
+          : scenario.name === "save as document"
+            ? "/api/v1/documents"
+            : `/api/v1/chats/${alphaId}`;
+      const delivered = page.waitForResponse(
+        (r) => r.request().method() === scenario.method && r.url().includes(parkedPath),
+        { timeout: 15_000 },
+      );
       release();
       await delivered;
 
@@ -588,7 +600,10 @@ test("held A → B → A round trip with an Alpha draft keeps the draft in Alpha
   // Navigate to Beta while the draft save is parked.
   await selectChatViaDrawer(page, betaTitle, betaId);
   await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
-  const delivered = page.waitForResponse((r) => r.request().method() === "PUT");
+  const delivered = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/v1/drafts"),
+    { timeout: 15_000 },
+  );
   release();
   await delivered;
 

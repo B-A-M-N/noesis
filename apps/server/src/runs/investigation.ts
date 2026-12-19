@@ -316,7 +316,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
               const last = ordered[ordered.length - 1]!;
               merged.push({
                 ...first,
-                content: ordered.map((r) => r.content).join("\n"),
+                content: ordered.map((r, i) =>
+                  i > 0 && !ordered[i - 1]!.content.endsWith("\n") ? "\n" + r.content : r.content,
+                ).join(""),
                 readMeta: {
                   ...first.readMeta,
                   peerTruncated: last.readMeta.peerTruncated,
@@ -464,7 +466,8 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         // this chain STARTS exactly there. Follow that page's own continuation
         // transitively: page two advertising page three keeps the run partial
         // until page three is actually read.
-        let expected: number | null = next;
+        // Offsets refer to numbered lines here. A peer cannot certify an omitted line.
+        let expected: number | null = page.end === next && page.start != null && next > page.start ? next : null;
         const seen = new Set<number>();
         let resolved = false;
         while (expected != null && !seen.has(expected)) {

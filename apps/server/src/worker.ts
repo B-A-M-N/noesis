@@ -128,23 +128,8 @@ export class RunWorker {
    */
   recoverExpired(): void {
     const nowMs = this.now();
-    // 1. Mark dispatched attempts on expired leases uncertain.
-    const expiredAttempts = this.ctx.db
-      .prepare(
-        `SELECT a.id FROM attempts a
-         JOIN runs r ON r.id = a.run_id
-         WHERE a.state = 'dispatched' AND a.outcome_unknown = 0
-           AND r.lease_owner IS NOT NULL AND r.lease_expires_at IS NOT NULL AND r.lease_expires_at < ?`,
-      )
-      .all(nowMs) as Array<{ id: string }>;
-    for (const row of expiredAttempts) {
-      this.ctx.db
-        .prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?")
-        .run(row.id);
-    }
-
-    // 1b. Guard: an attempt that already received a receipt is not marked uncertain here.
-    // The conditional store write below rechecks the run's lease before writing anything.
+    // Root attempts change only inside the conditional recovery transaction.
+    // 1. Handle children whose execution has ended.
     const orphanedChildren = this.ctx.db
       .prepare(
         `SELECT c.id FROM runs c
@@ -157,17 +142,19 @@ export class RunWorker {
            )`,
       )
       .all(nowMs) as Array<{ id: string }>;
+    const repo = new Repository(this.ctx.db);
     for (const child of orphanedChildren) {
-      this.ctx.db
-        .prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE run_id = ? AND state = 'dispatched' AND outcome_unknown = 0")
-        .run(child.id);
-      this.ctx.db
-        .prepare(
-          `UPDATE runs SET state = 'failed', state_version = state_version + 1, error = 'Lease expired or parent terminated', finished_at = ?,
-           lease_owner = NULL, lease_expires_at = NULL
-           WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')`,
-        )
-        .run(new Date(nowMs).toISOString(), child.id);
+      // Conditional child recovery: eligibility (own expired lease vs parent
+      // terminal) and the write are rechecked transactionally in the store, so
+      // a child renewal, a fresh claim, or a concurrent terminal after
+      // discovery is a no-op. Dispatched attempts without a receipt become
+      // uncertain in the same transaction; no user-visible message is created.
+      repo.runs.recoverExpiredChild({
+        runId: child.id,
+        ownLeaseExpired: true,
+        cutoffMs: nowMs,
+        nowMs,
+      });
     }
 
     // 2. Recover EVERY expired root run (chat/investigation/image alike): a run
@@ -185,7 +172,6 @@ export class RunWorker {
            AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
       )
       .all(nowMs) as Array<{ id: string; lease_owner: string; fencing_generation: number }>;
-    const repo = new Repository(this.ctx.db);
     for (const row of expiredRuns) {
       repo.runs.recoverExpiredRoot({
         runId: row.id,

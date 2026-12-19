@@ -191,25 +191,73 @@ export class RunStore {
              WHERE id = ? AND status = 'streaming'`,
           )
           .run(assistantId);
-      } else {
-        const fallback = this.db
-          .prepare(
-            `SELECT id, content FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming'
-             ORDER BY created_at DESC LIMIT 1`,
-          )
-          .get(run.branch_id) as { id: string; content: string } | undefined;
-        if (fallback) {
-          this.db
-            .prepare("UPDATE messages SET status = CASE WHEN content != '' THEN 'partial' ELSE 'failed' END WHERE id = ?")
-            .run(fallback.id);
-        }
       }
+      // An unlinked run (including images) owns no chat placeholder.
       // 4. Exactly one authoritative terminal (appendEventAuto dedupes).
       this.appendEventAuto(input.runId, "terminal", {
         state: "failed",
-        reason: input.error,
+        reason: this.getRun(input.runId)?.error ?? input.error,
         ...(assistantId ? { finalMessageId: assistantId } : {}),
       });
+      return { ok: true as const };
+    });
+    return tx();
+  }
+
+  /**
+   * Recover one child run conditionally, with the same transactional recheck
+   * as root recovery. Eligible when the child's own lease expired OR its
+   * parent/root has reached a terminal state — both rechecked inside the
+   * transaction, so a child renewal, a fresh claim, or a concurrent terminal
+   * makes this a no-op. Dispatched attempts without a receipt become
+   * uncertain inside the same transaction (no replay); valid receipts are
+   * untouched. No user-visible message is created.
+   */
+  recoverExpiredChild(input: {
+    runId: string;
+    ownLeaseExpired: boolean;
+    cutoffMs: number;
+    nowMs: number;
+  }): { ok: true } | { ok: false; reason: "replaced" | "renewed" | "not_applicable" } {
+    const tx = this.db.transaction(() => {
+      const run = this.getRun(input.runId);
+      if (!run) return { ok: false as const, reason: "not_applicable" as const };
+      if (run.state !== "running" && run.state !== "queued") {
+        return { ok: false as const, reason: "not_applicable" as const };
+      }
+      if (run.parent_run_id == null) return { ok: false as const, reason: "not_applicable" as const };
+      // Own-lease eligibility rechecked: a renewal since discovery cancels it.
+      const leaseExpired = run.lease_expires_at != null && run.lease_expires_at < input.cutoffMs;
+      if (input.ownLeaseExpired && !leaseExpired) return { ok: false as const, reason: "renewed" as const };
+      // Parent-terminal eligibility rechecked against the current row.
+      if (!input.ownLeaseExpired) {
+        const parent = run.root_run_id ? this.db.prepare("SELECT state FROM runs WHERE id = ?").get(run.root_run_id) as { state: string } | null : null;
+        if (!parent || !["completed", "partial", "failed", "cancelled"].includes(parent.state)) {
+          return { ok: false as const, reason: "not_applicable" as const };
+        }
+      }
+      // Fenced child write: only a still-running/queued child with no new
+      // generation bumps from a fresh claim is finalized. A claim bumps the
+      // fencing generation AND refreshes the lease; require the lease to be
+      // expired (own-expiry case) or the claim window to be unrenewed.
+      const upd = this.db
+        .prepare(
+          `UPDATE runs SET state = 'failed', state_version = state_version + 1,
+           error = 'Lease expired or parent terminated', finished_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state IN ('running','queued')
+             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)`,
+        )
+        .run(new Date(input.nowMs).toISOString(), input.runId, input.nowMs);
+      if (upd.changes !== 1) return { ok: false as const, reason: "replaced" as const };
+      this.db
+        .prepare(
+          `UPDATE attempts SET state = 'uncertain', outcome_unknown = 1
+           WHERE run_id = ? AND state = 'dispatched' AND outcome_unknown = 0 AND received_at IS NULL`,
+        )
+        .run(input.runId);
+      // Child contract: no user-visible message, terminal event only.
+      this.appendEventAuto(input.runId, "terminal", { state: "failed", reason: "Lease expired or parent terminated" });
       return { ok: true as const };
     });
     return tx();
