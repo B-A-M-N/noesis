@@ -177,7 +177,14 @@ export function Sidebar({
         </button>
         <span className="brand">Noesis</span>
         <div style={{ flex: 1 }} />
-        <button className="icon-btn" onClick={onOpenSettings} aria-label="Settings">
+        <button
+          className="icon-btn"
+          onClick={() => {
+            onClose();
+            onOpenSettings();
+          }}
+          aria-label="Settings"
+        >
           ⚙
         </button>
         {onLogout && (
