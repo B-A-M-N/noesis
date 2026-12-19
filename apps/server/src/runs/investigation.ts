@@ -8,7 +8,7 @@ import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
-import { resolveTurnTools } from "./tools.js";
+import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
   gatherFrozenMaterial,
   validateFrozenEvidence,
