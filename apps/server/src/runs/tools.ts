@@ -268,8 +268,14 @@ export interface ToolExecutionResult {
   callId: string;
   ok: boolean;
   content: string;
+  rawText?: string;
   isError: boolean;
   malformedArgs?: boolean;
+  truncated?: boolean;
+  peerTruncated?: boolean;
+  hostTruncated?: boolean;
+  nextOffset?: number | null;
+  returnedLines?: number | null;
 }
 
 /**
@@ -386,10 +392,42 @@ export async function executeExternalToolCall(params: {
     error: result.error ?? null,
   });
 
+  const rawText = result.ok ? result.content : (result.error ?? result.content);
+  const hostSliced = rawText.length > 32_000;
+  const boundedText = hostSliced ? rawText.slice(0, 32_000) : rawText;
+
+  const sc =
+    result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent)
+      ? (result.structuredContent as Record<string, unknown>)
+      : null;
+  const nextOffset = sc && typeof sc["nextOffset"] === "number" && Number.isSafeInteger(sc["nextOffset"]) ? sc["nextOffset"] : null;
+  const returnedLines = sc && typeof sc["returnedLines"] === "number" && Number.isSafeInteger(sc["returnedLines"]) ? sc["returnedLines"] : null;
+  const peerTruncated = Boolean(result.peerTruncated || sc?.["truncated"] === true);
+  const hostTruncated = Boolean(result.hostTruncated || hostSliced);
+  const truncated = Boolean(result.truncated || peerTruncated || hostTruncated);
+
+  const metaParts: string[] = [];
+  if (truncated) metaParts.push("truncated=true");
+  if (peerTruncated) metaParts.push("peerTruncated=true");
+  if (hostTruncated) metaParts.push("hostTruncated=true");
+  if (returnedLines !== null) metaParts.push(`returnedLines=${returnedLines}`);
+  if (nextOffset !== null) metaParts.push(`nextOffset=${nextOffset}`);
+
+  const formattedContent =
+    result.ok && metaParts.length > 0
+      ? `${boundedText}\n\n[tool metadata: ${metaParts.join("; ")}]`
+      : boundedText;
+
   return {
     callId: params.callId,
     ok: result.ok,
-    content: (result.ok ? result.content : (result.error ?? result.content)).slice(0, 32_000),
+    content: formattedContent,
+    rawText: boundedText,
     isError: !result.ok,
+    truncated,
+    peerTruncated,
+    hostTruncated,
+    nextOffset,
+    returnedLines,
   };
 }

@@ -53,14 +53,14 @@ export interface RunInvestigationParams {
   lease?: LeaseToken;
 }
 
-function boundedHeadTail(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  return `${text.slice(0, headLen)}\n\n[... ${omitted} chars omitted ...]\n\n${text.slice(text.length - tailLen)}`;
 /**
  * Persisted investigation loop for non-chat work scopes (`investigate`, `review`, `write`).
- * Uses frozen source versions AND frozen text attachments, advertises authorized read tools,
- * preserves head+tail for long files, passes validated evidence packets downstream, enforces
- * explicit output caps and retry feedback, and fences document+run publication atomically.
+ * - Executes authorized external MCP read tool rounds inside evidence-gathering stages
+ *   through the shared `executeExternalToolCall` policy boundary.
+ * - Unifies frozen sources, frozen text attachments, remote MCP read receipts, and
+ *   prior branch conversation history.
+ * - Enforces explicit output caps, detail guidance, head+tail truncation accounting,
+ *   unambiguous file/excerpt attribution, coverage-gap disclosure, and fenced document publication.
  */
 export async function runInvestigation(params: RunInvestigationParams): Promise<void> {
   const {
@@ -87,8 +87,11 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const sourceMaterial = material.text;
   const hasScopedInputs = material.files.length > 0;
   const question = frozen.text ?? "";
+  const priorHistory = gatherPriorBranchHistory(repo, branchId, runRow.parent_message_id, assistantMessageId);
   const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "standard";
-  const stageMaxOutputTokens = frozen.maxOutputTokens != null ? frozen.maxOutputTokens : 2048;
+  const defaultDetailCap =
+    effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
+  const stageMaxOutputTokens = frozen.maxOutputTokens != null ? frozen.maxOutputTokens : defaultDetailCap;
 
   const turnTools = mcp
     ? resolveTurnTools(
@@ -100,8 +103,11 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           includeExternalTools: frozen.liveTools !== false,
         },
       )
-    : { tools: [], aliasMap: new Map(), rejectedTools: [] };
+    : { tools: [], aliasMap: new Map<string, ResolvedToolEntry>(), rejectedTools: [] };
 
+  const remoteReceipts: MaterialFile[] = [];
+  const inaccessibleSources: string[] = [];
+  const coverageLimits: string[] = [];
   let evidenceJson: string[] = [];
   let evidencePackets: ValidatedEvidencePacket[] = [];
   let comparisonJson: string | null = null;
@@ -113,6 +119,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   let lastEvidenceCount = 0;
   let partial = false;
   let stopReason: string | null = null;
+  let stageMaterialTruncated = material.truncated;
 
   const stages: PromptTemplate["stage"][] =
     workScope === "review"
@@ -148,8 +155,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
 
     const template = TEMPLATES[stage];
-    const input = buildStageInput(stage, {
+    const built = buildStageInput(stage, {
       question,
+      priorHistory,
       sourceMaterial,
       frameJson,
       evidencePackets,
@@ -157,17 +165,20 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       critiqueJson,
       synthesisRaw,
     });
+    if (built.truncated) stageMaterialTruncated = true;
+    const input = built.input;
     const stepId = newId("step");
     const orderIndex = stages.indexOf(stage);
     db.prepare(
       "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
     ).run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
 
-    const stageTools =
-      stage === "frame" || stage === "checks" || stage === "evidence" ? turnTools.tools : [];
+    const allowToolsOnStage = stage === "frame" || stage === "checks" || stage === "evidence";
+    const stageTools = allowToolsOnStage ? turnTools.tools : [];
 
     const result = await runStage({
       db,
+      mcp,
       runId,
       userId,
       connectionId,
@@ -177,6 +188,8 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       detail: effectiveDetail,
       maxOutputTokens: stageMaxOutputTokens,
       tools: stageTools,
+      aliasMap: allowToolsOnStage ? turnTools.aliasMap : new Map(),
+      remoteReceipts,
       template,
       input,
       signal,
@@ -202,18 +215,29 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         frameJson = result.raw;
         break;
       case "evidence": {
-        const validated = validateFrozenEvidence(db, sources, branchId, result.raw, material.files, runId);
+        const allFiles = [...material.files, ...remoteReceipts];
+        const validated = validateFrozenEvidence(db, sources, branchId, result.raw, allFiles, runId);
         evidenceJson = validated.evidenceIds;
         evidencePackets = validated.packets;
+        for (const s of validated.inaccessibleSources) {
+          if (!inaccessibleSources.includes(s)) inaccessibleSources.push(s);
+        }
+        for (const c of validated.coverageLimits) {
+          if (!coverageLimits.includes(c)) coverageLimits.push(c);
+        }
         if (validated.rejected > 0) {
           repo.appendEventAuto(runId, "activity", {
-            summary: `evidence: ${validated.rejected} proposed items rejected (invented or unmatched)`,
+            summary: `evidence: ${validated.rejected} proposed items rejected (invented, unmatched, or ambiguous)`,
             detail: { stage, rejected: validated.rejected },
           });
         }
-        if (hasScopedInputs && validated.packets.length === 0) {
+        if (inaccessibleSources.length > 0 || coverageLimits.length > 0) {
           partial = true;
-          stopReason = "No proposed evidence could be verified against the authorized sources";
+          stopReason = stopReason ?? `Coverage incomplete (${inaccessibleSources.join(", ") || coverageLimits[0]})`;
+        }
+        if ((hasScopedInputs || remoteReceipts.length > 0 || result.hadToolCalls) && validated.packets.length === 0) {
+          partial = true;
+          stopReason = stopReason ?? "No proposed evidence could be verified against the authorized sources";
         }
         if (evidenceJson.length > lastEvidenceCount) {
           consecutiveNoProgress = 0;
@@ -236,6 +260,15 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         editsRaw = result.raw;
         break;
     }
+  }
+
+  // If any scoped file had omitted middle content (bounded head+tail sample),
+  // mark coverage explicitly incomplete so a truncated audit never claims full coverage.
+  if (stageMaterialTruncated && stopReason !== "cancelled") {
+    const msg = "One or more scoped files exceeded the stage context window and had omitted middle sections; full file coverage is incomplete.";
+    if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+    partial = true;
+    stopReason = stopReason ?? "Scoped source truncated (middle omitted)";
   }
 
   let documentId: string | null = null;
@@ -261,7 +294,18 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
   const answer = renderInvestigationAnswer(
     workScope,
-    { question, evidenceJson, evidencePackets, comparisonJson, critiqueJson, frameJson, synthesisRaw, editsRaw },
+    {
+      question,
+      evidenceJson,
+      evidencePackets,
+      inaccessibleSources,
+      coverageLimits,
+      comparisonJson,
+      critiqueJson,
+      frameJson,
+      synthesisRaw,
+      editsRaw,
+    },
     stopReason,
     partial,
   );
@@ -302,6 +346,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
 async function runStage(params: {
   db: Database.Database;
+  mcp?: McpClientManager;
   runId: string;
   userId: string;
   connectionId: string | null;
@@ -311,93 +356,121 @@ async function runStage(params: {
   detail: "adaptive" | "brief" | "standard" | "comprehensive";
   maxOutputTokens: number;
   tools: DispatchRequest["tools"];
+  aliasMap: Map<string, ResolvedToolEntry>;
+  remoteReceipts: MaterialFile[];
   template: PromptTemplate;
   input: Record<string, unknown>;
   signal: AbortSignal;
   lease?: LeaseToken;
-}): Promise<{ ok: boolean; raw: string; leaseLost?: boolean }> {
+}): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean }> {
   let feedback: string | null = null;
   let lastRaw = "";
-  for (let call = 0; call < 2; call++) {
+  let hadToolCalls = false;
+
+  const detailGuidance =
+    params.detail === "brief"
+      ? "\n\nResponse detail: Brief. Keep findings and explanations concise and direct."
+      : params.detail === "comprehensive"
+        ? "\n\nResponse detail: Comprehensive. Include causal trace, supporting evidence, edge cases, tradeoffs, tests, and limitations where material."
+        : "";
+
+  for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
     const baseUserPrompt = params.template.user(params.input);
     const userPrompt = feedback
       ? `${baseUserPrompt}\n\nPrevious output failed schema validation: ${feedback.slice(0, 600)}. Return ONLY valid JSON matching the required schema.`
       : baseUserPrompt;
     const messages: PortableMessage[] = [
-      { role: "system", parts: [{ kind: "text", text: params.template.system }] },
+      { role: "system", parts: [{ kind: "text", text: `${params.template.system}${detailGuidance}` }] },
       { role: "user", parts: [{ kind: "text", text: userPrompt }] },
     ];
-    const request: DispatchRequest = {
-      messages,
-      tools: params.tools,
-      model: params.modelId ?? params.runId,
-      effortSelection: params.effortSelection,
-      detail: params.detail,
-      maxOutputTokens: params.maxOutputTokens,
-    };
 
-    const res = await dispatchModelStream({
-      db: params.db,
-      executingRunId: params.runId,
-      userId: params.userId,
-      connectionId: params.connectionId,
-      modelId: params.modelId,
-      adapter: params.adapter,
-      request,
-      signal: params.signal,
-      lease: params.lease,
-    });
+    // Bounded external read-tool rounds within this stage (separate from JSON validation retry).
+    for (let toolRound = 0; toolRound < 4; toolRound++) {
+      const request: DispatchRequest = {
+        messages,
+        tools: params.tools,
+        model: params.modelId ?? params.runId,
+        effortSelection: params.effortSelection,
+        detail: params.detail,
+        maxOutputTokens: params.maxOutputTokens,
+      };
 
-    if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true };
-    if (!res.ok) return { ok: false, raw: res.text || lastRaw };
+      const res = await dispatchModelStream({
+        db: params.db,
+        executingRunId: params.runId,
+        userId: params.userId,
+        connectionId: params.connectionId,
+        modelId: params.modelId,
+        adapter: params.adapter,
+        request,
+        signal: params.signal,
+        lease: params.lease,
+      });
 
-    lastRaw = res.text;
-    const check = validateStructured(params.template.schema, res.text);
-    if (check.ok) return { ok: true, raw: res.text };
-    feedback = check.feedback;
-  }
-  return { ok: false, raw: lastRaw };
-}
+      if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };
+      if (!res.ok) return { ok: false, raw: res.text || lastRaw, hadToolCalls };
 
-): { files: MaterialFile[]; text: string } {
-      parts.push(`--- ${file.path} ---\n${boundedHeadTail(file.content, 20_000)}`);
-          parts.push(`--- ${file.path || att.filename} ---\n${boundedHeadTail(file.content, 20_000)}`);
-        parts.push(`--- ${att.filename} ---\n${boundedHeadTail(content, 20_000)}`);
-  return { files, text: parts.join("\n\n") };
-): Record<string, unknown> {
-    case "frame":
-      return { question: ctx.question, context: boundedHeadTail(ctx.sourceMaterial, 4000) };
-    case "checks":
-      return { framed: ctx.frameJson ?? ctx.question, sources: boundedHeadTail(ctx.sourceMaterial, 2000) };
-    case "evidence":
-      return { question: ctx.question, content: boundedHeadTail(ctx.sourceMaterial, 12_000) };
-      return { question: ctx.question, evidence: evidenceText };
-      return { question: ctx.question, evidence: evidenceText };
-      return { question: ctx.question, evidence: evidenceText, comparison: ctx.comparisonJson ?? "", critique: ctx.critiqueJson ?? "" };
-    case "edits":
-      return { design: ctx.synthesisRaw ?? ctx.comparisonJson ?? ctx.question, sources: boundedHeadTail(ctx.sourceMaterial, 8000) };
-/** Validate proposed evidence strictly against the frozen source & attachment material. */
-): { evidenceIds: string[]; packets: ValidatedEvidencePacket[]; rejected: number } {
-    return { evidenceIds, packets, rejected: 1 };
-  const items = (
-    parsed as {
-      evidence?: Array<{
-        sourceLocator?: string;
-        excerpt?: string;
-        claim?: string;
-        claimType?: string;
-        supportsOrConflicts?: string;
-      }>;
-    }
-  ).evidence;
-  if (!Array.isArray(items)) return { evidenceIds, packets, rejected: 1 };
-    const locator = item.sourceLocator ?? "";
-    if (excerpt.trim().length === 0 || files.length === 0) {
-    let matched: MaterialFile | null = null;
-    for (const file of files) {
-        locator.length > 0 && (file.path === locator || file.path.endsWith(locator) || locator.endsWith(file.path));
-      if (!locatorNamesFile) continue;
-      if (!file.content.includes(excerpt)) continue;
-      matched = file;
+      if (res.toolCalls.length > 0 && params.mcp && params.aliasMap.size > 0) {
+        hadToolCalls = true;
+        const assistantParts: Array<Record<string, unknown>> = [
+          ...(res.text ? [{ kind: "text", text: res.text }] : []),
+          ...res.toolCalls.map((tc) => {
+            const parsed = parseToolArguments(tc.args);
+            return {
+              kind: "tool_call",
+              id: tc.callId,
+              name: tc.name,
+              arguments: parsed.ok ? parsed.value : { __malformed_raw: tc.args.slice(0, 500) },
+            };
+          }),
+        ];
+        messages.push({ role: "assistant", parts: assistantParts as PortableMessage["parts"] });
+
+        for (const tc of res.toolCalls) {
+          const toolRes = await executeExternalToolCall({
+            db: params.db,
+            mcp: params.mcp,
+            rootRunId: params.runId,
+            callId: tc.callId,
+            rawArgs: tc.args,
+            aliasMap: params.aliasMap,
+            signal: params.signal,
+            lease: params.lease,
+          });
+          if (toolRes.ok && toolRes.rawText) {
+            const parsedArgs = parseToolArguments(tc.args);
+            const pathArg =
+              parsedArgs.ok && typeof parsedArgs.value["path"] === "string"
+                ? parsedArgs.value["path"]
+                : tc.name;
+            params.remoteReceipts.push({
+              sourceId: null,
+              versionId: null,
+              path: pathArg,
+              content: toolRes.rawText,
+            });
+          }
+          messages.push({
+            role: "tool",
+            parts: [
+              {
+                kind: "tool_result",
+                callId: tc.callId,
+                content: toolRes.content,
+                isError: toolRes.isError,
+              },
+            ],
+          });
+        }
+        continue;
+      }
+
+      lastRaw = res.text;
+      const check = validateStructured(params.template.schema, res.text);
+      if (check.ok) return { ok: true, raw: res.text, hadToolCalls };
+      feedback = check.feedback;
       break;
-  return { evidenceIds, packets, rejected };
+    }
+  }
+  return { ok: false, raw: lastRaw, hadToolCalls };
+}
