@@ -1,54 +1,45 @@
 import { useCallback, useMemo, useRef } from "react";
 
 /**
- * Single owner deciding which navigation may publish (§1).
+ * Single owner deciding which navigation may publish (§1/§2).
  *
- * Two coordinated mechanisms, no parallel generation counter:
- * - **Generation**: monotonic counter advanced by every user-intent navigation.
- *   Async continuations capture the generation when the user acts and verify it
- *   before touching visible view state.
- * - **Tickets**: a per-action ticket captured at user-act time. Any later user
- *   navigation invalidates all outstanding tickets immediately, so a delayed
- *   response (held at a route barrier for seconds) cannot supersede a newer
- *   selection. Background refreshes do not take tickets and cannot invalidate.
+ * One monotonically increasing foreground navigation token. There are no
+ * parallel counters:
+ *
+ * - `begin()` — the user act that intends to change the visible view
+ *   (selecting a chat, history traversal, new/import/delete, project switch,
+ *   sign-out). It advances the token, so every earlier in-flight continuation
+ *   becomes non-current immediately.
+ * - `capture()` — an in-place action (sending a turn, compare, edit-resend)
+ *   that must settle against the view it started in. It reads the current
+ *   token WITHOUT advancing it: a later navigation invalidates it, but the
+ *   action itself does not invalidate anything.
+ * - `isCurrent(token)` — the only publish gate. Every state/URL/subscription
+ *   change resulting from an async continuation must re-check it after each
+ *   await and inside deferred updates.
+ *
+ * Background work (bootstrap loads, sidebar refresh, reconciliation) never
+ * allocates or advances the token and must never claim navigation; it checks
+ * committed chat/branch identity instead.
  */
 export function useConversationNavigation() {
-  const genRef = useRef(0);
-  const ticketRef = useRef(0);
+  const tokenRef = useRef(0);
 
-  const nextGeneration = useCallback(() => {
-    genRef.current += 1;
-    // A new user navigation invalidates every outstanding action ticket.
-    ticketRef.current += 1;
-    return genRef.current;
+  /** Begin a foreground navigation: invalidates every outstanding token. */
+  const begin = useCallback(() => {
+    tokenRef.current += 1;
+    return tokenRef.current;
   }, []);
 
-  const currentGeneration = useCallback(() => genRef.current, []);
+  /** Capture the current token for an in-place action without invalidating. */
+  const capture = useCallback(() => tokenRef.current, []);
 
-  const isCurrent = useCallback((gen: number) => genRef.current === gen, []);
-
-  /**
-   * Capture a ticket at the moment the user acts. Taking a ticket IS a user
-   * navigation: it invalidates every earlier outstanding ticket immediately,
-   * so a delayed response from a previous action can never supersede it.
-   */
-  const takeTicket = useCallback(() => {
-    ticketRef.current += 1;
-    return ticketRef.current;
-  }, []);
-
-  /** True when the ticket is still the live one (no later user navigation happened). */
-  const ticketValid = useCallback((ticket: number) => ticketRef.current === ticket, []);
+  /** True only while `token` is still the live foreground token. */
+  const isCurrent = useCallback((token: number) => tokenRef.current === token, []);
 
   return useMemo(
-    () => ({
-      nextGeneration,
-      currentGeneration,
-      isCurrent,
-      takeTicket,
-      ticketValid,
-    }),
-    [nextGeneration, currentGeneration, isCurrent, takeTicket, ticketValid],
+    () => ({ begin, capture, isCurrent }),
+    [begin, capture, isCurrent],
   );
 }
 

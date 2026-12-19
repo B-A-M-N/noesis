@@ -10,7 +10,7 @@ Mandatory for any decomposition/recomposition work. Enforced by `tests/unit/arch
 - **Atomic database transactions stay atomic across extraction**: claim/validation/write sequences move into a single `db.transaction(() => …)` owned by one store or domain function; routes never split a transaction across async handler steps.
 - **No replacement god objects**: extraction that produces an oversized hook, service, or context object is not done; keep extracted units under one responsibility even when that means more files.
 - **No forwarding shims**: temporary forwarding methods are allowed only while callers migrate in the same change set; obsolete wrappers are deleted, never kept as re-exports of moved code.
-- **Dependency direction**: `routes → conversations/db → schema`; domain stores and conversation domain functions never import route modules; frontend features never cross-import sibling features.
+- **Dependency direction**: `routes → conversations/db → schema`; domain stores and conversation domain functions never import route modules; frontend features never cross-import sibling features, with ONE documented public exception: `features/conversations/ConversationView.tsx` may import the composer public entry point `features/composer/Composer.tsx` (one-way; hooks stay private). Cross-feature data types live in `apps/web/src/shared/types.ts`.
 - **Verify behavior before and after each extraction**: typecheck, the targeted integration suites for the moved behavior, and the architecture boundary tests must pass unchanged in the same commit.
 - **Final architectural audit before completion**: rerun the full boundary test suite plus the follow-up audit probe before declaring a decomposition phase done.
 
@@ -37,7 +37,7 @@ One row per observable requirement from Part II. Status: `implemented`, `tested`
 | R-017 | Fixed-effort model shows Fixed, no fictitious levels | packages/runtime/src/reasoning-resolver.ts | unit | tested | unit |
 | R-018 | Response detail Brief/Standard/Comprehensive/Adaptive | packages/runtime/src/reasoning-resolver.ts | unit | tested | unit |
 | R-019 | Work scope independent of reasoning | packages/runtime/src/reasoning-resolver.ts | unit | tested | unit |
-| R-020 | Reasoning selector in composer, one click | apps/web/src/components/Composer.tsx | e2e | tested | e2e reasoning one-click (desktop+mobile) |
+| R-020 | Reasoning selector in composer, one click | apps/web/src/features/composer/Composer.tsx | e2e | tested | e2e reasoning one-click (desktop+mobile) |
 | R-021 | Centered reading column, persistent composer | apps/web/src/styles.css, App.tsx | e2e visual | implemented | code |
 | R-022 | Markdown + code rendering during streaming | apps/web/src/components/Markdown.tsx | e2e | implemented | code |
 | R-023 | Copy, retry, branch, save as document actions | apps/web/src/App.tsx | e2e | implemented | code |
@@ -97,7 +97,7 @@ One row per observable requirement from Part II. Status: `implemented`, `tested`
 | R-077 | Quality gate 96 runs before Auto recommendation | scripts/eval-reasoning.ts | eval | implemented | inventory=96 runs; live eval opt-in |
 | R-078 | Accessibility: keyboard, focus, reduced motion, 360px, 200% zoom | apps/web/src/styles.css | e2e | tested | e2e keyboard nav + 360px overflow |
 | R-079 | Dark/light/system themes | apps/web/src/App.tsx, styles.css | e2e | implemented | code |
-| R-080 | Enter sends, Shift+Enter newline, IME respected | apps/web/src/components/Composer.tsx | e2e | implemented | code |
+| R-080 | Enter sends, Shift+Enter newline, IME respected | apps/web/src/features/composer/Composer.tsx | e2e | implemented | code |
 | R-081 | Escape closes overlay without discarding input | apps/web/src/components/*.tsx | e2e | tested | e2e escape closes settings |
 | R-082 | Empty state "What are you working on?" | apps/web/src/App.tsx | e2e | tested | e2e empty state after bootstrap |
 | R-083 | Dismissible examples, no dashboard lead | apps/web/src/App.tsx | e2e | implemented | code |

@@ -31,12 +31,12 @@ const sourceRepo = new Repository(sourceDb.db);
 const sourceBlobs = new BlobStore(join(sourceDir, "storage"));
 
 const { hash, salt } = hashPassword("restore-test-password");
-const userId = sourceRepo.createUser(hash, salt);
-const chat = sourceRepo.createChat("Restore test chat", null);
-const branch = sourceRepo.listBranches(chat.id)[0]!;
-sourceRepo.appendMessage({ chatId: chat.id, branchId: branch.id, parentMessageId: null, role: "user", content: "Before backup", status: "complete" });
+const userId = sourceRepo.owner.createUser(hash, salt);
+const chat = sourceRepo.conversations.createChat("Restore test chat", null);
+const branch = sourceRepo.conversations.listBranches(chat.id)[0]!;
+sourceRepo.conversations.appendMessage({ chatId: chat.id, branchId: branch.id, parentMessageId: null, role: "user", content: "Before backup", status: "complete" });
 const blobHash = sourceBlobs.put("important blob content");
-const connId = sourceRepo.createConnection({ name: "Test conn", kind: "chat_completions", baseUrl: "http://test", secretRef: vault.encrypt("sk-test"), modelIds: ["m1"], defaultModelId: null });
+const connId = sourceRepo.catalog.createConnection({ name: "Test conn", kind: "chat_completions", baseUrl: "http://test", secretRef: vault.encrypt("sk-test"), modelIds: ["m1"], defaultModelId: null });
 
 console.log("Source populated.");
 
@@ -61,22 +61,22 @@ restoreDb.db.close();
 // Reopen and verify.
 const verifyDb = openDatabase(join(restoreDir, "noesis.db"));
 const verifyRepo = new Repository(verifyDb.db);
-const restoredChat = verifyRepo.getChat(chat.id);
+const restoredChat = verifyRepo.conversations.getChat(chat.id);
 if (!restoredChat) {
   console.error("FAIL: chat not found after restore");
   process.exit(1);
 }
-const restoredMessages = verifyRepo.listMessages(branch.id);
+const restoredMessages = verifyRepo.conversations.listMessages(branch.id);
 if (restoredMessages.length === 0) {
   console.error("FAIL: messages not found after restore");
   process.exit(1);
 }
-const restoredConn = verifyRepo.getConnection(connId);
+const restoredConn = verifyRepo.catalog.getConnection(connId);
 if (!restoredConn) {
   console.error("FAIL: connection not found after restore");
   process.exit(1);
 }
-const restoredUser = verifyRepo.getPrimaryUser();
+const restoredUser = verifyRepo.owner.getPrimaryUser();
 if (!restoredUser || restoredUser.id !== userId) {
   console.error("FAIL: user not found after restore");
   process.exit(1);
@@ -157,17 +157,17 @@ console.log("RESTORE TEST PASSED");
   const sharedHash = blobs.put("placeholder-will-match-below");
   void sharedHash;
 
-  const perm = repo.createChat("perm", null);
-  const permBranch = repo.listBranches(perm.id)[0]!;
+  const perm = repo.conversations.createChat("perm", null);
+  const permBranch = repo.conversations.listBranches(perm.id)[0]!;
   const permSourceId = "src-perm-fixture";
   persistSource(fxDb.db, { id: permSourceId, chatId: perm.id, projectId: null, title: "perm source", kind: "text", origin: "upload", locator: "note.txt", revision: null, accessScope: "owner", createdAt: nowIso, updatedAt: nowIso });
   const permSnapshot = mkSnapshot(permSourceId, "sv-perm-1", "PERMBLOBMARKER", "shared-content-hash-1");
   persistSnapshot(fxDb.db, blobs, permSnapshot as never);
   const permBlobHash = (await import("node:crypto")).createHash("sha256").update(JSON.stringify(permSnapshot)).digest("hex");
-  repo.appendMessage({ chatId: perm.id, branchId: permBranch.id, parentMessageId: null, role: "user", content: "permanent sentinel PERMSENTINEL1", status: "complete" });
+  repo.conversations.appendMessage({ chatId: perm.id, branchId: permBranch.id, parentMessageId: null, role: "user", content: "permanent sentinel PERMSENTINEL1", status: "complete" });
 
-  const temp = repo.createChat("temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
-  const tempBranch = repo.listBranches(temp.id)[0]!;
+  const temp = repo.conversations.createChat("temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const tempBranch = repo.conversations.listBranches(temp.id)[0]!;
   const tempSourceId = "src-temp-fixture";
   persistSource(fxDb.db, { id: tempSourceId, chatId: temp.id, projectId: null, title: "temp source", kind: "text", origin: "upload", locator: "note.txt", revision: null, accessScope: "owner", createdAt: nowIso, updatedAt: nowIso });
   // The temporary source shares the permanent source's blob: its
@@ -181,7 +181,7 @@ console.log("RESTORE TEST PASSED");
   const tempOnlySnapshot = mkSnapshot(tempSourceId, "sv-temp-2", "TEMPBLOBMARKER", "temp-only-hash");
   persistSnapshot(fxDb.db, blobs, tempOnlySnapshot as never);
   const tempOnlyBlobHash = (await import("node:crypto")).createHash("sha256").update(JSON.stringify(tempOnlySnapshot)).digest("hex");
-  repo.appendMessage({ chatId: temp.id, branchId: tempBranch.id, parentMessageId: null, role: "user", content: "TEMPSENTINEL9", status: "complete" });
+  repo.conversations.appendMessage({ chatId: temp.id, branchId: tempBranch.id, parentMessageId: null, role: "user", content: "TEMPSENTINEL9", status: "complete" });
 
   const permBackup = join(fx, "bk-perm");
   const r1 = await createBackup(fxDb.db, fx, permBackup);
@@ -201,9 +201,9 @@ console.log("RESTORE TEST PASSED");
   const fx2Db = openDatabase(join(fx2, "noesis.db"));
   runMigrations(fx2Db.db);
   const repo2 = new Repository(fx2Db.db);
-  const t2 = repo2.createChat("only-temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
-  const t2b = repo2.listBranches(t2.id)[0]!;
-  repo2.appendMessage({ chatId: t2.id, branchId: t2b.id, parentMessageId: null, role: "user", content: "TEMPONLY99", status: "complete" });
+  const t2 = repo2.conversations.createChat("only-temp", null, { temporary: true, temporaryExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const t2b = repo2.conversations.listBranches(t2.id)[0]!;
+  repo2.conversations.appendMessage({ chatId: t2.id, branchId: t2b.id, parentMessageId: null, role: "user", content: "TEMPONLY99", status: "complete" });
   const tempBackup = join(fx2, "bk-temp");
   const r2 = await createBackup(fx2Db.db, fx2, tempBackup);
   if (!r2.ok) { console.error("FAIL: temp-only backup: " + r2.message); process.exit(1); }

@@ -1,6 +1,28 @@
 import type { ValidatedEvidencePacket } from "./evidence-store.js";
 
 /**
+ * §4.3: shared pure coverage-summary formatter used by BOTH the assistant
+ * response and the saved document, so a published document carries the same
+ * limitations disclosure the chat shows.
+ */
+export function formatCoverageSummary(parts: {
+  inaccessibleSources: string[];
+  coverageLimits: string[];
+  stopReason: string | null;
+  partial: boolean;
+}): string {
+  const lines: string[] = [];
+  if (parts.inaccessibleSources.length > 0) {
+    lines.push(`Inaccessible sources: ${parts.inaccessibleSources.join(", ")}`);
+  }
+  for (const limit of parts.coverageLimits) lines.push(`- ${limit}`);
+  if (parts.partial && parts.stopReason && !parts.coverageLimits.some((c) => c.includes(parts.stopReason!))) {
+    lines.push(`Stopping reason: ${parts.stopReason}`);
+  }
+  return lines.join("\n");
+}
+
+/**
  * Deterministic user-facing report renderer for investigation runs.
  * Machine-readable stage records stay in the database; this renders the
  * durable assistant message with evidence and coverage limits. Extracted

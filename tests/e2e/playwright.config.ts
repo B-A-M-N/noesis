@@ -51,7 +51,12 @@ export default defineConfig({
     },
     {
       name: "mobile",
-      use: { viewport: { width: 360, height: 740 } },
+      use: {
+        viewport: { width: 360, height: 740 },
+        hasTouch: true,
+        // §5: narrow-viewport coverage uses touch input and the tap() API.
+        // Does not certify physical phones or WebKit.
+      },
     },
   ],
 });

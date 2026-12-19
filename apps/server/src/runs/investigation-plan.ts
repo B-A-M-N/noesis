@@ -1,8 +1,17 @@
 import type { PromptTemplate } from "@noesis/runtime";
 import { boundedHeadTail, type MaterialFile, type ValidatedEvidencePacket } from "./evidence-store.js";
 
-/** A successful authorized tool read retained for the run (§2.1). */
-export type RemoteReceipt = MaterialFile;
+/** Structured read metadata retained with a run-local tool receipt (§4.1). */
+export interface RemoteReadMeta {
+  peerTruncated: boolean;
+  hostTruncated: boolean;
+  returnedLines: number | null;
+  nextOffset: number | null;
+}
+
+export interface RemoteReceipt extends MaterialFile {
+  readMeta: RemoteReadMeta;
+}
 
 /** Message shape the history reader consumes from the conversation store. */
 export interface PriorHistoryMessage {
@@ -55,7 +64,19 @@ export function formatEvidencePackets(packets: ValidatedEvidencePacket[]): strin
 export function formatRemoteReceipts(receipts: RemoteReceipt[]): string {
   if (receipts.length === 0) return "";
   return receipts
-    .map((r) => `[receipt] ${r.path}\n${r.content}`)
+    .map((r) => {
+      // §4.2: serialize the read limitation with the receipt so the next stage
+      // knows whether the peer or the planning window cut the content, and
+      // whether a bounded continuation could advance.
+      const m = r.readMeta;
+      const flags: string[] = [];
+      if (m.peerTruncated) flags.push("peerTruncated=true");
+      if (m.hostTruncated) flags.push("hostTruncated=true");
+      if (m.returnedLines !== null) flags.push(`returnedLines=${m.returnedLines}`);
+      if (m.nextOffset !== null) flags.push(`nextOffset=${m.nextOffset}`);
+      const meta = flags.length > 0 ? ` [read: ${flags.join("; ")}]` : " [read: complete]";
+      return `[receipt] ${r.path}${meta}\n${r.content}`;
+    })
     .join("\n\n");
 }
 

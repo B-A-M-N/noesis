@@ -189,6 +189,58 @@ export function validateFrozenEvidence(
   const items = obj.evidence;
   if (!Array.isArray(items)) return { evidenceIds, packets, inaccessibleSources, coverageLimits, rejected: 1 };
 
+  /**
+   * §3: one small resolver. Resolution is purely identity-based — it never
+   * looks at excerpt content:
+   * 1. exact path (dedupe identical declared copies by source/version identity);
+   * 2. unique permitted segment suffix (whole `dir/name` locator matching the
+   *    tail of exactly one path);
+   * 3. longer locator only against a trusted configured root (a path prefix
+   *    that is itself a scoped directory), stripped at a real segment boundary.
+   * Partial-filename and invented prefixes never match. Ambiguity rejects.
+   */
+  const resolveUniqueMaterial = (locator: string): MaterialFile | null => {
+    // 1. Exact path first.
+    const exact = files.filter((f) => f.path === locator);
+    if (exact.length === 1) return exact[0]!;
+    if (exact.length > 1) {
+      const distinct = new Set(exact.map((f) => `${f.sourceId ?? ""}:${f.versionId ?? ""}:${f.path}`));
+      if (distinct.size === 1) return exact[0]!;
+      return null; // ambiguous identity
+    }
+    // If an exact path exists but fails content verification, we must NOT retry
+    // against some other file — the caller rejects below without falling back.
+    const exactExists = files.some((f) => f.path === locator);
+    if (exactExists) return null;
+
+    // 2. Unique whole-segment suffix ("dir/receipt.ts" naming "a/dir/receipt.ts").
+    // Only when the locator contains a directory component; a bare basename is
+    // accepted only as a unique basename match (rule 2b) — never a partial name.
+    if (locator.includes("/")) {
+      const suffix = files.filter((f) => f.path.endsWith(`/${locator}`));
+      if (suffix.length === 1) return suffix[0]!;
+      if (suffix.length > 1) return null;
+    } else {
+      // 2b. Bare basename: unique last-segment match only.
+      const byBasename = files.filter((f) => f.path.split("/").pop() === locator);
+      if (byBasename.length === 1) return byBasename[0]!;
+      if (byBasename.length > 1) return null;
+    }
+
+    // 3. Longer locator relative to a trusted root: the stripped prefix must be a
+    // real segment-bounded prefix of the locator and must itself exist among the
+    // scoped paths (a scoped directory). Without root metadata, reject.
+    for (const file of files) {
+      if (!locator.endsWith(file.path)) continue;
+      const idx = locator.length - file.path.length;
+      if (idx <= 0 || locator[idx - 1] !== "/") continue; // segment boundary only
+      const root = locator.slice(0, idx - 1);
+      const rootKnown = files.some((f) => f.path === root || f.path.startsWith(`${root}/`));
+      if (rootKnown) return file;
+    }
+    return null;
+  };
+
   for (const item of items) {
     const locator = (item.sourceLocator ?? "").trim();
     const excerpt = item.excerpt ?? "";
@@ -196,78 +248,16 @@ export function validateFrozenEvidence(
       rejected += 1;
       continue;
     }
-    // §3.2: exact canonical resource identity first. A shorter locator is accepted
-    // only under a defined rule (unique suffix match, last path segment); a longer
-    // locator is accepted only when the extra prefix is a workspace-root-style
-    // prefix of an existing file path. Never invent or relabel attribution: the
-    // packet keeps the locator the model proposed when it canonically matches.
-    const exactMatches = files.filter((file) => file.path === locator && file.content.includes(excerpt));
-    let matched: MaterialFile | null = null;
-    let attributedPath = locator;
-    if (exactMatches.length === 1) {
-      matched = exactMatches[0]!;
-    } else if (exactMatches.length > 1) {
-      // Same path declared twice with identical content — dedupe by identity.
-      const distinct = new Set(exactMatches.map((f) => `${f.sourceId ?? ""}:${f.versionId ?? ""}:${f.path}`));
-      if (distinct.size === 1) matched = exactMatches[0]!;
-    }
-    if (!matched) {
-      // Defined rule: a locator with a directory component must name the file under a
-      // KNOWN parent — match only when some scoped file path ends with the full locator
-      // AND that parent context actually exists among scoped paths (the file's own path
-      // provides it). A bare basename locator ("receipt.ts") is accepted only when
-      // exactly one scoped file has that basename AND no other scoped path contains a
-      // directory named like any parent hint. Unknown parent directories ("unrelated/x.ts")
-      // never alias, even when the basename is unique.
-      const hasDirHint = locator.includes("/");
-      const suffixMatches = hasDirHint
-        ? files.filter(
-            (file) =>
-              (file.path === locator || file.path.endsWith(`/${locator}`)) &&
-              file.content.includes(excerpt),
-          )
-        : files.filter(
-            (file) => file.path === locator || (file.path.endsWith(`/${locator}`) && file.content.includes(excerpt)),
-          );
-      // Invented or unknown parent directories never alias: a dir-hint locator that
-      // does not match any scoped path exactly (or as a real suffix) is rejected even
-      // when the basename is unique. Bare-basename locators may still match under the
-      // unique-basename rule below.
-      if (suffixMatches.length === 1) {
-        matched = suffixMatches[0]!;
-        attributedPath = suffixMatches[0]!.path;
-      } else if (suffixMatches.length > 1) {
-        // Duplicate basename ambiguity — reject unless an exact full path exists.
-        rejected += 1;
-        continue;
-      }
-    }
-    if (!matched) {
-      // Longer locator: strip only a KNOWN workspace root — the stripped prefix must
-      // itself appear as a directory prefix among the scoped file paths (e.g. scoped
-      // files under "workspace/…"). Invented prefixes like "unrelated/" never match,
-      // even when the basename is unique.
-      const candidates = files
-        .map((file) => {
-          const idx = locator.indexOf(file.path);
-          if (idx <= 0 || !locator.slice(0, idx).endsWith("/")) return null;
-          const root = locator.slice(0, idx).replace(/\/$/, "");
-          const rootKnown = files.some(
-            (f) => f.path === root || f.path.startsWith(`${root}/`),
-          );
-          return rootKnown ? file : null;
-        })
-        .filter((f): f is MaterialFile => f !== null && f.path !== locator && f.content.includes(excerpt));
-      const distinctRoots = new Set(candidates.map((f) => `${f.sourceId ?? ""}:${f.versionId ?? ""}:${f.path}`));
-      if (distinctRoots.size === 1) {
-        matched = candidates[0]!;
-        attributedPath = candidates[0]!.path;
-      }
-    }
-    if (!matched) {
+    // §3 content invariant, enforced independently of resolution and before any
+    // persistence: the quotation must appear verbatim in the resolved authorized
+    // material. No fallback retry against another file.
+    const file = resolveUniqueMaterial(locator);
+    if (!file || !file.content.includes(excerpt)) {
       rejected += 1;
       continue;
     }
+    const matched = file;
+    const attributedPath = file.path;
     let evidenceId = newId("ev");
     if (matched.sourceId && matched.versionId) {
       const evidence = sources.addEvidence({

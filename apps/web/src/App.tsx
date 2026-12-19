@@ -169,19 +169,19 @@ export default function App() {
   const nav = useConversationNavigation();
 
   const loadChat = useCallback(
-    async (chatId: string, branchId?: string, pushUrl = true, ticket?: number) => {
-      // User-intent loads carry a ticket and do not advance the generation here
-      // (the ticket itself was the navigation); background loads advance it.
-      const gen = ticket !== undefined ? nav.currentGeneration() : nav.nextGeneration();
+    async (chatId: string, branchId?: string, pushUrl = true, token?: number) => {
+      // §2: navigation (the caller's `begin()`) and loading are separate. A
+      // user-intent load carries the originating token and must re-verify it
+      // after every await before touching visible state. A lower-level load
+      // never allocates a token on completion.
       try {
+        const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
+        if (token !== undefined && !nav.isCurrent(token)) return;
+        // Only a still-current load may detach streams or touch the lazy draft.
         streamCleanup.current?.();
         streamCleanup.current = null;
         clearPickedSources();
         lazyChatRef.current = null;
-        const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
-        // Ticket check: a later user navigation invalidates this load immediately.
-        if (ticket !== undefined && !nav.ticketValid(ticket)) return;
-        if (!nav.isCurrent(gen)) return;
         const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
         const resolvedProjectId = res.chat.projectId ?? null;
         const branchChanged =
@@ -213,8 +213,9 @@ export default function App() {
         }
         if (pushUrl) syncUrl(chatId, resolvedBranch, resolvedProjectId);
       } catch (err) {
-        if (ticket !== undefined && !nav.ticketValid(ticket)) return;
-        if (!nav.isCurrent(gen)) return;
+        // Retain the current view if the new GET failed (§2.2): only a current
+        // token may surface the error.
+        if (token !== undefined && !nav.isCurrent(token)) return;
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
@@ -222,13 +223,13 @@ export default function App() {
   );
 
   /**
-   * User-intent load: captures the ticket at act time, so a delayed response
-   * can never supersede a selection made after the click.
+   * User-intent load: begins a foreground navigation, so any earlier
+   * in-flight continuation becomes non-current the moment the user acts.
    */
   const loadChatForUser = useCallback(
     (chatId: string, branchId?: string, pushUrl = true) => {
-      const ticket = nav.takeTicket();
-      void loadChat(chatId, branchId, pushUrl, ticket);
+      const token = nav.begin();
+      void loadChat(chatId, branchId, pushUrl, token);
     },
     [loadChat, nav],
   );
@@ -242,7 +243,13 @@ export default function App() {
         void loadOwnerSettings();
         const { project, chat, branch } = readUrl();
         if (project) setState((s) => ({ ...s, activeProjectId: project }));
-        if (chat) void loadChat(chat, branch ?? undefined, false);
+        if (chat) {
+          // Background bootstrap load: capture the current token so a user
+          // navigation landing during bootstrap is never clobbered by this
+          // late publish (§2.2 — background loads never claim navigation).
+          const bootstrapToken = nav.capture();
+          void loadChat(chat, branch ?? undefined, false, bootstrapToken);
+        }
       }
     });
     // Run once: bootstrap is stable and these loaders are stable.
@@ -252,13 +259,13 @@ export default function App() {
   useEffect(() => {
     const onPop = () => {
       const { project, chat, branch } = readUrl();
-      // History traversal restores a prior entry: advance the generation (invalidating
-      // outstanding tickets) but never push another history entry.
-      nav.nextGeneration();
+      // History traversal restores a prior entry: begin a foreground navigation
+      // (invalidating every outstanding token) but never push another history
+      // entry. The URL is the source of truth here.
+      const token = nav.begin();
       setState((s) => ({ ...s, activeProjectId: project }));
-      if (chat) void loadChat(chat, branch ?? undefined, false);
+      if (chat) void loadChat(chat, branch ?? undefined, false, token);
       else {
-        nav.nextGeneration();
         streamCleanup.current?.();
         streamCleanup.current = null;
         setState((s) => ({ ...s, activeChatId: null, activeBranchId: null, activeBranchModelRefId: null, branches: [], messages: [] }));
@@ -335,14 +342,15 @@ export default function App() {
 
   const handleNewChat = useCallback(
     async (temporary = false, projectId: string | null = null) => {
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         const res = await api.createChat("New chat", temporary, temporary ? null : projectId);
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         await refreshChats();
-        await loadChat(res.chat.id, undefined, true, ticket);
+        if (!nav.isCurrent(token)) return;
+        await loadChat(res.chat.id, undefined, true, token);
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
@@ -351,19 +359,18 @@ export default function App() {
 
   const handleDeleteChat = useCallback(
     async (chatId: string) => {
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         await api.deleteChat(chatId);
-        if (!nav.ticketValid(ticket)) {
+        if (!nav.isCurrent(token)) {
           // The deleted chat was not the user's focus anymore; still refresh the list.
           setState((s) => ({ ...s, chats: s.chats.filter((c) => c.id !== chatId) }));
           return;
         }
-        let clearedActive = false;
-        setState((s) => {
-          clearedActive = s.activeChatId === chatId;
-          const wasActive = s.activeChatId === chatId;
-          return {
+        // §2.5: no side effects inside the state updater (React may defer or
+        // replay it). Read committed identity from stateRef instead.
+        const wasActive = stateRef.current.activeChatId === chatId;
+        setState((s) => ({
             ...s,
             chats: s.chats.filter((c) => c.id !== chatId),
             // Clear the deleted chat only if still selected; preserve another chat chosen during deletion.
@@ -377,9 +384,8 @@ export default function App() {
             activeRunId: wasActive ? null : s.activeRunId,
             runState: wasActive ? "idle" : s.runState,
             subagentActivity: wasActive ? [] : s.subagentActivity,
-          };
-        });
-        if (clearedActive) {
+        }));
+        if (wasActive) {
           // Detach any stream still running for the deleted chat and replace the
           // stale URL with the project (or home) location — no new history entry.
           streamCleanup.current?.();
@@ -388,7 +394,7 @@ export default function App() {
           syncUrl(null, null, pid, false);
         }
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
@@ -396,7 +402,7 @@ export default function App() {
   );
 
   const clearWorkspaceForViewSwitch = useCallback((nextProjectId: string | null) => {
-    nav.nextGeneration();
+    nav.begin();
     streamCleanup.current?.();
     streamCleanup.current = null;
     clearPickedSources();
@@ -456,25 +462,30 @@ export default function App() {
           syncUrl(null, null, pid);
         }}
         onCreateProject={async (input) => {
+          // §2.4: project creation navigates only if still current; a user
+          // selection made while the POST is in flight keeps the view.
+          const token = nav.begin();
           const res = await api.createProject(input);
+          if (!nav.isCurrent(token)) return;
           await refreshChats();
+          if (!nav.isCurrent(token)) return;
           const pid = String(res.project["id"]);
           clearWorkspaceForViewSwitch(pid);
           syncUrl(null, null, pid);
         }}
         onArchiveProject={async (pid, archived) => {
           await api.updateProject(pid, { archived });
-          if (state.activeProjectId === pid) {
+          if (stateRef.current.activeProjectId === pid) {
             setState((s) => ({ ...s, activeProjectId: null }));
-            syncUrl(state.activeChatId, state.activeBranchId, null);
+            syncUrl(stateRef.current.activeChatId, stateRef.current.activeBranchId, null);
           }
           await refreshChats();
         }}
         onDeleteProject={async (pid) => {
           await api.deleteProject(pid, false);
-          if (state.activeProjectId === pid) {
+          if (stateRef.current.activeProjectId === pid) {
             setState((s) => ({ ...s, activeProjectId: null }));
-            syncUrl(state.activeChatId, state.activeBranchId, null);
+            syncUrl(stateRef.current.activeChatId, stateRef.current.activeBranchId, null);
           }
           await refreshChats();
         }}
@@ -503,14 +514,19 @@ export default function App() {
           URL.revokeObjectURL(url);
         }}
         onImportChat={async (payload) => {
+          // §2.4: do not take a fresh token after import resolves — reuse the
+          // one captured at act time so a later selection keeps the view.
+          const token = nav.begin();
           const res = await api.importChat(payload);
+          if (!nav.isCurrent(token)) return;
           await refreshChats();
-          loadChatForUser(res.chat.id);
+          if (!nav.isCurrent(token)) return;
+          void loadChat(res.chat.id, undefined, true, token);
         }}
         onDelete={handleDeleteChat}
         onOpenSettings={() => setState((s) => ({ ...s, showSettings: true }))}
         onLogout={async () => {
-          nav.nextGeneration();
+          nav.begin();
           stream.cleanupRef.current?.();
           stream.cleanupRef.current = null;
           try { await api.logout(); } catch { /* ignore */ }

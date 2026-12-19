@@ -25,7 +25,7 @@ export interface TurnActionsDeps {
   getActiveRunId: () => string | null;
   nav: ConversationNavigation;
   syncUrl: (chatId: string | null, branchId: string | null, projectId: string | null) => void;
-  loadChat: (chatId: string, branchId?: string, pushUrl?: boolean, ticket?: number) => Promise<void>;
+  loadChat: (chatId: string, branchId?: string, pushUrl?: boolean, token?: number) => Promise<void>;
   refreshChats: () => Promise<void>;
   subscribeToRun: (
     runId: string,
@@ -99,7 +99,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
         return { outcome: "rejected", message };
       }
       patchState(() => ({ error: null }));
-      const submitGen = nav.currentGeneration();
+      // §2.3: capture (do not advance) the foreground token. A later user
+      // navigation invalidates this submission; the submission itself never
+      // invalidates anything. Every continuation re-checks after each await.
+      const submitToken = nav.capture();
 
       let targetChatId = activeChatId;
       let targetBranchId = activeBranchId;
@@ -113,7 +116,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
             targetChatId = created.chat.id;
             const detail = await api.getChat(targetChatId);
             targetBranchId = detail.activeBranchId ?? detail.branches[0]?.id ?? null;
-            if (!nav.isCurrent(submitGen)) {
+            if (!nav.isCurrent(submitToken)) {
               return { outcome: "rejected", message: "Navigation superseded" };
             }
             lazyChatRef.current = { chatId: targetChatId, branchId: targetBranchId };
@@ -125,7 +128,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
             syncUrl(targetChatId, targetBranchId, activeProjectId);
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            if (nav.isCurrent(submitGen)) patchState(() => ({ error: message }));
+            if (nav.isCurrent(submitToken)) patchState(() => ({ error: message }));
             return { outcome: "rejected", message };
           }
         }
@@ -155,7 +158,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
         });
         lazyChatRef.current = null;
         void refreshChats();
-        if (!nav.isCurrent(submitGen)) {
+        if (!nav.isCurrent(submitToken)) {
+          // §2.3: stale response is harmless — do not patch the current view,
+          // consume its draft, or subscribe from a superseded callback. The
+          // POST already reached targetChatId, so history stays consistent.
           return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
         }
         if (hasCropSelections) clearPendingImageSelections();
@@ -186,7 +192,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(message);
-        if (nav.isCurrent(submitGen)) patchState(() => ({ error: message }));
+        if (nav.isCurrent(submitToken)) patchState(() => ({ error: message }));
         return uncertain
           ? { outcome: "uncertain", message, resolvedBranchId: targetBranchId }
           : { outcome: "rejected", message, resolvedBranchId: targetBranchId };
@@ -257,30 +263,33 @@ export function useTurnActions(deps: TurnActionsDeps) {
   const handleEditResend = useCallback(
     async (userMessageId: string, newText: string): Promise<boolean> => {
       if (!activeChatId || !selectedModelRow) return false;
-      const gen = nav.currentGeneration();
+      // §2.3: capture the view's token; scope the edit to the chat it started in.
+      const actionToken = nav.capture();
+      const targetChatId = activeChatId;
+      const targetBranchId = activeBranchId;
       try {
-        const res = await api.submitTurn(activeChatId, {
+        const res = await api.submitTurn(targetChatId, {
           text: newText,
-          branchId: activeBranchId ?? undefined,
+          branchId: targetBranchId ?? undefined,
           editMessageId: userMessageId,
           modelRefId: selectedModelRow.id,
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
-        if (!nav.isCurrent(gen)) return true;
-        await loadChat(activeChatId, res.branchId);
+        if (!nav.isCurrent(actionToken)) return true;
+        await loadChat(targetChatId, res.branchId, true, actionToken);
         if (getActiveRunId() !== res.runId) {
           subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
-            chatId: activeChatId,
-            branchId: res.branchId ?? activeBranchId,
+            chatId: targetChatId,
+            branchId: res.branchId ?? targetBranchId,
           });
         }
         return true;
       } catch (err) {
-        if (nav.isCurrent(gen)) patchState(() => ({ error: String(err) }));
+        if (nav.isCurrent(actionToken)) patchState(() => ({ error: String(err) }));
         return false;
       }
     },
-    [activeChatId, activeBranchId, selectedModelRow, nav, loadChat, getActiveRunId, subscribeToRun, patchState],
+    [selectedModelRow, nav, loadChat, getActiveRunId, subscribeToRun, patchState],
   );
 
   const handleCompare = useCallback(
@@ -292,7 +301,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
       if (!activeChatId || !activeBranchId) return;
       const targetMsg = messages.find((m) => m.id === userMessageId);
       if (!targetMsg) return;
-      const gen = nav.currentGeneration();
+      // §2.3: compare keeps the view it started in; a later navigation wins.
+      const actionToken = nav.capture();
+      const targetChatId = activeChatId;
+      const targetBranchId = activeBranchId;
       try {
         const res = await api.compareTurn({
           branchId: activeBranchId,
@@ -305,13 +317,15 @@ export function useTurnActions(deps: TurnActionsDeps) {
           modelBId: right.modelId,
           idempotencyKey: `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         });
-        if (!nav.isCurrent(gen)) return;
+        if (!nav.isCurrent(actionToken)) return;
         const firstBranch = res.runs[0]?.branchId;
         if (firstBranch) {
-          await loadChat(activeChatId, firstBranch, true);
+          // Pass the captured token: a resolved compare must not retake the view
+          // if the user navigated while it was in flight (§2.4).
+          await loadChat(targetChatId, firstBranch, true, actionToken);
         }
       } catch (err) {
-        if (nav.isCurrent(gen)) {
+        if (nav.isCurrent(actionToken)) {
           patchState(() => ({ error: err instanceof Error ? err.message : String(err) }));
         }
       }
@@ -319,19 +333,19 @@ export function useTurnActions(deps: TurnActionsDeps) {
     [activeChatId, activeBranchId, messages, nav, loadChat, patchState],
   );
 
-  // §1: foreground actions capture a ticket at act time; a later user navigation
+  // §2: foreground actions begin() a token at act time; a later user navigation
   // invalidates the continuation immediately. Background refreshes (sidebar list)
-  // run without tickets and never open results.
+  // run without tokens and never open results.
   const handleBranch = useCallback(
     async (msgId: string) => {
       if (!activeChatId) return;
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         const r = await api.branchFrom(activeChatId, msgId, `branch_${Date.now()}`, "branch");
-        if (!nav.ticketValid(ticket)) return;
-        await loadChat(activeChatId, r.branchId, true, ticket);
+        if (!nav.isCurrent(token)) return;
+        await loadChat(activeChatId, r.branchId, true, token);
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
@@ -341,15 +355,15 @@ export function useTurnActions(deps: TurnActionsDeps) {
   const handleFork = useCallback(
     async (msgId: string) => {
       if (!activeChatId) return;
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         const r = await api.branchFrom(activeChatId, msgId, `fork_${Date.now()}`, "fork");
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         await refreshChats();
-        if (!nav.ticketValid(ticket)) return;
-        await loadChat(r.chatId, r.branchId, true, ticket);
+        if (!nav.isCurrent(token)) return;
+        await loadChat(r.chatId, r.branchId, true, token);
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
@@ -362,15 +376,15 @@ export function useTurnActions(deps: TurnActionsDeps) {
       const idx = messages.findIndex((m) => m.id === assistantId);
       const userMsg = messages.slice(0, idx).reverse().find((m) => m.role === "user");
       if (!userMsg) return;
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         const r = await api.regenerate(activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId);
-        if (!nav.ticketValid(ticket)) return;
-        await loadChat(activeChatId, r.branchId, true, ticket);
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
+        await loadChat(activeChatId, r.branchId, true, token);
+        if (!nav.isCurrent(token)) return;
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
@@ -380,18 +394,18 @@ export function useTurnActions(deps: TurnActionsDeps) {
   const handleContinue = useCallback(
     async (assistantId: string) => {
       if (!activeChatId) return;
-      const ticket = nav.takeTicket();
+      const token = nav.begin();
       try {
         const r = await api.continueMessage(activeChatId, assistantId, `cont_${Date.now()}`, {
           branchId: activeBranchId,
           expectedHeadMessageId: assistantId,
         });
-        if (!nav.ticketValid(ticket)) return;
-        await loadChat(activeChatId, r.branchId, true, ticket);
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
+        await loadChat(activeChatId, r.branchId, true, token);
+        if (!nav.isCurrent(token)) return;
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
-        if (!nav.ticketValid(ticket)) return;
+        if (!nav.isCurrent(token)) return;
         patchState(() => ({ error: String(err) }));
       }
     },

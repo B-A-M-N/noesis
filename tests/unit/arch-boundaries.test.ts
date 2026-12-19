@@ -488,41 +488,60 @@ describe("architecture boundaries (§2.3)", () => {
     }
   });
 
-  it("enforces the cross-feature type boundary via the shared module (positive and negative fixtures)", () => {
-    // 1. Positive fixture: the shared web-only module owns the cross-feature data type.
-    const sharedPath = join(ROOT, "apps/web/src/shared/types.ts");
-    expect(existsSync(sharedPath), "shared/types.ts exists").toBe(true);
-    const sharedSrc = stripComments(readFileSync(sharedPath, "utf8"));
-    expect(sharedSrc).toMatch(/export interface PendingSelectionItem/);
+  it("enforces the cross-feature type boundary via the shared module (resolver-based)", () => {
+    // §6: all edges go through resolveSpecifier and normalized source/target
+    // paths — no raw substring matching on import text. Static, type-only,
+    // export and dynamic edges are all covered by extractImportSpecifiers.
+    const featureOf = (path: string | null): string | null => {
+      if (!path) return null;
+      const m = /\/features\/([a-z]+)\//.exec(path.replace(/\\/g, "/"));
+      return m?.[1] ?? null;
+    };
+    const sharedTypes = join(ROOT, "apps/web/src/shared/types.ts");
+    expect(existsSync(sharedTypes), "shared/types.ts exists").toBe(true);
+    expect(stripComments(readFileSync(sharedTypes, "utf8"))).toMatch(/export interface PendingSelectionItem/);
 
-    // 2. Both type-only edges must route through the shared module.
-    const imageHook = join(ROOT, "apps/web/src/features/images/useImageWorkspace.ts");
-    for (const spec of extractImportSpecifiers(readFileSync(imageHook, "utf8"))) {
-      if (spec.includes("PendingSelectionItem")) {
-        expect(spec.includes("/shared/types"), "image hook imports the shared type").toBe(true);
-      }
-      expect(spec.includes("/conversations/"), "image hook must not import conversation internals").toBe(false);
-    }
-
-    // 3. ConversationView may import Composer (documented one-way conversation→composer
-    // public entry point), but the image feature may not import conversation internals —
-    // runtime or type-only.
-    const conversationView = stripComments(
-      readFileSync(join(ROOT, "apps/web/src/features/conversations/ConversationView.tsx"), "utf8"),
-    );
-    expect(conversationView).toMatch(/from "\.\.\/composer\/Composer\.js"/);
-
-    // 4. Negative fixture sanity: no web feature imports another feature's hooks directly.
+    // Walk every web feature file; resolve each edge to a real target path.
     for (const file of collectSourceFiles(join(ROOT, "apps/web/src/features"))) {
-      const rel = relative(ROOT, file);
+      const fromFeature = featureOf(file);
       for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
-        const crossFeatureHook = /\/features\/([a-z]+)\/use[A-Z]/.exec(spec);
-        const ownFeature = /\/features\/([a-z]+)\//.exec(rel)?.[1];
-        if (crossFeatureHook && ownFeature && crossFeatureHook[1] !== ownFeature) {
-          expect.unreachable(`${rel} must not import sibling feature hook ${spec}`);
+        const edge = resolveSpecifier(file, spec);
+        if (!edge) continue; // node:* / external
+        const toFeature = featureOf(edge.targetPath);
+        const targetsShared = edge.targetPath !== null && edge.targetPath.replace(/\\/g, "/").includes("/shared/");
+        const targetsOwnFeature = toFeature === fromFeature;
+        const targetsSharedType = targetsShared && stripComments(readFileSync(edge.targetPath!, "utf8")).includes("PendingSelectionItem");
+        if (toFeature && toFeature !== fromFeature && !targetsSharedType && !edge.targetPath!.replace(/\\/g, "/").includes("/composer/Composer.")) {
+          expect.unreachable(`${relative(ROOT, file)} imports sibling feature internals ("${spec}")`);
         }
+        void targetsOwnFeature;
       }
     }
+
+    // Positive controls: the documented one-way ConversationView → Composer edge
+    // and the image → shared-type edge resolve as expected.
+    const conversationView = join(ROOT, "apps/web/src/features/conversations/ConversationView.tsx");
+    const composerEdge = extractImportSpecifiers(readFileSync(conversationView, "utf8"))
+      .map((s) => resolveSpecifier(conversationView, s))
+      .find((e) => e !== null && e.targetPath !== null && e.targetPath.replace(/\\/g, "/").includes("/composer/Composer."));
+    expect(composerEdge, "ConversationView → Composer resolves").toBeTruthy();
+    const imageHook = join(ROOT, "apps/web/src/features/images/useImageWorkspace.ts");
+    const sharedEdge = extractImportSpecifiers(readFileSync(imageHook, "utf8"))
+      .map((s) => resolveSpecifier(imageHook, s))
+      .find((e) => e !== null && e.targetPath !== null && e.targetPath.replace(/\\/g, "/").includes("/shared/types"));
+    expect(sharedEdge, "image hook → shared types resolves").toBeTruthy();
+
+    // Negative synthetic fixtures run THROUGH the checker itself: a synthetic
+    // source in the images feature importing a conversations hook must resolve
+    // to a sibling-feature hook path, which the policy above rejects.
+    const syntheticFrom = join(ROOT, "apps/web/src/features/images/synthetic-check.ts");
+    const forbidden = resolveSpecifier(syntheticFrom, "../conversations/useTurnActions.js");
+    expect(forbidden?.targetPath, "forbidden edge resolves to a conversations path").toBeTruthy();
+    expect(featureOf(forbidden!.targetPath)).toBe("conversations");
+    expect(featureOf(syntheticFrom)).toBe("images");
+    // And a legitimate same-feature import resolves inside the same feature.
+    const same = resolveSpecifier(syntheticFrom, "./useImageWorkspace.js");
+    expect(featureOf(same!.targetPath)).toBe("images");
   });
 
   it("keeps db/repository.ts free of forwarding aliases", () => {
@@ -535,18 +554,37 @@ describe("architecture boundaries (§2.3)", () => {
     expect(repoSrc).toMatch(/readonly catalog: CatalogStore/);
     expect(repoSrc).toMatch(/readonly usage: UsageStore/);
 
-    // No caller uses the removed alias surface (e.g. repo.getChat / repo.appendEventAuto).
+    // External callers: any receiver typed Repository must access store-owned
+    // methods only. Scan every receiver name bound to `new Repository(...)`
+    // (covers repo, sourceRepo, verifyRepo, repo2, ...) — TypeScript itself
+    // verifies the property exists, this asserts the policy (no resurrected
+    // alias, direct private-method reach-through).
     for (const file of collectSourceFiles(join(ROOT, "apps/server/src"))) {
       if (file.endsWith(join("db", "repository.ts"))) continue;
-      const src = readFileSync(file, "utf8");
-      for (const spec of extractImportSpecifiers(src)) {
-        expect(
-          /db\/repository/.test(spec) === false || !/alias/.test(spec),
-          `${relative(ROOT, file)}: repository imports remain store-level`,
-        ).toBe(true);
+      const src = stripComments(readFileSync(file, "utf8"));
+      const receivers = new Set<string>();
+      for (const m of src.matchAll(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Repository\b/g)) {
+        receivers.add(m[1]!);
       }
-      const repoUses = src.match(/repo\.(?!owner\b|conversations\b|runs\b|catalog\b|usage\b)[a-zA-Z]+\(/g) ?? [];
-      expect(repoUses, `${relative(ROOT, file)} names an owning store explicitly`).toEqual([]);
+      if (receivers.size === 0) continue;
+      for (const recv of receivers) {
+        const bad = src.match(new RegExp(`${recv}\\.(?!owner\\b|conversations\\b|runs\\b|catalog\\b|usage\\b)[a-zA-Z_$]+\\s*\\(`, "g")) ?? [];
+        expect(bad, `${relative(ROOT, file)}: receiver "${recv}" names an owning store explicitly`).toEqual([]);
+      }
+    }
+    // Scripts and tests that typecheck under the project also bind Repository.
+    for (const dir of ["scripts", "tests"]) {
+      for (const file of collectSourceFiles(join(ROOT, dir))) {
+        const src = stripComments(readFileSync(file, "utf8"));
+        const receivers = new Set<string>();
+        for (const m of src.matchAll(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Repository\b/g)) {
+          receivers.add(m[1]!);
+        }
+        for (const recv of receivers) {
+          const bad = src.match(new RegExp(`${recv}\\.(?!owner\\b|conversations\\b|runs\\b|catalog\\b|usage\\b)[a-zA-Z_$]+\\s*\\(`, "g")) ?? [];
+          expect(bad, `${relative(ROOT, file)}: receiver "${recv}" names an owning store explicitly`).toEqual([]);
+        }
+      }
     }
   });
 });

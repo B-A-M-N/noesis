@@ -29,13 +29,13 @@ describe("performance", () => {
   });
 
   it("seeds 10,000 messages and measures p95 search", { timeout: 60_000 }, () => {
-    const chat = repo.createChat("Perf chat", null);
-    const branch = repo.listBranches(chat.id)[0]!;
+    const chat = repo.conversations.createChat("Perf chat", null);
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
 
     // Seed 10,000 messages.
     const seedStart = Date.now();
     for (let i = 0; i < 10_000; i++) {
-      repo.appendMessage({
+      repo.conversations.appendMessage({
         chatId: chat.id,
         branchId: branch.id,
         parentMessageId: null,
@@ -51,7 +51,7 @@ describe("performance", () => {
     const samples: number[] = [];
     for (let i = 0; i < 100; i++) {
       const start = process.hrtime.bigint();
-      repo.listMessages(branch.id);
+      repo.conversations.listMessages(branch.id);
       const end = process.hrtime.bigint();
       samples.push(Number(end - start) / 1_000_000); // ms
     }
@@ -67,10 +67,10 @@ describe("performance", () => {
   });
 
   it("FTS search over 10,000 messages is fast", () => {
-    const chat = repo.createChat("Perf FTS", null);
-    const branch = repo.listBranches(chat.id)[0]!;
+    const chat = repo.conversations.createChat("Perf FTS", null);
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
     for (let i = 0; i < 1000; i++) {
-      repo.appendMessage({
+      repo.conversations.appendMessage({
         chatId: chat.id,
         branchId: branch.id,
         parentMessageId: null,

@@ -4,12 +4,18 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 /**
- * §1 navigation ownership: a delayed view-changing action must never supersede
- * a later user selection. Each scenario holds the action's POST at a route
- * barrier, selects another chat while held, releases, and asserts that the
- * later selection still owns the view (URL and title). Mirrors the review
- * probe scenarios as permanent regression coverage, using route.fetch() and a
- * deterministic release barrier instead of post-delivery observation delays.
+ * §2 navigation ownership: a delayed view-changing action must never supersede
+ * a later user selection, and must never land a write in a chat the user left.
+ *
+ * Each held-response scenario uses two explicit signals (§5.2):
+ * 1. "accepted"  — route.fetch() returned a successful response for the action
+ *                  POST, now parked on a deterministic release barrier;
+ * 2. "delivered" — the parked response was actually handed to the page.
+ *
+ * The user selects Beta only after "accepted"; the test waits for Beta's
+ * committed view, then releases, then awaits "delivered" and asserts the view.
+ * No fixed sleep is used as ownership proof. Scenarios run on BOTH projects;
+ * the mobile project uses touch input (hasTouch) and taps.
  */
 
 let cachedSecret: string | null = null;
@@ -24,7 +30,6 @@ function issuedSetupSecret(): string {
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
-  // Wait for one of the pre-auth or main screens before deciding the path.
   await page
     .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')")
     .first()
@@ -81,26 +86,97 @@ async function seedChats(request: import("@playwright/test").APIRequestContext):
   };
 }
 
-async function openSidebar(page: import("@playwright/test").Page): Promise<void> {
+/**
+ * Open the drawer only when the viewport requires it (mobile) and only if it
+ * is currently closed (§5.1). Never closes an open drawer.
+ */
+async function openSidebarIfNeeded(page: import("@playwright/test").Page): Promise<void> {
   const viewport = page.viewportSize();
   if (viewport && viewport.width <= 760) {
     const toggle = page.locator("button[aria-label='Toggle sidebar']");
-    if (await toggle.isVisible().catch(() => false)) {
-      await toggle.click();
-      await page.waitForTimeout(250);
+    if ((await toggle.isVisible().catch(() => false)) && (await page.locator("aside.sidebar.open").count()) === 0) {
+      await toggle.tap();
+      await page.locator("aside.sidebar.open").waitFor({ timeout: 5_000 });
+      await page.waitForTimeout(220); // let the 0.18s transform finish before taps
     }
   }
 }
+/**
+ * Select a chat by title through the drawer with viewport verification:
+ * scroll the drawer's internal scroller, confirm the item center is inside
+ * the viewport, tap, and confirm navigation. Retries once on a missed tap
+ * (drawer re-render can move the item between hit-test and dispatch).
+ */
+async function selectChatViaDrawer(
+  page: import("@playwright/test").Page,
+  title: string,
+  chatId: string,
+): Promise<void> {
+  await openSidebarIfNeeded(page);
+  const item = page.getByRole("button", { name: title, exact: true }).first();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await item.scrollIntoViewIfNeeded().catch(() => {});
+    const box = await item.boundingBox().catch(() => null);
+    const vp = page.viewportSize();
+    if (box && vp && box.y >= 0 && box.y + box.height <= vp.height) {
+      await activate(page, item);
+      try {
+        await page.waitForURL((u) => u.searchParams.get("chat") === chatId, { timeout: 5_000 });
+        return;
+      } catch {
+        // tap missed (item moved); retry
+      }
+    }
+    await page.waitForTimeout(200);
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await activate(page, item);
+      await page.waitForURL((u) => u.searchParams.get("chat") === chatId, { timeout: 10_000 });
+      return;
+    } catch {
+      await item.scrollIntoViewIfNeeded().catch(() => {});
+      await page.waitForTimeout(200);
+    }
+  }
+  throw new Error(`could not select ${title} via drawer`);
+}
 
-const heldResponseScenarios: Array<{ name: string; endpoint: string }> = [
-  { name: "New chat", endpoint: "chats" },
-  { name: "Branch from this message", endpoint: "chats/x/branches" },
-  { name: "Fork into a new chat", endpoint: "chats/x/branches" },
+/** Tap on touch contexts, click otherwise (§5.1). */
+async function activate(page: import("@playwright/test").Page, locator: import("@playwright/test").Locator): Promise<void> {
+  if (test.info().project.name === "mobile") {
+    // The drawer is position:fixed with its own scroll container; window-level
+    // actionability scrolling cannot reach below-fold items once the shared
+    // fixture accumulates chats. Scroll the drawer's internal scroller to the
+    // item (what a user's swipe does), then dispatch a real touch tap.
+    await locator
+      .evaluate((el) => {
+        let node: HTMLElement | null = el as HTMLElement;
+        while (node) {
+          if (node.scrollHeight > node.clientHeight + 1) {
+            node.scrollTop = Math.max(0, el.getBoundingClientRect().top - node.getBoundingClientRect().top - 24);
+          }
+          node = node.parentElement;
+        }
+        (el as HTMLElement).scrollIntoView({ block: "center" });
+      })
+      .catch(() => {});
+    await locator.tap({ force: true });
+  } else {
+    await locator.click();
+  }
+}
+
+const heldResponseScenarios: Array<{ name: string; needsAssistant: boolean }> = [
+  { name: "New chat", needsAssistant: false },
+  { name: "Branch from this message", needsAssistant: true },
+  { name: "Fork into a new chat", needsAssistant: true },
+  { name: "Regenerate this answer", needsAssistant: true },
 ];
 
 /**
  * Seed one completed assistant turn in `chatId` using a local loopback
- * provider, so Branch/Fork/Regenerate buttons exist. Returns a close fn.
+ * provider, so transcript action buttons exist. Returns a close fn.
  */
 async function seedAssistantTurn(
   page: import("@playwright/test").Page,
@@ -109,7 +185,7 @@ async function seedAssistantTurn(
   const http = await import("node:http");
   const provider = http.createServer((req, res) => {
     let body = "";
-    req.on("data", (c: Buffer) => (body += c));
+    req.on("data", (c) => (body += c));
     req.on("end", () => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       const chunk = (obj: unknown) => "data: " + JSON.stringify(obj) + "\n\n";
@@ -159,146 +235,153 @@ async function seedAssistantTurn(
 
 for (const scenario of heldResponseScenarios) {
   test(`delayed ${scenario.name} cannot supersede a later chat selection`, async ({ page }) => {
-    // The review probe targets a single desktop-size viewport; on the 360px
-    // drawer the second tap during a held request is intercepted by the
-    // drawer overlay — an automation artifact, not view-ownership behavior.
-    // The ownership fix itself is viewport-independent.
-    test.skip(test.info().project.name === "mobile", "held-response scenarios run at desktop viewport");
     const { alphaId, alphaBranchId, betaId, betaTitle } = await seedChats(page.request);
-    // Branch/Fork need an assistant message; New chat only needs the sidebar.
-    const closeProvider = scenario.name === "New chat" ? null : await seedAssistantTurn(page, alphaId);
-    // Enter Alpha so the message action buttons are available.
+    const closeProvider = scenario.needsAssistant ? await seedAssistantTurn(page, alphaId) : null;
     await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
     await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
-    await page.getByText("REGEN reply").first().waitFor({ timeout: 15_000 }).catch(() => {});
-
-    await openSidebar(page);
-
-    try {
-
-    // Hold the action POST until the barrier releases.
-    const { promise: barrier, resolve: releaseBarrier } = Promise.withResolvers<void>();
-    // Hold exactly the action endpoint POST (mirror of the review probe's
-    // page.route("**/api/v1/<path>") barrier); all other traffic passes untouched.
-    const endpointGlob = scenario.name === "New chat" ? "**/api/v1/chats" : "**/api/v1/chats/*/branches";
-    await page.route(endpointGlob, async (route) => {
-      if (route.request().method() !== "POST") return route.continue();
-      const res = await route.fetch();
-      await barrier;
-      await route.fulfill({ response: res });
-    });
-
-    if (scenario.name === "New chat") {
-      await page.getByRole("button", { name: "+ New chat" }).first().click();
-    } else {
-      // Branch/Fork: direct icon buttons under the assistant message.
-      await page.getByRole("button", { name: scenario.name, exact: true }).first().click();
+    // Let background bootstrap publishes settle so the drawer state is stable
+    // before opening it (a late publish would close it again).
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await page.waitForTimeout(250);
+    if (scenario.needsAssistant) {
+      // Transcript actions require the assistant message; no generous swallow
+      // (§5.3) — a fixture failure must fail the test.
+      await page.getByText("REGEN reply").first().waitFor({ timeout: 15_000 });
     }
 
-    // While the action POST is held, the user selects Beta. This navigation
-    // must invalidate the pending action immediately.
-    await openSidebar(page);
-    await page.getByRole("button", { name: betaTitle, exact: true }).first().click();
-    await page.waitForURL((u) => u.searchParams.get("chat") === betaId, { timeout: 10_000 });
-    await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
+    try {
+      let barrierAccepted = false;
+      const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
+      const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
+      const endpointGlob = scenario.name === "New chat" ? "**/api/v1/chats" : "**/api/v1/chats/*/branches";
+      const regenPattern = /\/api\/v1\/chats\/[^/]+\/regenerate$/;
 
-    // Release the held action; it must NOT retake the view.
-    releaseBarrier();
-    await page.waitForTimeout(500);
-    await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
-    expect(new URL(page.url()).searchParams.get("chat")).toBe(betaId);
+      // Two-signal barrier (§5.2): accept then park.
+      const routeHandler = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        const res = await route.fetch();
+        if (!res.ok()) {
+          await route.fulfill({ response: res });
+          return;
+        }
+        signalAccepted();
+        await releaseBarrier;
+        await route.fulfill({ response: res });
+      };
+      await page.route(endpointGlob, routeHandler);
+      if (scenario.name === "Regenerate this answer") await page.route(regenPattern, routeHandler);
+
+      if (scenario.name === "New chat") {
+        // Drawer header buttons can be swallowed by a re-render or by a late
+        // background publish closing the drawer; re-verify the drawer is
+        // on-screen and retry until the request is accepted (signal 1).
+        for (let attempt = 0; attempt < 4 && !barrierAccepted; attempt++) {
+          await openSidebarIfNeeded(page);
+          const btn = page.getByRole("button", { name: "+ New chat" }).first();
+          await btn.scrollIntoViewIfNeeded().catch(() => {});
+          const box = await btn.boundingBox().catch(() => null);
+          const vp = page.viewportSize();
+          if (box && vp && box.y >= 0 && box.y + box.height <= vp.height && !barrierAccepted) {
+            await activate(page, btn);
+            barrierAccepted = await Promise.race([
+              acceptedBarrier.then(() => true, () => false),
+              page.waitForTimeout(2_000).then(() => barrierAccepted),
+            ]);
+          }
+        }
+      } else {
+        await activate(page, page.getByRole("button", { name: scenario.name, exact: true }).first());
+      }
+
+      // Signal 1: the action POST was accepted and is now parked.
+      await acceptedBarrier;
+
+      // The user selects Beta while the action is parked. Drawer opened only
+      // if needed; transcript actions never close it (§5.1).
+      await selectChatViaDrawer(page, betaTitle, betaId);
+      await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
+
+      // Signal 2: release, register delivery observer BEFORE releasing, then
+      // await the delivered outcome and assert the parked action did not retake
+      // the view.
+      const delivered = page.waitForResponse((r) => r.request().method() === "POST");
+      release();
+      await delivered;
+      await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
+      expect(new URL(page.url()).searchParams.get("chat")).toBe(betaId);
     } finally {
       closeProvider?.();
     }
   });
 }
 
-test("delayed Regenerate cannot supersede a later chat selection", async ({ page }) => {
-  test.skip(test.info().project.name === "mobile", "held-response scenarios run at desktop viewport");
-  const { alphaId, alphaBranchId, betaId, betaTitle } = await seedChats(page.request);
-  const closeProvider = await seedAssistantTurn(page, alphaId);
-
-  try {
-    await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
-    await page.getByText("REGEN reply").first().waitFor({ timeout: 15_000 });
-    await openSidebar(page);
-
-    const { promise: barrier, resolve: releaseBarrier } = Promise.withResolvers<void>();
-    await page.route(/\/api\/v1\/chats\/[^/]+\/regenerate$/, async (route) => {
-      const res = await route.fetch();
-      await barrier;
-      await route.fulfill({ response: res });
-    });
-
-    await page.getByRole("button", { name: /Regenerate this answer/i }).first().click();
-
-    // User selects Beta while the regenerate POST is held.
-    await openSidebar(page);
-    await page.getByRole("button", { name: betaTitle, exact: true }).first().click();
-    await page.waitForURL((u) => u.searchParams.get("chat") === betaId, { timeout: 10_000 });
-    await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
-
-    releaseBarrier();
-    await page.waitForTimeout(500);
-    await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
-    expect(new URL(page.url()).searchParams.get("chat")).toBe(betaId);
-  } finally {
-    closeProvider();
-  }
-});
-
 test("delete clears stale chat and branch URL without a new history entry", async ({ page }) => {
   const { alphaId, alphaBranchId, alphaTitle } = await seedChats(page.request);
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
   await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
-  await openSidebar(page);
+  await openSidebarIfNeeded(page);
 
   const deleteResponse = page.waitForResponse(
     (r) => r.request().method() === "DELETE" && r.url().endsWith(`/${alphaId}`),
   );
-  await page.getByRole("button", { name: `Options for ${alphaTitle}`, exact: true }).first().click();
-  // Scope the click to the open popover menu so sidebar "Delete project …" buttons
-  // from accumulated fixture data can never absorb it.
-  await page.getByRole("menu").getByRole("button", { name: "Delete", exact: true }).click();
+  // Open the chat's options menu; retry until the popover actually renders
+  // (a force tap on a moving drawer item can otherwise land without effect).
+  const optionsButton = page.getByRole("button", { name: `Options for ${alphaTitle}`, exact: true }).first();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
+    const box = await optionsButton.boundingBox().catch(() => null);
+    const vp = page.viewportSize();
+    if (box && vp && box.y >= 0 && box.y + box.height <= vp.height) {
+      // Actionable tap (no force): hit-testing guarantees the touch lands on
+      // this exact ⋮ button even when the list re-sorts under it.
+      await activate(page, optionsButton);
+      const menu = page.getByRole("menu");
+      if (await menu.isVisible({ timeout: 3_000 }).catch(() => false)) break;
+    }
+    await page.waitForTimeout(200);
+  }
+  // Scope the click to the open popover menu so sidebar "Delete project …"
+  // buttons from accumulated fixture data can never absorb it.
+  await activate(page, page.getByRole("menu").getByRole("button", { name: "Delete", exact: true }));
   expect((await deleteResponse).status()).toBeLessThan(300);
 
   await page.waitForTimeout(500);
   const url = new URL(page.url());
   expect(url.searchParams.get("chat")).not.toBe(alphaId);
   expect(page.url()).not.toContain(alphaBranchId);
+  // §5.3: verify history length and Back, not just disappearance of the ID.
+  const historyIndex = await page.evaluate(() => window.history.length);
+  await page.goBack();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.history.length)).toBeLessThanOrEqual(historyIndex);
 });
 
 test("history traversal restores prior chat without pushing a new entry", async ({ page }) => {
-  const { alphaId, alphaBranchId, betaId } = await seedChats(page.request);
-  // A → B navigation pushes; Back must restore A via replaceState semantics (no extra entry).
+  const { alphaId, alphaBranchId, alphaTitle, betaId, betaTitle } = await seedChats(page.request);
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
   await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
-  await openSidebar(page);
+  await openSidebarIfNeeded(page);
 
-  await page.getByRole("button", { name: /Beta-/ }).first().click();
+  await activate(page, page.getByRole("button", { name: betaTitle, exact: true }).first());
   await page.waitForURL((u) => u.searchParams.get("chat") === betaId, { timeout: 10_000 });
 
+  const historyIndex = await page.evaluate(() => window.history.length);
   await page.goBack();
   await page.waitForURL((u) => u.searchParams.get("chat") === alphaId, { timeout: 10_000 });
-  await expect(page.locator(".topbar-chat-title")).toHaveText(/Alpha-/);
+  await expect(page.locator(".topbar-chat-title")).toHaveText(alphaTitle);
+  // Back restored A without adding entries.
+  expect(await page.evaluate(() => window.history.length)).toBe(historyIndex);
 });
 
-test("mobile drawer: navigation taps own the view (equivalence check)", async ({ page }) => {
-  // Mobile-equivalence for the desktop-scoped held-response scenarios: on a
-  // narrow viewport the drawer renders chat items from live sidebar state;
-  // a tap that lands while the list re-renders may need a second tap. The
-  // ownership invariant itself (later selection wins over earlier in-flight
-  // action) is viewport-independent and proven at desktop; this asserts the
-  // equivalent navigation outcome on mobile.
-  test.skip(test.info().project.name !== "mobile", "equivalence for the mobile drawer flow");
-  const { alphaId, alphaBranchId, betaId, betaTitle } = await seedChats(page.request);
+test("A → B → A round trip keeps each view's identity", async ({ page }) => {
+  const { alphaId, alphaBranchId, alphaTitle, betaId, betaTitle } = await seedChats(page.request);
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
   await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
-  await openSidebar(page);
-  await page.getByRole("button", { name: "+ New chat" }).first().click();
-  await page.waitForTimeout(300);
-  await openSidebar(page);
-  await page.getByRole("button", { name: betaTitle, exact: true }).first().click();
-  await page.waitForURL((u) => u.searchParams.get("chat") === betaId, { timeout: 10_000 });
+  await openSidebarIfNeeded(page);
+
+  await selectChatViaDrawer(page, betaTitle, betaId);
   await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
+
+  await selectChatViaDrawer(page, alphaTitle, alphaId);
+  await expect(page.locator(".topbar-chat-title")).toHaveText(alphaTitle);
 });

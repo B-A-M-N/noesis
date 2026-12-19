@@ -15,8 +15,8 @@ import {
   type MaterialFile,
   type ValidatedEvidencePacket,
 } from "./evidence-store.js";
-import { buildStageInput, gatherPriorBranchHistory } from "./investigation-plan.js";
-import { renderInvestigationAnswer } from "./investigation-report.js";
+import { buildStageInput, gatherPriorBranchHistory, type RemoteReceipt } from "./investigation-plan.js";
+import { renderInvestigationAnswer, formatCoverageSummary } from "./investigation-report.js";
 
 export type { MaterialFile, ValidatedEvidencePacket } from "./evidence-store.js";
 
@@ -105,7 +105,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       )
     : { tools: [], aliasMap: new Map<string, ResolvedToolEntry>(), rejectedTools: [] };
 
-  const remoteReceipts: MaterialFile[] = [];
+  const remoteReceipts: RemoteReceipt[] = [];
   const inaccessibleSources: string[] = [];
   const coverageLimits: string[] = [];
   let evidenceJson: string[] = [];
@@ -298,6 +298,21 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     stopReason = stopReason ?? "Scoped source truncated (middle omitted)";
   }
 
+  // §4.2: a peer-truncated authorized read is an honest coverage gap too — the
+  // receipt's nextOffset shows continuation content exists that no stage saw.
+  // Report it (and publish partial) unless a bounded continuation already
+  // fetched the remainder. Host-window cuts alone stay silent (§3.3 rule).
+  if (stopReason !== "cancelled") {
+    for (const r of remoteReceipts) {
+      const m = r.readMeta;
+      if (!m.peerTruncated) continue;
+      const msg = `Authorized tool read of ${r.path} returned truncated content (returnedLines=${m.returnedLines ?? "unknown"}, nextOffset=${m.nextOffset ?? "none"}); the remainder was not fetched in this run.`;
+      if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+      partial = true;
+      stopReason = stopReason ?? `Tool read truncated for ${r.path}`;
+    }
+  }
+
   let documentId: string | null = null;
   let pendingDoc: { docId: string; sections: Array<{ title: string; text: string }>; editRecords: unknown[] } | null = null;
   if (workScope === "write" && (synthesisRaw || editsRaw)) {
@@ -310,15 +325,37 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       if (editsObj) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
       const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
       if (design?.recommendation) sections.push({ title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
-      if (sections.length > 0) {
+      // §4.3: share the limitations disclosure between chat and document. A
+      // partial document publishes its gaps; a document with nothing useful and
+      // nothing supported is withheld entirely.
+      const coverageSummary = formatCoverageSummary({
+        inaccessibleSources,
+        coverageLimits,
+        stopReason,
+        partial,
+      });
+      if (coverageSummary.trim().length > 0) {
+        sections.push({ title: "Limitations", text: coverageSummary });
+      }
+      const hasSupportedContent = sections.some(
+        (s) => s.title !== "Limitations" && s.text.trim().length > 0,
+      );
+      if (sections.length > 0 && (hasSupportedContent || !partial)) {
         pendingDoc = { docId: newId("doc"), sections, editRecords };
         documentId = pendingDoc.docId;
+      } else if (!hasSupportedContent) {
+        // Withhold: nothing useful supported content — do not fabricate a document.
+        pendingDoc = null;
+        documentId = null;
       }
     } catch {
       // Malformed synthesis/edits JSON should not crash settlement.
     }
   }
 
+  // §4.3: one shared pure coverage-summary formatter for the assistant response
+  // and the saved document, so a published document carries the same limitations
+  // disclosure the chat shows (or is withheld when nothing supported survives).
   const answer = renderInvestigationAnswer(
     workScope,
     {
@@ -384,7 +421,7 @@ async function runStage(params: {
   maxOutputTokens: number;
   tools: DispatchRequest["tools"];
   aliasMap: Map<string, ResolvedToolEntry>;
-  remoteReceipts: MaterialFile[];
+  remoteReceipts: RemoteReceipt[];
   template: PromptTemplate;
   input: Record<string, unknown>;
   signal: AbortSignal;
@@ -471,11 +508,20 @@ async function runStage(params: {
               parsedArgs.ok && typeof parsedArgs.value["path"] === "string"
                 ? parsedArgs.value["path"]
                 : tc.name;
+            // §4.1: retain the structured read metadata (§3 in tools.ts) with the
+            // receipt so later stages and the coverage summary see the actual
+            // read limitation. The raw excerpt stays the only validation source.
             params.remoteReceipts.push({
               sourceId: null,
               versionId: null,
               path: pathArg,
               content: toolRes.rawText,
+              readMeta: {
+                peerTruncated: toolRes.peerTruncated === true,
+                hostTruncated: toolRes.hostTruncated === true,
+                returnedLines: toolRes.returnedLines ?? null,
+                nextOffset: toolRes.nextOffset ?? null,
+              },
             });
           }
           messages.push({
