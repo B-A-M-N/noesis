@@ -150,7 +150,7 @@ export function Sidebar({
   );
   const groups = useMemo(() => groupByDate(visibleChats), [visibleChats]);
 
-  if (collapsed) {
+  if (collapsed && !open) {
     return (
       <aside className="sidebar collapsed" aria-label="Chat history (collapsed)">
         <div className="sidebar-header">
@@ -168,8 +168,11 @@ export function Sidebar({
         <button
           className="icon-btn"
           onClick={() => {
-            setCollapsed(true);
-            onClose();
+            if (open) {
+              onClose();
+            } else {
+              setCollapsed(true);
+            }
           }}
           aria-label="Collapse sidebar"
         >

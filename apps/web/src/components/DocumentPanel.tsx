@@ -83,7 +83,14 @@ export function DocumentPanel({
     if (initialDocId) void openDoc(initialDocId);
   }, [initialDocId, openDoc]);
 
+  const confirmDiscard = (action: string): boolean => {
+    if (!dirty) return true;
+    return window.confirm(`You have unsaved document changes. Discard them and ${action}?`);
+  };
+
   const selectRevision = (revNum: number) => {
+    if (revNum === viewingRev) return;
+    if (!confirmDiscard(`view revision r${revNum}`)) return;
     const found = revisions.find((r) => r.revision === revNum);
     if (!found) return;
     setViewingRev(revNum);
@@ -317,7 +324,13 @@ export function DocumentPanel({
                   <button className="btn ghost" onClick={() => void saveAsCopy()}>
                     Save as copy
                   </button>
-                  <button className="btn ghost" onClick={() => void openDoc(String(activeDoc["id"]))}>
+                  <button
+                    className="btn ghost"
+                    onClick={() => {
+                      if (!confirmDiscard(`reload latest revision (r${conflictActual})`)) return;
+                      void openDoc(String(activeDoc["id"]));
+                    }}
+                  >
                     Reload latest (r{conflictActual})
                   </button>
                 </>

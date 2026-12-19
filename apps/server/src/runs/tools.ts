@@ -28,6 +28,8 @@ export interface ResolveTurnToolsScope {
   allowedToolNames?: string[];
   /** Whether to expose the internal delegation tool (parent only, never children). */
   includeDelegation?: boolean;
+  /** Whether external MCP tools are allowed for this run (defaults to true; Compare with liveTools=false sets false). */
+  includeExternalTools?: boolean;
 }
 
 /**
@@ -46,62 +48,64 @@ export function resolveTurnTools(
   const rejectedTools: Array<{ name: string; reason: string }> = [];
   const allowSet = scope.allowedToolNames ? new Set(scope.allowedToolNames) : null;
 
-  try {
-    const configs = deps.mcp.listConfigs();
-    // Check for explicitly revoked server grants in this chat/project/global scope.
-    const revokedRows = deps.db
-      .prepare(
-        `SELECT subject_id FROM grants
-         WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
-           AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
-      )
-      .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>;
-    const revokedServers = new Set(revokedRows.map((r) => r.subject_id));
+  if (scope.includeExternalTools !== false) {
+    try {
+      const configs = deps.mcp.listConfigs();
+      // Check for explicitly revoked server grants in this chat/project/global scope.
+      const revokedRows = deps.db
+        .prepare(
+          `SELECT subject_id FROM grants
+           WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
+             AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
+        )
+        .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>;
+      const revokedServers = new Set(revokedRows.map((r) => r.subject_id));
 
-    for (const config of configs) {
-      if (config.disabled) continue;
-      if (revokedServers.has(config.id)) {
-        rejectedTools.push({ name: config.name, reason: "MCP server grant revoked" });
-        continue;
+      for (const config of configs) {
+        if (config.disabled) continue;
+        if (revokedServers.has(config.id)) {
+          rejectedTools.push({ name: config.name, reason: "MCP server grant revoked" });
+          continue;
+        }
+        for (const tool of deps.mcp.approvedTools(config.id)) {
+          // Reserve internal namespace: no external MCP tool may impersonate noesis_*.
+          if (tool.namespacedName.startsWith(INTERNAL_TOOL_PREFIX) || tool.name.startsWith(INTERNAL_TOOL_PREFIX)) {
+            rejectedTools.push({ name: tool.namespacedName, reason: "Reserved internal noesis_ tool namespace" });
+            continue;
+          }
+          if (allowSet && !allowSet.has(tool.namespacedName) && !allowSet.has(tool.name)) {
+            continue;
+          }
+
+          // Deterministic collision handling: if alias already exists (or would collide after 64-char truncation),
+          // disambiguate with a stable server hash suffix instead of emitting duplicates or silently overwriting.
+          let alias = tool.namespacedName;
+          if (aliasMap.has(alias)) {
+            const suffix = `_${sha256(config.id).slice(0, 6)}`;
+            alias = `${alias.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
+          }
+          if (aliasMap.has(alias)) {
+            rejectedTools.push({ name: tool.namespacedName, reason: "Duplicate tool alias collision" });
+            continue;
+          }
+
+          const entry: ResolvedToolEntry = {
+            alias,
+            serverId: config.id,
+            toolName: tool.name,
+            inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+          };
+          aliasMap.set(alias, entry);
+          tools.push({
+            name: alias,
+            description: tool.description,
+            inputSchema: entry.inputSchema,
+          });
+        }
       }
-      for (const tool of deps.mcp.approvedTools(config.id)) {
-        // Reserve internal namespace: no external MCP tool may impersonate noesis_*.
-        if (tool.namespacedName.startsWith(INTERNAL_TOOL_PREFIX) || tool.name.startsWith(INTERNAL_TOOL_PREFIX)) {
-          rejectedTools.push({ name: tool.namespacedName, reason: "Reserved internal noesis_ tool namespace" });
-          continue;
-        }
-        if (allowSet && !allowSet.has(tool.namespacedName) && !allowSet.has(tool.name)) {
-          continue;
-        }
-
-        // Deterministic collision handling: if alias already exists (or would collide after 64-char truncation),
-        // disambiguate with a stable server hash suffix instead of emitting duplicates or silently overwriting.
-        let alias = tool.namespacedName;
-        if (aliasMap.has(alias)) {
-          const suffix = `_${sha256(config.id).slice(0, 6)}`;
-          alias = `${alias.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
-        }
-        if (aliasMap.has(alias)) {
-          rejectedTools.push({ name: tool.namespacedName, reason: "Duplicate tool alias collision" });
-          continue;
-        }
-
-        const entry: ResolvedToolEntry = {
-          alias,
-          serverId: config.id,
-          toolName: tool.name,
-          inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
-        };
-        aliasMap.set(alias, entry);
-        tools.push({
-          name: alias,
-          description: tool.description,
-          inputSchema: entry.inputSchema,
-        });
-      }
+    } catch {
+      // MCP subsystem unavailable: proceed with zero external tools.
     }
-  } catch {
-    // MCP subsystem unavailable: proceed with zero external tools.
   }
 
   if (scope.includeDelegation) {

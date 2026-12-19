@@ -28,8 +28,11 @@ interface FrozenTurnInput {
   detail?: string;
   workScope?: string;
   sourceRefs?: FrozenSourceRef[];
+  /** Legacy alias from earlier compare records; normalized at read boundary. */
+  frozenSourceRefs?: FrozenSourceRef[];
   sourceScopeIds?: string[];
   sourceVersionIds?: string[];
+  liveTools?: boolean;
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
   imageSelections?: Array<{
@@ -98,7 +101,7 @@ export async function executeClaimedRun(
   const baseUrl = String(connection["base_url"]);
   const kind = connection["kind"] as ConnectionKind;
   const apiKey = connection["secret_ref"] ? deps.vault.decrypt(String(connection["secret_ref"])) : undefined;
-  const adapter = createAdapter(kind, { baseUrl, apiKey });
+  const adapter = createAdapter(kind, { baseUrl, apiKey }, run.chat_id);
 
   const frozen = JSON.parse(run.frozen_input_json ?? "{}") as FrozenTurnInput;
   const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
@@ -153,6 +156,8 @@ export async function executeClaimedRun(
     return;
   }
 
+  const frozenSourceRefs = frozen.sourceRefs ?? frozen.frozenSourceRefs;
+
   // Assemble authoritative chat context (shared with preview).
   let initialMessages: PortableMessage[];
   if (frozen.continueOf && typeof frozen.prefix === "string") {
@@ -163,7 +168,7 @@ export async function executeClaimedRun(
         branchId: run.branch_id,
         parentMessageId: run.parent_message_id,
         text: "",
-        sourceRefs: frozen.sourceRefs,
+        sourceRefs: frozenSourceRefs,
         sourceScopeIds: frozen.sourceScopeIds,
         sourceVersionIds: frozen.sourceVersionIds,
         attachmentRefs: frozen.attachmentRefs,
@@ -201,7 +206,7 @@ export async function executeClaimedRun(
         branchId: run.branch_id,
         parentMessageId: run.parent_message_id,
         text: frozen.text ?? "",
-        sourceRefs: frozen.sourceRefs,
+        sourceRefs: frozenSourceRefs,
         sourceScopeIds: frozen.sourceScopeIds,
         sourceVersionIds: frozen.sourceVersionIds,
         attachmentRefs: frozen.attachmentRefs,
@@ -282,6 +287,7 @@ export async function executeClaimedRun(
     deps,
     repo,
     parentAdapter: adapter,
+    chatId: run.chat_id,
     parentConnectionId: connectionId,
     parentKind: kind,
     parentModelId: modelId,
@@ -295,12 +301,14 @@ export async function executeClaimedRun(
   });
 
   // Single authorized tool enumeration for this turn.
+  // When liveTools === false (e.g. Compare), omit external MCP tools completely.
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },
     {
       chatId: run.chat_id,
       projectId,
       includeDelegation: delegationEnabled,
+      includeExternalTools: frozen.liveTools !== false,
     },
   );
 
@@ -558,6 +566,7 @@ export async function executeClaimedRun(
 function resolveSubagentConfig(params: {
   deps: ExecuteTurnDeps;
   repo: Repository;
+  chatId: string;
   parentAdapter: ProviderAdapter;
   parentConnectionId: string | null;
   parentKind: ConnectionKind;
@@ -597,7 +606,7 @@ function resolveSubagentConfig(params: {
         } else {
           kind = childConn["kind"] as ConnectionKind;
           const childKey = childConn["secret_ref"] ? params.deps.vault.decrypt(String(childConn["secret_ref"])) : undefined;
-          adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey });
+          adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey }, params.chatId);
           connectionId = row.connection_id;
           modelId = row.model_id;
         }

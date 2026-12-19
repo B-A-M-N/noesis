@@ -1,0 +1,122 @@
+import { z } from "zod";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { Detail, EffortRequest, GrantRequest, PromptPresetRequest, SubagentPreferences } from "@noesis/contracts";
+import { newId } from "@noesis/sources/util";
+import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
+import { redactSecrets } from "../storage/vault.js";
+import { badRequest, notFound, validate } from "./http.js";
+
+const SettingsUpdate = z.object({
+  theme: z.enum(["dark", "light", "system"]).optional(),
+  personalInstructions: z.string().max(50_000).optional(),
+  defaultEffort: EffortRequest.nullable().optional(),
+  defaultDetail: Detail.optional(),
+  sendOnEnter: z.boolean().optional(),
+  usageCapTokensPerDay: z.number().int().nonnegative().nullable().optional(),
+  subagents: SubagentPreferences.optional(),
+});
+
+export function registerSettingsRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db" | "backup" | "restore">,
+  repo: Repository,
+  currentUser: (request: FastifyRequest) => string,
+): void {
+  app.get("/api/v1/settings", async (request) => {
+    const userId = currentUser(request);
+    const row = ctx.db.prepare("SELECT * FROM settings WHERE user_id = ?").get(userId) as Record<string, unknown> | null;
+    return { settings: row ? redactSecrets(row) : null };
+  });
+
+  app.put("/api/v1/settings", async (request, reply) => {
+    const userId = currentUser(request);
+    const body = validate(SettingsUpdate, request.body, reply);
+    if (!body) return;
+    const now = new Date().toISOString();
+    const fields: string[] = ["updated_at = ?"];
+    const values: unknown[] = [now];
+    if (body.theme != null) { fields.push("theme = ?"); values.push(body.theme); }
+    if (body.personalInstructions != null) { fields.push("personal_instructions = ?"); values.push(body.personalInstructions); }
+    if (body.defaultEffort !== undefined) { fields.push("default_effort = ?"); values.push(body.defaultEffort); }
+    if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
+    if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
+    if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
+    if (body.subagents !== undefined) { fields.push("subagents_json = ?"); values.push(JSON.stringify(body.subagents)); }
+    values.push(userId);
+    ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/prompt-presets", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db
+      .prepare("SELECT id, name, content, created_at, updated_at FROM prompt_presets WHERE user_id = ? ORDER BY updated_at DESC")
+      .all(userId);
+    return { presets: rows };
+  });
+
+  app.post("/api/v1/prompt-presets", async (request, reply) => {
+    const body = validate(PromptPresetRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const id = newId("preset");
+    const now = new Date().toISOString();
+    ctx.db
+      .prepare("INSERT INTO prompt_presets (id, user_id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, userId, body.name, body.content, now, now);
+    return reply.code(201).send({ preset: { id, name: body.name, content: body.content, created_at: now, updated_at: now } });
+  });
+
+  app.delete("/api/v1/prompt-presets/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const res = ctx.db.prepare("DELETE FROM prompt_presets WHERE id = ? AND user_id = ?").run(id, userId);
+    if (res.changes === 0) return notFound(reply, "Preset not found");
+    return { ok: true };
+  });
+
+  app.get("/api/v1/usage", async (request) => {
+    const userId = currentUser(request);
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    return { usage: repo.sumUsage(userId, since) };
+  });
+
+  app.get("/api/v1/grants", async () => ({
+    grants: (ctx.db.prepare("SELECT * FROM grants ORDER BY granted_at DESC").all() as Array<Record<string, unknown>>).map(redactSecrets),
+  }));
+
+  app.post("/api/v1/grants", async (request, reply) => {
+    const body = validate(GrantRequest, request.body, reply);
+    if (!body) return;
+    if (body.scope === "chat") {
+      if (!repo.getChat(body.scopeId)) return notFound(reply, "Chat not found for grant scope");
+    } else if (body.scope === "project") {
+      const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId);
+      if (!project) return notFound(reply, "Project not found for grant scope");
+    }
+    const id = newId("grant");
+    ctx.db
+      .prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at, revoked_at, note) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)")
+      .run(id, body.subjectKind, body.subjectId, body.scope, body.scopeId, new Date().toISOString(), body.note ?? null);
+    return reply.code(201).send({ grant: { id } });
+  });
+
+  app.delete("/api/v1/grants/:id", async (request) => {
+    const { id } = request.params as { id: string };
+    ctx.db.prepare("UPDATE grants SET revoked_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+    return { ok: true };
+  });
+
+  app.post("/api/v1/operator/backup", async (request, reply) => {
+    const body = request.body as { path?: string };
+    if (!body.path) return badRequest(reply, "path required");
+    return { backup: await ctx.backup(body.path) };
+  });
+
+  app.post("/api/v1/operator/restore", async (request, reply) => {
+    const body = request.body as { path?: string };
+    if (!body.path) return badRequest(reply, "path required");
+    return { restore: await ctx.restore(body.path) };
+  });
+}

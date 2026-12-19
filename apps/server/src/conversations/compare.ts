@@ -1,0 +1,246 @@
+import { createHash } from "node:crypto";
+import type { CompareRequest, ConnectionKind } from "@noesis/contracts";
+import type { z } from "zod";
+import { defaultBudgetFor } from "@noesis/runtime";
+import { Repository } from "../db/repository.js";
+import type { ServerContext } from "../context.js";
+import { resolveFrozenSources } from "./submit-turn.js";
+import { resolveModelEffort } from "./resolve-model-settings.js";
+import type { FrozenAttachmentRef, FrozenSourceRef } from "../context/assemble-turn.js";
+
+function digest(obj: unknown): string {
+  return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+export type CompareOutcome =
+  | { ok: true; status: 200; response: Record<string, unknown>; runIds: string[] }
+  | { ok: false; outcome: "not_found" | "conflict" | "unprocessable"; message: string; details?: Record<string, unknown> };
+
+type CompareBody = z.infer<typeof CompareRequest>;
+
+export function submitCompareTurn(
+  ctx: Pick<ServerContext, "db" | "sources" | "enqueueRun">,
+  userId: string,
+  body: CompareBody,
+): CompareOutcome {
+  const repo = new Repository(ctx.db);
+
+  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  if (existing) {
+    if (existing.request_digest === digest(body)) {
+      return { ok: true, status: 200, response: JSON.parse(existing.response_json) as Record<string, unknown>, runIds: [] };
+    }
+    return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
+  }
+
+  if (body.connectionAId === body.connectionBId) {
+    return { ok: false, outcome: "unprocessable", message: "Compare requires two distinct connections" };
+  }
+
+  const connA = repo.getConnection(body.connectionAId) as Record<string, unknown> | null;
+  const connB = repo.getConnection(body.connectionBId) as Record<string, unknown> | null;
+  if (!connA) return { ok: false, outcome: "not_found", message: "Connection A not found" };
+  if (!connB) return { ok: false, outcome: "not_found", message: "Connection B not found" };
+  if (connA["enabled"] === 0) return { ok: false, outcome: "unprocessable", message: "Connection A is disabled" };
+  if (connB["enabled"] === 0) return { ok: false, outcome: "unprocessable", message: "Connection B is disabled" };
+
+  if (!body.branchId) return { ok: false, outcome: "not_found", message: "Branch not found" };
+  const branch = repo.getBranch(body.branchId);
+  if (!branch) return { ok: false, outcome: "not_found", message: "Branch not found" };
+  const chat = repo.getChat(branch.chat_id);
+  if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
+
+  const branchPath = repo.ancestorPath(branch.id);
+  const parentMessageId = body.parentMessageId !== undefined ? body.parentMessageId : branch.head_message_id;
+  if (parentMessageId != null) {
+    if (!branchPath.some((m) => m.id === parentMessageId)) {
+      return { ok: false, outcome: "unprocessable", message: "Parent message is not on the selected branch path" };
+    }
+  }
+
+  // If comparing an existing user message, inherit its frozen evidence/attachments/selections
+  // when the caller did not supply an explicit sourceScopeIds override.
+  let effectiveSourceScopeIds = body.sourceScopeIds;
+  let inheritedSourceRefs: FrozenSourceRef[] | null = null;
+  let inheritedAttachmentIds: string[] = [];
+  let inheritedAttachmentRefs: FrozenAttachmentRef[] = [];
+  let inheritedImageSelections: unknown[] | undefined;
+
+  if (body.sourceMessageId) {
+    const srcMsg = branchPath.find((m) => m.id === body.sourceMessageId);
+    if (!srcMsg || srcMsg.chat_id !== branch.chat_id) {
+      return { ok: false, outcome: "unprocessable", message: "Source message is not on the selected branch path" };
+    }
+    const priorRun = ctx.db
+      .prepare(
+        "SELECT frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(branch.chat_id, srcMsg.id) as { frozen_input_json: string | null } | undefined;
+    if (priorRun?.frozen_input_json) {
+      try {
+        const priorFrozen = JSON.parse(priorRun.frozen_input_json) as {
+          sourceRefs?: FrozenSourceRef[];
+          frozenSourceRefs?: FrozenSourceRef[];
+          sourceScopeIds?: string[];
+          attachmentIds?: string[];
+          attachmentRefs?: FrozenAttachmentRef[];
+          imageSelections?: unknown[];
+        };
+        const priorRefs = priorFrozen.sourceRefs ?? priorFrozen.frozenSourceRefs;
+        if (effectiveSourceScopeIds.length === 0) {
+          if (Array.isArray(priorRefs) && priorRefs.length > 0) {
+            effectiveSourceScopeIds = priorRefs.map((r) => r.sourceId);
+            inheritedSourceRefs = priorRefs;
+          } else if (Array.isArray(priorFrozen.sourceScopeIds) && priorFrozen.sourceScopeIds.length > 0) {
+            effectiveSourceScopeIds = priorFrozen.sourceScopeIds;
+          }
+        }
+        if (Array.isArray(priorFrozen.attachmentIds)) {
+          inheritedAttachmentIds = priorFrozen.attachmentIds;
+        }
+        if (Array.isArray(priorFrozen.attachmentRefs)) {
+          inheritedAttachmentRefs = priorFrozen.attachmentRefs;
+        }
+        if (Array.isArray(priorFrozen.imageSelections) && priorFrozen.imageSelections.length > 0) {
+          inheritedImageSelections = priorFrozen.imageSelections;
+        }
+      } catch {
+        // Ignore malformed legacy JSON; proceed with explicit request inputs.
+      }
+    }
+  }
+
+  // Validate, deduplicate, and freeze immutable source versions once across both sides.
+  const sourceRes = resolveFrozenSources(ctx, {
+    chatId: branch.chat_id,
+    projectId: chat.project_id,
+    sourceScopeIds: effectiveSourceScopeIds,
+  });
+  if (!sourceRes.ok) {
+    return { ok: false, outcome: sourceRes.outcome, message: sourceRes.message, details: sourceRes.details };
+  }
+
+  // If we inherited exact frozen versions from the originating user message, preserve them
+  // whenever those snapshots are still present and belong to the authorized sources.
+  let frozenSourceRefs = sourceRes.refs;
+  if (inheritedSourceRefs && inheritedSourceRefs.length > 0) {
+    const inheritedBySource = new Map(inheritedSourceRefs.map((r) => [r.sourceId, r.versionId]));
+    frozenSourceRefs = sourceRes.refs.map((ref) => {
+      const priorVer = inheritedBySource.get(ref.sourceId);
+      if (priorVer && ctx.sources.getSnapshot(priorVer)) {
+        return { sourceId: ref.sourceId, versionId: priorVer };
+      }
+      return ref;
+    });
+  }
+  const frozenSourceIds = frozenSourceRefs.map((s) => s.sourceId);
+  const frozenSourceVersionIds = frozenSourceRefs.map((s) => s.versionId);
+
+  const budget = defaultBudgetFor("chat");
+  const sideSpecs = [
+    { connectionId: body.connectionAId, modelId: body.modelAId, connection: connA },
+    { connectionId: body.connectionBId, modelId: body.modelBId, connection: connB },
+  ] as const;
+
+  type EffortOk = Extract<ReturnType<typeof resolveModelEffort>, { ok: true }>;
+  const resolvedSides: Array<{
+    connectionId: string;
+    modelId: string;
+    effortSelection: EffortOk["selection"];
+    resolution: EffortOk["resolution"];
+  }> = [];
+
+  for (const side of sideSpecs) {
+    const res = resolveModelEffort({
+      db: ctx.db,
+      connectionId: side.connectionId,
+      modelId: side.modelId,
+      connectionKind: (side.connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+      requestedEffort: body.effort,
+      detail: body.detail ?? "adaptive",
+      workScope: "chat",
+      responseAllowance: null,
+      evidenceInScope: frozenSourceIds.length > 0,
+    });
+    if (!res.ok) {
+      return { ok: false, outcome: "unprocessable", message: res.message, details: { code: res.code, modelId: side.modelId } };
+    }
+    resolvedSides.push({
+      connectionId: side.connectionId,
+      modelId: side.modelId,
+      effortSelection: res.selection,
+      resolution: res.resolution,
+    });
+  }
+
+  const tx = ctx.db.transaction(() => {
+    const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
+    for (const side of resolvedSides) {
+      // Isolated sibling branch sharing the same parent snapshot.
+      const sibling = repo.createBranch(branch.chat_id, branch.id, parentMessageId);
+      const userMessage = repo.appendMessage({
+        chatId: branch.chat_id,
+        branchId: sibling.id,
+        parentMessageId,
+        role: "user",
+        content: body.text,
+        status: "complete",
+        settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: "chat", compare: true },
+      });
+      const run = repo.createRun({
+        chatId: branch.chat_id,
+        branchId: sibling.id,
+        parentMessageId: userMessage.id,
+        workScope: "chat",
+        connectionId: side.connectionId,
+        modelId: side.modelId,
+        budget,
+        frozenInput: {
+          text: body.text,
+          attachmentIds: inheritedAttachmentIds,
+          attachmentRefs: inheritedAttachmentRefs,
+          sourceScopeIds: frozenSourceIds,
+          sourceRefs: frozenSourceRefs,
+          sourceVersionIds: frozenSourceVersionIds,
+          ...(inheritedImageSelections ? { imageSelections: inheritedImageSelections } : {}),
+          effortSelection: side.effortSelection,
+          detail: side.resolution.effectiveDetail,
+          workScope: "chat",
+          liveTools: body.liveTools,
+        },
+      });
+      const assistantMessage = repo.appendMessage({
+        chatId: branch.chat_id,
+        branchId: sibling.id,
+        parentMessageId: userMessage.id,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        settings: {
+          effort: side.resolution.effective,
+          detail: side.resolution.effectiveDetail,
+          workScope: "chat",
+          model: side.modelId,
+          connectionId: side.connectionId,
+          compare: true,
+        },
+      });
+      ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
+      repo.setBranchHead(sibling.id, assistantMessage.id);
+      runs.push({
+        runId: run.id,
+        messageId: assistantMessage.id,
+        branchId: sibling.id,
+        connectionId: side.connectionId,
+        modelId: side.modelId,
+      });
+    }
+    const response = { runs, resolution: resolvedSides[0]!.effortSelection, liveTools: body.liveTools };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return { runs, response };
+  });
+
+  const committed = tx();
+  for (const r of committed.runs) ctx.enqueueRun(r.runId);
+  return { ok: true, status: 200, response: committed.response, runIds: committed.runs.map((r) => r.runId) };
+}

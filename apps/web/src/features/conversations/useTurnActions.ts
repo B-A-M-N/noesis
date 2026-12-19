@@ -1,0 +1,399 @@
+import { useCallback } from "react";
+import type { Message } from "@noesis/contracts";
+import { api, ApiError } from "../../api.js";
+import type { ComposerSubmitPayload, ComposerSubmitResult } from "../composer/Composer.js";
+import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
+
+export interface PendingSelectionItem {
+  selectionId: string;
+  revisionId: string;
+  parentAttachmentId: string | null;
+  label: string;
+  delivery: "crop" | "crop_and_overview" | "full";
+}
+
+export interface TurnActionsDeps {
+  activeChatId: string | null;
+  activeBranchId: string | null;
+  activeProjectId: string | null;
+  activeRunId: string | null;
+  runStateVersion: number;
+  messages: Message[];
+  hasConnection: boolean;
+  selectedModelRow: ModelCatalogRow | null;
+  pickedSourceIds: string[];
+  pendingImageSelections: PendingSelectionItem[];
+  computeEffectiveAttachmentIds: (rawIds: string[]) => string[];
+  clearPendingImageSelections: () => void;
+  lazyChatRef: React.MutableRefObject<{ chatId: string; branchId: string | null } | null>;
+  getActiveRunId: () => string | null;
+  nav: { currentGeneration: () => number; isCurrent: (gen: number) => boolean };
+  syncUrl: (chatId: string | null, branchId: string | null, projectId: string | null) => void;
+  loadChat: (chatId: string, branchId?: string, pushUrl?: boolean) => Promise<void>;
+  refreshChats: () => Promise<void>;
+  subscribeToRun: (
+    runId: string,
+    messageId: string,
+    stateVersion?: number,
+    scope?: { chatId: string; branchId: string | null },
+  ) => void;
+  patchState: (updater: (prev: {
+    activeChatId: string | null;
+    activeBranchId: string | null;
+    messages: Message[];
+    branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
+    runState: string;
+    activeRunId: string | null;
+    sidePanel: null | "context" | "documents";
+    activeDocId: string | null;
+    error: string | null;
+  }) => Partial<{
+    activeChatId: string | null;
+    activeBranchId: string | null;
+    messages: Message[];
+    branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
+    runState: string;
+    activeRunId: string | null;
+    sidePanel: null | "context" | "documents";
+    activeDocId: string | null;
+    error: string | null;
+  }>) => void;
+}
+
+/**
+ * Owns all turn-level mutations (submit, stop, cancel child, compare, branch,
+ * fork, regenerate, continue, edit-resend, save-as-document), guarded by the
+ * monotonic navigation generation so delayed acknowledgements cannot corrupt a
+ * newer active view.
+ */
+export function useTurnActions(deps: TurnActionsDeps) {
+  const {
+    activeChatId,
+    activeBranchId,
+    activeProjectId,
+    activeRunId,
+    runStateVersion,
+    messages,
+    hasConnection,
+    selectedModelRow,
+    pickedSourceIds,
+    pendingImageSelections,
+    computeEffectiveAttachmentIds,
+    clearPendingImageSelections,
+    lazyChatRef,
+    getActiveRunId,
+    nav,
+    syncUrl,
+    loadChat,
+    refreshChats,
+    subscribeToRun,
+    patchState,
+  } = deps;
+
+  const handleSubmit = useCallback(
+    async (payload: ComposerSubmitPayload): Promise<ComposerSubmitResult> => {
+      if (hasConnection && !selectedModelRow) {
+        const message = "Choose a model in the header before sending.";
+        patchState(() => ({ error: message }));
+        return { outcome: "rejected", message };
+      }
+      if (!selectedModelRow) {
+        const message = "Select a configured model before sending.";
+        patchState(() => ({ error: message }));
+        return { outcome: "rejected", message };
+      }
+      patchState(() => ({ error: null }));
+      const submitGen = nav.currentGeneration();
+
+      let targetChatId = activeChatId;
+      let targetBranchId = activeBranchId;
+      if (!targetChatId) {
+        if (lazyChatRef.current) {
+          targetChatId = lazyChatRef.current.chatId;
+          targetBranchId = lazyChatRef.current.branchId;
+        } else {
+          try {
+            const created = await api.createChat("New chat", false, activeProjectId);
+            targetChatId = created.chat.id;
+            const detail = await api.getChat(targetChatId);
+            targetBranchId = detail.activeBranchId ?? detail.branches[0]?.id ?? null;
+            if (!nav.isCurrent(submitGen)) {
+              return { outcome: "rejected", message: "Navigation superseded" };
+            }
+            lazyChatRef.current = { chatId: targetChatId, branchId: targetBranchId };
+            patchState(() => ({
+              activeChatId: targetChatId,
+              activeBranchId: targetBranchId,
+              branches: detail.branches,
+            }));
+            syncUrl(targetChatId, targetBranchId, activeProjectId);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (nav.isCurrent(submitGen)) patchState(() => ({ error: message }));
+            return { outcome: "rejected", message };
+          }
+        }
+      }
+
+      try {
+        const head = messages.length > 0 ? messages[messages.length - 1]!.id : null;
+        const hasCropSelections = pendingImageSelections.length > 0;
+        const effectiveAttachmentIds = computeEffectiveAttachmentIds(payload.attachmentIds);
+        const res = await api.submitTurn(targetChatId, {
+          text: payload.text,
+          branchId: targetBranchId ?? undefined,
+          expectedHeadMessageId: head,
+          effort: payload.effort === "auto" ? undefined : payload.effort,
+          detail: payload.detail,
+          workScope: payload.workScope,
+          attachmentIds: effectiveAttachmentIds,
+          imageSelections: pendingImageSelections.map((s) => ({
+            selectionId: s.selectionId,
+            revisionId: s.revisionId,
+            delivery: s.delivery,
+          })),
+          sourceScopeIds: pickedSourceIds,
+          subagents: { enabled: payload.useSubagents },
+          modelRefId: selectedModelRow.id,
+          idempotencyKey: payload.idempotencyKey,
+        });
+        lazyChatRef.current = null;
+        void refreshChats();
+        if (!nav.isCurrent(submitGen)) {
+          return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
+        }
+        if (hasCropSelections) clearPendingImageSelections();
+        patchState((s) => ({
+          activeChatId: targetChatId,
+          messages: s.messages.some((m) => m.id === res.userMessageId)
+            ? s.messages
+            : [
+                ...s.messages,
+                {
+                  id: res.userMessageId,
+                  chatId: targetChatId!,
+                  branchId: res.branchId ?? s.activeBranchId ?? "",
+                  parentId: null,
+                  role: "user",
+                  content: payload.text,
+                  status: "complete",
+                  createdAt: new Date().toISOString(),
+                } as Message,
+              ],
+          activeBranchId: res.branchId ?? s.activeBranchId,
+        }));
+        subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
+          chatId: targetChatId,
+          branchId: res.branchId ?? targetBranchId,
+        });
+        return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(message);
+        if (nav.isCurrent(submitGen)) patchState(() => ({ error: message }));
+        return uncertain
+          ? { outcome: "uncertain", message, resolvedBranchId: targetBranchId }
+          : { outcome: "rejected", message, resolvedBranchId: targetBranchId };
+      }
+    },
+    [
+      activeChatId,
+      activeBranchId,
+      activeProjectId,
+      messages,
+      hasConnection,
+      selectedModelRow,
+      pickedSourceIds,
+      pendingImageSelections,
+      computeEffectiveAttachmentIds,
+      clearPendingImageSelections,
+      lazyChatRef,
+      nav,
+      syncUrl,
+      refreshChats,
+      subscribeToRun,
+      patchState,
+    ],
+  );
+
+  const handleStop = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      await api.runAction(activeRunId, { action: "cancel", expectedStateVersion: runStateVersion });
+      patchState(() => ({ runState: "cancelled", activeRunId: null }));
+    } catch (err) {
+      patchState(() => ({ runState: "idle", activeRunId: null }));
+      if (activeChatId) void loadChat(activeChatId, activeBranchId ?? undefined, false);
+      if (!(err instanceof ApiError)) patchState(() => ({ error: String(err) }));
+    }
+  }, [activeRunId, runStateVersion, activeChatId, activeBranchId, loadChat, patchState]);
+
+  const handleCancelChild = useCallback(async (childRunId: string) => {
+    try {
+      const r = await api.getRun(childRunId);
+      await api.runAction(childRunId, { action: "cancel", expectedStateVersion: r.run.stateVersion });
+    } catch {
+      // Child may already be terminal.
+    }
+  }, []);
+
+  const handleSaveAsDocument = useCallback(
+    async (assistantMessageId: string, content: string) => {
+      if (!activeChatId || !activeBranchId) return;
+      try {
+        const title = content.split("\n")[0]?.replace(/^#+\s*/, "").slice(0, 80) || "Saved document";
+        const res = await api.createDocument({
+          chatId: activeChatId,
+          branchId: activeBranchId,
+          title,
+          format: "custom",
+          author: "model",
+          sourceMessageIds: [assistantMessageId],
+        });
+        patchState(() => ({ sidePanel: "documents", activeDocId: String(res.document["id"]) }));
+      } catch (err) {
+        patchState(() => ({ error: String(err) }));
+      }
+    },
+    [activeChatId, activeBranchId, patchState],
+  );
+
+  const handleEditResend = useCallback(
+    async (userMessageId: string, newText: string): Promise<boolean> => {
+      if (!activeChatId || !selectedModelRow) return false;
+      const gen = nav.currentGeneration();
+      try {
+        const res = await api.submitTurn(activeChatId, {
+          text: newText,
+          branchId: activeBranchId ?? undefined,
+          editMessageId: userMessageId,
+          modelRefId: selectedModelRow.id,
+          idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        });
+        if (!nav.isCurrent(gen)) return true;
+        await loadChat(activeChatId, res.branchId);
+        if (getActiveRunId() !== res.runId) {
+          subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
+            chatId: activeChatId,
+            branchId: res.branchId ?? activeBranchId,
+          });
+        }
+        return true;
+      } catch (err) {
+        if (nav.isCurrent(gen)) patchState(() => ({ error: String(err) }));
+        return false;
+      }
+    },
+    [activeChatId, activeBranchId, selectedModelRow, nav, loadChat, getActiveRunId, subscribeToRun, patchState],
+  );
+
+  const handleCompare = useCallback(
+    async (
+      userMessageId: string,
+      left: { connectionId: string; modelId: string },
+      right: { connectionId: string; modelId: string },
+    ) => {
+      if (!activeChatId || !activeBranchId) return;
+      const targetMsg = messages.find((m) => m.id === userMessageId);
+      if (!targetMsg) return;
+      const gen = nav.currentGeneration();
+      try {
+        const res = await api.compareTurn({
+          branchId: activeBranchId,
+          parentMessageId: targetMsg.parentId ?? null,
+          sourceMessageId: targetMsg.id,
+          text: targetMsg.content,
+          connectionAId: left.connectionId,
+          modelAId: left.modelId,
+          connectionBId: right.connectionId,
+          modelBId: right.modelId,
+          idempotencyKey: `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        });
+        if (!nav.isCurrent(gen)) return;
+        const firstBranch = res.runs[0]?.branchId;
+        if (firstBranch) {
+          await loadChat(activeChatId, firstBranch, true);
+        }
+      } catch (err) {
+        if (nav.isCurrent(gen)) {
+          patchState(() => ({ error: err instanceof Error ? err.message : String(err) }));
+        }
+      }
+    },
+    [activeChatId, activeBranchId, messages, nav, loadChat, patchState],
+  );
+
+  const handleBranch = useCallback(
+    async (msgId: string) => {
+      if (!activeChatId) return;
+      try {
+        const r = await api.branchFrom(activeChatId, msgId, `branch_${Date.now()}`, "branch");
+        await loadChat(activeChatId, r.branchId);
+      } catch (err) {
+        patchState(() => ({ error: String(err) }));
+      }
+    },
+    [activeChatId, loadChat, patchState],
+  );
+
+  const handleFork = useCallback(
+    async (msgId: string) => {
+      if (!activeChatId) return;
+      try {
+        const r = await api.branchFrom(activeChatId, msgId, `fork_${Date.now()}`, "fork");
+        await refreshChats();
+        await loadChat(r.chatId, r.branchId);
+      } catch (err) {
+        patchState(() => ({ error: String(err) }));
+      }
+    },
+    [activeChatId, refreshChats, loadChat, patchState],
+  );
+
+  const handleRegenerate = useCallback(
+    async (assistantId: string) => {
+      if (!activeChatId) return;
+      const idx = messages.findIndex((m) => m.id === assistantId);
+      const userMsg = messages.slice(0, idx).reverse().find((m) => m.role === "user");
+      if (!userMsg) return;
+      try {
+        const r = await api.regenerate(activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId);
+        await loadChat(activeChatId, r.branchId);
+        subscribeToRun(r.runId, r.messageId);
+      } catch (err) {
+        patchState(() => ({ error: String(err) }));
+      }
+    },
+    [activeChatId, messages, loadChat, subscribeToRun, patchState],
+  );
+
+  const handleContinue = useCallback(
+    async (assistantId: string) => {
+      if (!activeChatId) return;
+      try {
+        const r = await api.continueMessage(activeChatId, assistantId, `cont_${Date.now()}`, {
+          branchId: activeBranchId,
+          expectedHeadMessageId: assistantId,
+        });
+        await loadChat(activeChatId, r.branchId);
+        subscribeToRun(r.runId, r.messageId);
+      } catch (err) {
+        patchState(() => ({ error: String(err) }));
+      }
+    },
+    [activeChatId, activeBranchId, loadChat, subscribeToRun, patchState],
+  );
+
+  return {
+    handleSubmit,
+    handleStop,
+    handleCancelChild,
+    handleSaveAsDocument,
+    handleEditResend,
+    handleCompare,
+    handleBranch,
+    handleFork,
+    handleRegenerate,
+    handleContinue,
+  };
+}

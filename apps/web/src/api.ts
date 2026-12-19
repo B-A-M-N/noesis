@@ -1,4 +1,4 @@
-import { RUN_EVENT_TYPES, type Chat, type Message, type RunEvent, type RunView, type EffortSelection } from "@noesis/contracts";
+import { RUN_EVENT_TYPES, type ProviderPreset, type Chat, type Message, type RunEvent, type RunView, type EffortSelection } from "@noesis/contracts";
 
 const BASE = "/api/v1";
 
@@ -68,6 +68,7 @@ export interface ChatDetailResponse {
   messages: Message[];
   activeBranchId?: string;
   headMessageId?: string | null;
+  branchModelRefId?: string | null;
   activeRun?: ActiveRunDescriptor | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
@@ -177,7 +178,7 @@ export const api = {
   updateConnection: (id: string, patch: Record<string, unknown>) =>
     request<{ connection: Record<string, unknown> }>(`/connections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteConnection: (id: string) => request<{ ok: boolean }>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  listProviderPresets: () => request<{ presets: Array<{ id: string; label: string; kind: string; baseUrl: string; requiresKey: boolean; local: boolean; hint: string }> }>("/provider-presets"),
+  listProviderPresets: () => request<{ presets: ProviderPreset[] }>("/provider-presets"),
   testConnection: (body: Record<string, unknown>) => request<{ ok: boolean; models?: string[]; error?: string; inferenceTested?: boolean }>("/connections/test", { method: "POST", body: JSON.stringify(body) }),
   saveConnectionModels: (id: string, body: Record<string, unknown>) =>
     request<{ ok: boolean; defaultModelId: string | null }>(`/connections/${encodeURIComponent(id)}/models`, { method: "POST", body: JSON.stringify(body) }),

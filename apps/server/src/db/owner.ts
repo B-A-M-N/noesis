@@ -1,0 +1,70 @@
+import type Database from "better-sqlite3";
+import { newId } from "@noesis/sources/util";
+import { hashSetupSecret } from "../auth/password.js";
+
+export class OwnerStore {
+  constructor(private readonly db: Database.Database) {}
+
+  isBootstrapped(): boolean {
+    const row = this.db.prepare("SELECT bootstrapped FROM setup_state WHERE id = 1").get() as { bootstrapped: number } | undefined;
+    return row != null && row.bootstrapped === 1;
+  }
+
+  getSetupSecretHash(): string | null {
+    const row = this.db.prepare("SELECT setup_secret_hash FROM setup_state WHERE id = 1").get() as { setup_secret_hash: string | null } | undefined;
+    return row?.setup_secret_hash ?? null;
+  }
+
+  markBootstrapped(setupSecretHash: string | null): void {
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO setup_state (id, setup_secret_hash, bootstrapped, created_at) VALUES (1, ?, 1, ?)
+       ON CONFLICT(id) DO UPDATE SET setup_secret_hash = excluded.setup_secret_hash, bootstrapped = 1`,
+    ).run(setupSecretHash, now);
+  }
+
+  ensureSetupSecretIssued(): string | null {
+    if (this.isBootstrapped()) return null;
+    const existing = this.getSetupSecretHash();
+    if (existing != null) return null;
+    const secret = `noesis-setup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 18)}${Math.random().toString(36).slice(2, 18)}`;
+    const hash = hashSetupSecret(secret);
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO setup_state (id, setup_secret_hash, bootstrapped, created_at) VALUES (1, ?, 0, ?)
+       ON CONFLICT(id) DO UPDATE SET setup_secret_hash = excluded.setup_secret_hash`,
+    ).run(hash, now);
+    return secret;
+  }
+
+  createUser(passwordHash: string, passwordSalt: string): string {
+    const id = newId("user");
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(id, passwordHash, passwordSalt, now, now);
+    this.db.prepare("INSERT INTO settings (user_id, updated_at) VALUES (?, ?)").run(id, now);
+    return id;
+  }
+
+  getPrimaryUser(): { id: string; password_hash: string; password_salt: string } | null {
+    const row = this.db.prepare("SELECT id, password_hash, password_salt FROM users ORDER BY created_at ASC LIMIT 1").get() as
+      | { id: string; password_hash: string; password_salt: string }
+      | undefined;
+    return row ?? null;
+  }
+
+  findByIdempotency(userId: string, key: string): { request_digest: string; response_json: string } | null {
+    return this.db
+      .prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?")
+      .get(userId, key) as { request_digest: string; response_json: string } | null;
+  }
+
+  saveIdempotency(userId: string, key: string, digest: string, response: unknown): void {
+    this.db
+      .prepare(
+        "INSERT INTO idempotency (id, user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(newId("idem"), userId, key, digest, JSON.stringify(response), new Date().toISOString());
+  }
+}

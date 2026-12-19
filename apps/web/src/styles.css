@@ -456,6 +456,9 @@ button {
 .code-copy-btn:hover { background: var(--surface-2); color: var(--fg); }
 
 .code-block-body {
+  --code-fs: 13.5px;
+  --code-lh: 1.6;
+  --code-pad-y: 14px;
   display: flex;
   align-items: stretch;
   overflow-x: auto;
@@ -464,11 +467,11 @@ button {
 
 .code-line-numbers {
   flex: none;
-  padding: 14px 10px 14px 12px;
+  padding: var(--code-pad-y) 10px var(--code-pad-y) 12px;
   text-align: right;
   font-family: var(--mono);
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: var(--code-fs);
+  line-height: var(--code-lh);
   color: var(--text-muted);
   border-right: 1px solid var(--border);
   user-select: none;
@@ -481,11 +484,11 @@ button {
   background: var(--code-bg);
   color: var(--code-fg);
   margin: 0;
-  padding: 14px 16px;
+  padding: var(--code-pad-y) 16px;
   overflow-x: visible;
   font-family: var(--mono);
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: var(--code-fs);
+  line-height: var(--code-lh);
 }
 
 .message-content code {
@@ -666,6 +669,7 @@ button {
   border-radius: 14px;
   padding: 10px;
   min-width: 240px;
+  max-width: calc(100vw - 24px);
   box-shadow: 0 10px 36px rgba(0, 0, 0, 0.3);
 }
 
@@ -1061,7 +1065,8 @@ button {
     border-radius: 18px;
   }
   .message-content { font-size: 15px; line-height: 1.55; }
-  .message-content pre { font-size: 12.5px; padding: 12px; }
+  .code-block-body { --code-fs: 12.5px; --code-pad-y: 12px; }
+  .message-content pre { padding: var(--code-pad-y) 12px; }
   .message-actions { opacity: 1; }
   .composer-bar {
     padding: 6px 10px max(8px, env(safe-area-inset-bottom));

@@ -257,3 +257,24 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `Noesis-f274464` image regression kit (`image-regression/run.sh`): 6/6 scripts exit 0 (`journey`, `retry`, `state`, `fence`, `settings`, `preview`)
   - Owner `Noesis-32554ce` probes: 3/3 exit 0 (`stream`, `regenerate`, `check`)
 - **Exclusions**: Real physical phone keyboard testing (emulated Chromium viewports only), `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, live provider credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
+
+### 2026-12-18 (Release Review `8560b87` Remediation)
+- **Compare freezing, `liveTools: false`, and browser Compare URL/evidence**:
+  - Extracted `apps/server/src/conversations/compare.ts` and `apps/server/src/routes/compare.ts` from `routes.ts`. Compare now writes canonical `sourceRefs`, `sourceVersionIds`, `sourceScopeIds`, and `liveTools` into `frozen_input_json`, and `resolveFrozenSourceRefs` normalizes legacy `frozenSourceRefs` at the read boundary.
+  - Added `includeExternalTools` to `resolveTurnTools` (`apps/server/src/runs/tools.ts`) and enforced `frozen.liveTools !== false` in `apps/server/src/runs/execute-turn.ts` so `liveTools: false` omits external MCP definitions and refuses unsolicited tool execution.
+  - Added optional `sourceMessageId` to `CompareRequest` (`packages/contracts/src/api.ts`), inherited originating user turn frozen evidence/attachments/selections in `submitCompareTurn`, and updated `App.tsx` `onCompare` to pass `sourceMessageId` and navigate with URL sync (`loadChat(activeChatId, firstBranch, true)`).
+- **Navigation generation guard & versioned branch drafts**:
+  - Extracted `apps/web/src/hooks/useConversationNavigation.ts` (memoized monotonic `viewGen`) and guarded `loadChat`, `handleSubmit`, `onSelectProject`, `popstate`, and `onLogout` in `App.tsx` so delayed `GET` or `202` responses from an earlier chat cannot overwrite a newer active view.
+  - Extracted `apps/web/src/hooks/useBranchDraft.ts` with `(projectId, chatId, branchId)` scope isolation, flush-on-branch-leave before the 500ms debounce, versioned `updateDraft` (used by typing, seeds, and preset insertion), and version-checked `clearAfterSubmit` so typing during an in-flight 202 never loses or cancels the newer draft's save timer.
+- **Branch model continuity & Settings isolation**:
+  - `GET /api/v1/chats/:id` now resolves and returns `branchModelRefId` from the active branch ancestry; `useModelPicker.ts` applies precedence `deliberate -> branchModel -> projectDefault -> saved/catalog default`.
+  - Split `SettingsPanel.tsx` into focused per-resource loaders (`loadConnectionsAndModels`, `loadMcp`, `loadMemories`, `loadPresets`, `loadSubagents`, `loadUsage`) so saving a preset or capability never resets unsaved Subagents form state.
+  - Loaded owner `settings.subagents_json.enabledByDefault` on bootstrap and after Settings saves, wired `subagentsDefaultEnabled` into `Composer.tsx` with inherited-vs-override state.
+- **Document conflict guard & mobile surface**:
+  - Guarded `Reload latest` and `selectRevision` in `DocumentPanel.tsx` with explicit discard confirmation (`window.confirm`) when `dirty` is true.
+  - Rendered active Composer popovers (`.reasoning-popover`, `.scope-popover`, `.presets-popover`) as direct children of `.composer` outside horizontally scrolling `.composer-controls` so they are never clipped at `360px`.
+  - Unified `.code-line-numbers` and `.code-block pre` typography/padding via `--code-fs`, `--code-lh`, `--code-pad-y` custom properties on `.code-block-body` across desktop and `≤640px`.
+  - Separated mobile drawer open/close from desktop rail collapse in `Sidebar.tsx` (`if (collapsed && !open)`, closing the drawer on mobile Collapse so Settings stays reachable on reopen).
+- **Permanent regressions & deterministic Continue test**:
+  - Refactored `tests/integration/addendum-b.test.ts` Continue test to use a controlled loopback streaming peer returning `finish_reason: "length"` instead of port 9 + direct SQL mutation.
+  - Added `tests/integration/review-8560b87-regressions.test.ts` and `tests/e2e/review-8560b87.spec.ts`.

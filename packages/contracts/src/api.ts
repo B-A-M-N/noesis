@@ -139,6 +139,8 @@ export const ProviderPreset = z.object({
   hint: z.string(),
 });
 
+export type ProviderPreset = z.infer<typeof ProviderPreset>;
+
 export const SaveModelCatalogRequest = z.object({
   modelIds: z.array(z.string().min(1).max(200)).max(500),
   defaultModelId: z.string().min(1).max(200).nullable().optional(),
@@ -269,6 +271,8 @@ export const EffortPreferenceRequest = z.object({
 export const CompareRequest = z.object({
   parentMessageId: ID.nullable(),
   branchId: ID.nullable(),
+  /** Optional originating user message ID whose frozen evidence/attachments should be preserved. */
+  sourceMessageId: ID.optional(),
   text: z.string().min(1).max(100_000),
   connectionAId: ID,
   modelAId: z.string(),

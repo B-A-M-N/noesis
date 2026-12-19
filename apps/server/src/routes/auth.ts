@@ -1,0 +1,64 @@
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { BootstrapRequest, LoginRequest } from "@noesis/contracts";
+import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
+import { redactSecrets } from "../storage/vault.js";
+import { hashPassword, verifyPassword, hashSetupSecret } from "../auth/password.js";
+import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "../auth/sessions.js";
+import { conflict, forbidden, unauthorized, validate } from "./http.js";
+
+export function registerAuthRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db">,
+  repo: Repository,
+  currentUser: (request: FastifyRequest) => string,
+): void {
+  app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
+
+  app.post("/api/v1/bootstrap", async (request, reply) => {
+    if (repo.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
+    const body = validate(BootstrapRequest, request.body, reply);
+    if (!body) return;
+    const storedHash = repo.getSetupSecretHash();
+    if (storedHash == null || hashSetupSecret(body.setupSecret) !== storedHash) {
+      return forbidden(reply, "Setup secret does not match the one issued at first start (see the server log)");
+    }
+    const { hash, salt } = hashPassword(body.password);
+    const userId = repo.createUser(hash, salt);
+    repo.markBootstrapped(storedHash);
+    const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
+    setSessionCookie(reply, token, expiresAt);
+    return reply.code(201).send({ ok: true, userId });
+  });
+
+  app.post("/api/v1/login", async (request, reply) => {
+    const body = validate(LoginRequest, request.body, reply);
+    if (!body) return;
+    const user = repo.getPrimaryUser();
+    if (!user) return conflict(reply, "Instance not bootstrapped");
+    if (!verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt })) {
+      return unauthorized(reply, "Invalid password");
+    }
+    const { token, expiresAt } = createSession(ctx.db, user.id, request.headers["user-agent"] ?? null);
+    setSessionCookie(reply, token, expiresAt);
+    return { ok: true, userId: user.id };
+  });
+
+  app.post("/api/v1/logout", async (request, reply) => {
+    const token = getSessionToken(request);
+    if (token) {
+      const s = resolveSession(ctx.db, token);
+      if (s) revokeSession(ctx.db, s.sessionId);
+    }
+    clearSessionCookie(reply);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/sessions", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db
+      .prepare("SELECT id, created_at, last_used_at, expires_at, user_agent, revoked_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC")
+      .all(userId) as Array<Record<string, unknown>>;
+    return { sessions: rows.map(redactSecrets) };
+  });
+}

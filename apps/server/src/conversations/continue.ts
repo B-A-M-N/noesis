@@ -1,0 +1,184 @@
+import { createHash } from "node:crypto";
+import type { z } from "zod";
+import type { ConnectionKind, ContinueRequest } from "@noesis/contracts";
+import { defaultBudgetFor } from "@noesis/runtime";
+import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
+import { resolveModelEffort } from "./resolve-model-settings.js";
+
+function digest(obj: unknown): string {
+  return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+export type ContinueOutcome =
+  | { ok: true; status: 202; response: Record<string, unknown> }
+  | { ok: false; outcome: "not_found" | "conflict" | "unprocessable"; message: string; details?: Record<string, unknown> };
+
+export function submitContinueTurn(
+  ctx: Pick<ServerContext, "db" | "enqueueRun">,
+  repo: Repository,
+  chatId: string,
+  userId: string,
+  body: z.infer<typeof ContinueRequest>,
+): ContinueOutcome {
+  const chat = repo.getChat(chatId);
+  if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
+
+  const requestDigest = digest({ op: "continue", chatId, body });
+  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  if (existing) {
+    if (existing.request_digest === requestDigest) {
+      return { ok: true, status: 202, response: JSON.parse(existing.response_json) as Record<string, unknown> };
+    }
+    return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
+  }
+
+  const assistant = repo.getMessage(body.assistantMessageId);
+  if (!assistant || assistant.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "Assistant message not found" };
+  if (assistant.role !== "assistant") return { ok: false, outcome: "unprocessable", message: "Continue requires an assistant message" };
+  if (assistant.status === "streaming") return { ok: false, outcome: "conflict", message: "Cannot continue an active streaming message" };
+
+  const settings = (assistant.settings_json ? JSON.parse(assistant.settings_json) : {}) as Record<string, unknown>;
+  const resumableStatus =
+    assistant.status === "partial" ||
+    assistant.status === "cancelled" ||
+    assistant.status === "interrupted" ||
+    settings["finishReason"] === "length";
+  if (!resumableStatus) {
+    return { ok: false, outcome: "unprocessable", message: "Only partial, interrupted, or cancelled answers can be continued" };
+  }
+
+  const branchId = body.branchId ?? assistant.branch_id;
+  const branch = repo.getBranch(branchId);
+  if (!branch || branch.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "Branch not found" };
+  if (body.expectedHeadMessageId && branch.head_message_id !== body.expectedHeadMessageId) {
+    return {
+      ok: false,
+      outcome: "conflict",
+      message: "Branch head changed; reload before continuing",
+      details: { expectedHead: body.expectedHeadMessageId, actualHead: branch.head_message_id },
+    };
+  }
+  if (branch.head_message_id !== assistant.id) {
+    return {
+      ok: false,
+      outcome: "conflict",
+      message: "Only the current branch tip can be continued; use Branch from this message for older answers",
+      details: { expectedHead: assistant.id, actualHead: branch.head_message_id },
+    };
+  }
+
+  const originalRun = ctx.db
+    .prepare("SELECT connection_id, model_id, budget_json, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
+    .get(assistant.id) as
+    | { connection_id: string | null; model_id: string | null; budget_json: string | null; frozen_input_json: string | null }
+    | undefined;
+  const originalFrozen = originalRun?.frozen_input_json
+    ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
+    : {};
+  const inheritedBudget = originalRun?.budget_json
+    ? { ...defaultBudgetFor("chat"), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
+    : defaultBudgetFor("chat");
+  const connectionId = (settings["connectionId"] as string | null | undefined) ?? originalRun?.connection_id ?? null;
+  const modelId = (settings["model"] as string | null | undefined) ?? originalRun?.model_id ?? null;
+  if (connectionId == null || modelId == null) {
+    return { ok: false, outcome: "unprocessable", message: "The partial answer has no resolvable model; select a model and retry" };
+  }
+  const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+  if (!connection || connection["enabled"] === 0) {
+    return { ok: false, outcome: "unprocessable", message: "The connection used for this answer is unavailable" };
+  }
+
+  const effortRes = resolveModelEffort({
+    db: ctx.db,
+    connectionId,
+    modelId,
+    connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+    detail: (settings["detail"] as "adaptive") ?? "adaptive",
+    workScope: "chat",
+    responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,
+    evidenceInScope: Array.isArray(originalFrozen["sourceScopeIds"]) && originalFrozen["sourceScopeIds"].length > 0,
+  });
+  if (!effortRes.ok) {
+    return { ok: false, outcome: "unprocessable", message: effortRes.message, details: { code: effortRes.code, modelId } };
+  }
+  const { selection: effortSelection, resolution } = effortRes;
+
+  const tx = ctx.db.transaction(() => {
+    const replay = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (replay) {
+      if (replay.request_digest === requestDigest) {
+        return { kind: "replayed" as const, response: JSON.parse(replay.response_json) as Record<string, unknown> };
+      }
+      return { kind: "idempotency_conflict" as const };
+    }
+    const freshBranch = repo.getBranch(branchId);
+    if (!freshBranch || freshBranch.head_message_id !== assistant.id) {
+      return { kind: "stale_head" as const, actualHead: freshBranch?.head_message_id ?? null };
+    }
+
+    const run = repo.createRun({
+      chatId,
+      branchId,
+      parentMessageId: assistant.id,
+      workScope: "chat",
+      connectionId,
+      modelId,
+      budget: inheritedBudget,
+      frozenInput: {
+        ...originalFrozen,
+        text: "",
+        continueOf: assistant.id,
+        prefix: assistant.content,
+        effortSelection,
+        detail: resolution.effectiveDetail,
+        workScope: "chat",
+      },
+    });
+    const continueMessage = repo.appendMessage({
+      chatId,
+      branchId,
+      parentMessageId: assistant.id,
+      role: "assistant",
+      content: "",
+      status: "streaming",
+      settings: {
+        effort: resolution.effective,
+        detail: resolution.effectiveDetail,
+        workScope: "chat",
+        model: modelId,
+        connectionId,
+        continues: assistant.id,
+      },
+    });
+    ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(continueMessage.id, run.id);
+    repo.setBranchHead(branchId, continueMessage.id);
+    const response = {
+      runId: run.id,
+      messageId: continueMessage.id,
+      branchId,
+      continues: assistant.id,
+      headMessageId: continueMessage.id,
+      stateVersion: run.state_version,
+      resolution: effortSelection,
+    };
+    repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+    return { kind: "accepted" as const, runId: run.id, response };
+  });
+
+  const committed = tx();
+  if (committed.kind === "replayed") return { ok: true, status: 202, response: committed.response };
+  if (committed.kind === "idempotency_conflict") {
+    return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
+  }
+  if (committed.kind === "stale_head") {
+    return {
+      ok: false,
+      outcome: "conflict",
+      message: "Branch head changed; reload before continuing",
+      details: { expectedHead: assistant.id, actualHead: committed.actualHead },
+    };
+  }
+  ctx.enqueueRun(committed.runId);
+  return { ok: true, status: 202, response: committed.response };
+}

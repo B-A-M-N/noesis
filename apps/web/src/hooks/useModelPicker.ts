@@ -19,7 +19,10 @@ export interface ModelCatalogRow {
  * value and persisted reference (never splitting on `:`), migrating legacy
  * `connection_id:model_id` localStorage entries once when unambiguous.
  */
-export function useModelPicker(projectDefaultModelRefId?: string | null) {
+export function useModelPicker(
+  projectDefaultModelRefId?: string | null,
+  branchModelRefId?: string | null,
+) {
   const [connectionsLoaded, setConnectionsLoaded] = useState(false);
   const [hasConnection, setHasConnection] = useState(false);
   const [models, setModels] = useState<ModelCatalogRow[]>([]);
@@ -85,13 +88,17 @@ export function useModelPicker(projectDefaultModelRefId?: string | null) {
     }
   }, []);
 
-  // Precedence: deliberate explicit pick -> valid project default -> saved/auto default.
+  // Precedence: deliberate explicit pick -> active branch model -> valid project default -> saved/auto default.
   const validDeliberate = deliberateModelId && models.some((m) => m.id === deliberateModelId) ? deliberateModelId : "";
+  const validBranchModel =
+    branchModelRefId && models.some((m) => m.id === branchModelRefId)
+      ? branchModelRefId
+      : "";
   const validProjectDefault =
     projectDefaultModelRefId && models.some((m) => m.id === projectDefaultModelRefId)
       ? projectDefaultModelRefId
       : "";
-  const selectedModelId = validDeliberate || validProjectDefault || autoSelectedModelId;
+  const selectedModelId = validDeliberate || validBranchModel || validProjectDefault || autoSelectedModelId;
   const selectedModelRow = models.find((m) => m.id === selectedModelId) ?? null;
 
   return {

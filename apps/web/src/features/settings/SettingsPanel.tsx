@@ -1,0 +1,100 @@
+import { useCallback, useEffect, useState } from "react";
+import { Connections } from "./Connections.js";
+import { Subagents } from "./Subagents.js";
+import { Memory } from "./Memory.js";
+import { MCP } from "./MCP.js";
+import { Usage } from "./Usage.js";
+
+interface SettingsPanelProps {
+  onClose: () => void;
+  onModelsChanged?: () => void;
+  onSettingsChanged?: () => void;
+}
+
+type Tab = "connections" | "subagents" | "memory" | "mcp" | "usage";
+
+/**
+ * Dialog shell composing the five independent settings tabs.
+ * Each tab owns its own form state and resource loader; keeping tabs mounted
+ * behind `hidden` guarantees switching tabs or mutating an unrelated resource
+ * never resets unsaved edits in another tab.
+ */
+export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged }: SettingsPanelProps) {
+  const [tab, setTab] = useState<Tab>("connections");
+  const [error, setError] = useState<string | null>(null);
+  const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
+
+  const handleError = useCallback((msg: string | null) => setError(msg), []);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, [onClose]);
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        background: "rgba(0,0,0,0.5)",
+        zIndex: 200,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
+    >
+      <div className="centered-card" style={{ maxWidth: 640, width: "100%", maxHeight: "85vh", overflowY: "auto", margin: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", marginBottom: 16 }}>
+          <h1 style={{ margin: 0, fontSize: 20 }}>Settings</h1>
+          <div style={{ flex: 1 }} />
+          <button className="icon-btn" onClick={onClose} aria-label="Close settings">✕</button>
+        </div>
+
+        <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
+          {(["connections", "subagents", "memory", "mcp", "usage"] as Tab[]).map((t) => (
+            <button
+              key={t}
+              className={`btn ${tab === t ? "primary" : "ghost"}`}
+              onClick={() => setTab(t)}
+            >
+              {t === "connections"
+                ? "Connections"
+                : t === "subagents"
+                  ? "Subagents"
+                  : t === "memory"
+                    ? "Memory & Presets"
+                    : t === "mcp"
+                      ? "MCP"
+                      : "Usage"}
+            </button>
+          ))}
+        </div>
+
+        {error && <div className="error-banner" role="alert">{error}</div>}
+
+        <div hidden={tab !== "connections"}>
+          <Connections onModelsChanged={onModelsChanged} onError={handleError} onModelRowsLoaded={setModelRows} />
+        </div>
+        <div hidden={tab !== "subagents"}>
+          <Subagents modelRows={modelRows} onSettingsChanged={onSettingsChanged} onError={handleError} />
+        </div>
+        <div hidden={tab !== "memory"}>
+          <Memory onError={handleError} />
+        </div>
+        <div hidden={tab !== "mcp"}>
+          <MCP onError={handleError} />
+        </div>
+        <div hidden={tab !== "usage"}>
+          <Usage />
+        </div>
+      </div>
+    </div>
+  );
+}

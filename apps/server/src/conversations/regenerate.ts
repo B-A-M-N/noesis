@@ -1,0 +1,187 @@
+import { createHash } from "node:crypto";
+import type { z } from "zod";
+import type { ConnectionKind, EffortRequest, RegenerateRequest, WorkScope } from "@noesis/contracts";
+import { defaultBudgetFor } from "@noesis/runtime";
+import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
+import { resolveModelEffort } from "./resolve-model-settings.js";
+
+function digest(obj: unknown): string {
+  return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+export type RegenerateOutcome =
+  | { ok: true; status: 202; response: Record<string, unknown> }
+  | { ok: false; outcome: "not_found" | "conflict" | "unprocessable"; message: string; details?: Record<string, unknown> };
+
+export function submitRegenerateTurn(
+  ctx: Pick<ServerContext, "db" | "enqueueRun">,
+  repo: Repository,
+  chatId: string,
+  userId: string,
+  body: z.infer<typeof RegenerateRequest>,
+): RegenerateOutcome {
+  const chat = repo.getChat(chatId);
+  if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
+
+  const requestDigest = digest({ op: "regenerate", chatId, body });
+  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  if (existing) {
+    if (existing.request_digest === requestDigest) {
+      return { ok: true, status: 202, response: JSON.parse(existing.response_json) as Record<string, unknown> };
+    }
+    return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
+  }
+
+  const userMessage = repo.getMessage(body.userMessageId);
+  if (!userMessage || userMessage.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "User message not found" };
+  if (userMessage.role !== "user") return { ok: false, outcome: "unprocessable", message: "Regeneration requires a user message" };
+
+  const sourceBranch = repo.getBranch(userMessage.branch_id);
+  if (!sourceBranch) return { ok: false, outcome: "not_found", message: "Branch not found" };
+
+  const originalRun = (
+    body.assistantMessageId
+      ? ctx.db
+          .prepare(
+            "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND assistant_message_id = ? LIMIT 1",
+          )
+          .get(chatId, body.assistantMessageId)
+      : ctx.db
+          .prepare(
+            "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(chatId, userMessage.id)
+  ) as
+    | {
+        connection_id: string | null;
+        model_id: string | null;
+        work_scope: string;
+        budget_json: string | null;
+        frozen_input_json: string | null;
+      }
+    | undefined;
+  const originalAssistant = (
+    body.assistantMessageId
+      ? ctx.db
+          .prepare("SELECT settings_json FROM messages WHERE chat_id = ? AND id = ? AND role = 'assistant' LIMIT 1")
+          .get(chatId, body.assistantMessageId)
+      : ctx.db
+          .prepare(
+            "SELECT settings_json FROM messages WHERE chat_id = ? AND parent_message_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(chatId, userMessage.id)
+  ) as { settings_json: string | null } | undefined;
+
+  const originalAssistantSettings = originalAssistant?.settings_json
+    ? (JSON.parse(originalAssistant.settings_json) as Record<string, unknown>)
+    : {};
+  const originalFrozen = originalRun?.frozen_input_json
+    ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
+    : {};
+  const userSettings = userMessage.settings_json
+    ? (JSON.parse(userMessage.settings_json) as Record<string, unknown>)
+    : {};
+
+  let connectionId =
+    body.connectionId ??
+    originalRun?.connection_id ??
+    (originalAssistantSettings["connectionId"] as string | null | undefined) ??
+    null;
+  let modelId =
+    body.modelId ??
+    originalRun?.model_id ??
+    (originalAssistantSettings["model"] as string | null | undefined) ??
+    null;
+
+  if (connectionId && !modelId) {
+    const connRow = repo.getConnection(connectionId) as Record<string, unknown> | null;
+    modelId = (connRow?.["default_model_id"] as string | null) ?? null;
+  }
+  if (!connectionId || !modelId) {
+    return { ok: false, outcome: "unprocessable", message: "No resolvable model for regeneration; select a model and retry" };
+  }
+  const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+  if (!connection || connection["enabled"] === 0) {
+    return { ok: false, outcome: "unprocessable", message: "The connection used for this turn is unavailable; select another model" };
+  }
+
+  const workScope = (originalRun?.work_scope ?? userSettings["workScope"] ?? "chat") as WorkScope;
+  const inheritedBudget = originalRun?.budget_json
+    ? { ...defaultBudgetFor(workScope), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
+    : defaultBudgetFor(workScope);
+  const detail = (originalFrozen["detail"] ?? userSettings["detail"] ?? "adaptive") as "adaptive" | "brief" | "standard" | "comprehensive";
+  const requestedEffort = (userSettings["effort"] as z.infer<typeof EffortRequest> | null | undefined) ?? undefined;
+  const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
+
+  const effortRes = resolveModelEffort({
+    db: ctx.db,
+    connectionId,
+    modelId,
+    connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+    requestedEffort,
+    detail,
+    workScope,
+    responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,
+    evidenceInScope: sourceScopeIds.length > 0,
+  });
+  if (!effortRes.ok) {
+    return { ok: false, outcome: "unprocessable", message: effortRes.message, details: { code: effortRes.code, modelId } };
+  }
+  const { selection: effortSelection, resolution } = effortRes;
+
+  const tx = ctx.db.transaction(() => {
+    const sibling = repo.createBranch(chatId, sourceBranch.id, userMessage.id);
+    const run = repo.createRun({
+      chatId,
+      branchId: sibling.id,
+      parentMessageId: userMessage.id,
+      workScope,
+      connectionId,
+      modelId,
+      budget: inheritedBudget,
+      frozenInput: {
+        ...originalFrozen,
+        text: userMessage.content,
+        effortSelection,
+        detail: resolution.effectiveDetail,
+        workScope,
+        regeneratedFrom: userMessage.id,
+      },
+    });
+    const assistantMessage = repo.appendMessage({
+      chatId,
+      branchId: sibling.id,
+      parentMessageId: userMessage.id,
+      role: "assistant",
+      content: "",
+      status: "streaming",
+      settings: {
+        effort: resolution.effective,
+        detail: resolution.effectiveDetail,
+        workScope,
+        model: modelId,
+        connectionId,
+        regenerated: true,
+      },
+    });
+    ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
+    repo.setBranchHead(sibling.id, assistantMessage.id);
+    repo.updateChat(chatId, { activeBranchId: sibling.id });
+    const response = {
+      runId: run.id,
+      messageId: assistantMessage.id,
+      branchId: sibling.id,
+      userMessageId: userMessage.id,
+      headMessageId: assistantMessage.id,
+      stateVersion: run.state_version,
+      resolution: effortSelection,
+    };
+    repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+    return { runId: run.id, response };
+  });
+
+  const committed = tx();
+  ctx.enqueueRun(committed.runId);
+  return { ok: true, status: 202, response: committed.response };
+}

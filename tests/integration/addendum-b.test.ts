@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createServer } from "node:http";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -161,22 +162,78 @@ describe("B: branch, fork, regenerate, continue", () => {
     expect(res.status).toBe(422);
   });
 
-  it("continue enqueues a run carrying the recorded prefix", async () => {
-    const { chatId } = await setupChatWithTurns();
-    const detail = await json(await api(`/api/v1/chats/${chatId}`));
-    const assistant = [...detail.messages].reverse().find((m: { id: string; role: string; status: string }) => m.role === "assistant");
-    // Mark the current branch tip partial so the flow resembles a stopped answer.
-    handles.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
-    const res = await api(`/api/v1/chats/${chatId}/continue`, {
-      method: "POST",
-      body: JSON.stringify({ assistantMessageId: assistant.id, idempotencyKey: "addb-cont-1" }),
+  it("continue enqueues a run carrying the recorded prefix from a deterministic length-limited answer", async () => {
+    const provider = createServer(async (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "PARTIAL_PREFIX_123" }, finish_reason: null }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "length" }] })}\n\n`,
+      );
+      res.end("data: [DONE]\n\n");
     });
-    expect(res.status).toBe(202);
-    const body = await json(res);
-    expect(body.continues).toBe(assistant.id);
-    const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
-    const frozen = JSON.parse(run.frozen_input_json);
-    expect(frozen.continueOf).toBe(assistant.id);
-    expect(frozen.prefix).toBe(assistant.content);
+    await new Promise<void>((r) => provider.listen(0, "127.0.0.1", () => r()));
+    const addr = provider.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    try {
+      const connRes = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: `b-length-${Date.now()}`,
+          kind: "chat_completions",
+          baseUrl: `http://127.0.0.1:${port}`,
+          modelIds: ["m-len"],
+          defaultModelId: "m-len",
+        }),
+      });
+      const connectionId = (await json(connRes)).connection.id as string;
+      const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "Continue length" }) });
+      const chatId = (await json(chatRes)).chat.id as string;
+      const turnRes = await api(`/api/v1/chats/${chatId}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          text: "Start a long answer",
+          workScope: "chat",
+          connectionId,
+          modelId: "m-len",
+          idempotencyKey: `addb-len-turn-${Date.now()}`,
+        }),
+      });
+      expect(turnRes.status).toBe(202);
+      const turnBody = await json(turnRes);
+
+      // Wait for the deterministic length-limited run to settle into partial state.
+      let settledState = "";
+      for (let i = 0; i < 120; i++) {
+        const r = await json(await api(`/api/v1/runs/${turnBody.runId}`));
+        settledState = r.run.state;
+        if (["partial", "completed", "failed", "cancelled"].includes(settledState)) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(settledState).toBe("partial");
+
+      const detail = await json(await api(`/api/v1/chats/${chatId}`));
+      const assistant = [...detail.messages]
+        .reverse()
+        .find((m: { id: string; role: string; status: string }) => m.role === "assistant");
+      expect(assistant.status).toBe("partial");
+      expect(assistant.content).toBe("PARTIAL_PREFIX_123");
+
+      const res = await api(`/api/v1/chats/${chatId}/continue`, {
+        method: "POST",
+        body: JSON.stringify({ assistantMessageId: assistant.id, idempotencyKey: `addb-cont-${Date.now()}` }),
+      });
+      expect(res.status).toBe(202);
+      const body = await json(res);
+      expect(body.continues).toBe(assistant.id);
+      const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
+      const frozen = JSON.parse(run.frozen_input_json);
+      expect(frozen.continueOf).toBe(assistant.id);
+      expect(frozen.prefix).toBe("PARTIAL_PREFIX_123");
+    } finally {
+      provider.close();
+      provider.closeAllConnections();
+    }
   });
 });

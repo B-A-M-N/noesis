@@ -1,0 +1,436 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import {
+  BranchRequest,
+  ContinueRequest,
+  CreateChatRequest,
+  DraftRequest,
+  EffortPreferenceRequest,
+  RegenerateRequest,
+  SearchRequest,
+  TurnRequest,
+} from "@noesis/contracts";
+import { newId } from "@noesis/sources/util";
+import type { ServerContext } from "../context.js";
+import { Repository } from "../db/repository.js";
+import { redactSecrets } from "../storage/vault.js";
+import { acceptTurn } from "../conversations/submit-turn.js";
+import { submitRegenerateTurn } from "../conversations/regenerate.js";
+import { submitContinueTurn } from "../conversations/continue.js";
+import { validateAndOrderImport } from "../conversations/import-chat.js";
+import { conflict, notFound, unprocessable, validate } from "./http.js";
+import { toMessageDTO } from "../routes.js";
+
+function digest(obj: unknown): string {
+  return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+const ImportChatSchema = z.object({
+  schemaVersion: z.literal(1),
+  chat: z.object({
+    title: z.string().min(1).max(200),
+    archived: z.boolean().optional(),
+    pinned: z.boolean().optional(),
+  }),
+  branches: z.array(z.object({ id: z.string(), parentId: z.string().nullable().optional(), headMessageId: z.string().nullable().optional() })).min(1),
+  messages: z.array(
+    z.object({
+      id: z.string(),
+      branchId: z.string(),
+      parentId: z.string().nullable().optional(),
+      role: z.enum(["user", "assistant", "system", "tool"]),
+      content: z.string(),
+      status: z.string().default("complete"),
+      contextExcluded: z.boolean().optional(),
+    }),
+  ),
+});
+
+const ContextExclusionSchema = z.object({ excluded: z.boolean() });
+
+export function registerConversationRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db" | "sources" | "blobs" | "enqueueRun">,
+  repo: Repository,
+  currentUser: (request: FastifyRequest) => string,
+): void {
+  app.post("/api/v1/chats", async (request, reply) => {
+    const body = validate(CreateChatRequest, request.body ?? {}, reply);
+    if (!body) return;
+    const expiresAt = body.temporary && body.temporaryTtlMinutes
+      ? new Date(Date.now() + body.temporaryTtlMinutes * 60_000).toISOString()
+      : body.temporary
+        ? new Date(Date.now() + Repository.TEMPORARY_DEFAULT_TTL_MS).toISOString()
+        : null;
+    const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null, {
+      temporary: body.temporary,
+      temporaryExpiresAt: expiresAt,
+    });
+    return reply.code(201).send({ chat });
+  });
+
+  app.get("/api/v1/chats", async (request) => {
+    repo.purgeExpiredTemporaryChats(new Date().toISOString());
+    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === "1";
+    return { chats: repo.listChats(includeArchived) };
+  });
+
+  app.get("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branches = repo.listBranches(id);
+    const query = (request.query as { branchId?: string }).branchId;
+    const resolvedBranchId = query ?? chat.active_branch_id ?? branches[0]?.id;
+    if (resolvedBranchId) {
+      const branch = repo.getBranch(resolvedBranchId);
+      if (branch && branch.chat_id === id) {
+        const path = repo.ancestorPath(resolvedBranchId);
+        const pathMessageIds = new Set(path.map((m) => m.id));
+        const liveRunRow = ctx.db.prepare(
+          `SELECT id, assistant_message_id, state, state_version
+           FROM runs
+           WHERE chat_id = ?
+             AND branch_id = ?
+             AND parent_run_id IS NULL
+             AND assistant_message_id IS NOT NULL
+             AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        ).get(id, resolvedBranchId) as
+          | { id: string; assistant_message_id: string | null; state: string; state_version: number }
+          | undefined;
+        const activeRun =
+          liveRunRow && liveRunRow.assistant_message_id && pathMessageIds.has(liveRunRow.assistant_message_id)
+            ? {
+                runId: liveRunRow.id,
+                messageId: liveRunRow.assistant_message_id,
+                state: liveRunRow.state,
+                stateVersion: liveRunRow.state_version,
+              }
+            : null;
+        let branchModelRefId: string | null = null;
+        for (let i = path.length - 1; i >= 0; i--) {
+          const msg = path[i]!;
+          if (msg.role !== "assistant" || !msg.settings_json) continue;
+          try {
+            const parsed = JSON.parse(msg.settings_json) as { model?: unknown; connectionId?: unknown };
+            if (typeof parsed.model === "string" && typeof parsed.connectionId === "string") {
+              const row = ctx.db
+                .prepare(
+                  `SELECT m.id FROM models m
+                   JOIN connections c ON c.id = m.connection_id
+                   WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0`,
+                )
+                .get(parsed.connectionId, parsed.model) as { id: string } | undefined;
+              if (row) {
+                branchModelRefId = row.id;
+                break;
+              }
+            }
+          } catch {
+            // ignore malformed settings_json
+          }
+        }
+        return {
+          chat,
+          branches,
+          messages: path.map(toMessageDTO),
+          activeBranchId: resolvedBranchId,
+          headMessageId: branch.head_message_id,
+          activeRun,
+          branchModelRefId,
+        };
+      }
+      if (query) return notFound(reply, "Branch not found");
+    }
+    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
+    return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
+  });
+
+  app.patch("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const body = request.body as { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null };
+    repo.updateChat(id, body);
+    return { chat: repo.getChat(id) };
+  });
+
+  app.delete("/api/v1/chats/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const runs = repo.listRunsByChat(id);
+    for (const run of runs) {
+      if (["queued", "running", "pausing", "paused", "waiting_input"].includes(run.state)) {
+        repo.updateRunState(run.id, "cancelled", run.state_version, "chat deleted");
+      }
+    }
+    repo.deleteChat(id);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/chats/:id/export", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branches = repo.listBranches(id);
+    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
+    const payload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      chat: { title: chat.title, archived: Boolean(chat.archived), pinned: Boolean(chat.pinned) },
+      branches: branches.map((b) => ({ id: b.id, parentId: b.parent_id, headMessageId: b.head_message_id })),
+      messages: messages.map((m) => ({
+        id: m["id"],
+        branchId: m["branchId"],
+        parentId: m["parentId"],
+        role: m["role"],
+        content: m["content"],
+        status: m["status"],
+        contextExcluded: Boolean(m["contextExcluded"]),
+        createdAt: m["createdAt"],
+      })),
+    };
+    reply.header("content-type", "application/json; charset=utf-8");
+    reply.header("content-disposition", `attachment; filename="noesis-chat-${id}.json"`);
+    return payload;
+  });
+
+  app.post("/api/v1/chats/import", async (request, reply) => {
+    const body = validate(ImportChatSchema, request.body, reply);
+    if (!body) return;
+    const validated = validateAndOrderImport(body);
+    if (!validated.ok) return unprocessable(reply, validated.message);
+    const { orderedBranches, orderedMessages } = validated;
+
+    const tx = ctx.db.transaction(() => {
+      const created = repo.createChat(body.chat.title, null, { temporary: false });
+      const initialBranch = repo.listBranches(created.id)[0]!;
+      if (body.chat.archived !== undefined || body.chat.pinned !== undefined) {
+        repo.updateChat(created.id, {
+          ...(body.chat.archived !== undefined ? { archived: body.chat.archived } : {}),
+          ...(body.chat.pinned !== undefined ? { pinned: body.chat.pinned } : {}),
+        });
+      }
+      const branchMap = new Map<string, string>();
+      branchMap.set(orderedBranches[0]!.id, initialBranch.id);
+      for (let i = 1; i < orderedBranches.length; i++) {
+        const b = orderedBranches[i]!;
+        const mappedParent = b.parentId != null ? branchMap.get(b.parentId)! : null;
+        const newBr = repo.createBranch(created.id, mappedParent, null);
+        branchMap.set(b.id, newBr.id);
+      }
+      const msgMap = new Map<string, string>();
+      for (const m of orderedMessages) {
+        const targetBranch = branchMap.get(m.branchId)!;
+        const parentId = m.parentId != null ? msgMap.get(m.parentId)! : null;
+        const inserted = repo.appendMessage({
+          chatId: created.id,
+          branchId: targetBranch,
+          parentMessageId: parentId,
+          role: m.role,
+          content: m.content,
+          status: m.status,
+          contextExcluded: m.contextExcluded === true,
+        });
+        msgMap.set(m.id, inserted.id);
+      }
+      for (const b of orderedBranches) {
+        const targetBranch = branchMap.get(b.id)!;
+        const mappedHead = b.headMessageId != null ? msgMap.get(b.headMessageId)! : null;
+        if (mappedHead) repo.setBranchHead(targetBranch, mappedHead);
+      }
+      return repo.getChat(created.id)!;
+    });
+    const chat = tx();
+    return reply.code(201).send({ chat });
+  });
+
+  app.get("/api/v1/search", async (request, reply) => {
+    const body = validate(SearchRequest, request.query, reply);
+    if (!body) return;
+    const ftsQuery = `"${body.q.replace(/"/g, '""')}"`;
+    const rows = ctx.db.prepare(
+      `SELECT m.id, m.chat_id, m.branch_id, m.role, m.content, m.created_at, c.title AS chat_title
+       FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
+       WHERE message_fts MATCH ? AND c.temporary = 0 ORDER BY rank LIMIT ?`,
+    ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
+    return { results: rows.map(redactSecrets) };
+  });
+
+  app.post("/api/v1/chats/:id/branches", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(BranchRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const chat = repo.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const source = repo.getMessage(body.fromMessageId);
+    if (!source || source.chat_id !== id) return notFound(reply, "Source message not found");
+    const sourceBranch = repo.getBranch(source.branch_id);
+    if (!sourceBranch) return notFound(reply, "Source branch not found");
+
+    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    if (existing) {
+      if (existing.request_digest === digest(body)) return reply.code(201).send(JSON.parse(existing.response_json));
+      return conflict(reply, "Idempotency key reused with a different payload");
+    }
+
+    if (body.mode === "fork") {
+      const path = repo.ancestorPath(sourceBranch.id, body.fromMessageId);
+      const forkTx = ctx.db.transaction(() => {
+        const newChat = repo.createChat(body.title ?? `${chat.title} (fork)`, null);
+        const newBranch = repo.listBranches(newChat.id)[0]!;
+        const idMap = new Map<string, string>();
+        for (const msg of path) {
+          const copy = repo.appendMessage({
+            chatId: newChat.id,
+            branchId: newBranch.id,
+            parentMessageId: msg.parent_message_id ? idMap.get(msg.parent_message_id) ?? null : null,
+            role: msg.role,
+            content: msg.content,
+            status: msg.status,
+            contextExcluded: msg.context_excluded === 1,
+            settings: msg.settings_json
+              ? { ...(JSON.parse(msg.settings_json) as Record<string, unknown>), forkedFrom: msg.id, forkedFromChat: id }
+              : { forkedFrom: msg.id, forkedFromChat: id },
+          });
+          idMap.set(msg.id, copy.id);
+        }
+        const newHead = idMap.get(body.fromMessageId) ?? null;
+        if (newHead) repo.setBranchHead(newBranch.id, newHead);
+        repo.updateChat(newChat.id, { activeBranchId: newBranch.id });
+        const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
+        repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+        return response;
+      });
+      return reply.code(201).send(forkTx());
+    }
+
+    const branch = repo.createBranch(id, sourceBranch.id, body.fromMessageId);
+    repo.updateChat(id, { activeBranchId: branch.id });
+    const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
+    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    return reply.code(201).send(response);
+  });
+
+  app.post("/api/v1/chats/:id/regenerate", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(RegenerateRequest, request.body, reply);
+    if (!body) return;
+    const outcome = submitRegenerateTurn(ctx, repo, id, currentUser(request), body);
+    if (!outcome.ok) {
+      if (outcome.outcome === "not_found") return notFound(reply, outcome.message);
+      if (outcome.outcome === "conflict") return conflict(reply, outcome.message);
+      return unprocessable(reply, outcome.message, outcome.details);
+    }
+    return reply.code(outcome.status).send(outcome.response);
+  });
+
+  app.post("/api/v1/chats/:id/continue", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ContinueRequest, request.body, reply);
+    if (!body) return;
+    const outcome = submitContinueTurn(ctx, repo, id, currentUser(request), body);
+    if (!outcome.ok) {
+      if (outcome.outcome === "not_found") return notFound(reply, outcome.message);
+      if (outcome.outcome === "conflict") return conflict(reply, outcome.message, outcome.details);
+      return unprocessable(reply, outcome.message, outcome.details);
+    }
+    return reply.code(outcome.status).send(outcome.response);
+  });
+
+  app.post("/api/v1/chats/:id/turns", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(TurnRequest, request.body, reply);
+    if (!body) return;
+    const result = await acceptTurn(repo, ctx, id, body, currentUser(request));
+    switch (result.outcome) {
+      case "not_found":
+        return notFound(reply, result.message);
+      case "unprocessable":
+        return unprocessable(reply, result.message, result.details);
+      case "conflict":
+        return conflict(reply, result.message, result.details);
+      case "replayed":
+        return reply.code(202).send(result.response);
+      case "accepted":
+        break;
+    }
+    const appended = result.response as unknown as {
+      run: { id: string; state_version: number };
+      userMessage: { id: string };
+      assistantMessage: { id: string };
+      branchId: string;
+      resolution: unknown;
+    };
+    const freshChat = repo.getChat(id);
+    if (freshChat && freshChat.active_branch_id !== appended.branchId) {
+      repo.updateChat(id, { activeBranchId: appended.branchId });
+    }
+    ctx.enqueueRun(appended.run.id);
+    return reply.code(202).send({
+      userMessageId: appended.userMessage.id,
+      messageId: appended.assistantMessage.id,
+      runId: appended.run.id,
+      branchId: appended.branchId,
+      headMessageId: appended.assistantMessage.id,
+      stateVersion: appended.run.state_version,
+      resolution: appended.resolution,
+    });
+  });
+
+  app.put("/api/v1/effort-preference", async (request, reply) => {
+    const body = validate(EffortPreferenceRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const now = new Date().toISOString();
+    ctx.db
+      .prepare(
+        "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, scope, chat_id, connection_id, model_id) DO UPDATE SET effort = excluded.effort, updated_at = excluded.updated_at",
+      )
+      .run(newId("pref"), userId, body.scope, body.chatId ?? null, body.connectionId ?? null, body.modelId ?? null, body.effort, now);
+    return { ok: true };
+  });
+
+  app.patch("/api/v1/messages/:id/context-exclusion", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(ContextExclusionSchema, request.body, reply);
+    if (!body) return;
+    const row = ctx.db.prepare("SELECT id, branch_id FROM messages WHERE id = ?").get(id) as { id: string; branch_id: string } | undefined;
+    if (!row) return notFound(reply, "Message not found");
+    const branch = ctx.db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(row.branch_id) as { chat_id: string } | undefined;
+    if (!branch || !repo.getChat(branch.chat_id)) return notFound(reply, "Message not found");
+    ctx.db.prepare("UPDATE messages SET context_excluded = ? WHERE id = ?").run(body.excluded ? 1 : 0, id);
+    return { ok: true, messageId: id, excluded: body.excluded };
+  });
+
+  app.get("/api/v1/drafts", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db
+      .prepare("SELECT d.branch_id, d.text, d.attachment_ids_json, d.updated_at FROM drafts d WHERE d.user_id = ?")
+      .all(userId) as Array<Record<string, unknown>>;
+    return {
+      drafts: rows.map((r) => {
+        const safe = redactSecrets({ ...r }) as Record<string, unknown>;
+        return { ...safe, attachmentIds: r["attachment_ids_json"] ? JSON.parse(r["attachment_ids_json"] as string) : [] };
+      }),
+    };
+  });
+
+  app.put("/api/v1/drafts", async (request, reply) => {
+    const body = validate(DraftRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const now = new Date().toISOString();
+    ctx.db
+      .prepare(
+        "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
+      )
+      .run(newId("draft"), userId, body.branchId, body.text, JSON.stringify(body.attachmentIds ?? []), now);
+    return { ok: true };
+  });
+}

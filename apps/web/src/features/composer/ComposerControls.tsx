@@ -1,0 +1,231 @@
+import { useEffect, useState } from "react";
+import { api } from "../../api.js";
+
+const EFFORT_OPTIONS = [
+  { value: "auto", label: "Auto" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "max", label: "Maximum" },
+];
+
+const DETAIL_OPTIONS = [
+  { value: "adaptive", label: "Adaptive" },
+  { value: "brief", label: "Brief" },
+  { value: "standard", label: "Standard" },
+  { value: "comprehensive", label: "Comprehensive" },
+];
+
+const SCOPE_OPTIONS = [
+  { value: "chat", label: "Chat" },
+  { value: "investigate", label: "Investigate" },
+  { value: "review", label: "Review" },
+  { value: "write", label: "Write" },
+];
+
+export interface ComposerControlsProps {
+  effort: string;
+  onEffortChange: (v: string) => void;
+  detail: string;
+  onDetailChange: (v: string) => void;
+  workScope: string;
+  onWorkScopeChange: (v: string) => void;
+  subagentsAvailable: boolean;
+  subagents: boolean;
+  onToggleSubagents: () => void;
+  onCaptureCaret: () => void;
+  onInsertPreset: (content: string) => void;
+  closePopoversSeq: number;
+  trailing: React.ReactNode;
+}
+
+/**
+ * Renders the composer's floating popovers as direct children of `.composer`
+ * (outside the horizontally scrolling `.composer-controls` strip so they are
+ * never clipped at 360px) along with the control triggers and trailing actions.
+ */
+export function ComposerControls({
+  effort,
+  onEffortChange,
+  detail,
+  onDetailChange,
+  workScope,
+  onWorkScopeChange,
+  subagentsAvailable,
+  subagents,
+  onToggleSubagents,
+  onCaptureCaret,
+  onInsertPreset,
+  closePopoversSeq,
+  trailing,
+}: ComposerControlsProps) {
+  const [showReasoning, setShowReasoning] = useState(false);
+  const [showScope, setShowScope] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
+  const [presets, setPresets] = useState<Array<{ id: string; name: string; content: string }>>([]);
+
+  useEffect(() => {
+    if (closePopoversSeq > 0) {
+      setShowReasoning(false);
+      setShowScope(false);
+      setShowPresets(false);
+    }
+  }, [closePopoversSeq]);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (!target.closest(".reasoning-popover") && !target.closest(".reasoning-trigger")) setShowReasoning(false);
+      if (!target.closest(".scope-popover") && !target.closest(".scope-trigger")) setShowScope(false);
+      if (!target.closest(".presets-popover") && !target.closest(".presets-trigger")) setShowPresets(false);
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
+
+  return (
+    <>
+      {showReasoning && (
+        <div className="popover reasoning-popover" role="dialog" aria-label="Reasoning settings">
+          <div className="popover-row">
+            <span className="popover-label">Effort</span>
+            <select value={effort} onChange={(e) => onEffortChange(e.target.value)} aria-label="Reasoning effort">
+              {EFFORT_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="popover-row">
+            <span className="popover-label">Response detail</span>
+            <select value={detail} onChange={(e) => onDetailChange(e.target.value)} aria-label="Response detail">
+              {DETAIL_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "8px 0 0" }}>
+            Higher effort explores more but may cost more. Work scope is independent.
+          </p>
+        </div>
+      )}
+
+      {showScope && (
+        <div className="popover scope-popover" role="dialog" aria-label="Work scope">
+          {SCOPE_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              className="btn ghost"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={() => {
+                onWorkScopeChange(o.value);
+                setShowScope(false);
+              }}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {showPresets && (
+        <div className="popover presets-popover" role="dialog" aria-label="Insert prompt preset" style={{ minWidth: 220 }}>
+          {presets.length === 0 ? (
+            <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 4 }}>
+              No prompt presets saved yet. Add one in Settings → Memory.
+            </p>
+          ) : (
+            presets.map((p) => (
+              <button
+                key={p.id}
+                className="btn ghost"
+                style={{ width: "100%", justifyContent: "flex-start" }}
+                onClick={() => {
+                  onInsertPreset(p.content);
+                  setShowPresets(false);
+                }}
+              >
+                {p.name}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+
+      <div className="composer-controls">
+        <button
+          className="selector reasoning-trigger"
+          onClick={() => {
+            setShowReasoning((v) => !v);
+            setShowScope(false);
+            setShowPresets(false);
+          }}
+          aria-label={`Reasoning: ${effort}`}
+          aria-expanded={showReasoning}
+        >
+          <span className="composer-label-full">Reasoning · </span>
+          {EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort}
+        </button>
+
+        <button
+          className="selector scope-trigger"
+          onClick={() => {
+            setShowScope((v) => !v);
+            setShowReasoning(false);
+            setShowPresets(false);
+          }}
+          aria-label={`Work scope: ${workScope}`}
+          aria-expanded={showScope}
+        >
+          {SCOPE_OPTIONS.find((o) => o.value === workScope)?.label ?? workScope}
+        </button>
+
+        {subagentsAvailable && (
+          <button
+            className={"selector" + (subagents ? " subagents-on" : "")}
+            onClick={onToggleSubagents}
+            aria-pressed={subagents}
+            aria-label={`Subagents: ${subagents ? "on" : "off"}`}
+            title="Allow this turn to spawn independent subagent investigations"
+          >
+            <span className="composer-label-full">Subagents · </span>
+            {subagents ? "On" : "Off"}
+          </button>
+        )}
+
+        <button
+          className="selector presets-trigger"
+          onMouseDown={onCaptureCaret}
+          onClick={() => {
+            const next = !showPresets;
+            setShowPresets(next);
+            setShowReasoning(false);
+            setShowScope(false);
+            if (next) {
+              void api
+                .listPromptPresets()
+                .then((r) =>
+                  setPresets(
+                    (r.presets ?? []).map((p) => ({
+                      id: String(p["id"]),
+                      name: String(p["name"]),
+                      content: String(p["content"]),
+                    })),
+                  ),
+                )
+                .catch(() => {});
+            }
+          }}
+          aria-label="Prompt presets"
+          aria-expanded={showPresets}
+          title="Insert a saved prompt preset without sending"
+        >
+          Presets
+        </button>
+
+        <div className="composer-spacer" />
+
+        {trailing}
+      </div>
+    </>
+  );
+}

@@ -60,10 +60,18 @@ const MAX_EXCERPT_CHARS = 8_000;
  */
 export function resolveFrozenSourceRefs(
   db: Database.Database,
-  input: { sourceRefs?: FrozenSourceRef[]; sourceScopeIds?: string[]; sourceVersionIds?: string[] },
+  input: {
+    sourceRefs?: FrozenSourceRef[];
+    frozenSourceRefs?: FrozenSourceRef[];
+    sourceScopeIds?: string[];
+    sourceVersionIds?: string[];
+  },
 ): FrozenSourceRef[] {
   if (input.sourceRefs && input.sourceRefs.length > 0) {
     return input.sourceRefs;
+  }
+  if (input.frozenSourceRefs && input.frozenSourceRefs.length > 0) {
+    return input.frozenSourceRefs;
   }
   const scopeIds = input.sourceScopeIds ?? [];
   if (scopeIds.length === 0) return [];
