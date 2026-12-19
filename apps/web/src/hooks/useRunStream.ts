@@ -42,7 +42,8 @@ export interface RunStreamOptions {
  * obsolete view can never alter the active conversation.
  */
 export function useRunStream(options: RunStreamOptions) {
-  const { patch, setMessages, getChatId, getBranchId, onTerminalReconcile } = options;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   const cleanupRef = useRef<(() => void) | null>(null);
   const activeSubRef = useRef<{ runId: string; chatId: string | null; branchId: string | null } | null>(null);
 
@@ -55,11 +56,11 @@ export function useRunStream(options: RunStreamOptions) {
     ) => {
       cleanupRef.current?.();
       cleanupRef.current = null;
-      const subscribedChatId = target?.chatId !== undefined ? target.chatId : getChatId();
-      const subscribedBranchId = target?.branchId !== undefined ? target.branchId : getBranchId();
+      const subscribedChatId = target?.chatId !== undefined ? target.chatId : optionsRef.current.getChatId();
+      const subscribedBranchId = target?.branchId !== undefined ? target.branchId : optionsRef.current.getBranchId();
       activeSubRef.current = { runId, chatId: subscribedChatId, branchId: subscribedBranchId };
 
-      patch((s) => ({
+      optionsRef.current.patch((s) => ({
         ...s,
         streamingMessageId: messageId,
         streamingText: "",
@@ -68,7 +69,7 @@ export function useRunStream(options: RunStreamOptions) {
         runStateVersion: stateVersion,
         subagentActivity: [],
       }));
-      setMessages((messages) =>
+      optionsRef.current.setMessages((messages) =>
         messages.some((m) => m.id === messageId)
           ? messages
           : [
@@ -92,8 +93,9 @@ export function useRunStream(options: RunStreamOptions) {
           // Reject late events if the user navigated to a different chat/branch or run.
           const currentSub = activeSubRef.current;
           if (!currentSub || currentSub.runId !== runId) return;
-          if (subscribedChatId && getChatId() !== subscribedChatId) return;
-          if (subscribedBranchId && getBranchId() !== subscribedBranchId) return;
+          if (subscribedChatId && optionsRef.current.getChatId() !== subscribedChatId) return;
+          if (subscribedBranchId && optionsRef.current.getBranchId() !== subscribedBranchId) return;
+          const { patch, setMessages, onTerminalReconcile } = optionsRef.current;
 
           switch (event.type) {
             case "response.delta":
@@ -247,7 +249,7 @@ export function useRunStream(options: RunStreamOptions) {
       );
       cleanupRef.current = cleanup;
     },
-    [patch, setMessages, getChatId, getBranchId, onTerminalReconcile],
+    [],
   );
 
   return { subscribeToRun, cleanupRef };
