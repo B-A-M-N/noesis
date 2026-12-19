@@ -215,7 +215,6 @@ export class RunStore {
    */
   recoverExpiredChild(input: {
     runId: string;
-    ownLeaseExpired: boolean;
     cutoffMs: number;
     nowMs: number;
   }): { ok: true } | { ok: false; reason: "replaced" | "renewed" | "not_applicable" } {
@@ -226,20 +225,18 @@ export class RunStore {
         return { ok: false as const, reason: "not_applicable" as const };
       }
       if (run.parent_run_id == null) return { ok: false as const, reason: "not_applicable" as const };
-      // Own-lease eligibility rechecked: a renewal since discovery cancels it.
-      const leaseExpired = run.lease_expires_at != null && run.lease_expires_at < input.cutoffMs;
-      if (input.ownLeaseExpired && !leaseExpired) return { ok: false as const, reason: "renewed" as const };
-      // Parent-terminal eligibility rechecked against the current row.
-      if (!input.ownLeaseExpired) {
-        const parent = run.root_run_id ? this.db.prepare("SELECT state FROM runs WHERE id = ?").get(run.root_run_id) as { state: string } | null : null;
-        if (!parent || !["completed", "partial", "failed", "cancelled"].includes(parent.state)) {
-          return { ok: false as const, reason: "not_applicable" as const };
-        }
+      // Re-evaluate both discovery conditions here. A child copies the
+      // root lease at dispatch, but the heartbeat renews only the root.
+      const root = run.root_run_id ? this.getRun(run.root_run_id) : null;
+      const inheritedLeaseLive = root?.state === "running" && root.lease_owner != null &&
+        root.lease_owner === run.lease_owner && root.fencing_generation === run.fencing_generation &&
+        root.lease_expires_at != null && root.lease_expires_at >= input.cutoffMs;
+      const childLeaseLive = run.lease_expires_at != null && run.lease_expires_at >= input.cutoffMs;
+      if (inheritedLeaseLive || childLeaseLive) return { ok: false as const, reason: "renewed" as const };
+      const rootTerminal = root && ["completed", "partial", "failed", "cancelled"].includes(root.state);
+      if (run.lease_expires_at == null && !rootTerminal) {
+        return { ok: false as const, reason: "not_applicable" as const };
       }
-      // Fenced child write: only a still-running/queued child with no new
-      // generation bumps from a fresh claim is finalized. A claim bumps the
-      // fencing generation AND refreshes the lease; require the lease to be
-      // expired (own-expiry case) or the claim window to be unrenewed.
       const upd = this.db
         .prepare(
           `UPDATE runs SET state = 'failed', state_version = state_version + 1,

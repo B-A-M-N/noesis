@@ -151,7 +151,6 @@ export class RunWorker {
       // uncertain in the same transaction; no user-visible message is created.
       repo.runs.recoverExpiredChild({
         runId: child.id,
-        ownLeaseExpired: true,
         cutoffMs: nowMs,
         nowMs,
       });

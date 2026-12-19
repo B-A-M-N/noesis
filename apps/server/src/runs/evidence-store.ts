@@ -25,6 +25,8 @@ export interface MaterialFile {
   versionId: string | null;
   path: string;
   content: string;
+  /** Unjoined segments for a single authorized resource. */
+  segments?: string[];
 }
 
 export interface ValidatedEvidencePacket {
@@ -240,7 +242,7 @@ export function validateFrozenEvidence(
     // persistence: the quotation must appear verbatim in the resolved authorized
     // material. No fallback retry against another file.
     const file = resolveUniqueMaterial(locator);
-    if (!file || !file.content.includes(excerpt)) {
+    if (!file || !(file.segments ?? [file.content]).some((text) => text.includes(excerpt))) {
       rejected += 1;
       continue;
     }

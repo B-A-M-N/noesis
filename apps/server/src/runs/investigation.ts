@@ -294,6 +294,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
               merged.push(list[0]!);
               continue;
             }
+            // Only a line-oriented read can justify adding a line break.
+            // Keep individual pages available for exact single-page quotes.
+            if (list.some((r) => r.readMeta.nonLineOffset || r.readMeta.hostTruncated)) {
+              merged.push({ ...list[0]!, segments: list.map((r) => r.content) });
+              continue;
+            }
             const ordered = [...list].sort((a, b) => a.readMeta.requestedOffset - b.readMeta.requestedOffset);
             let tiled = true;
             for (let i = 1; i < ordered.length; i++) {
@@ -451,7 +457,17 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       // Each truncated receipt carries its own continuation duty. A later
       // receipt for another operation can never close an earlier obligation.
       for (const page of pages) {
-        if (!page.receipt.readMeta.peerTruncated) continue;
+        const meta = page.receipt.readMeta;
+        if (meta.hostTruncated || (meta.nonLineOffset && meta.peerTruncated)) {
+          const msg = meta.hostTruncated
+            ? `Authorized tool read of ${path} was clipped locally. Full coverage is unverified.`
+            : `Authorized tool read of ${path} used non-line offsets. Full coverage is unverified.`;
+          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+          partial = true;
+          stopReason = stopReason ?? msg;
+          continue;
+        }
+        if (!meta.peerTruncated) continue;
         const next = page.receipt.readMeta.nextOffset;
         if (next == null) {
           // Truncated but the peer advertised no continuation position: unknown
@@ -721,6 +737,7 @@ async function runStage(params: {
                 resourceArgsKey: stableResourceArgs(parsedArgs.ok ? parsedArgs.value : { __malformed_raw: tc.args.slice(0, 500) }),
                 peerTruncated: toolRes.peerTruncated === true,
                 hostTruncated: toolRes.hostTruncated === true,
+                nonLineOffset: toolRes.nonLineOffset === true,
                 returnedLines: toolRes.returnedLines ?? null,
                 nextOffset: toolRes.nextOffset ?? null,
                 requestedOffset,

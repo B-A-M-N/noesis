@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server as HttpServer } from "node:http";
+import { RunWorker } from "../../apps/server/src/worker.js";
+import { Repository } from "../../apps/server/src/db/repository.js";
 
 /**
  * §7 optional subagents, bounded delegation:
@@ -25,6 +27,8 @@ let tmpDir = "";
 
 const bodies: string[] = [];
 let script: ((index: number, body: any) => { text?: string; toolCall?: { name: string; args: any } }) | null = null;
+/** When set, the CHILD model call (index 1) parks until released. */
+let holdChild: ((release: () => void) => void) | null = null;
 let requestIndex = 0;
 let provider: HttpServer | null = null;
 let providerPort = 0;
@@ -41,6 +45,21 @@ beforeAll(async () => {
       const index = requestIndex++;
       const body = JSON.parse(raw);
       const scripted = script?.(index, body);
+      // Park the child call when a hold is registered (deterministic recovery
+      // schedules): the held response must not stream until released.
+      if (holdChild && index === 1) {
+        const hold = holdChild;
+        holdChild = null;
+        hold(() => {
+          s.writeHead(200, { "content-type": "text/event-stream" });
+          const reply = scripted?.text ?? "HELD-CHILD-REPLY";
+          s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] })}\n\n`);
+          s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+          s.write("data: [DONE]\n\n");
+          s.end();
+        });
+        return;
+      }
       s.writeHead(200, { "content-type": "text/event-stream" });
       if (scripted?.toolCall) {
         s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: scripted.toolCall.name, arguments: "" } }] }, finish_reason: null }] })}\n\n`);
@@ -138,6 +157,79 @@ async function submit(chatId: string, connectionId: string, text: string, subage
   });
   return { status: res.status, body: await json(res) };
 }
+
+describe("9bc55f8 held-provider child recovery schedules", () => {
+  /** Spawn one child and park its provider call. Returns the release fn and ids. */
+  async function heldChild(chatId: string, connectionId: string, key: string) {
+    let releaseChild: () => void = () => {};
+    const parked = new Promise<void>((done) => {
+      holdChild = (release) => {
+        releaseChild = release;
+        done();
+      };
+    });
+    script = (index) => {
+      if (index === 0) return { toolCall: { name: "noesis_spawn_investigation", args: { task: `held task ${key}` } } };
+      return { text: `HELD-CHILD-${key}` };
+    };
+    requestIndex = 0;
+    bodies.length = 0;
+    const { status, body } = await submit(chatId, connectionId, "investigate with a child", { enabled: true, maxChildren: 1 }, key);
+    expect(status).toBe(202);
+    await parked; // child model call is now parked at the provider
+    const child = handles.db.prepare("SELECT * FROM runs WHERE parent_run_id = ?").get(body.runId) as Record<string, unknown>;
+    expect(child).toBeTruthy();
+    return { rootId: body.runId as string, childId: child["id"] as string, releaseChild };
+  }
+  const childAttempt = (childId: string) =>
+    handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1").get(childId) as
+      | { state: string; outcome_unknown: number }
+      | undefined;
+
+  it("a working child survives a genuine root renewal plus a recovery tick past the copied deadline", async () => {
+    const { chatId, connectionId } = await setup();
+    const { rootId, childId, releaseChild } = await heldChild(chatId, connectionId, `hold1_${Date.now()}`);
+    const repo = new Repository(handles.db);
+    try {
+      const child = repo.runs.getRun(childId)!;
+      const root = repo.runs.getRun(rootId)!;
+      // The root heartbeat renews with its original owner and generation; the
+      // child's inherited deadline is now stale but its ownership is live.
+      expect(repo.runs.renewLease(rootId, root.lease_owner!, 60_000, root.fencing_generation, child.lease_expires_at! + 1 - 50)).toBe(true);
+      // Recovery observer with its clock one millisecond past the copied deadline.
+      const observer = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { now: () => child.lease_expires_at! + 1, pollMs: 60_000 });
+      observer.recoverExpired();
+      expect(repo.runs.getRun(childId)!.state).toBe("running");
+      expect(childAttempt(childId)?.state).toBe("dispatched");
+      expect(childAttempt(childId)?.outcome_unknown).toBe(0);
+    } finally {
+      releaseChild();
+    }
+    // The held reply completes the child; the parent agrees.
+    for (let i = 0; i < 160 && repo.runs.getRun(rootId)!.state === "running"; i++) await new Promise((r) => setTimeout(r, 50));
+    const childAfter = repo.runs.getRun(childId)!;
+    expect(childAfter.state).toBe("completed");
+    const finished = handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'subagent.finished'").get(rootId) as { payload_json: string } | undefined;
+    expect(finished && (JSON.parse(finished.payload_json) as { ok: boolean }).ok).toBe(true);
+    expect(repo.runs.getRun(rootId)!.state).toBe("completed");
+    script = null;
+  });
+
+  it("a late provider result cannot announce success for an already-terminal child", async () => {
+    const { chatId, connectionId } = await setup();
+    const { rootId, childId, releaseChild } = await heldChild(chatId, connectionId, `hold2_${Date.now()}`);
+    const repo = new Repository(handles.db);
+    // The child terminalizes (e.g. cancellation won) before the reply arrives.
+    const forced = repo.runs.finalizeRunFenced({ runId: childId, state: "failed", error: "Controlled terminal before reply" });
+    expect(forced.ok).toBe(true);
+    releaseChild();
+    for (let i = 0; i < 160 && repo.runs.getRun(rootId)!.state === "running"; i++) await new Promise((r) => setTimeout(r, 50));
+    const finished = handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'subagent.finished'").get(rootId) as { payload_json: string } | undefined;
+    expect(finished && (JSON.parse(finished.payload_json) as { ok: boolean }).ok).toBe(false);
+    expect(repo.runs.getRun(childId)!.state).toBe("failed");
+    script = null;
+  });
+});
 
 describe("optional subagents (§7)", () => {
   it("default turn is subagent-free: no delegate tool on the wire, zero child runs", async () => {

@@ -159,6 +159,28 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
                 receipt: "STRUCTURED_711",
               },
             };
+          } else if (chainScen === "byte" || chainScen === "byteValid") {
+            // Two single-byte responses from source "XY" declaring
+            // offsetUnit: "bytes" — no line break exists in the source.
+            const off = args.offset ?? 1;
+            result = {
+              content: [{ type: "text", text: off === 1 ? "X" : "Y" }],
+              structuredContent: { offsetUnit: "bytes", truncated: off === 1, returnedLines: 1, nextOffset: off === 1 ? 2 : null, receipt: "STRUCTURED_711" },
+            };
+          } else if (chainScen === "crlf") {
+            // Lines WITH terminators (CRLF) — the real boundary is preserved.
+            const off = args.offset ?? 1;
+            result = {
+              content: [{ type: "text", text: off === 1 ? policyRemoteMarker + "\r\n" : policyPageTwoB }],
+              structuredContent: { offsetUnit: "lines", truncated: off === 1, returnedLines: 1, nextOffset: off === 1 ? 2 : null, receipt: "STRUCTURED_711" },
+            };
+          } else if (chainScen === "host") {
+            // One read, locally clipped by the host window: whole-file coverage
+            // is unverified even though the excerpt itself was returned.
+            result = {
+              content: [{ type: "text", text: policyRemoteMarker + "x".repeat(35_000) + "TAIL" }],
+              structuredContent: { offsetUnit: "lines", truncated: false, returnedLines: 1, nextOffset: null, receipt: "STRUCTURED_711" },
+            };
           } else if (chainScen === "extraNL" || chainScen === "skipLine") {
             const off = args.offset ?? 1;
             if (chainScen === "extraNL") {
@@ -271,7 +293,9 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           .join(" ");
         const toolMsgs = (b["messages"] as Array<{ role: string }>).filter((m) => m.role === "tool").length;
         const scen = (globalThis as { __chainScenario?: string }).__chainScenario ?? "three";
-        const maxCalls = scen === "three" || scen === "skipLine" ? 3 : 2;
+        const threePage = scen === "three" || scen === "skipLine";
+        const oneCall = scen === "host";
+        const maxCalls = oneCall ? 1 : threePage ? 3 : 2;
         if (/frame engineering/.test(sys) && toolMsgs < maxCalls) {
           const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
             `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -285,6 +309,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
             limit: 1,
             offset: scen === "skipLine" && toolMsgs === 1 ? 3 : toolMsgs + 1,
           };
+          void args;
           if (scen === "refs" && toolMsgs === 1) args["ref"] = "prod";
           const call = {
             index: 0,
@@ -304,7 +329,17 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
                 ? // A quote that could only exist if a blank line was manufactured
                   // across the page boundary (page 1 already ends in "\n").
                   [{ sourceLocator: "remote.ts", excerpt: policyRemoteMarker + "\n\n" + policyPageTwoB, claim: "blank-line quote", claimType: "observation", supportsOrConflicts: "supports" }]
-                : [],
+                : scen === "byte"
+                  ? // Could only exist if the two byte segments were joined with
+                    // an invented line break; the source "XY" has none.
+                    [{ sourceLocator: "remote.ts", excerpt: "X\nY", claim: "byte join", claimType: "observation", supportsOrConflicts: "supports" }]
+                  : scen === "byteValid" || scen === "crlf"
+                    ? scen === "byteValid"
+                      ? [{ sourceLocator: "remote.ts", excerpt: "Y", claim: "second byte", claimType: "observation", supportsOrConflicts: "supports" }]
+                      : [{ sourceLocator: "remote.ts", excerpt: policyRemoteMarker + "\r\n" + policyPageTwoB, claim: "crlf quote", claimType: "observation", supportsOrConflicts: "supports" }]
+                    : scen === "host"
+                      ? [{ sourceLocator: "remote.ts", excerpt: policyRemoteMarker, claim: "clipped host read", claimType: "observation", supportsOrConflicts: "supports" }]
+                      : [],
           inaccessibleSources: [],
           coverageLimits: [],
         };
@@ -621,6 +656,56 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     const skipLine = await chainRun("skipLine");
     expect(skipLine.state).toBe("partial");
     expect(skipLine.answer).toContain("remote.ts");
+  });
+
+  it("9bc55f8 byte units and clip disclosure: no invented newline between byte pages; verbatim byte citable; host clip disclosed", async () => {
+    const { connection } = await api("connections", {
+      name: "Fake5",
+      kind: "chat_completions",
+      baseUrl: `${base}/v1`,
+      modelIds: ["fixture"],
+      defaultModelId: "fixture",
+    });
+    const { chat } = await api("chats", { title: "ByteUnit" });
+    const chainRun = async (scenario: string) => {
+      (globalThis as { __chainScenario?: string }).__chainScenario = scenario;
+      mode = "pagedchain";
+      const { runId } = await api(`chats/${chat.id}/turns`, {
+        text: "Read all lines of remote.ts using pagination and quote only observed text.",
+        workScope: "investigate",
+        detail: "comprehensive",
+        connectionId: connection.id,
+        modelId: "fixture",
+        sourceScopeIds: [],
+        idempotencyKey: randomUUID(),
+      });
+      const outcome = await waitRun(runId);
+      (globalThis as { __chainScenario?: string }).__chainScenario = undefined;
+      mode = "chat";
+      return outcome;
+    };
+
+    // Two single-byte pages declaring offsetUnit "bytes": joining them with a
+    // line break would fabricate "X\nY", which the source never contained.
+    const byte = await chainRun("byte");
+    expect(byte.events.filter((t) => t === "evidence.added").length).toBe(0);
+    // Coverage stays partial for a byte-unit continuation the app cannot verify.
+    expect(byte.state).toBe("partial");
+
+    // A quote entirely inside ONE returned byte segment remains valid evidence.
+    const byteValid = await chainRun("byteValid");
+    expect(byteValid.events.filter((t) => t === "evidence.added").length).toBe(1);
+    expect(byteValid.answer).toContain("second byte");
+
+    // Lines WITH terminators (CRLF): the real boundary survives the join.
+    const crlf = await chainRun("crlf");
+    expect(crlf.events.filter((t) => t === "evidence.added").length).toBe(1);
+    expect(crlf.state).toBe("completed");
+
+    // A locally clipped whole-file read is disclosed as incomplete.
+    const host = await chainRun("host");
+    expect(host.state).toBe("partial");
+    expect(host.answer.toLowerCase()).toContain("clip");
   });
   it("differentiates Chat Brief vs Comprehensive and fixes Review/Investigate/Write evidence, tail, retry, cap, partial, and edit array", async () => {
     const { connection } = await api("connections", {

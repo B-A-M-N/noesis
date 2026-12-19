@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
+import { openDatabase } from "../../apps/server/src/db/schema.js";
 import { RunWorker } from "../../apps/server/src/worker.js";
 import { Repository } from "../../apps/server/src/db/repository.js";
 
@@ -574,6 +575,56 @@ describe("F6: crashed worker leaves durable recovery, not a zombie", () => {
       expect(terminals(runId)).toBe(0);
     });
 
+    it("after-discovery interleaving on a real second SQLite connection: receipt, renewal, replacement", async () => {
+      // A genuine second connection performs the intervening write, matching
+      // production concurrency (two connections, one database file).
+      const secondDb = openDatabase(handles.config.dataDir + "/noesis.db").db;
+      try {
+        const other = new Repository(secondDb).runs;
+        const captureTuple = (runId: string) =>
+          handles.db.prepare("SELECT lease_owner, fencing_generation, lease_expires_at FROM runs WHERE id = ?").get(runId) as {
+            lease_owner: string;
+            fencing_generation: number;
+            lease_expires_at: number;
+          };
+
+        // Receipt lands between discovery and the conditional write.
+        const a = await expiredWithAttempt("sched2-receipt");
+        secondDb
+          .prepare("UPDATE attempts SET state = 'received', received_at = ?, outcome_unknown = 0 WHERE id = ?")
+          .run(new Date().toISOString(), a.attemptId);
+        new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+        const ra = secondDb.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(a.attemptId) as { state: string; outcome_unknown: number };
+        expect(ra.state).toBe("received");
+        expect(ra.outcome_unknown).toBe(0);
+        expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(a.runId) as { state: string }).state).toBe("failed");
+
+        // Renewal on the second connection between discovery and write.
+        const b = await expiredWithAttempt("sched2-renew");
+        const tuple = captureTuple(b.runId);
+        expect(other.renewLease(b.runId, tuple.lease_owner, 60_000, tuple.fencing_generation)).toBe(true);
+        new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+        const rb = secondDb.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(b.attemptId) as { state: string; outcome_unknown: number };
+        expect(rb.state).toBe("dispatched");
+        const runB = other.getRun(b.runId);
+        expect(runB?.state).toBe("running");
+        expect(runB?.lease_owner).toBe(tuple.lease_owner);
+
+        // Replacement claim on the second connection between discovery and write.
+        const c = await expiredWithAttempt("sched2-replace");
+        expect(other.claimRun(c.runId, "next", 60_000)).toBe(true);
+        new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+        const rc = secondDb.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(c.attemptId) as { state: string; outcome_unknown: number };
+        expect(rc.state).toBe("dispatched");
+        const runC = other.getRun(c.runId);
+        expect(runC?.state).toBe("running");
+        expect(runC?.lease_owner).toBe("next");
+        expect(runC?.fencing_generation).toBe(2);
+      } finally {
+        secondDb.close();
+      }
+    });
+
     it("positive control: genuinely expired run with no intervening write recovers", async () => {
       const { runId, attemptId } = await expiredWithAttempt("sched-control");
       new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
@@ -630,6 +681,100 @@ describe("F6: crashed worker leaves durable recovery, not a zombie", () => {
       // No user-visible message was created for the child.
       const childRun = handles.db.prepare("SELECT chat_id FROM runs WHERE id = ?").get(fromParent.child) as { chat_id: string };
       expect((handles.db.prepare("SELECT count(*) AS n FROM messages WHERE chat_id = ? AND role = 'assistant' AND status IN ('failed','partial') AND parent_message_id IS NULL").get(childRun.chat_id) as { n: number }).n).toBe(0);
+    });
+  });
+
+  describe("9bc55f8 no-lease child recovery matrix", () => {
+    /** Single-variable no-lease child fixtures (probe semantics). */
+    const insertChildFixture = (mode: "live" | "dead" | "received" | "elapsed", chatId: string, branchId: string, connectionId: string) => {
+      const parent = `run_${Date.now()}_np_${randomUUID().slice(0, 6)}`;
+      const kid = `run_${Date.now()}_nk_${randomUUID().slice(0, 6)}`;
+      const aid = `att_${Date.now()}_nk_${randomUUID().slice(0, 6)}`;
+      const now = new Date().toISOString();
+      const dead = mode === "dead" || mode === "received";
+      handles.db
+        .prepare(
+          `INSERT INTO runs (id, chat_id, branch_id, state, state_version, work_scope, connection_id, model_id, budget_json,
+            frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, created_at, parent_run_id, root_run_id)
+           VALUES (?, ?, ?, ?, 1, 'chat', ?, 'zombie-model', '{}', '{}', '{}', ?, ?, 1, ?, NULL, ?)`,
+        )
+        .run(
+          parent,
+          chatId,
+          branchId,
+          dead ? "failed" : "running",
+          connectionId,
+          dead ? null : "active",
+          dead ? null : Date.now() + 60_000,
+          now,
+          null,
+        );
+      handles.db
+        .prepare(
+          `INSERT INTO runs (id, chat_id, branch_id, state, state_version, work_scope, connection_id, model_id, budget_json,
+            frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, created_at, parent_run_id, root_run_id)
+           VALUES (?, ?, ?, 'running', 1, 'chat', ?, 'zombie-model', '{}', '{}', '{}', ?, ?, 1, ?, ?, ?)`,
+        )
+        .run(
+          kid,
+          chatId,
+          branchId,
+          connectionId,
+          mode === "elapsed" ? "lost" : null,
+          mode === "elapsed" ? Date.now() - 1000 : null,
+          now,
+          parent,
+          parent,
+        );
+      handles.db
+        .prepare("INSERT INTO attempts (id, run_id, kind, state, received_at, outcome_unknown, created_at) VALUES (?, ?, 'model', ?, ?, 0, ?)")
+        .run(aid, kid, mode === "received" ? "received" : "dispatched", mode === "received" ? now : null, now);
+      return { parent, kid, aid };
+    };
+    const terminals = (runId: string) =>
+      (handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n;
+
+    for (const mode of ["live", "dead", "received", "elapsed"] as const) {
+      it(`no-lease child recovery: ${mode}`, async () => {
+        const { chatId, branchId, connectionId } = await setupChatWithConnection(`nolease-${mode}`);
+        const { kid, aid } = insertChildFixture(mode, chatId, branchId, connectionId);
+        const worker = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 });
+        worker.recoverExpired();
+        worker.recoverExpired();
+        const final = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(kid) as { state: string };
+        const receipt = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(aid) as { state: string; outcome_unknown: number };
+        if (mode === "live") {
+          // A no-lease child under a live root stays untouched.
+          expect(final.state).toBe("running");
+          expect(terminals(kid)).toBe(0);
+          expect(receipt.state).toBe("dispatched");
+          expect(receipt.outcome_unknown).toBe(0);
+        } else {
+          // Dead root or elapsed lease → one terminal; a received attempt is
+          // preserved, a dispatched one becomes uncertain (no replay).
+          expect(final.state).toBe("failed");
+          expect(terminals(kid)).toBe(1);
+          expect(receipt.state).toBe(mode === "received" ? "received" : "uncertain");
+          expect(receipt.outcome_unknown).toBe(mode === "received" ? 0 : 1);
+        }
+      });
+    }
+
+    it("negative control: a changed root generation cannot extend a stale child's ownership", async () => {
+      const { chatId, branchId, connectionId } = await setupChatWithConnection("nolease-genbump");
+      // Child with its own EXPIRED lease under a running root.
+      const { kid, aid, parent } = insertChildFixture("elapsed", chatId, branchId, connectionId);
+      const repo = new Repository(handles.db);
+      // A NEW root generation takes over the root (its lease lapses first, as
+      // in a real takeover). The child's inherited owner/generation no longer
+      // match, so the fresh root lease must NOT protect it: recovery proceeds.
+      handles.db.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?").run(Date.now() - 1000, parent);
+      expect(repo.runs.claimRun(parent, "replacement", 60_000)).toBe(true);
+      new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+      const final = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(kid) as { state: string };
+      expect(final.state).toBe("failed");
+      const receipt = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE id = ?").get(aid) as { state: string; outcome_unknown: number };
+      expect(receipt.state).toBe("uncertain");
     });
   });
 

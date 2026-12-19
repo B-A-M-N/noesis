@@ -276,6 +276,7 @@ export interface ToolExecutionResult {
   truncated?: boolean;
   peerTruncated?: boolean;
   hostTruncated?: boolean;
+  nonLineOffset?: boolean;
   nextOffset?: number | null;
   returnedLines?: number | null;
 }
@@ -430,6 +431,7 @@ export async function executeExternalToolCall(params: {
     truncated,
     peerTruncated,
     hostTruncated,
+    nonLineOffset: sc?.["offsetUnit"] != null && sc["offsetUnit"] !== "lines" && sc["offsetUnit"] !== "line",
     nextOffset,
     returnedLines,
   };

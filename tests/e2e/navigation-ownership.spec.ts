@@ -583,8 +583,17 @@ test("held A → B → A round trip with an Alpha draft keeps the draft in Alpha
   // Park Alpha's draft persistence (PUT /drafts) after server acceptance.
   const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
   const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
+  let parkedRequest: import("@playwright/test").Request | null = null;
   const routeHandler = async (route: import("@playwright/test").Route) => {
-    if (route.request().method() !== "PUT") return route.fallback();
+    const req = route.request();
+    if (req.method() !== "PUT") return route.fallback();
+    // Exactly the Alpha draft body, keyed to the Alpha branch.
+    const payload = (req.postDataJSON() ?? {}) as { branchId?: string; text?: string };
+    if (payload.branchId !== alphaBranchId || !String(payload.text ?? "").includes("ALPHA_DRAFT_777")) {
+      return route.fallback();
+    }
+    expect(parkedRequest, "exactly one draft mutation is parked").toBeNull();
+    parkedRequest = req;
     const res = await route.fetch();
     signalAccepted();
     await releaseBarrier;
@@ -596,16 +605,18 @@ test("held A → B → A round trip with an Alpha draft keeps the draft in Alpha
   const input = page.locator("textarea[aria-label='Message input']");
   await input.fill("ALPHA_DRAFT_777");
   await acceptedBarrier;
+  expect(parkedRequest).toBeTruthy();
 
   // Navigate to Beta while the draft save is parked.
   await selectChatViaDrawer(page, betaTitle, betaId);
   await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
-  const delivered = page.waitForResponse(
-    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/v1/drafts"),
-    { timeout: 15_000 },
-  );
+  // The response listener is registered before release and matched to the
+  // EXACT parked request object — no other PUT can satisfy it.
+  const parked = parkedRequest!;
+  const delivered = page.waitForResponse((r) => r.request() === parked, { timeout: 15_000 });
   release();
   await delivered;
+  expect(parkedRequest && parkedRequest.url().endsWith("/api/v1/drafts")).toBe(true);
 
   // Round trip back to Alpha.
   await selectChatViaDrawer(page, alphaTitle, alphaId);

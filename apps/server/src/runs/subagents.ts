@@ -325,10 +325,10 @@ export async function executeSubagentCall(params: {
       childState = "failed";
     }
 
-    const ok = outcome === "completed" || outcome === "truncated";
+    let ok = outcome === "completed" || outcome === "truncated";
     const boundedText = res.text.slice(0, MAX_CHILD_RESULT_CHARS);
 
-    params.db
+    const saved = params.db
       .prepare(
         `UPDATE runs
          SET state = ?, state_version = state_version + 1, finished_at = ?,
@@ -342,6 +342,12 @@ export async function executeSubagentCall(params: {
         boundedText ? boundedText.slice(0, 4000) : null,
         childId,
       );
+
+    // A terminal transition elsewhere wins over the local provider reply.
+    if (saved.changes !== 1) {
+      ok = false;
+      outcome = repo.runs.getRun(childId)?.state === "cancelled" ? "cancelled" : "interrupted";
+    }
 
     repo.runs.appendEventAuto(params.rootRunId, "subagent.result", {
       callId: params.callId,

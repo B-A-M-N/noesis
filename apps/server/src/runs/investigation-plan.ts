@@ -21,6 +21,7 @@ export interface RemoteReadMeta {
   callId: string;
   peerTruncated: boolean;
   hostTruncated: boolean;
+  nonLineOffset: boolean;
   returnedLines: number | null;
   nextOffset: number | null;
 }
