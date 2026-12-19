@@ -3,7 +3,7 @@ import { api, ApiError } from "./api.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
 import { MessageView } from "./components/MessageView.js";
-import { NoesisMark } from "./components/NoesisMark.js";
+import { RidgeIllustration } from "./components/RidgeIllustration.js";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
@@ -1183,7 +1183,7 @@ function EmptyState({ projectName, onExample }: { projectName: string | null; on
   ];
   return (
     <div className="empty-state">
-      <NoesisMark size={40} />
+      <RidgeIllustration />
       <h1>{projectName ? `Project · ${projectName}` : "What are you working on?"}</h1>
       <div className="examples">
         {examples.map((ex) => (

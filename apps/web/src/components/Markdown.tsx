@@ -34,9 +34,11 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const lang = extractLanguage(children);
+  const raw = extractText(children);
+  const lineCount = Math.max(1, raw.replace(/\n$/, "").split("\n").length);
+  const lineNumbers = Array.from({ length: lineCount }, (_, i) => String(i + 1)).join("\n");
 
   const handleCopy = async () => {
-    const raw = extractText(children);
     try {
       await navigator.clipboard.writeText(raw);
       setCopyError(false);
@@ -61,7 +63,12 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           {copied ? "Copied" : copyError ? "Copy failed" : "Copy code"}
         </button>
       </figcaption>
-      <pre>{children}</pre>
+      <div className="code-block-body">
+        <span className="code-line-numbers" aria-hidden="true">
+          {lineNumbers}
+        </span>
+        <pre>{children}</pre>
+      </div>
     </figure>
   );
 }

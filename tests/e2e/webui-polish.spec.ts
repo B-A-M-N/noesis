@@ -175,7 +175,9 @@ test.describe("WebUI polish: phone geometry, hit-testing, theme code contrast, a
       await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
       expect(await measureCodeContrast()).toBeGreaterThanOrEqual(4.5);
 
-      // 4. Verify Copy code copies exact raw code text preserving newlines
+      // 4. Verify line numbers are aria-hidden and Copy code copies exact raw code text preserving newlines (no line numbers!)
+      await expect(page.locator(".code-line-numbers").first()).toHaveAttribute("aria-hidden", "true");
+      await expect(page.locator(".code-line-numbers").first()).toHaveText("1\n2\n3");
       await page.evaluate(() => {
         (window as unknown as { __copiedText?: string }).__copiedText = "";
         Object.defineProperty(navigator, "clipboard", {
@@ -190,6 +192,7 @@ test.describe("WebUI polish: phone geometry, hit-testing, theme code contrast, a
       await page.getByRole("button", { name: /Copy typescript code/i }).click();
       const copied = await page.evaluate(() => (window as unknown as { __copiedText?: string }).__copiedText ?? "");
       expect(copied.trim()).toBe(codeSnippet);
+      expect(copied).not.toMatch(/^1\s/);
 
       // 5. Verify Run details toggle shows recorded model at desktop width (1440x900) after reload
       await page.setViewportSize({ width: 1440, height: 900 });

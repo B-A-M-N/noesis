@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Chat } from "@noesis/contracts";
 import { api } from "../api.js";
-import { NoesisMark } from "./NoesisMark.js";
+import { NoesisMark, NoesisWordmark } from "./NoesisMark.js";
 
 export interface ProjectSummary {
   id: string;
@@ -155,7 +155,7 @@ export function Sidebar({
       <aside className="sidebar collapsed" aria-label="Chat history (collapsed)">
         <div className="sidebar-header">
           <button className="icon-btn" onClick={() => setCollapsed(false)} aria-label="Expand sidebar">
-            ◈
+            <NoesisMark size={22} label="Noesis" />
           </button>
         </div>
       </aside>
@@ -173,9 +173,9 @@ export function Sidebar({
           }}
           aria-label="Collapse sidebar"
         >
-          <NoesisMark size={20} />
+          <NoesisMark size={24} />
         </button>
-        <span className="brand">Noesis</span>
+        <NoesisWordmark width={96} height={14} />
         <div style={{ flex: 1 }} />
         <button
           className="icon-btn"
