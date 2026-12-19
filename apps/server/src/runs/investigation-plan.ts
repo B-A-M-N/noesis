@@ -3,6 +3,8 @@ import { boundedHeadTail, type MaterialFile, type ValidatedEvidencePacket } from
 
 /** Structured read metadata retained with a run-local tool receipt (§4.1). */
 export interface RemoteReadMeta {
+  /** §4.2: authorized server identity the read resolved to (peer grouping). */
+  serverId: string;
   /** §4.2: requested page offset for this read (0 = first page). */
   requestedOffset: number;
   /** §4.2: originating tool call id, tying the receipt to one execution. */

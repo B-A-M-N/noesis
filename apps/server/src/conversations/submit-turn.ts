@@ -541,12 +541,32 @@ export async function acceptTurn(
   // Resolve parent reasoning capability against the actual catalog row (§2.2).
   const parentConn = connectionId ? (repo.catalog.getConnection(connectionId) as Record<string, unknown> | null) : null;
   const parentKind = (parentConn?.["kind"] as ConnectionKind | undefined) ?? "chat_completions";
+  // A stored effort preference applies only when the turn itself does not make
+  // an explicit choice ("auto" or omitted). Most specific scope wins:
+  // chat → model (when this chat's connection/model match) → user.
+  let requestedEffort = body.effort as EffortRequest | undefined;
+  if (requestedEffort === undefined || requestedEffort === "auto") {
+    const pref = ctx.db
+      .prepare(
+        `SELECT effort FROM effort_preferences
+         WHERE user_id = ? AND effort IS NOT NULL
+           AND (
+             (scope = 'chat' AND chat_id = ?)
+             OR (scope = 'model' AND (? IS NULL OR connection_id = ?) AND (? IS NULL OR model_id = ?))
+             OR scope = 'user'
+           )
+         ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
+         LIMIT 1`,
+      )
+      .get(userId, chatId, connectionId, connectionId, modelId, modelId) as { effort: string } | undefined;
+    if (pref) requestedEffort = pref.effort as EffortRequest;
+  }
   const effortRes = resolveModelEffort({
     db: ctx.db,
     connectionId,
     modelId,
     connectionKind: parentKind,
-    requestedEffort: body.effort as EffortRequest | undefined,
+    requestedEffort,
     detail: body.detail ?? "adaptive",
     workScope: body.workScope,
     responseAllowance: body.maxOutputTokens ?? null,

@@ -111,7 +111,25 @@ export function submitRegenerateTurn(
     ? { ...defaultBudgetFor(workScope), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
     : defaultBudgetFor(workScope);
   const detail = (originalFrozen["detail"] ?? userSettings["detail"] ?? "adaptive") as "adaptive" | "brief" | "standard" | "comprehensive";
-  const requestedEffort = (userSettings["effort"] as z.infer<typeof EffortRequest> | null | undefined) ?? undefined;
+  // Frozen intent first (the composer's choice at send time); for auto/absent,
+  // fall back to the stored effort preference like a fresh turn would.
+  let requestedEffort = (userSettings["effort"] as EffortRequest | null | undefined) ?? undefined;
+  if (requestedEffort === undefined || requestedEffort === "auto") {
+    const pref = ctx.db
+      .prepare(
+        `SELECT effort FROM effort_preferences
+         WHERE user_id = ? AND effort IS NOT NULL
+           AND (
+             (scope = 'chat' AND chat_id = ?)
+             OR (scope = 'model' AND (? IS NULL OR connection_id = ?) AND (? IS NULL OR model_id = ?))
+             OR scope = 'user'
+           )
+         ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
+         LIMIT 1`,
+      )
+      .get(userId, chatId, connectionId, connectionId, modelId, modelId) as { effort: string } | undefined;
+    if (pref) requestedEffort = pref.effort as EffortRequest;
+  }
   const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
 
   const effortRes = resolveModelEffort({

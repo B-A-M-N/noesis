@@ -309,7 +309,6 @@ export function useTurnActions(deps: TurnActionsDeps) {
       // §2.3: compare keeps the view it started in; a later navigation wins.
       const actionToken = nav.capture();
       const targetChatId = activeChatId;
-      const targetBranchId = activeBranchId;
       try {
         const res = await api.compareTurn({
           branchId: activeBranchId,

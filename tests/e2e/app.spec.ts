@@ -143,6 +143,24 @@ test("no horizontal overflow at 360px", async ({ page }) => {
   expect(scrollWidth).toBeLessThanOrEqual(clientWidth + 1);
 });
 
+test("theme cycles system-dark-light, persists across reload and preserves accent", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  const root = page.locator("html");
+  // Find the theme control wherever it lives in the topbar.
+  const themeBtn = page.getByTitle(/theme/i).first();
+  await themeBtn.waitFor({ state: "visible", timeout: 10_000 });
+  await themeBtn.click(); // system -> dark
+  expect(await root.getAttribute("data-theme")).toBe("dark");
+  await themeBtn.click(); // dark -> light
+  expect(await root.getAttribute("data-theme")).toBe("light");
+  // Accent (Contour Red) stays the brand red in both themes.
+  const accent = await root.evaluate((el) => getComputedStyle(el).getPropertyValue("--accent").trim());
+  expect(accent.toLowerCase()).toBe("#cf1828");
+  await page.reload();
+  await bootstrapIfNeeded(page);
+  expect(await root.getAttribute("data-theme")).toBe("light");
+});
+
 test("keyboard navigation reaches composer", async ({ page }) => {
   await bootstrapIfNeeded(page);
   // Create a chat through the API, then select it so the composer enables.

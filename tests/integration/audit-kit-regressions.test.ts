@@ -22,6 +22,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
   const tail = "LATE_CALLER_9821";
   const policyRemoteMarker = "POLICY_REMOTE_HEAD_5512";
   const policyPageTwo = "POLICY_PAGE_TWO_9931";
+  const policyPageTwoB = "POLICY_PEER_B_TWO_6612";
   const frame = {
     question: "q",
     intendedDecision: null,
@@ -107,7 +108,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
       let raw = "";
       for await (const c of req) raw += c;
       const b = JSON.parse(raw || "{}") as Record<string, unknown>;
-      if (req.url === "/mcp") {
+      if (req.url === "/mcp" || req.url === "/mcp/b") {
         if (b["id"] == null) {
           res.writeHead(202).end();
           return;
@@ -136,12 +137,13 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         } else if (b["method"] === "tools/call") {
           reads.push(b["params"]);
           const args = ((b["params"] as { arguments?: { path?: string; offset?: number } })?.arguments ?? {}) as { path?: string; offset?: number };
-          if ((globalThis as { __pagedMcp?: boolean }).__pagedMcp === true && args.path === "remote.ts") {
-            // Deterministic two-page resource: page 1 = remoteMarker, page 2 =
-            // pageTwoMarker, each one line, second page terminal.
+          const onPagedServer = req.url === "/mcp/b";
+          if ((globalThis as { __pagedMcp?: boolean }).__pagedMcp === true && args.path === "remote.ts" && onPagedServer) {
+            // Peer B's two-page resource: page 1 = policyRemoteMarker, page 2 =
+            // policyPageTwoB (unique to B), second page terminal.
             const page = (args.offset ?? 1) === 1;
             result = {
-              content: [{ type: "text", text: page ? policyRemoteMarker : policyPageTwo }],
+              content: [{ type: "text", text: page ? policyRemoteMarker : policyPageTwoB }],
               structuredContent: { truncated: page, returnedLines: 1, nextOffset: page ? 2 : null, receipt: "STRUCTURED_711" },
             };
           } else {
@@ -190,7 +192,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           return;
         }
         const evPacket = {
-          evidence: [{ sourceLocator: "remote.ts", excerpt: policyPageTwo, claim: "page two", claimType: "observation", supportsOrConflicts: "supports" }],
+          evidence: [{ sourceLocator: "remote.ts", excerpt: policyPageTwoB, claim: "peer B page two", claimType: "observation", supportsOrConflicts: "supports" }],
           inaccessibleSources: [],
           coverageLimits: [],
         };
@@ -374,7 +376,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     await api("mcp/servers", {
       name: "Paged",
       transport: "streamable_http",
-      endpoint: `${base}/mcp`,
+      endpoint: `${base}/mcp/b`,
       approvedToolNames: ["read"],
     });
     const servers = (await api("mcp/servers")) as { servers?: Array<{ id: string; name: string }> };
@@ -405,6 +407,17 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     expect(paged.state).toBe("completed");
     expect(paged.events.filter((t) => t === "evidence.added").length).toBe(1);
     expect(reads.length).toBeGreaterThanOrEqual(2);
+
+    // Fresh challenge: a quote that exists ONLY on peer A's page two (never
+    // read by any authorized chain) must be rejected even though peer B shares
+    // the path "remote.ts".
+    const wrongPeer = await runWith(
+      "review",
+      [{ sourceLocator: "remote.ts", excerpt: policyPageTwo, claim: "peer A page two", claimType: "observation", supportsOrConflicts: "supports" }],
+      [],
+    );
+    expect(wrongPeer.state).toBe("partial");
+    expect(evidenceCount(wrongPeer.runId)).toBe(0);
   });
   it("differentiates Chat Brief vs Comprehensive and fixes Review/Investigate/Write evidence, tail, retry, cap, partial, and edit array", async () => {
     const { connection } = await api("connections", {

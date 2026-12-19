@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
+import { RunWorker } from "../../apps/server/src/worker.js";
 
 /** The server issues a one-time setup secret into its data dir at startup. */
 function issuedSetupSecret(dataDir: string): string {
@@ -61,6 +62,56 @@ async function api(path: string, init: RequestInit = {}): Promise<Response> {
 
 async function json(res: Response): Promise<any> {
   return res.json();
+}
+
+async function waitRunTerminal(runId: string, timeoutMs = 10_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const row = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string };
+    if (["completed", "partial", "failed", "cancelled"].includes(row.state)) return row.state;
+    if (Date.now() > deadline) throw new Error(`run ${runId} not terminal: ${row.state}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+async function setupChatWithConnection(title: string): Promise<{ chatId: string; branchId: string; connectionId: string }> {
+  const { chatId } = await setupChat();
+  const conn = await api("/api/v1/connections", {
+    method: "POST",
+    body: JSON.stringify({ name: title, kind: "chat_completions", baseUrl: `http://127.0.0.1:1/v1`, modelIds: ["zombie-model"], defaultModelId: "zombie-model" }),
+  });
+  const connBody = await json(conn);
+  const branchId = (await json(await api(`/api/v1/chats/${chatId}`))).activeBranchId as string;
+  return { chatId, branchId, connectionId: connBody.connection.id };
+}
+
+/** Simulate a worker crash mid-dispatch: run row left 'running' with an expired lease and a dispatched attempt. */
+async function insertCrashedRunningRun(chatId: string, branchId: string, connectionId: string): Promise<string> {
+  const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  handles.db
+    .prepare(
+      `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+        budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at)
+       VALUES (?, ?, ?, NULL, 'running', 2, 'chat', ?, 'zombie-model', '{}', '{}', '{}', 'dead_worker', ?, 1, NULL, ?, ?, NULL)`,
+    )
+    .run(runId, chatId, branchId, connectionId, Date.now() - 60_000, now, now);
+  handles.db
+    .prepare(
+      `INSERT INTO attempts (id, run_id, kind, state, outcome_unknown, created_at) VALUES (?, ?, 'model', 'dispatched', 0, ?)`,
+    )
+    .run(`att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, runId, now);
+  return runId;
+}
+
+async function waitForRunTerminal(runId: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const row = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string };
+    if (["completed", "partial", "failed", "cancelled"].includes(row.state)) return;
+    if (Date.now() > deadline) throw new Error(`run ${runId} not terminal after ${timeoutMs}ms: ${row.state}`);
+    await new Promise((r) => setTimeout(r, 60));
+  }
 }
 
 async function setupChat(): Promise<{ chatId: string }> {
@@ -183,6 +234,297 @@ describe("F2: cancel terminates runs and prevents late terminal overwrite", () =
       releaseResolve();
       latchServer.close();
       latchServer.closeAllConnections?.();
+    }
+  });
+});
+
+describe("F2b: SSE reconnect replays only unseen events and keeps terminal unique", () => {
+  it("replays events after lastEventId without duplicates and ends with exactly one terminal", async () => {
+    let dispatchedResolve!: () => void;
+    const dispatched = new Promise<void>((r) => {
+      dispatchedResolve = r;
+    });
+    let releaseResolve!: () => void;
+    const release = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+    const latchServer = createServer((_req, res) => {
+      dispatchedResolve();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ONE" }, finish_reason: null }] })}\n\n`);
+      void release.then(() => {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "TWO" }, finish_reason: null }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    await new Promise<void>((r) => latchServer.listen(0, "127.0.0.1", r));
+    const latchPort = (latchServer.address() as { port: number }).port;
+
+    try {
+      const { chatId } = await setupChat();
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "sse-replay-conn", kind: "chat_completions", baseUrl: `http://127.0.0.1:${latchPort}/v1`,
+          modelIds: ["replay-model"], defaultModelId: "replay-model",
+        }),
+      });
+      const connBody = await json(conn);
+      const turn = await api(`/api/v1/chats/${chatId}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "replay case", workScope: "chat", connectionId: connBody.connection.id, idempotencyKey: "sse-replay-1" }),
+      });
+      const runId: string = (await json(turn)).runId;
+
+      await dispatched;
+      // First connection: read the initial events (status/delta) then drop the
+      // connection WITHOUT waiting for the run to finish (the stream stays open).
+      const first = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, { headers: { cookie, accept: "text/event-stream" } });
+      const reader = first.body!.getReader();
+      const decoder = new TextDecoder();
+      let firstText = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        firstText += decoder.decode(value, { stream: true });
+        if (firstText.includes("id:")) break;
+      }
+      await reader.cancel().catch(() => {});
+      const firstIds = firstText.split("\n").filter((l) => l.startsWith("id:")).map((l) => Number(l.slice(3).trim()));
+      const seenMax = Math.max(...firstIds);
+      expect(seenMax).toBeGreaterThan(0);
+
+      // Release the provider so more events + terminal append while offline.
+      releaseResolve();
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Reconnect with Last-Event-ID: replay starts strictly after seenMax.
+      const second = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, {
+        headers: { cookie, accept: "text/event-stream", "last-event-id": String(seenMax) },
+      });
+      const secondText = await second.text();
+      const secondEvents = secondText
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => JSON.parse(l.slice(5).trim()) as { seq: number; type: string });
+      // No replayed duplicates.
+      expect(secondEvents.every((e) => e.seq > seenMax)).toBe(true);
+      // Exactly one terminal in the whole stream history.
+      const all = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, { headers: { cookie, accept: "text/event-stream" } });
+      const allEvents = all.text
+        ? (await all.text()).split("\n").filter((l) => l.startsWith("data:")).map((l) => JSON.parse(l.slice(5).trim()) as { type: string })
+        : [];
+      expect(allEvents.filter((e) => e.type === "terminal")).toHaveLength(1);
+    } finally {
+      releaseResolve();
+      latchServer.close();
+      latchServer.closeAllConnections?.();
+    }
+  });
+});
+
+describe("F5: document revisions use compare-and-set on baseRevision", () => {
+  it("stale two-tab edit gets 409 without creating a version; fresh base succeeds; restore bumps revision", async () => {
+    const { chatId } = await setupChat();
+    const branchId = (await json(await api(`/api/v1/chats/${chatId}`))).activeBranchId as string;
+    const doc = await api("/api/v1/documents", {
+      method: "POST",
+      body: JSON.stringify({
+        chatId,
+        branchId,
+        title: "CAS Doc",
+        format: "custom",
+        author: "model",
+        sections: [{ title: "S1", text: "REV1_BODY" }],
+      }),
+    });
+    expect(doc.status).toBe(201);
+    const docBody = await json(doc);
+    const docId: string = docBody.document.id;
+    // currentRevision is 1.
+
+    // Tab A saves rev 2 on base 1 — succeeds.
+    const tabA = await api(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        baseRevision: 1,
+        author: "user",
+        sections: [{ title: "S1", text: "REV2_TAB_A" }],
+        editRecords: [],
+        changeSummary: "tab A",
+      }),
+    });
+    expect(tabA.status).toBeLessThan(300);
+
+    // Tab B still holds base 1 — its save must 409 with the actual head.
+    const tabB = await api(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        baseRevision: 1,
+        author: "user",
+        sections: [{ title: "S1", text: "REV2_TAB_B_STALE" }],
+        editRecords: [],
+        changeSummary: "tab B stale",
+      }),
+    });
+    expect(tabB.status).toBe(409);
+    const conflictBody = await json(tabB);
+    expect(conflictBody.error.details.actual).toBe(2);
+
+    // Version count is exactly 2 — the stale write created nothing.
+    const detail = await json(await api(`/api/v1/documents/${docId}`));
+    const currentRev = (detail.document?.currentRevision ?? detail.document?.current_revision) as number;
+    expect(currentRev).toBe(2);
+
+    // Restore r1 on a stale base also conflicts; with current base succeeds and bumps.
+    const staleRestore = await api(`/api/v1/documents/${docId}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ targetRevision: 1, baseRevision: 1, changeSummary: "stale restore" }),
+    });
+    expect(staleRestore.status).toBe(409);
+    const okRestore = await api(`/api/v1/documents/${docId}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ targetRevision: 1, baseRevision: 2, changeSummary: "restore r1" }),
+    });
+    expect(okRestore.status).toBeLessThan(300);
+    const after = await json(await api(`/api/v1/documents/${docId}`));
+    expect(((after.document?.currentRevision ?? after.document?.current_revision) as number)).toBe(3);
+    // Exported bytes reflect the restored content.
+    const exported = await json(await api(`/api/v1/documents/${docId}/export?format=json`));
+    expect(JSON.stringify(exported)).toContain("REV1_BODY");
+  });
+});
+
+describe("F6: crashed worker leaves durable recovery, not a zombie", () => {
+  it("expired non-image root run with dispatched attempt becomes failed with uncertain attempt (no replay)", async () => {
+    const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-conn");
+    const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+
+    // A fresh worker process recovers: run reaches a clean terminal state.
+    const worker = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 50, leaseMs: 4000 });
+    worker.start();
+    void chatId;
+    try {
+      await waitForRunTerminal(runId, 8000);
+      const run = (await json(await api(`/api/v1/runs/${runId}`))).run;
+      expect(run.state).toBe("failed");
+      // Attempt exposed as uncertain (never replayed, no duplicate charge).
+      const attempt = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1").get(runId) as { state: string; outcome_unknown: number };
+      expect(attempt.state).toBe("uncertain");
+      expect(attempt.outcome_unknown).toBe(1);
+      // Stream closes with exactly one terminal.
+      const sse = await fetch(`${baseUrl}/api/v1/runs/${runId}/events`, { headers: { cookie, accept: "text/event-stream" } });
+      const events = (await sse.text()).split("\n").filter((l) => l.startsWith("data:")).map((l) => JSON.parse(l.slice(5).trim()) as { type: string });
+      expect(events.filter((e) => e.type === "terminal")).toHaveLength(1);
+    } finally {
+      await worker.stopAndDrain();
+    }
+  });
+
+  it("fresh challenge: expired running run with NO attempt still recovers; queued run with live lease is claimed normally", async () => {
+    // No-attempt crash: dispatch never happened.
+    const a = await setupChatWithConnection("zombie-noattempt");
+    const runA = await insertCrashedRunningRun(a.chatId, a.branchId, a.connectionId);
+    handles.db.prepare("DELETE FROM attempts WHERE run_id = ?").run(runA);
+
+    // Positive control: a queued run is claimed and completed by the worker normally.
+    const b = await setupChatWithConnection("queued-control");
+    const runB = `run_${Date.now()}_ctl`;
+    const now = new Date().toISOString();
+    handles.db
+      .prepare(
+        `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+          budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at)
+         VALUES (?, ?, ?, NULL, 'queued', 1, 'chat', ?, 'zombie-model', '{}', '{}', '{}', NULL, NULL, 0, NULL, ?, NULL, NULL)`,
+      )
+      .run(runB, b.chatId, b.branchId, b.connectionId, now);
+
+    const worker = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 50, leaseMs: 4000 });
+    worker.start();
+    try {
+      await waitForRunTerminal(runA, 8000);
+      const runAState = (handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runA) as { state: string }).state;
+      expect(runAState).toBe("failed");
+      // No fabricated attempt appeared.
+      const attempts = handles.db.prepare("SELECT count(*) AS n FROM attempts WHERE run_id = ?").get(runA) as { n: number };
+      expect(attempts.n).toBe(0);
+    } finally {
+      await worker.stopAndDrain();
+    }
+    // Control run: with no reachable provider it fails fast, but it must NOT stay queued.
+    await waitForRunTerminal(runB, 15_000);
+  });
+});
+
+describe("F7: stored effort preference applies when the turn is auto", () => {
+  it("chat-scoped preference reaches the wire for auto turns; explicit turn effort wins; other chats unaffected", async () => {
+    const bodies: string[] = [];
+    const prov = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        bodies.push(raw);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => prov.listen(0, "127.0.0.1", r));
+    const provPort = (prov.address() as { port: number }).port;
+    try {
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "pref-conn", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`,
+          modelIds: ["pref-model"], defaultModelId: "pref-model",
+        }),
+      });
+      const connectionId = (await json(conn)).connection.id;
+      const chatA = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "pref-a" }) }))).chat.id;
+      const chatB = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "pref-b" }) }))).chat.id;
+
+      // Store a chat-scoped preference for chat A.
+      const put = await api("/api/v1/effort-preference", {
+        method: "PUT",
+        body: JSON.stringify({ scope: "chat", chatId: chatA, effort: "high" }),
+      });
+      expect(put.status).toBeLessThan(300);
+
+      // Turn in A WITHOUT explicit effort: the preference applies.
+      bodies.length = 0;
+      const t1 = await api(`/api/v1/chats/${chatA}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "auto turn", workScope: "chat", connectionId, idempotencyKey: "pref-key-1" }),
+      });
+      expect(t1.status).toBe(202);
+      await waitRunTerminal(((await json(t1)) as { runId: string }).runId);
+      expect(bodies.length).toBeGreaterThan(0);
+      expect(bodies.some((b) => b.includes('"reasoning_effort":"high"'))).toBe(true);
+
+      // Explicit per-turn effort overrides the stored preference.
+      bodies.length = 0;
+      const t2 = await api(`/api/v1/chats/${chatA}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "explicit low", workScope: "chat", connectionId, effort: "low", idempotencyKey: "pref-key-2" }),
+      });
+      expect(t2.status).toBe(202);
+      await waitRunTerminal(((await json(t2)) as { runId: string }).runId);
+      expect(bodies.some((b) => b.includes('"reasoning_effort":"low"'))).toBe(true);
+
+      // Chat B (no preference) stays on the adapter default: no reasoning key.
+      bodies.length = 0;
+      const t3 = await api(`/api/v1/chats/${chatB}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "no pref", workScope: "chat", connectionId, idempotencyKey: "pref-key-3" }),
+      });
+      expect(t3.status).toBe(202);
+      await waitRunTerminal(((await json(t3)) as { runId: string }).runId);
+      expect(bodies.some((b) => b.includes("reasoning_effort"))).toBe(false);
+    } finally {
+      prov.close();
+      prov.closeAllConnections?.();
     }
   });
 });

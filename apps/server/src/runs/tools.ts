@@ -266,6 +266,8 @@ export function validateToolSchema(
 
 export interface ToolExecutionResult {
   callId: string;
+  /** §4: authorized server identity the call resolved to (receipt grouping). */
+  serverId?: string;
   ok: boolean;
   content: string;
   rawText?: string;
@@ -420,6 +422,7 @@ export async function executeExternalToolCall(params: {
 
   return {
     callId: params.callId,
+    serverId: entry.serverId,
     ok: result.ok,
     content: formattedContent,
     rawText: boundedText,

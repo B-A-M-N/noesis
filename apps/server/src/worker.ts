@@ -169,9 +169,13 @@ export class RunWorker {
         .run(new Date(nowMs).toISOString(), child.id);
     }
 
-    // 3. Recover expired image runs whose lease lapsed without renewal so waiters
-    // observe durable recovery instead of hanging, while preserving uncertain attempts.
-    const expiredImageRuns = this.ctx.db
+    // 3. Recover EVERY expired root run (chat/investigation/image alike): a run
+    // whose lease lapsed without renewal belongs to a dead worker. Its dispatched
+    // attempt is already uncertain (never replayed, no duplicate charge), so the
+    // run is failed cleanly with a fenced finalize — waiters observe a durable
+    // terminal instead of a zombie 'running' row. Image rows keep their specific
+    // error text for backward compatibility.
+    const expiredRuns = this.ctx.db
       .prepare(
         `SELECT id, frozen_input_json FROM runs
          WHERE state = 'running'
@@ -179,21 +183,22 @@ export class RunWorker {
       )
       .all(nowMs) as Array<{ id: string; frozen_input_json: string | null }>;
     const repo = new Repository(this.ctx.db);
-    for (const row of expiredImageRuns) {
-      if (!row.frozen_input_json) continue;
+    for (const row of expiredRuns) {
+      let operation: string | null = null;
       try {
-        const frozen = JSON.parse(row.frozen_input_json) as { operation?: string };
-        if (frozen.operation === "image_generate" || frozen.operation === "image_edit") {
-          repo.runs.finalizeRunFenced({
-            runId: row.id,
-            state: "failed",
-            error: "Worker lease expired during image operation; outcome unknown",
-            nowMs,
-          });
-        }
+        operation = row.frozen_input_json ? ((JSON.parse(row.frozen_input_json) as { operation?: string }).operation ?? null) : null;
       } catch {
-        // Ignore malformed JSON
+        // Ignore malformed JSON; treat as a generic run.
       }
+      const isImage = operation === "image_generate" || operation === "image_edit";
+      repo.runs.finalizeRunFenced({
+        runId: row.id,
+        state: "failed",
+        error: isImage
+          ? "Worker lease expired during image operation; outcome unknown"
+          : "Worker lease expired while the run was in flight; its outcome is unknown and it was not replayed",
+        nowMs,
+      });
     }
   }
 

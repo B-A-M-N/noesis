@@ -539,6 +539,48 @@ test("delayed send followed by a turn lands only in the selected chat (360x740 p
   await closeProvider();
 });
 
+test("held A → B → A round trip with an Alpha draft keeps the draft in Alpha only", async ({ page }) => {
+  const { alphaId, alphaBranchId, alphaTitle, betaId, betaTitle } = await seedChats(page.request);
+  await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
+  await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
+  await page.waitForLoadState("networkidle").catch(() => {});
+  await page.waitForTimeout(250);
+
+  // Park Alpha's draft persistence (PUT /drafts) after server acceptance.
+  const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
+  const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
+  const routeHandler = async (route: import("@playwright/test").Route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    const res = await route.fetch();
+    signalAccepted();
+    await releaseBarrier;
+    await route.fulfill({ response: res });
+  };
+  await page.route("**/api/v1/drafts", routeHandler);
+
+  // Draft typed in Alpha, autosave parked.
+  const input = page.locator("textarea[aria-label='Message input']");
+  await input.fill("ALPHA_DRAFT_777");
+  await acceptedBarrier;
+
+  // Navigate to Beta while the draft save is parked.
+  await selectChatViaDrawer(page, betaTitle, betaId);
+  await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
+  const delivered = page.waitForResponse((r) => r.request().method() === "PUT");
+  release();
+  await delivered;
+
+  // Round trip back to Alpha.
+  await selectChatViaDrawer(page, alphaTitle, alphaId);
+  await expect(page.locator(".topbar-chat-title")).toHaveText(alphaTitle);
+
+  // Alpha's lazy draft restores only in Alpha.
+  await expect(page.locator("textarea[aria-label='Message input']")).toHaveValue(/ALPHA_DRAFT_777/, { timeout: 10_000 });
+  // Beta must NOT carry Alpha's draft.
+  await selectChatViaDrawer(page, betaTitle, betaId);
+  await expect(page.locator("textarea[aria-label='Message input']")).not.toHaveValue(/ALPHA_DRAFT_777/);
+});
+
 test("delete clears stale chat and branch URL without a new history entry", async ({ page }) => {
   const { alphaId, alphaBranchId, alphaTitle } = await seedChats(page.request);
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);

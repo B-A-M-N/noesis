@@ -12,7 +12,6 @@ import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type Res
 import {
   gatherFrozenMaterial,
   validateFrozenEvidence,
-  type MaterialFile,
   type ValidatedEvidencePacket,
 } from "./evidence-store.js";
 import { buildStageInput, gatherPriorBranchHistory, type RemoteReceipt } from "./investigation-plan.js";
@@ -241,7 +240,10 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         const mergeChainedReceipts = (receipts: RemoteReceipt[]): RemoteReceipt[] => {
           const groups = new Map<string, RemoteReceipt[]>();
           for (const r of receipts) {
-            const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.path}`;
+            // Peer identity is part of the resource key: two different servers
+            // reading the "same" path are different resources and can never
+            // corroborate each other or share a pagination chain.
+            const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.readMeta.serverId}\u0000${r.path}`;
             const list = groups.get(key) ?? [];
             list.push(r);
             groups.set(key, list);
@@ -382,13 +384,14 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   // stays an unresolved coverage limit. Host-window cuts alone stay silent.
   if (stopReason !== "cancelled") {
     type Page = { receipt: RemoteReceipt; start: number | null; end: number | null; truncated: boolean };
-    // Group by resource identity (source/version/path). Pages of one resource
-    // read in one run-stage stream chain across tool rounds; unrelated peers
-    // or tools cannot share this key without also sharing the identity tuple.
+    // Group by resource identity (source/version/peer/path). Pages of one
+    // resource read in one run-stage stream chain across tool rounds; a page
+    // served by a different authorized peer is a different resource and can
+    // neither close another peer's continuation nor share its chain.
     const groups = new Map<string, Page[]>();
     for (const r of remoteReceipts) {
       const m = r.readMeta;
-      const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.path}`;
+      const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${m.serverId}\u0000${r.path}`;
       const start = m.returnedLines != null && m.requestedOffset >= 0 ? m.requestedOffset : null;
       const end = start != null && m.returnedLines != null ? start + m.returnedLines : null;
       const list = groups.get(key) ?? [];
@@ -646,6 +649,7 @@ async function runStage(params: {
               // execution merges only when offsets line up; distinct executions
               // (different tool rounds/stages) never corroborate each other.
               readMeta: {
+                serverId: toolRes.serverId ?? "",
                 peerTruncated: toolRes.peerTruncated === true,
                 hostTruncated: toolRes.hostTruncated === true,
                 returnedLines: toolRes.returnedLines ?? null,

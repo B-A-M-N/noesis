@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
-import type { ConnectionKind, ContinueRequest } from "@noesis/contracts";
+import type { ConnectionKind, ContinueRequest, EffortRequest } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
@@ -89,11 +89,41 @@ export function submitContinueTurn(
     return { ok: false, outcome: "unprocessable", message: "The connection used for this answer is unavailable" };
   }
 
+  // Frozen-input consistency (§R-036 family): a continuation reuses the effort
+  // the original answer was generated with — carried on the assistant message's
+  // settings by the composer — falling back to the stored preference for auto.
+  const originalEffort = settings["effort"] as EffortRequest | null | undefined;
+  let requestedEffort = originalEffort ?? undefined;
+  if (requestedEffort === undefined || requestedEffort === "auto") {
+    const userMessage = assistant.parent_message_id
+      ? repo.conversations.getMessage(assistant.parent_message_id)
+      : undefined;
+    const userSettings = userMessage?.settings_json ? (JSON.parse(userMessage.settings_json) as Record<string, unknown>) : {};
+    const userEffort = userSettings["effort"] as EffortRequest | null | undefined;
+    requestedEffort = userEffort ?? undefined;
+    if (requestedEffort === undefined || requestedEffort === "auto") {
+      const pref = ctx.db
+        .prepare(
+          `SELECT effort FROM effort_preferences
+           WHERE user_id = ? AND effort IS NOT NULL
+             AND (
+               (scope = 'chat' AND chat_id = ?)
+               OR (scope = 'model' AND (? IS NULL OR connection_id = ?) AND (? IS NULL OR model_id = ?))
+               OR scope = 'user'
+             )
+           ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
+           LIMIT 1`,
+        )
+        .get(userId, chatId, connectionId, connectionId, modelId, modelId) as { effort: string } | undefined;
+      if (pref) requestedEffort = pref.effort as EffortRequest;
+    }
+  }
   const effortRes = resolveModelEffort({
     db: ctx.db,
     connectionId,
     modelId,
     connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
+    requestedEffort,
     detail: (settings["detail"] as "adaptive") ?? "adaptive",
     workScope: "chat",
     responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,

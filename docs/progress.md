@@ -48,6 +48,21 @@ pnpm test:live                   # live suite (opt-in, aborts without config)
 pnpm eval:reasoning              # reasoning eval dry-run
 ```
 
+## Regression prevention discipline
+
+Every behavior change must name the state or side effect it touches, find the
+other callers sharing that state, test one normal case plus one failure or
+overlap case, verify the durable/externally observable outcome, and add a
+regression test for any defect found. The durable cases live in the normal
+offline commands: unit + integration suites (`pnpm test`, `pnpm test:integration`)
+cover server contracts (SSE replay, zombie-run recovery, document CAS,
+tool-call rejection family, evidence identity/pagination chains, peer-scoped
+receipt grouping), and `tests/e2e/navigation-ownership.spec.ts` +
+`tests/e2e/app.spec.ts` cover the browser journeys (held-response races,
+theme persistence, draft isolation). `pnpm verify:offline` runs all of them;
+test discovery is glob-based, so new files under `tests/unit` and
+`tests/integration` are picked up automatically.
+
 ## Reproducible failures
 
 - None currently. All smoke tests pass.
