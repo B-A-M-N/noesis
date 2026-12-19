@@ -432,6 +432,7 @@ async function runStage(params: {
             mcp: params.mcp,
             rootRunId: params.runId,
             callId: tc.callId,
+            rawName: tc.name,
             rawArgs: tc.args,
             aliasMap: params.aliasMap,
             signal: params.signal,
