@@ -3,6 +3,7 @@ import { api, ApiError } from "./api.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot, type ComposerSubmitPayload, type ComposerSubmitResult } from "./components/Composer.js";
 import { MessageView } from "./components/MessageView.js";
+import { NoesisMark } from "./components/NoesisMark.js";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
@@ -110,6 +111,9 @@ export default function App() {
   const [imageWorkspace, setImageWorkspace] = useState<{ mode: "inspect" | "create"; assetId: string | null } | null>(null);
   const [savedImages, setSavedImages] = useState<Array<{ id: string; title: string; head_revision_id: string | null }>>([]);
   const [showImageHistory, setShowImageHistory] = useState(false);
+  const transcriptRef = useRef<HTMLElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
   // Scope-keyed image selections so switching chats, clicking New chat, or changing
   // branch/project immediately detaches the old draft's selections (§1A).
   const draftScopeKey = `${state.activeProjectId ?? ""}|${state.activeChatId ?? ""}|${state.activeBranchId ?? ""}`;
@@ -606,6 +610,12 @@ export default function App() {
     [state.activeChatId, state.activeBranchId, selectedModelRow, loadChat, subscribeToRun],
   );
 
+  useEffect(() => {
+    if (stickToBottomRef.current && transcriptRef.current) {
+      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+    }
+  }, [state.messages.length, state.streamingText]);
+
   if (connected === null) {
     return (
       <div className="empty-state">
@@ -753,7 +763,7 @@ export default function App() {
       />
 
       <div className="main-area">
-        <header className="topbar">
+        <header className="topbar" aria-label={activeChat ? `Chat: ${activeChat.title}` : "Noesis header"}>
           <button
             className="icon-btn"
             aria-label="Toggle sidebar"
@@ -761,17 +771,19 @@ export default function App() {
           >
             ☰
           </button>
-          <span className="brand" style={{ fontWeight: 650 }}>
-            Noesis
-          </span>
+          <span className="topbar-brand">Noesis</span>
           {activeProject && (
-            <span style={{ fontSize: 13, fontWeight: 500 }}>
+            <span className="topbar-project-badge" title={activeProject.name}>
               {activeProject.icon || "📁"} {activeProject.name}
             </span>
           )}
-          {activeChat && <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{activeChat.title}</span>}
+          {activeChat && (
+            <span className="topbar-chat-title" title={activeChat.title}>
+              {activeChat.title}
+            </span>
+          )}
           {state.branches.length > 1 && state.activeChatId && (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 2, fontSize: 12, flexShrink: 0 }}>
               <button
                 className="icon-btn"
                 aria-label="Previous branch"
@@ -793,7 +805,7 @@ export default function App() {
               </button>
             </span>
           )}
-          <div style={{ flex: 1 }} />
+          <div className="topbar-spacer" />
           {hasConnection && (
             <select
               className="model-picker"
@@ -877,7 +889,6 @@ export default function App() {
           >
             {state.theme === "dark" ? "🌙" : state.theme === "light" ? "☀" : "◐"}
           </button>
-          <span className={`status-dot ${state.error ? "err" : "ok"}`} aria-label={state.error ? "Error" : "Connected"} />
         </header>
 
         {state.error && (
@@ -888,7 +899,17 @@ export default function App() {
 
         <div className="workspace-split">
           <div className="workspace-chat">
-            <main className="transcript" aria-label="Conversation">
+            <main
+              ref={transcriptRef}
+              className="transcript"
+              aria-label="Conversation"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+                stickToBottomRef.current = nearBottom;
+                setShowJumpLatest(!nearBottom && state.messages.length > 0);
+              }}
+            >
               <div className="reading-column">
                 {state.subagentActivity.length > 0 && (
                   <details className="activity-panel" aria-label="Subagent activity">
@@ -1013,6 +1034,21 @@ export default function App() {
                   ))
                 )}
               </div>
+              {showJumpLatest && (
+                <button
+                  type="button"
+                  className="jump-latest-btn"
+                  onClick={() => {
+                    if (transcriptRef.current) {
+                      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+                    }
+                    stickToBottomRef.current = true;
+                    setShowJumpLatest(false);
+                  }}
+                >
+                  ↓ Jump to latest
+                </button>
+              )}
             </main>
 
             <div className="composer-bar">
@@ -1141,12 +1177,13 @@ export default function App() {
 
 function EmptyState({ projectName, onExample }: { projectName: string | null; onExample: (text: string) => void }) {
   const examples = [
-    "Explain this error message",
-    "Compare two approaches to caching",
-    "Draft an implementation brief",
+    "Review this code for edge cases",
+    "Help me rewrite this for clarity",
+    "Help me plan an implementation",
   ];
   return (
     <div className="empty-state">
+      <NoesisMark size={40} />
       <h1>{projectName ? `Project · ${projectName}` : "What are you working on?"}</h1>
       <div className="examples">
         {examples.map((ex) => (

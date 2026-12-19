@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Message } from "@noesis/contracts";
 import { Markdown } from "./Markdown.js";
+import { NoesisMark } from "./NoesisMark.js";
 
 export interface CompareModelOption {
   id: string;
@@ -99,8 +100,18 @@ export function MessageView({
   };
 
   return (
-    <article className="message" data-role={message.role}>
-      <span className="message-role">{message.role === "user" ? "You" : "Assistant"}</span>
+    <article
+      className={`message ${message.role === "user" ? "message-user" : "message-assistant"}`}
+      data-role={message.role}
+    >
+      {message.role === "user" ? (
+        <span className="sr-only">You</span>
+      ) : (
+        <div className="message-identity">
+          <NoesisMark size={19} />
+          <span>Noesis</span>
+        </div>
+      )}
       <div className="message-content">
         {editing ? (
           <div>
@@ -140,7 +151,7 @@ export function MessageView({
       {hasDetails && (
         <div className="message-details">
           <button type="button" className="details-toggle" aria-expanded={showDetails} onClick={() => setShowDetails((v) => !v)}>
-            {showDetails ? "Hide details" : "Details"}
+            {showDetails ? "Hide details" : "Run details"}
           </button>
           {showDetails && (
             <dl className="details-grid">

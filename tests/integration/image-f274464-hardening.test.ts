@@ -160,13 +160,17 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
       .run(Date.now() + 60_000, runRow.id);
     release();
 
-    // Give the old worker time to decode, settle receipt, and hit the fenced rollback.
-    await new Promise((r) => setTimeout(r, 250));
-    const counts = handles.db
-      .prepare(
-        "SELECT (SELECT COUNT(*) FROM image_assets) AS assets, (SELECT COUNT(*) FROM image_revisions) AS revisions, (SELECT COUNT(*) FROM attempts WHERE state = 'received') AS settled_attempts, (SELECT state FROM runs WHERE id = ?) AS state",
-      )
-      .get(runRow.id) as { assets: number; revisions: number; settled_attempts: number; state: string };
+    // Wait deterministically for the old worker to decode, settle receipt, and hit the fenced rollback.
+    let counts = { assets: 0, revisions: 0, settled_attempts: 0, state: "running" };
+    for (let i = 0; i < 150; i++) {
+      counts = handles.db
+        .prepare(
+          "SELECT (SELECT COUNT(*) FROM image_assets) AS assets, (SELECT COUNT(*) FROM image_revisions) AS revisions, (SELECT COUNT(*) FROM attempts WHERE state = 'received') AS settled_attempts, (SELECT state FROM runs WHERE id = ?) AS state",
+        )
+        .get(runRow.id) as { assets: number; revisions: number; settled_attempts: number; state: string };
+      if (counts.settled_attempts === 1) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     expect(counts.assets).toBe(0);
     expect(counts.revisions).toBe(0);
     // Provider usage/receipt was truthfully retained even though publication was rolled back!

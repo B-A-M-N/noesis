@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Chat } from "@noesis/contracts";
 import { api } from "../api.js";
+import { NoesisMark } from "./NoesisMark.js";
 
 export interface ProjectSummary {
   id: string;
@@ -172,7 +173,7 @@ export function Sidebar({
           }}
           aria-label="Collapse sidebar"
         >
-          ◈
+          <NoesisMark size={20} />
         </button>
         <span className="brand">Noesis</span>
         <div style={{ flex: 1 }} />

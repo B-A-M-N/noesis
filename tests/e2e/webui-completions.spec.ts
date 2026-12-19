@@ -116,7 +116,8 @@ test.describe("WebUI completions: archived projects, chat move, Sign out, Compar
   });
 
   test("Compare two connections via UI and DocumentPanel 409 conflict Save as copy", async ({ page }) => {
-    const guard = attachErrorGuards(page);
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
 
     const makePeer = (replyText: string) =>
       http.createServer(async (req, res) => {
@@ -227,6 +228,7 @@ test.describe("WebUI completions: archived projects, chat move, Sign out, Compar
       await expect(page.getByLabel("Section 1 text", { exact: true })).toHaveValue("My unsaved local edits");
 
       // Note: 409 was intentional fault injection; ensure zero pageerrors occurred.
+      expect(pageErrors).toEqual([]);
     } finally {
       leftPeer.close();
       leftPeer.closeAllConnections();

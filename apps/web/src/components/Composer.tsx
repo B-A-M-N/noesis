@@ -388,7 +388,7 @@ export function Composer({
         onDragOver={(e) => {
           if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
         }}
-        placeholder={disabled ? "Select or create a chat to begin" : "Ask anything… (Enter to send, Shift+Enter for newline)"}
+        placeholder={disabled ? "Select or create a chat to begin" : "Message Noesis…"}
         disabled={disabled}
         aria-label="Message input"
         rows={1}
@@ -469,7 +469,8 @@ export function Composer({
             aria-label={`Reasoning: ${effort}`}
             aria-expanded={showReasoning}
           >
-            Reasoning · {EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort}
+            <span className="composer-label-full">Reasoning · </span>
+            {EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort}
           </button>
           {showReasoning && (
             <div className="popover reasoning-popover" role="dialog" aria-label="Reasoning settings">
@@ -536,7 +537,8 @@ export function Composer({
             aria-label={`Subagents: ${subagents ? "on" : "off"}`}
             title="Allow this turn to spawn independent subagent investigations"
           >
-            Subagents · {subagents ? "On" : "Off"}
+            <span className="composer-label-full">Subagents · </span>
+            {subagents ? "On" : "Off"}
           </button>
         )}
 
@@ -678,18 +680,18 @@ export function Composer({
         )}
 
         {isStreaming ? (
-          <button className="btn danger" onClick={onStop} aria-label="Stop generation">
-            ■ Stop
+          <button className="btn danger composer-send-btn" onClick={onStop} aria-label="Stop generation">
+            ■<span className="composer-label-full"> Stop</span>
           </button>
         ) : (
           <button
-            className="btn primary"
+            className="btn primary composer-send-btn"
             onClick={submit}
             disabled={disabled || !text.trim() || submitPending || attachments.some((a) => a.phase !== "ready")}
             title={attachments.some((a) => a.phase !== "ready") ? "Wait for attachments to finish uploading" : undefined}
             aria-label="Send message"
           >
-            ↑ Send
+            ↑<span className="composer-label-full"> Send</span>
           </button>
         )}
       </div>
