@@ -231,3 +231,29 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - External `Noesis-f274464` kit (`run.sh`): 6/6 scripts exit 0 (`journey`, `retry`, `state`, `fence`, `settings`, `preview` — 24/24 PASS)
   - Owner `Noesis-32554ce` probes: 3/3 exit 0 (`stream`, `regenerate`, `check` — 23/23 PASS)
 - **Exclusions**: `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, live providers/credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
+
+## WebUI Completions & UI Polish Pass (`18d0184..a2c1afb`, 2026-12-18)
+
+- **Native MCP startup hydration & tool approval UI (`18d0184`, `d0c3a70`)**:
+  - Hydrated persisted `mcpservers` rows (including vault-decrypted bearer tokens, `approved_tools_json`, `disabled`, and cached `discovery_json`) on server startup in `apps/server/src/main.ts`.
+  - Added `PATCH /api/v1/mcp/servers/:id` (`apps/server/src/routes/sources-mcp.ts`) restricting approved tools to discovered names and syncing live `McpClientManager` config + discovery approval flags (`packages/sources/src/mcp.ts`).
+  - Added Discover/Refresh, Enable/Disable, per-tool approval/revocation checkboxes, and optional Advanced stdio args / write-only HTTP bearer token inputs in `SettingsPanel.tsx`.
+  - Verified in `tests/integration/mcp-approval-restart.test.ts` (register → reject undiscovered → discover → approve → execute → server restart → re-execute → revoke → deny).
+- **Archived projects, chat move, Sign out, Compare UI & Document conflicts (`2e03d21`, `d0c3a70`)**:
+  - Added `Archived projects` list with Restore, per-chat `Move to project` selector, and visible `Sign out` action (closing active SSE stream and clearing session state) in `Sidebar.tsx` + `App.tsx`, plus URL `?project=` cleanup when archiving/deleting the active project.
+  - Added compact two-connection **Compare** action (`⇄`) on user turns in `MessageView.tsx` wired to `POST /api/v1/compare`.
+  - Updated `DocumentPanel.tsx` to read actual conflicting revision from `ApiError.details.actual` on 409 and added a working **Save as copy** action preserving unsaved edits.
+  - Verified in `tests/e2e/webui-completions.spec.ts` (4 executions: desktop + mobile).
+- **WebUI visual & mobile layout polish (`7d0e801`, `a2c1afb`)**:
+  - Adopted the Graphite + Mint dark/light palette (`apps/web/src/styles.css`), slanted-N mark (`NoesisMark.tsx`), right-aligned user bubbles, unboxed assistant prose, `Run details` toggle, smart auto-scroll with `Jump to latest`, and mobile drawer auto-close on Settings open.
+  - Removed hardcoded dark highlight.js stylesheet from `Markdown.tsx` and replaced it with theme-scoped CSS variables + dedicated `<figure class="code-block">` header (language label, `Copy code` preserving newlines, horizontal overflow).
+  - Compacted the `360×740` phone header (`<=56px`) and composer (`<=120px`, leaving `>=560px` for transcript) with full in-bounds hit-testing for primary controls.
+  - Verified in `tests/e2e/webui-polish.spec.ts` (2 executions: desktop + mobile, asserting phone geometry budgets, center hit-tests, WCAG `>=4.5:1` code contrast in both dark and light themes, exact `Copy code`, and post-reload `Run details`).
+- **Clean-archive verification at `a2c1afb`**:
+  - `pnpm install --offline --frozen-lockfile`: exit 0
+  - Cold `pnpm build` (before typecheck): exit 0
+  - `pnpm verify:offline`: exit 0 (`typecheck` 0, `lint` 0 warnings/0 errors on 139 files, `build` ok, `test` 131/131, `test:integration` 162/162, `test:e2e` 46/46 [23 desktop + 23 mobile], `test:performance` 2/2, `test:restore` PASS)
+  - `Noesis-b3b30f8` kit (`run-review.sh`): 8/8 scripts exit 0 (`branch`, `context`, `conversations`, `drafts`, `firstsend`, `projectimage`, `scopes`, `reload`)
+  - `Noesis-f274464` image regression kit (`image-regression/run.sh`): 6/6 scripts exit 0 (`journey`, `retry`, `state`, `fence`, `settings`, `preview`)
+  - Owner `Noesis-32554ce` probes: 3/3 exit 0 (`stream`, `regenerate`, `check`)
+- **Exclusions**: Real physical phone keyboard testing (emulated Chromium viewports only), `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, live provider credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
