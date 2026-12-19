@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import type { Message } from "@noesis/contracts";
 import { api, ApiError } from "../../api.js";
 import type { ConversationNavigation } from "./useConversationNavigation.js";
-import type { ComposerSubmitPayload, ComposerSubmitResult } from "../composer/Composer.js";
+import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
 import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
 
 import type { PendingSelectionItem } from "../../shared/types.js";
@@ -242,6 +242,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
   const handleSaveAsDocument = useCallback(
     async (assistantMessageId: string, content: string) => {
       if (!activeChatId || !activeBranchId) return;
+      const token = nav.capture();
       try {
         const title = content.split("\n")[0]?.replace(/^#+\s*/, "").slice(0, 80) || "Saved document";
         const res = await api.createDocument({
@@ -252,12 +253,15 @@ export function useTurnActions(deps: TurnActionsDeps) {
           author: "model",
           sourceMessageIds: [assistantMessageId],
         });
-        patchState(() => ({ sidePanel: "documents", activeDocId: String(res.document["id"]) }));
+        if (!nav.isCurrent(token)) return;
+        patchState((s) => nav.isCurrent(token) && s.activeChatId === activeChatId && s.activeBranchId === activeBranchId
+          ? { sidePanel: "documents", activeDocId: String(res.document["id"]) }
+          : {});
       } catch (err) {
-        patchState(() => ({ error: String(err) }));
+        if (nav.isCurrent(token)) patchState(() => ({ error: String(err) }));
       }
     },
-    [activeChatId, activeBranchId, patchState],
+    [activeChatId, activeBranchId, nav, patchState],
   );
 
   const handleEditResend = useCallback(
@@ -277,6 +281,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         });
         if (!nav.isCurrent(actionToken)) return true;
         await loadChat(targetChatId, res.branchId, true, actionToken);
+        if (!nav.isCurrent(actionToken)) return true;
         if (getActiveRunId() !== res.runId) {
           subscribeToRun(res.runId, res.messageId, res.stateVersion ?? 0, {
             chatId: targetChatId,

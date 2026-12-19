@@ -161,7 +161,7 @@ async function activate(page: import("@playwright/test").Page, locator: import("
         (el as HTMLElement).scrollIntoView({ block: "center" });
       })
       .catch(() => {});
-    await locator.tap({ force: true });
+    await locator.tap();
   } else {
     await locator.click();
   }
@@ -314,6 +314,230 @@ for (const scenario of heldResponseScenarios) {
     }
   });
 }
+
+/**
+ * §7 permanent coverage: a successful completion for a DIFFERENT surface
+ * (branch panel GET, document POST, project move PATCH) must not retake the
+ * foreground view. Durable effects are asserted separately from foreground
+ * state, then a marker turn confirms the exact POST target.
+ */
+const lateCompletionScenarios: Array<{
+  name: string;
+  method: string;
+  endpoint: (ids: { alphaId: string; betaId: string }) => string;
+  needsAssistant: boolean;
+  needsProject: boolean;
+}> = [
+  {
+    name: "next branch",
+    method: "GET",
+    endpoint: ({ alphaId }) => `**/api/v1/chats/${alphaId}?branchId=*`,
+    needsAssistant: true,
+    needsProject: false,
+  },
+  {
+    name: "save as document",
+    method: "POST",
+    endpoint: () => "**/api/v1/documents",
+    needsAssistant: true,
+    needsProject: false,
+  },
+  {
+    name: "move to project",
+    method: "PATCH",
+    endpoint: ({ alphaId }) => `**/api/v1/chats/${alphaId}`,
+    needsAssistant: false,
+    needsProject: true,
+  },
+];
+
+for (const scenario of lateCompletionScenarios) {
+  test(`late ${scenario.name} completion respects the later Beta view`, async ({ page }) => {
+    const seeded = await seedChats(page.request);
+    const { alphaId, alphaBranchId, betaId, betaTitle } = seeded;
+    const closeProvider = scenario.needsAssistant ? await seedAssistantTurn(page, alphaId) : null;
+    let projectId: string | null = null;
+    if (scenario.needsProject) {
+      const proj = await page.request.post("/api/v1/projects", { data: { name: `Proj-${randomUUID().slice(0, 8)}` } });
+      expect(proj.ok()).toBeTruthy();
+      projectId = ((await proj.json()) as { project?: { id?: string }; id?: string }).project?.id ?? null;
+    }
+
+    // Previous-branch needs a second branch to navigate to; create it from the
+    // seeded assistant message.
+    if (scenario.name === "next branch") {
+      const detail = await page.request.get(`/api/v1/chats/${alphaId}`);
+      const msgs = ((await detail.json()) as { messages?: Array<{ id: string; role: string }> }).messages ?? [];
+      const assistant = msgs.find((m) => m.role === "assistant");
+      expect(assistant, "seeded assistant message exists").toBeTruthy();
+      const br = await page.request.post(`/api/v1/chats/${alphaId}/branches`, {
+        data: { fromMessageId: assistant!.id, mode: "branch", idempotencyKey: randomUUID() },
+      });
+      expect(br.ok()).toBeTruthy();
+    }
+
+    await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
+    await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await page.waitForTimeout(250);
+    if (scenario.needsAssistant) {
+      await page.getByText("REGEN reply").first().waitFor({ timeout: 15_000 });
+    }
+
+    try {
+      const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
+      const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
+      let barrierAccepted = false;
+
+      let parkedBody: unknown = null;
+      const routeHandler = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() !== scenario.method) return route.fallback();
+        if (scenario.method === "PATCH") parkedBody = route.request().postDataJSON();
+        const res = await route.fetch();
+        if (!res.ok()) {
+          await route.fulfill({ response: res });
+          return;
+        }
+        signalAccepted();
+        barrierAccepted = true;
+        await releaseBarrier;
+        await route.fulfill({ response: res });
+      };
+      await page.route(scenario.endpoint({ alphaId, betaId }), routeHandler);
+
+      if (scenario.name === "next branch") {
+        // The seeded second branch appends AFTER the active one, so the
+        // forward control is the enabled one.
+        const btn = page.getByRole("button", { name: "Next branch", exact: true });
+        await btn.click();
+      } else if (scenario.name === "save as document") {
+        await activate(page, page.getByRole("button", { name: "Save as document", exact: true }).first());
+      } else {
+        // Move via the chat options menu select.
+        const optionsButton = page.getByRole("button", { name: `Options for ${seeded.alphaTitle}`, exact: true }).first();
+        await openSidebarIfNeeded(page);
+        for (let attempt = 0; attempt < 4 && !barrierAccepted; attempt++) {
+          await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
+          await activate(page, optionsButton);
+          const select = page.getByRole("combobox", { name: `Move ${seeded.alphaTitle} to project` });
+          if (await select.isVisible({ timeout: 3_000 }).catch(() => false)) {
+            await select.selectOption(String(projectId));
+            break;
+          }
+          await page.waitForTimeout(200);
+        }
+      }
+      await acceptedBarrier;
+
+      // Switch to Beta while the completion is parked.
+      await selectChatViaDrawer(page, betaTitle, betaId);
+      await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
+
+      const delivered = page.waitForResponse((r) => r.request().method() === scenario.method);
+      release();
+      await delivered;
+
+      // Foreground stays Beta.
+      await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
+      expect(new URL(page.url()).searchParams.get("chat")).toBe(betaId);
+
+      if (scenario.name === "save as document") {
+        // Durable: the document was created ONCE under Alpha.
+        const docs = await page.request.get(`/api/v1/documents?chatId=${alphaId}`);
+        const list = (await docs.json()) as { documents?: unknown[] };
+        expect((list.documents ?? []).length).toBe(1);
+        // Beta's panel state untouched.
+        const betaDocs = await page.request.get(`/api/v1/documents?chatId=${betaId}`);
+        expect(((await betaDocs.json()) as { documents?: unknown[] }).documents ?? []).toHaveLength(0);
+      }
+      if (scenario.name === "move to project") {
+        // Durable: Alpha moved into the project; Beta's URL/project unchanged.
+        const alphaAfter = await page.request.get(`/api/v1/chats/${alphaId}`);
+        const afterBody = (await alphaAfter.json()) as { chat: { projectId?: string; project_id?: string } };
+        const storedProject = afterBody.chat.projectId ?? afterBody.chat.project_id ?? null;
+        expect({ parked: parkedBody, after: storedProject, expected: projectId }).toEqual({ parked: parkedBody, after: projectId, expected: projectId });
+        expect(new URL(page.url()).searchParams.get("chat")).toBe(betaId);
+      }
+      if (scenario.name === "next branch") {
+        // Durable: URL stayed on Beta; the branch GET did not publish Alpha.
+        expect(new URL(page.url()).searchParams.get("branch")).not.toBe(alphaBranchId);
+      }
+
+      // Marker follow-up turn must land in Beta only.
+      const marker = `MARKER-${randomUUID().slice(0, 8)}`;
+      await page.locator("textarea[aria-label='Message input']").fill(marker);
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(600);
+      const betaDetail = await page.request.get(`/api/v1/chats/${betaId}`);
+      const betaText = JSON.stringify(await betaDetail.json());
+      expect(betaText).toContain(marker);
+    } finally {
+      closeProvider?.();
+    }
+  });
+}
+
+test("delayed send followed by a turn lands only in the selected chat (360x740 promoted)", async ({ page }) => {
+  const { alphaId, alphaBranchId, betaId, betaTitle } = await seedChats(page.request);
+  // The composer refuses to submit without a selectable model row; seed the
+  // provider fixture the same way the transcript tests do.
+  const closeProvider = await seedAssistantTurn(page, alphaId);
+  await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
+  await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
+  await page.waitForLoadState("networkidle").catch(() => {});
+  await page.waitForTimeout(250);
+
+  // Settle background traffic BEFORE parking any request — a parked POST
+  // keeps the network busy and networkidle would never fire.
+  const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
+  const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
+  let parkedChatId: string | null = null;
+  const sendPattern = /\/api\/v1\/chats\/[^/]+\/turns$/;
+  const routeHandler = async (route: import("@playwright/test").Route) => {
+    if (route.request().method() !== "POST" || !sendPattern.test(route.request().url())) return route.fallback();
+    parkedChatId = route.request().url().match(/\/chats\/([^/]+)\/turns/)?.[1] ?? null;
+    const res = await route.fetch();
+    signalAccepted();
+    await releaseBarrier;
+    await route.fulfill({ response: res });
+  };
+  await page.route(sendPattern, routeHandler);
+
+  // Ordinary input: no force, one fill + Enter. The POST parks after accept.
+  await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
+  await page.locator("textarea[aria-label='Message input']").fill("FIRST-SEND");
+  await page.keyboard.press("Enter");
+  await acceptedBarrier;
+
+  // User switches to Beta while the first send is parked.
+  await selectChatViaDrawer(page, betaTitle, betaId);
+  await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle, { timeout: 10_000 });
+
+  const delivered = page.waitForResponse((r) => r.request().method() === "POST" && sendPattern.test(r.url()));
+  release();
+  await delivered;
+  await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);
+
+  // Durable: first send persisted in Alpha only.
+  const alphaDetail = await page.request.get(`/api/v1/chats/${alphaId}`);
+  expect(JSON.stringify(await alphaDetail.json())).toContain("FIRST-SEND");
+  const betaDetail = await page.request.get(`/api/v1/chats/${betaId}`);
+  expect(JSON.stringify(await betaDetail.json())).not.toContain("FIRST-SEND");
+  expect(parkedChatId).toBe(alphaId);
+
+  // Follow-up turn in the retained view must target Beta exactly.
+  const followPattern = new RegExp(`/api/v1/chats/${betaId}/turns$`);
+  const follow = page.waitForResponse((r) => followPattern.test(r.url()));
+  await page.locator("textarea[aria-label='Message input']").fill("FOLLOW-UP");
+  await page.keyboard.press("Enter");
+  const followRes = await follow;
+  expect(followRes.status()).toBe(202);
+  const betaAfter = await page.request.get(`/api/v1/chats/${betaId}`);
+  const betaText = JSON.stringify(await betaAfter.json());
+  expect(betaText).toContain("FOLLOW-UP");
+  expect(betaText).not.toContain("FIRST-SEND");
+  await closeProvider();
+});
 
 test("delete clears stale chat and branch URL without a new history entry", async ({ page }) => {
   const { alphaId, alphaBranchId, alphaTitle } = await seedChats(page.request);

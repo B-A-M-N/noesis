@@ -110,6 +110,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const coverageLimits: string[] = [];
   let evidenceJson: string[] = [];
   let evidencePackets: ValidatedEvidencePacket[] = [];
+  // §5: source-dependence facts derived from validated results — did the run
+  // depend on source evidence, did every proposal fail, and did anything
+  // actually survive validation.
+  let sourceDependent = false;
+  let allProposalsRejected = false;
+  let acceptedEvidenceCount = 0;
   let comparisonJson: string | null = null;
   let critiqueJson: string | null = null;
   let frameJson: string | null = null;
@@ -225,7 +231,71 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         frameJson = result.raw;
         break;
       case "evidence": {
-        const allFiles = [...material.files, ...remoteReceipts];
+        // §4.3: group receipt pages by resource identity (same source/version/
+        // path) and merge only PROVEN pagination chains — pages of one resource
+        // whose offsets tile contiguously from 0 without gaps. Their contents
+        // concatenate in offset order so a quote from any covered segment
+        // validates against the merged material; distinct executions, unrelated
+        // peers, or overlapping/gapped chains stay separate entries (never
+        // concatenated to manufacture a match).
+        const mergeChainedReceipts = (receipts: RemoteReceipt[]): RemoteReceipt[] => {
+          const groups = new Map<string, RemoteReceipt[]>();
+          for (const r of receipts) {
+            const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.path}`;
+            const list = groups.get(key) ?? [];
+            list.push(r);
+            groups.set(key, list);
+          }
+          const merged: RemoteReceipt[] = [];
+          for (const [, list] of groups) {
+            if (list.length === 1) {
+              merged.push(list[0]!);
+              continue;
+            }
+            const ordered = [...list].sort((a, b) => a.readMeta.requestedOffset - b.readMeta.requestedOffset);
+            // Contiguity among the pages actually read is what proves one chain;
+            // coverage-from-zero is a separate §4.4 coverage question and must
+            // not gate quote identity.
+            let tiled = true;
+            for (let i = 1; i < ordered.length; i++) {
+              const prev = ordered[i - 1]!;
+              const cur = ordered[i]!;
+              const prevEnd =
+                prev.readMeta.returnedLines != null ? prev.readMeta.requestedOffset + prev.readMeta.returnedLines : null;
+              if (prevEnd == null || cur.readMeta.requestedOffset !== prevEnd) {
+                tiled = false;
+                break;
+              }
+            }
+            // Same execution = same run-stage receipt stream (already run-scoped)
+            // plus a provable contiguous read chain; callIds differ per tool
+            // round inside one stage, so equality is not required for pages the
+            // peer itself chained. Distinct tools or peers would produce
+            // different paths/identities and fail the group key.
+            if (tiled) {
+              const first = ordered[0]!;
+              const last = ordered[ordered.length - 1]!;
+              merged.push({
+                ...first,
+                content: ordered.map((r) => r.content).join(""),
+                readMeta: {
+                  ...first.readMeta,
+                  peerTruncated: last.readMeta.peerTruncated,
+                  hostTruncated: last.readMeta.hostTruncated,
+                  nextOffset: last.readMeta.nextOffset,
+                  returnedLines:
+                    first.readMeta.returnedLines != null && last.readMeta.returnedLines != null
+                      ? last.readMeta.requestedOffset + last.readMeta.returnedLines - first.readMeta.requestedOffset
+                      : last.readMeta.returnedLines,
+                },
+              });
+            } else {
+              merged.push(...list);
+            }
+          }
+          return merged;
+        };
+        const allFiles = [...material.files, ...mergeChainedReceipts(remoteReceipts)];
         const validated = validateFrozenEvidence(db, sources, branchId, result.raw, allFiles, runId);
         evidenceJson = validated.evidenceIds;
         evidencePackets = validated.packets;
@@ -252,6 +322,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         // Genuinely open-ended requests with no evidence claims at all stay eligible
         // for completion (no proposals, no scoped inputs, no receipts, no tool rounds).
         const proposedEvidence = validated.rejected > 0;
+        // §5 bookkeeping: source-dependent iff the run had scoped material,
+        // receipts, or tool rounds (i.e. source context existed), or proposals
+        // were made against it.
+        sourceDependent = hasScopedInputs || remoteReceipts.length > 0 || result.hadToolCalls || proposedEvidence;
+        allProposalsRejected = sourceDependent && validated.packets.length === 0 && proposedEvidence;
+        acceptedEvidenceCount = validated.packets.length;
         if (
           (hasScopedInputs || remoteReceipts.length > 0 || result.hadToolCalls || proposedEvidence) &&
           validated.packets.length === 0
@@ -298,18 +374,51 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     stopReason = stopReason ?? "Scoped source truncated (middle omitted)";
   }
 
-  // §4.2: a peer-truncated authorized read is an honest coverage gap too — the
-  // receipt's nextOffset shows continuation content exists that no stage saw.
-  // Report it (and publish partial) unless a bounded continuation already
-  // fetched the remainder. Host-window cuts alone stay silent (§3.3 rule).
+  // §4.2: peer-truncated reads resolve per pagination chain, not per receipt.
+  // A chain (same resource, same execution, offsets chaining through
+  // nextOffset) is closed only when some authorized response in the run covers
+  // the advertised next position. Anything else — missing page, cycle, overlap
+  // hiding a gap, conflicting revisions/peers, failed read, host clipping —
+  // stays an unresolved coverage limit. Host-window cuts alone stay silent.
   if (stopReason !== "cancelled") {
+    type Page = { receipt: RemoteReceipt; start: number | null; end: number | null; truncated: boolean };
+    // Group by resource identity (source/version/path). Pages of one resource
+    // read in one run-stage stream chain across tool rounds; unrelated peers
+    // or tools cannot share this key without also sharing the identity tuple.
+    const groups = new Map<string, Page[]>();
     for (const r of remoteReceipts) {
       const m = r.readMeta;
-      if (!m.peerTruncated) continue;
-      const msg = `Authorized tool read of ${r.path} returned truncated content (returnedLines=${m.returnedLines ?? "unknown"}, nextOffset=${m.nextOffset ?? "none"}); the remainder was not fetched in this run.`;
-      if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-      partial = true;
-      stopReason = stopReason ?? `Tool read truncated for ${r.path}`;
+      const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.path}`;
+      const start = m.returnedLines != null && m.requestedOffset >= 0 ? m.requestedOffset : null;
+      const end = start != null && m.returnedLines != null ? start + m.returnedLines : null;
+      const list = groups.get(key) ?? [];
+      list.push({ receipt: r, start, end, truncated: m.peerTruncated || m.hostTruncated });
+      groups.set(key, list);
+    }
+    for (const [key, pages] of groups) {
+      const path = key.split("\u0000")[2];
+      const firstTruncated = pages.find((p) => p.receipt.readMeta.peerTruncated);
+      if (!firstTruncated) continue; // only peer-truncation creates a continuation duty
+      const next = firstTruncated.receipt.readMeta.nextOffset;
+      if (next == null) {
+        // Truncated but the peer advertised no continuation position: unknown
+        // semantics — cannot prove coverage.
+        const msg = `Authorized tool read of ${path} was truncated and advertised no continuation position; coverage of the remainder is unknown.`;
+        if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+        partial = true;
+        stopReason = stopReason ?? `Tool read truncated for ${path}`;
+        continue;
+      }
+      // Continuation closed iff some page in this chain STARTS exactly at the
+      // advertised next position (a matching authorized response covers it).
+      const covered = pages.some((p) => p.start === next);
+      if (!covered) {
+        const msg = `Authorized tool read of ${path} returned truncated content (returnedLines=${firstTruncated.receipt.readMeta.returnedLines ?? "unknown"}, nextOffset=${next}); the remainder was not fetched in this run.`;
+        if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+        partial = true;
+        stopReason = stopReason ?? `Tool read truncated for ${path}`;
+      }
+      // Chain closed: no coverage limit; the continuation was actually read.
     }
   }
 
@@ -322,7 +431,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
       const sections: Array<{ title: string; text: string }> = [];
       if (synth?.answer) sections.push({ title: "Synthesis", text: synth.answer });
-      if (editsObj) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
+      // §5: an empty edits array carries no content — skip the section instead
+      // of publishing a fenced JSON shell.
+      if (editsObj && editRecords.length > 0) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
       const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
       if (design?.recommendation) sections.push({ title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
       // §4.3: share the limitations disclosure between chat and document. A
@@ -340,7 +451,18 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       const hasSupportedContent = sections.some(
         (s) => s.title !== "Limitations" && s.text.trim().length > 0,
       );
-      if (sections.length > 0 && (hasSupportedContent || !partial)) {
+      // §5: a source-dependent run whose every evidence proposal failed must
+      // NOT publish an automatic document. A generic synthesis string cannot
+      // establish support, so with zero accepted evidence there is no
+      // independently supported content by definition. Withhold entirely (no
+      // shell/version/edit records/success event); the chat keeps the partial
+      // explanation. Runs without source context publish as before, and an
+      // explicitly requested manual save is unaffected (separate route).
+      const withholdUnsupported = sourceDependent && allProposalsRejected && acceptedEvidenceCount === 0;
+      if (withholdUnsupported) {
+        pendingDoc = null;
+        documentId = null;
+      } else if (sections.length > 0 && (hasSupportedContent || !partial)) {
         pendingDoc = { docId: newId("doc"), sections, editRecords };
         documentId = pendingDoc.docId;
       } else if (!hasSupportedContent) {
@@ -511,16 +633,25 @@ async function runStage(params: {
             // §4.1: retain the structured read metadata (§3 in tools.ts) with the
             // receipt so later stages and the coverage summary see the actual
             // read limitation. The raw excerpt stays the only validation source.
+            const requestedOffset =
+              parsedArgs.ok && typeof parsedArgs.value["offset"] === "number" && Number.isSafeInteger(parsedArgs.value["offset"])
+                ? parsedArgs.value["offset"]
+                : 0;
             params.remoteReceipts.push({
               sourceId: null,
               versionId: null,
               path: pathArg,
               content: toolRes.rawText,
+              // §4.2: pagination-chain identity — same resource read within this
+              // execution merges only when offsets line up; distinct executions
+              // (different tool rounds/stages) never corroborate each other.
               readMeta: {
                 peerTruncated: toolRes.peerTruncated === true,
                 hostTruncated: toolRes.hostTruncated === true,
                 returnedLines: toolRes.returnedLines ?? null,
                 nextOffset: toolRes.nextOffset ?? null,
+                requestedOffset,
+                callId: tc.callId,
               },
             });
           }

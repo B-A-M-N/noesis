@@ -208,11 +208,6 @@ export function validateFrozenEvidence(
       if (distinct.size === 1) return exact[0]!;
       return null; // ambiguous identity
     }
-    // If an exact path exists but fails content verification, we must NOT retry
-    // against some other file — the caller rejects below without falling back.
-    const exactExists = files.some((f) => f.path === locator);
-    if (exactExists) return null;
-
     // 2. Unique whole-segment suffix ("dir/receipt.ts" naming "a/dir/receipt.ts").
     // Only when the locator contains a directory component; a bare basename is
     // accepted only as a unique basename match (rule 2b) — never a partial name.
@@ -227,17 +222,10 @@ export function validateFrozenEvidence(
       if (byBasename.length > 1) return null;
     }
 
-    // 3. Longer locator relative to a trusted root: the stripped prefix must be a
-    // real segment-bounded prefix of the locator and must itself exist among the
-    // scoped paths (a scoped directory). Without root metadata, reject.
-    for (const file of files) {
-      if (!locator.endsWith(file.path)) continue;
-      const idx = locator.length - file.path.length;
-      if (idx <= 0 || locator[idx - 1] !== "/") continue; // segment boundary only
-      const root = locator.slice(0, idx - 1);
-      const rootKnown = files.some((f) => f.path === root || f.path.startsWith(`${root}/`));
-      if (rootKnown) return file;
-    }
+    // 3. No trusted per-source root metadata exists in this pipeline, so a
+    // locator longer than every scoped path can never be verified: the directory
+    // component would have to be derived from another file, which §3 forbids
+    // (an unrelated source proves nothing about this one). Reject.
     return null;
   };
 

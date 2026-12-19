@@ -20,6 +20,8 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
 
   const marker = "READ_RECEIPT_7219";
   const tail = "LATE_CALLER_9821";
+  const policyRemoteMarker = "POLICY_REMOTE_HEAD_5512";
+  const policyPageTwo = "POLICY_PAGE_TWO_9931";
   const frame = {
     question: "q",
     intendedDecision: null,
@@ -117,6 +119,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
             type: "object",
             properties: {
               path: { type: "string" },
+              offset: { type: "integer", minimum: 0 },
               limit: { type: "integer", maximum: schemaVersion === 1 ? 8 : 4 },
             },
             required: ["path"],
@@ -132,10 +135,21 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           result = params?.cursor === "p2" ? { tools: [{ ...tool, name: "grep" }] } : { tools: [tool], nextCursor: "p2" };
         } else if (b["method"] === "tools/call") {
           reads.push(b["params"]);
-          result = {
-            content: [{ type: "text", text: "fixture excerpt" }],
-            structuredContent: { truncated: true, returnedLines: 1, receipt: "STRUCTURED_711" },
-          };
+          const args = ((b["params"] as { arguments?: { path?: string; offset?: number } })?.arguments ?? {}) as { path?: string; offset?: number };
+          if ((globalThis as { __pagedMcp?: boolean }).__pagedMcp === true && args.path === "remote.ts") {
+            // Deterministic two-page resource: page 1 = remoteMarker, page 2 =
+            // pageTwoMarker, each one line, second page terminal.
+            const page = (args.offset ?? 1) === 1;
+            result = {
+              content: [{ type: "text", text: page ? policyRemoteMarker : policyPageTwo }],
+              structuredContent: { truncated: page, returnedLines: 1, nextOffset: page ? 2 : null, receipt: "STRUCTURED_711" },
+            };
+          } else {
+            result = {
+              content: [{ type: "text", text: "fixture excerpt" }],
+              structuredContent: { truncated: true, returnedLines: 1, receipt: "STRUCTURED_711" },
+            };
+          }
         }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: b["id"], result }));
         return;
@@ -150,7 +164,77 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         retry: [{}, frame, evidence, critique],
         unsupported: [frame, { ...evidence, evidence: [{ ...evidence.evidence[0], excerpt: "MISSING_999" }] }, critique],
       };
-      const content = mode === "chat" ? "hello" : JSON.stringify(rows[mode]?.[idx] ?? synthesis);
+      let content: string;
+      if (mode === "chat") content = "hello";
+      else if (mode === "paged") {
+        // Frame stage performs the two-page read chain; evidence quotes page two.
+        const sys = (b["messages"] as Array<{ role: string; content: string }>)
+          .filter((m) => m.role === "system")
+          .map((m) => m.content)
+          .join(" ");
+        const toolMsgs = (b["messages"] as Array<{ role: string }>).filter((m) => m.role === "tool").length;
+        if (/frame engineering/.test(sys) && toolMsgs < 2) {
+          const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+          const alias =
+            ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).find((t) => t.function?.name?.endsWith(":read"))
+              ?.function?.name ?? "read";
+          const call = {
+            index: 0,
+            id: `call_paged_${toolMsgs + 1}`,
+            type: "function",
+            function: { name: alias, arguments: JSON.stringify({ path: "remote.ts", limit: 1, offset: toolMsgs + 1 }) },
+          };
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(ev({ tool_calls: [call] }, null) + ev({}, "tool_calls") + "data: [DONE]\n\n");
+          return;
+        }
+        const evPacket = {
+          evidence: [{ sourceLocator: "remote.ts", excerpt: policyPageTwo, claim: "page two", claimType: "observation", supportsOrConflicts: "supports" }],
+          inaccessibleSources: [],
+          coverageLimits: [],
+        };
+        content = JSON.stringify(
+          /frame engineering/.test(sys)
+            ? { ...frame }
+            : /choose discriminating/.test(sys)
+              ? { checks: [] }
+              : /extract evidence/.test(sys)
+                ? evPacket
+                : /compare viable/.test(sys)
+                  ? comparison
+                  : /review independently/.test(sys)
+                    ? critique
+                    : /synthesize a final/.test(sys)
+                      ? synthesis
+                      : { edits: [] },
+        );
+      } else if (mode === "policy") {
+        // Stage-aware: each stage gets its schema-valid envelope around the
+        // shared evidence payload the test sets.
+        const sys = (b["messages"] as Array<{ role: string; content: string }>)
+          .filter((m) => m.role === "system")
+          .map((m) => m.content)
+          .join(" ");
+        const packet = (globalThis as { __policyPacket?: unknown }).__policyPacket;
+        const ev = typeof packet === "object" && packet !== null ? (packet as { evidence?: unknown[] }).evidence ?? [] : [];
+        const evPacket = { evidence: ev, inaccessibleSources: [], coverageLimits: [] };
+        content = JSON.stringify(
+          /frame engineering/.test(sys)
+            ? { ...frame }
+            : /choose discriminating/.test(sys)
+              ? { checks: [] }
+              : /extract evidence/.test(sys)
+                ? evPacket
+                : /compare viable/.test(sys)
+                  ? comparison
+                  : /review independently/.test(sys)
+                    ? critique
+                    : /synthesize a final/.test(sys)
+                      ? synthesis
+                      : { edits: [] },
+        );
+      } else content = JSON.stringify(rows[mode]?.[idx] ?? synthesis);
       const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
         `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -204,6 +288,124 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     schemaVersion = 1;
   });
 
+  // §7: ported from the b891264 proof probe — server-side assertions over
+  // events AND stored rows for locator identity, pagination quote identity,
+  // and unsupported-document withholding. Prompt/fixture markers stay in the
+  // test; production code never sees them.
+  it("b891264 server policy: invented roots, chained page quotes, withheld unsupported docs", async () => {
+    const { connection } = await api("connections", {
+      name: "Fake2",
+      kind: "chat_completions",
+      baseUrl: `${base}/v1`,
+      modelIds: ["fixture"],
+      defaultModelId: "fixture",
+    });
+    const { chat } = await api("chats", { title: "Policy" });
+    const seedSource = async (title: string, path: string, text: string) =>
+      (await api("sources", { kind: "text", chatId: chat.id, title, path, text })).source.id;
+
+    const runWith = async (workScope: string, evItems: unknown[], sourceIds: string[], text = "Policy check") => {
+      requests.length = 0;
+      mode = "policy";
+      (globalThis as { __policyPacket?: unknown }).__policyPacket = { evidence: evItems };
+      const { runId } = await api(`chats/${chat.id}/turns`, {
+        text,
+        workScope,
+        detail: "comprehensive",
+        connectionId: connection.id,
+        modelId: "fixture",
+        sourceScopeIds: sourceIds,
+        idempotencyKey: randomUUID(),
+      });
+      const outcome = await waitRun(runId);
+      return { ...outcome, runId };
+    };
+    const evidenceCount = (runId: string) =>
+      (handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'evidence.added'").get(runId) as { n: number }).n;
+    const excerptCount = (sourceId: string) =>
+      (handles.db.prepare("SELECT count(*) AS n FROM excerpts WHERE source_id = ?").get(sourceId) as { n: number }).n;
+
+    // Case 1: exact valid locator → 1 event, 1 persisted excerpt.
+    const validSrc = await seedSource("receipt.ts", "receipt.ts", marker); // short body: no host-window truncation in this case
+    await api("sources", { kind: "text", chatId: chat.id, title: "other", path: "known/other.ts", text: "unrelated" });
+    const valid = await runWith("review", evidence.evidence, [validSrc]);
+    expect(valid.state).toBe("completed");
+    expect(excerptCount(validSrc)).toBe(1);
+
+    // Case 2: sibling-invented directory (known/receipt.ts when only receipt.ts
+    // and known/other.ts exist) → 0 events, 0 excerpts.
+    const extra = await runWith("review", [{ ...evidence.evidence[0]!, sourceLocator: "known/receipt.ts" }], [validSrc]);
+    expect(extra.state).toBe("partial");
+    expect(evidenceCount(extra.runId)).toBe(0);
+    expect(excerptCount(validSrc)).toBe(1); // unchanged
+
+    // Case 3: unrelated prefix → 0/0.
+    const wrong = await runWith("review", [{ ...evidence.evidence[0]!, sourceLocator: "unrelated/receipt.ts" }], [validSrc]);
+    expect(wrong.state).toBe("partial");
+    expect(evidenceCount(wrong.runId)).toBe(0);
+
+    // Case 4: run depends on sources, every proposal rejected, no accepted
+    // evidence → NO document version persisted (withheld), partial chat kept.
+    const before = (handles.db.prepare("SELECT count(*) AS n FROM document_versions").get() as { n: number }).n;
+    const withheld = await runWith(
+      "write",
+      [{ ...evidence.evidence[0]!, excerpt: "NOT_IN_SOURCE_777" }],
+      [validSrc],
+      "Write only findings supported by this source. Do not publish unsupported work.",
+    );
+    expect(withheld.state).toBe("partial");
+    const after = (handles.db.prepare("SELECT count(*) AS n FROM document_versions").get() as { n: number }).n;
+    expect(after).toBe(before);
+
+    // Case 5: ordinary writing with NO source scope still publishes.
+    const ordinary = await runWith(
+      "write",
+      [],
+      [],
+      "Draft a general checklist without evidence.",
+    );
+    expect(ordinary.state).toBe("completed");
+    const afterOrdinary = (handles.db.prepare("SELECT count(*) AS n FROM document_versions").get() as { n: number }).n;
+    expect(afterOrdinary).toBe(after + 1);
+
+    // Case 6: two-page authorized read chain; a quote present ONLY on page two
+    // yields one evidence event and the chain (nextOffset=2 covered by the
+    // offset-2 response) closes without a truncation limit → completed.
+    await api("mcp/servers", {
+      name: "Paged",
+      transport: "streamable_http",
+      endpoint: `${base}/mcp`,
+      approvedToolNames: ["read"],
+    });
+    const servers = (await api("mcp/servers")) as { servers?: Array<{ id: string; name: string }> };
+    // Discovery registers the tool list; without it the run's aliasMap is empty.
+    const pagedId = servers.servers!.find((s) => s.name === "Paged")!.id;
+    const pagedDisc = (await api(`mcp/servers/${pagedId}/discover`, {})).discovery;
+    expect(pagedDisc.tools.map((t: { name: string }) => t.name)).toEqual(["read", "grep"]);
+    // Alias "read" now exists on two servers; disable the earlier one so the
+    // run's aliasMap resolves read → Paged.
+    for (const s of servers.servers ?? []) {
+      if (s.name === "Fixture") await api(`mcp/servers/${s.id}`, { disabled: true }, "PATCH");
+    }
+    (globalThis as { __pagedMcp?: boolean }).__pagedMcp = true;
+    mode = "paged";
+    requests.length = 0;
+    const { runId: pagedRunId } = await api(`chats/${chat.id}/turns`, {
+      text: "Read both lines of remote.ts using pagination and cite the second.",
+      workScope: "investigate",
+      detail: "comprehensive",
+      connectionId: connection.id,
+      modelId: "fixture",
+      sourceScopeIds: [],
+      idempotencyKey: randomUUID(),
+    });
+    const paged = await waitRun(pagedRunId);
+    (globalThis as { __pagedMcp?: boolean }).__pagedMcp = false;
+    mode = "chat";
+    expect(paged.state).toBe("completed");
+    expect(paged.events.filter((t) => t === "evidence.added").length).toBe(1);
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+  });
   it("differentiates Chat Brief vs Comprehensive and fixes Review/Investigate/Write evidence, tail, retry, cap, partial, and edit array", async () => {
     const { connection } = await api("connections", {
       name: "Fake",

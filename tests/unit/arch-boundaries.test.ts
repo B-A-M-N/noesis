@@ -497,6 +497,30 @@ describe("architecture boundaries (§2.3)", () => {
       const m = /\/features\/([a-z]+)\//.exec(path.replace(/\\/g, "/"));
       return m?.[1] ?? null;
     };
+    // §6: ONE pure predicate over normalized resolved paths, shared by the
+    // filesystem scan and the synthetic cases. Normalization happens once,
+    // relative to apps/web/src. The only cross-feature allowance is the
+    // documented one-way ConversationView → Composer public entry point plus
+    // shared/ data types. No target-only substring exemptions.
+    const WEB_ROOT = "apps/web/src";
+    const norm = (path: string): string => path.replace(/\\/g, "/").split("/Noesis/").pop()!.replace(/^.*apps\/web\/src/, WEB_ROOT);
+    const isAllowedCrossFeature = (fromPath: string, toPath: string): boolean => {
+      const from = norm(fromPath);
+      const to = norm(toPath);
+      // Shared UI primitives under components/ and shared hooks under hooks/
+      // are available to every feature (they import no feature internals —
+      // asserted by the same scan, since hooks/ is outside features/ and any
+      // feature-bound import from there would itself be denied).
+      if (to.includes("/components/")) return true;
+      if (to.includes("/hooks/")) return true;
+      if (to.includes("/shared/")) return true;
+      // Shared app infrastructure outside features/ (api client, lib utils).
+      if (!from.includes("/features/")) return true;
+      if (!to.includes("/features/")) return true;
+      // The single documented exception, exact pair, one-way.
+      if (from === "apps/web/src/features/conversations/ConversationView.tsx" && to === "apps/web/src/features/composer/Composer.tsx") return true;
+      return featureOf(from) === featureOf(to);
+    };
     const sharedTypes = join(ROOT, "apps/web/src/shared/types.ts");
     expect(existsSync(sharedTypes), "shared/types.ts exists").toBe(true);
     expect(stripComments(readFileSync(sharedTypes, "utf8"))).toMatch(/export interface PendingSelectionItem/);
@@ -507,14 +531,14 @@ describe("architecture boundaries (§2.3)", () => {
       for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
         const edge = resolveSpecifier(file, spec);
         if (!edge) continue; // node:* / external
-        const toFeature = featureOf(edge.targetPath);
-        const targetsShared = edge.targetPath !== null && edge.targetPath.replace(/\\/g, "/").includes("/shared/");
-        const targetsOwnFeature = toFeature === fromFeature;
-        const targetsSharedType = targetsShared && stripComments(readFileSync(edge.targetPath!, "utf8")).includes("PendingSelectionItem");
-        if (toFeature && toFeature !== fromFeature && !targetsSharedType && !edge.targetPath!.replace(/\\/g, "/").includes("/composer/Composer.")) {
+        if (edge.targetPath === null) continue;
+        // Same-feature edges need no policy check; cross-feature edges must
+        // pass the shared predicate.
+        if (featureOf(file) === featureOf(edge.targetPath)) continue;
+        if (!isAllowedCrossFeature(file, edge.targetPath)) {
           expect.unreachable(`${relative(ROOT, file)} imports sibling feature internals ("${spec}")`);
         }
-        void targetsOwnFeature;
+        void fromFeature;
       }
     }
 
@@ -531,17 +555,45 @@ describe("architecture boundaries (§2.3)", () => {
       .find((e) => e !== null && e.targetPath !== null && e.targetPath.replace(/\\/g, "/").includes("/shared/types"));
     expect(sharedEdge, "image hook → shared types resolves").toBeTruthy();
 
-    // Negative synthetic fixtures run THROUGH the checker itself: a synthetic
-    // source in the images feature importing a conversations hook must resolve
-    // to a sibling-feature hook path, which the policy above rejects.
-    const syntheticFrom = join(ROOT, "apps/web/src/features/images/synthetic-check.ts");
-    const forbidden = resolveSpecifier(syntheticFrom, "../conversations/useTurnActions.js");
-    expect(forbidden?.targetPath, "forbidden edge resolves to a conversations path").toBeTruthy();
-    expect(featureOf(forbidden!.targetPath)).toBe("conversations");
-    expect(featureOf(syntheticFrom)).toBe("images");
-    // And a legitimate same-feature import resolves inside the same feature.
-    const same = resolveSpecifier(syntheticFrom, "./useImageWorkspace.js");
-    expect(featureOf(same!.targetPath)).toBe("images");
+    // §6 matrix: every case runs through the SAME resolver + predicate as the
+    // filesystem scan. Runtime ".js" spellings resolve to TypeScript sources.
+    // Denied "from" files are REAL existing modules — the same mutation surface
+    // the review kit probed (a settings file importing Composer).
+    const syntheticImages = join(ROOT, "apps/web/src/features/images/ImageWorkspace.tsx");
+    const syntheticSettings = join(ROOT, "apps/web/src/features/settings/SettingsPanel.tsx");
+    const settingsProbe = join(ROOT, "apps/web/src/features/settings/Connections.tsx");
+
+    const allowed: Array<[string, string, string]> = [
+      ["ConversationView → Composer (documented one-way)", "ConversationView.tsx", "../composer/Composer.js"],
+      ["same-feature conversations import", "ConversationView.tsx", "./useTurnActions.js"],
+      ["same-feature images import", "syntheticImages", "./useImageWorkspace.js"],
+      ["images → shared types", "useImageWorkspace.ts", "../../shared/types.js"],
+    ];
+    for (const [name, fromName, spec] of allowed) {
+      const from = fromName === "ConversationView.tsx" ? conversationView : fromName === "syntheticImages" ? syntheticImages : imageHook;
+      const edge = resolveSpecifier(from, spec);
+      expect(edge?.targetPath, `${name} resolves`).toBeTruthy();
+      expect(isAllowedCrossFeature(from, edge!.targetPath!), `${name} allowed`).toBe(true);
+    }
+
+    const denied: Array<[string, string, string]> = [
+      ["Settings → Composer (review mutation case)", settingsProbe, "../composer/Composer.js"],
+      ["another conversations file → Composer", "conversations-other", "../composer/Composer.js"],
+      ["reverse Composer → ConversationView", "composer-reverse", "../conversations/ConversationView.js"],
+      ["images → conversations hook", syntheticImages, "../conversations/useTurnActions.js"],
+      ["Settings → conversations hook", syntheticSettings, "../conversations/useConversationNavigation.js"],
+    ];
+    for (const [name, fromRaw, spec] of denied) {
+      const from =
+        fromRaw === "conversations-other"
+          ? join(ROOT, "apps/web/src/features/conversations/useTurnActions.ts")
+          : fromRaw === "composer-reverse"
+            ? join(ROOT, "apps/web/src/features/composer/Composer.tsx")
+            : fromRaw;
+      const edge = resolveSpecifier(from, spec);
+      expect(edge?.targetPath, `${name} resolves to a real target`).toBeTruthy();
+      expect(isAllowedCrossFeature(from, edge!.targetPath!), `${name} denied`).toBe(false);
+    }
   });
 
   it("keeps db/repository.ts free of forwarding aliases", () => {

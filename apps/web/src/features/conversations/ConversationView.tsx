@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Chat, Message } from "@noesis/contracts";
-import { Composer, type ComposerDraftSnapshot, type ComposerSubmitPayload, type ComposerSubmitResult } from "../composer/Composer.js";
+import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
+import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
 import { MessageView } from "../../components/MessageView.js";
 import { RidgeIllustration } from "../../components/RidgeIllustration.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
@@ -44,7 +45,8 @@ export interface ConversationViewProps {
   onToggleSidePanel: (panel: "context" | "documents") => void;
   onCloseSidePanel: () => void;
   onCycleTheme: () => void;
-  onLoadChat: (chatId: string, branchId?: string, pushUrl?: boolean) => Promise<void>;
+  onLoadChat: (chatId: string, branchId?: string) => Promise<void>;
+  onRefreshChat: (chatId: string, branchId?: string) => Promise<void>;
   onOpenImage: (assetId: string) => void;
   onCreateImage: () => void;
   onRemoveImageSelection: (selectionId: string) => void;
@@ -127,6 +129,7 @@ export function ConversationView({
   onCloseSidePanel,
   onCycleTheme,
   onLoadChat,
+  onRefreshChat,
   onOpenImage,
   onCreateImage,
   onRemoveImageSelection,
@@ -434,7 +437,7 @@ export function ConversationView({
             workScope={liveDraft.workScope}
             onClose={onCloseSidePanel}
             onRefreshChat={() => {
-              if (activeChatId) void onLoadChat(activeChatId, activeBranchId ?? undefined, false);
+              if (activeChatId) void onRefreshChat(activeChatId, activeBranchId ?? undefined);
             }}
           />
         )}

@@ -14,3 +14,19 @@ export interface PendingSelectionItem {
   label: string;
   delivery: "crop" | "crop_and_overview" | "full";
 }
+
+/** §6: composer submission contract shared with the conversations feature. */
+export interface ComposerSubmitPayload {
+  text: string;
+  effort: string;
+  detail: string;
+  workScope: string;
+  attachmentIds: string[];
+  useSubagents: boolean;
+  idempotencyKey: string;
+}
+
+export type ComposerSubmitResult =
+  | { outcome: "accepted"; resolvedBranchId?: string | null }
+  | { outcome: "rejected"; message: string; resolvedBranchId?: string | null }
+  | { outcome: "uncertain"; message: string; resolvedBranchId?: string | null };

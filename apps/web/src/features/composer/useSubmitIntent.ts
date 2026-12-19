@@ -1,19 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
 
-export interface ComposerSubmitPayload {
-  text: string;
-  effort: string;
-  detail: string;
-  workScope: string;
-  attachmentIds: string[];
-  useSubagents: boolean;
-  idempotencyKey: string;
-}
-
-export type ComposerSubmitResult =
-  | { outcome: "accepted"; resolvedBranchId?: string | null }
-  | { outcome: "rejected"; message: string; resolvedBranchId?: string | null }
-  | { outcome: "uncertain"; message: string; resolvedBranchId?: string | null };
+// §6: the owning definitions live in shared/types.ts; re-exported for
+// in-feature consumers so imports stay local.
+export type { ComposerSubmitPayload, ComposerSubmitResult };
 
 function newIdempotencyKey(): string {
   return `turn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;

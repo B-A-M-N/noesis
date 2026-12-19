@@ -169,14 +169,14 @@ export default function App() {
   const nav = useConversationNavigation();
 
   const loadChat = useCallback(
-    async (chatId: string, branchId?: string, pushUrl = true, token?: number) => {
+    async (chatId: string, branchId?: string, pushUrl = true, token = nav.capture()) => {
       // §2: navigation (the caller's `begin()`) and loading are separate. A
       // user-intent load carries the originating token and must re-verify it
       // after every await before touching visible state. A lower-level load
       // never allocates a token on completion.
       try {
         const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
-        if (token !== undefined && !nav.isCurrent(token)) return;
+        if (!nav.isCurrent(token)) return;
         // Only a still-current load may detach streams or touch the lazy draft.
         streamCleanup.current?.();
         streamCleanup.current = null;
@@ -188,7 +188,7 @@ export default function App() {
           stateRef.current.activeChatId !== chatId ||
           (resolvedBranch != null && stateRef.current.activeBranchId !== resolvedBranch);
         if (branchChanged && res.branchModelRefId) clearDeliberateModel();
-        setState((s) => ({
+        setState((s) => !nav.isCurrent(token) ? s : ({
           ...s,
           activeProjectId: resolvedProjectId,
           activeChatId: chatId,
@@ -215,8 +215,8 @@ export default function App() {
       } catch (err) {
         // Retain the current view if the new GET failed (§2.2): only a current
         // token may surface the error.
-        if (token !== undefined && !nav.isCurrent(token)) return;
-        setState((s) => ({ ...s, error: String(err) }));
+        if (!nav.isCurrent(token)) return;
+        setState((s) => nav.isCurrent(token) ? { ...s, error: String(err) } : s);
       }
     },
     [clearDeliberateModel, clearPickedSources, nav, streamCleanup, subscribeToRun, syncUrl],
@@ -494,11 +494,15 @@ export default function App() {
         onPin={async (chatId, pinned) => { await api.updateChat(chatId, { pinned }); await refreshChats(); }}
         onArchive={async (chatId, archived) => { await api.updateChat(chatId, { archived }); await refreshChats(); }}
         onMoveChatToProject={async (chatId, projectId) => {
+          const token = nav.capture();
           await api.updateChat(chatId, { projectId });
           await refreshChats();
-          if (state.activeChatId === chatId) {
-            setState((s) => ({ ...s, activeProjectId: projectId }));
-            syncUrl(chatId, state.activeBranchId, projectId);
+          const view = stateRef.current;
+          if (nav.isCurrent(token) && view.activeChatId === chatId) {
+            setState((s) => nav.isCurrent(token) && s.activeChatId === chatId
+              ? { ...s, activeProjectId: projectId }
+              : s);
+            syncUrl(chatId, view.activeBranchId, projectId);
           }
         }}
         onExportChat={async (chatId) => {
@@ -582,7 +586,8 @@ export default function App() {
         onToggleSidePanel={(panel) => setState((s) => ({ ...s, sidePanel: s.sidePanel === panel ? null : panel }))}
         onCloseSidePanel={() => setState((s) => ({ ...s, sidePanel: null, activeDocId: null }))}
         onCycleTheme={cycleTheme}
-        onLoadChat={loadChat}
+        onLoadChat={(chatId, branchId) => loadChat(chatId, branchId, true, nav.begin())}
+        onRefreshChat={(chatId, branchId) => loadChat(chatId, branchId, false, nav.capture())}
         onOpenImage={images.openImage}
         onCreateImage={images.openCreateImage}
         onRemoveImageSelection={(id) => images.setPendingImageSelections((prev) => prev.filter((s) => s.selectionId !== id))}
