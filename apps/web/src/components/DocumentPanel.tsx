@@ -109,11 +109,37 @@ export function DocumentPanel({
       await loadList();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setConflictActual(baseRevision + 1);
-        setError("Revision conflict: the document was updated elsewhere. Reload or save as a new copy.");
+        const details = err.details as { actual?: number } | undefined;
+        const actualRev = typeof details?.actual === "number" ? details.actual : baseRevision + 1;
+        setConflictActual(actualRev);
+        setError(`Revision conflict: latest is r${actualRev} (you edited from r${baseRevision}). Reload latest or save your edits as a copy.`);
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
+    }
+  };
+
+  const saveAsCopy = async () => {
+    if (!activeDoc) return;
+    const targetChatId = chatId ?? String(activeDoc["chat_id"] ?? "");
+    const targetBranchId = branchId ?? String(activeDoc["branch_id"] ?? "");
+    if (!targetChatId || !targetBranchId) return;
+    try {
+      const res = await api.createDocument({
+        chatId: targetChatId,
+        branchId: targetBranchId,
+        title: `${String(activeDoc["title"] ?? "Document")} (copy)`,
+        format: String(activeDoc["format"] ?? "custom"),
+        author: "user",
+        sections,
+      });
+      setConflictActual(null);
+      setError(null);
+      setStatusMsg("Saved edits as a new copy.");
+      await loadList();
+      await openDoc(String(res.document["id"]));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -287,9 +313,14 @@ export function DocumentPanel({
                 Save revision
               </button>
               {conflictActual != null && (
-                <button className="btn ghost" onClick={() => void openDoc(String(activeDoc["id"]))}>
-                  Reload latest
-                </button>
+                <>
+                  <button className="btn ghost" onClick={() => void saveAsCopy()}>
+                    Save as copy
+                  </button>
+                  <button className="btn ghost" onClick={() => void openDoc(String(activeDoc["id"]))}>
+                    Reload latest (r{conflictActual})
+                  </button>
+                </>
               )}
             </div>
           </div>

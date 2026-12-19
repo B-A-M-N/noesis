@@ -693,6 +693,14 @@ export default function App() {
           await api.updateChat(chatId, { archived });
           await refreshChats();
         }}
+        onMoveChatToProject={async (chatId, projectId) => {
+          await api.updateChat(chatId, { projectId });
+          await refreshChats();
+          if (state.activeChatId === chatId) {
+            setState((s) => ({ ...s, activeProjectId: projectId }));
+            syncUrl(chatId, state.activeBranchId, projectId);
+          }
+        }}
         onExportChat={async (chatId) => {
           const data = await api.exportChat(chatId);
           const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -712,6 +720,29 @@ export default function App() {
         }}
         onDelete={handleDeleteChat}
         onOpenSettings={() => setState((s) => ({ ...s, showSettings: true }))}
+        onLogout={async () => {
+          stream.cleanupRef.current?.();
+          stream.cleanupRef.current = null;
+          try {
+            await api.logout();
+          } catch {
+            // ignore network errors on logout
+          }
+          setState((s) => ({
+            ...s,
+            auth: "login",
+            chats: [],
+            projects: [],
+            activeChatId: null,
+            activeBranchId: null,
+            activeProjectId: null,
+            messages: [],
+            branches: [],
+            activeRunId: null,
+            showSettings: false,
+            sidePanel: null,
+          }));
+        }}
         onClose={() => setState((s) => ({ ...s, sidebarOpen: false }))}
       />
 
@@ -901,6 +932,25 @@ export default function App() {
                       isStreaming={message.id === state.streamingMessageId}
                       isTip={messageIdx === state.messages.length - 1}
                       streamingText={state.streamingText}
+                      compareModels={models}
+                      onCompare={async (userMessageId, left, right) => {
+                        if (!state.activeChatId || !state.activeBranchId) return;
+                        const targetMsg = state.messages.find((m) => m.id === userMessageId);
+                        if (!targetMsg) return;
+                        try {
+                          const res = await api.compareTurn(state.activeChatId, {
+                            branchId: state.activeBranchId,
+                            parentMessageId: targetMsg.parentId ?? null,
+                            text: targetMsg.content,
+                            left,
+                            right,
+                            idempotencyKey: `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                          });
+                          await loadChat(state.activeChatId, res.left.branchId, false);
+                        } catch (err) {
+                          setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
+                        }
+                      }}
                       onBranch={async (msgId) => {
                         if (!state.activeChatId) return;
                         try {

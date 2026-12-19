@@ -27,10 +27,12 @@ interface SidebarProps {
   onRename: (chatId: string, title: string) => Promise<void>;
   onPin: (chatId: string, pinned: boolean) => Promise<void>;
   onArchive: (chatId: string, archived: boolean) => Promise<void>;
+  onMoveChatToProject?: (chatId: string, projectId: string | null) => Promise<void>;
   onExportChat: (chatId: string) => Promise<void>;
   onImportChat?: (payload: Record<string, unknown>) => Promise<void>;
   onDelete: (chatId: string) => void;
   onOpenSettings: () => void;
+  onLogout?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -78,10 +80,12 @@ export function Sidebar({
   onRename,
   onPin,
   onArchive,
+  onMoveChatToProject,
   onExportChat,
   onImportChat,
   onDelete,
   onOpenSettings,
+  onLogout,
   onClose,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -98,21 +102,26 @@ export function Sidebar({
   const [projIcon, setProjIcon] = useState("📁");
   const [showArchived, setShowArchived] = useState(false);
   const [archivedChats, setArchivedChats] = useState<Chat[]>([]);
+  const [archivedProjects, setArchivedProjects] = useState<ProjectSummary[]>([]);
   const [importError, setImportError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!showArchived) return;
     let cancelled = false;
-    void api
-      .listChats(true)
-      .then((res) => {
-        if (!cancelled) setArchivedChats(res.chats.filter((c) => c.archived));
+    void Promise.all([api.listChats(true), api.listProjects(true)])
+      .then(([chatsRes, projRes]) => {
+        if (!cancelled) {
+          setArchivedChats(chatsRes.chats.filter((c) => c.archived));
+          setArchivedProjects(
+            (projRes.projects as unknown as ProjectSummary[]).filter((p) => Number(p.archived ?? 0) === 1),
+          );
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [showArchived, chats]);
+  }, [showArchived, chats, projects]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -170,6 +179,17 @@ export function Sidebar({
         <button className="icon-btn" onClick={onOpenSettings} aria-label="Settings">
           ⚙
         </button>
+        {onLogout && (
+          <button
+            className="icon-btn"
+            onClick={() => void onLogout()}
+            aria-label="Sign out"
+            title="Sign out"
+            style={{ fontSize: 12 }}
+          >
+            ⎋
+          </button>
+        )}
       </div>
       <div className="sidebar-body">
         <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
@@ -410,6 +430,27 @@ export function Sidebar({
                         >
                           Export JSON
                         </button>
+                        {onMoveChatToProject && projects.length > 0 && (
+                          <label style={{ display: "block", padding: "4px 6px", fontSize: 11, color: "var(--text-muted)" }}>
+                            Project
+                            <select
+                              aria-label={`Move ${chat.title} to project`}
+                              value={chat.projectId ?? ""}
+                              onChange={(e) => {
+                                void onMoveChatToProject(chat.id, e.target.value || null);
+                                setMenuChatId(null);
+                              }}
+                              style={{ width: "100%", marginTop: 2, fontSize: 11 }}
+                            >
+                              <option value="">Personal (no project)</option>
+                              {projects.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        )}
                         <button
                           className="btn ghost"
                           style={{ width: "100%", justifyContent: "flex-start", color: "var(--danger)" }}
@@ -494,6 +535,31 @@ export function Sidebar({
                         onClick={async () => {
                           await onArchive(c.id, false);
                           setArchivedChats((prev) => prev.filter((x) => x.id !== c.id));
+                        }}
+                      >
+                        Restore
+                      </button>
+                    </div>
+                  ))
+                )}
+                <div className="date-group-label" style={{ marginTop: 8 }}>
+                  Archived projects ({archivedProjects.length})
+                </div>
+                {archivedProjects.length === 0 ? (
+                  <p style={{ fontSize: 12, color: "var(--text-muted)", padding: "4px 8px" }}>No archived projects.</p>
+                ) : (
+                  archivedProjects.map((p) => (
+                    <div key={p.id} className="chat-item-row" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <span style={{ flex: 1, fontSize: 12, padding: "2px 6px" }}>
+                        {p.icon || "📁"} {p.name}
+                      </span>
+                      <button
+                        className="btn ghost"
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        aria-label={`Restore project ${p.name}`}
+                        onClick={async () => {
+                          await onArchiveProject(p.id, false);
+                          setArchivedProjects((prev) => prev.filter((x) => x.id !== p.id));
                         }}
                       >
                         Restore

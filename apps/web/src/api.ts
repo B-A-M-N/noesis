@@ -14,20 +14,22 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
+    let details: unknown;
     try {
-      const body = (await res.json()) as { error?: { message?: string } };
+      const body = (await res.json()) as { error?: { message?: string; details?: unknown } };
       if (body.error?.message) message = body.error.message;
+      details = body.error?.details;
     } catch {
       // ignore parse errors
     }
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, details);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly details?: unknown) {
     super(message);
     this.name = "ApiError";
   }
@@ -137,6 +139,15 @@ export const api = {
     request<{ runId: string; messageId: string; branchId: string; userMessageId: string }>(`/chats/${encodeURIComponent(chatId)}/regenerate`, {
       method: "POST",
       body: JSON.stringify({ userMessageId, idempotencyKey, ...(assistantMessageId ? { assistantMessageId } : {}) }),
+    }),
+
+  compareTurn: (chatId: string, body: Record<string, unknown>) =>
+    request<{
+      left: { branchId: string; runId: string; messageId: string };
+      right: { branchId: string; runId: string; messageId: string };
+    }>(`/chats/${encodeURIComponent(chatId)}/compare`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 
   continueMessage: (
@@ -251,6 +262,11 @@ export const api = {
   listMcpServers: () => request<{ servers: Array<Record<string, unknown>> }>("/mcp/servers"),
   addMcpServer: (body: Record<string, unknown>) => request<{ server: Record<string, unknown> }>("/mcp/servers", { method: "POST", body: JSON.stringify(body) }),
   discoverMcp: (id: string) => request<{ discovery: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}/discover`, { method: "POST" }),
+  updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean }) =>
+    request<{ server: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
 
   getSettings: () => request<{ settings: Record<string, unknown> | null }>("/settings"),
   updateSettings: (patch: Record<string, unknown>) => request<{ ok: boolean }>("/settings", { method: "PUT", body: JSON.stringify(patch) }),

@@ -2,6 +2,13 @@ import { useState } from "react";
 import type { Message } from "@noesis/contracts";
 import { Markdown } from "./Markdown.js";
 
+export interface CompareModelOption {
+  id: string;
+  connection_id: string;
+  model_id: string;
+  connection_name?: string;
+}
+
 export interface MessageViewProps {
   message: Message;
   isStreaming: boolean;
@@ -14,9 +21,15 @@ export interface MessageViewProps {
   onContinue: (assistantMessageId: string) => void;
   onSaveAsDocument?: (assistantMessageId: string, content: string) => void;
   onEditResend?: (userMessageId: string, newText: string) => Promise<boolean> | boolean | void;
+  compareModels?: CompareModelOption[];
+  onCompare?: (
+    userMessageId: string,
+    left: { connectionId: string; modelId: string },
+    right: { connectionId: string; modelId: string },
+  ) => Promise<void>;
 }
 
-/** One conversation message: rendering, outcome details, read-aloud, edit-resend, and document save. */
+/** One conversation message: rendering, outcome details, read-aloud, edit-resend, compare, and document save. */
 export function MessageView({
   message,
   isStreaming,
@@ -28,6 +41,8 @@ export function MessageView({
   onContinue,
   onSaveAsDocument,
   onEditResend,
+  compareModels,
+  onCompare,
 }: MessageViewProps) {
   const content = isStreaming ? streamingText : message.content;
   const [copied, setCopied] = useState(false);
@@ -35,6 +50,13 @@ export function MessageView({
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(message.content);
   const [speaking, setSpeaking] = useState(false);
+  const [comparing, setComparing] = useState(false);
+  const [compareLeftId, setCompareLeftId] = useState("");
+  const [compareRightId, setCompareRightId] = useState("");
+  const [compareBusy, setCompareBusy] = useState(false);
+
+  const distinctCompareConns = compareModels ? new Set(compareModels.map((m) => m.connection_id)).size : 0;
+  const canCompare = message.role === "user" && Boolean(onCompare) && distinctCompareConns >= 2;
 
   const outcome =
     message.status === "complete"
@@ -145,6 +167,24 @@ export function MessageView({
             ✎
           </button>
         )}
+        {canCompare && !editing && (
+          <button
+            className="icon-btn"
+            aria-label="Compare two models"
+            onClick={() => {
+              if (!comparing && compareModels && compareModels.length >= 2) {
+                const first = compareModels[0]!;
+                const second = compareModels.find((m) => m.connection_id !== first.connection_id) ?? compareModels[1]!;
+                setCompareLeftId(first.id);
+                setCompareRightId(second.id);
+              }
+              setComparing((v) => !v);
+            }}
+            title="Compare two models on separate connections"
+          >
+            ⇄
+          </button>
+        )}
         {message.role === "assistant" && !isStreaming && (
           <>
             <button className="icon-btn" aria-label="Regenerate this answer" onClick={() => onRegenerate(message.id)} title="Regenerate">
@@ -189,6 +229,86 @@ export function MessageView({
           </>
         )}
       </div>
+      {comparing && compareModels && onCompare && (() => {
+        const leftOpt = compareModels.find((m) => m.id === compareLeftId) ?? compareModels[0];
+        const rightCandidates = compareModels.filter((m) => !leftOpt || m.connection_id !== leftOpt.connection_id);
+        const rightOpt = rightCandidates.find((m) => m.id === compareRightId) ?? rightCandidates[0];
+        return (
+          <div
+            style={{
+              marginTop: 8,
+              padding: 8,
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              fontSize: 12,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+            aria-label="Compare two models panel"
+          >
+            <div style={{ color: "var(--text-muted)" }}>
+              Dispatches two isolated sibling runs (one per connection) from this turn:
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <label>
+                Left:{" "}
+                <select
+                  aria-label="Compare left model"
+                  value={leftOpt?.id ?? ""}
+                  onChange={(e) => setCompareLeftId(e.target.value)}
+                >
+                  {compareModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.connection_name ? `${m.connection_name} · ${m.model_id}` : m.model_id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Right:{" "}
+                <select
+                  aria-label="Compare right model"
+                  value={rightOpt?.id ?? ""}
+                  onChange={(e) => setCompareRightId(e.target.value)}
+                >
+                  {rightCandidates.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.connection_name ? `${m.connection_name} · ${m.model_id}` : m.model_id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="btn primary"
+                style={{ fontSize: 12, padding: "3px 10px" }}
+                disabled={compareBusy || !leftOpt || !rightOpt}
+                onClick={async () => {
+                  if (!leftOpt || !rightOpt) return;
+                  setCompareBusy(true);
+                  try {
+                    await onCompare(
+                      message.id,
+                      { connectionId: leftOpt.connection_id, modelId: leftOpt.model_id },
+                      { connectionId: rightOpt.connection_id, modelId: rightOpt.model_id },
+                    );
+                    setComparing(false);
+                  } finally {
+                    setCompareBusy(false);
+                  }
+                }}
+              >
+                {compareBusy ? "Starting…" : "Run compare"}
+              </button>
+              <button className="btn ghost" style={{ fontSize: 12, padding: "3px 10px" }} onClick={() => setComparing(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </article>
   );
 }
