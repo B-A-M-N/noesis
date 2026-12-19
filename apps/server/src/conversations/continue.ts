@@ -21,11 +21,11 @@ export function submitContinueTurn(
   userId: string,
   body: z.infer<typeof ContinueRequest>,
 ): ContinueOutcome {
-  const chat = repo.getChat(chatId);
+  const chat = repo.conversations.getChat(chatId);
   if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
 
   const requestDigest = digest({ op: "continue", chatId, body });
-  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
   if (existing) {
     if (existing.request_digest === requestDigest) {
       return { ok: true, status: 202, response: JSON.parse(existing.response_json) as Record<string, unknown> };
@@ -33,7 +33,7 @@ export function submitContinueTurn(
     return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
   }
 
-  const assistant = repo.getMessage(body.assistantMessageId);
+  const assistant = repo.conversations.getMessage(body.assistantMessageId);
   if (!assistant || assistant.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "Assistant message not found" };
   if (assistant.role !== "assistant") return { ok: false, outcome: "unprocessable", message: "Continue requires an assistant message" };
   if (assistant.status === "streaming") return { ok: false, outcome: "conflict", message: "Cannot continue an active streaming message" };
@@ -49,7 +49,7 @@ export function submitContinueTurn(
   }
 
   const branchId = body.branchId ?? assistant.branch_id;
-  const branch = repo.getBranch(branchId);
+  const branch = repo.conversations.getBranch(branchId);
   if (!branch || branch.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "Branch not found" };
   if (body.expectedHeadMessageId && branch.head_message_id !== body.expectedHeadMessageId) {
     return {
@@ -84,7 +84,7 @@ export function submitContinueTurn(
   if (connectionId == null || modelId == null) {
     return { ok: false, outcome: "unprocessable", message: "The partial answer has no resolvable model; select a model and retry" };
   }
-  const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+  const connection = repo.catalog.getConnection(connectionId) as Record<string, unknown> | null;
   if (!connection || connection["enabled"] === 0) {
     return { ok: false, outcome: "unprocessable", message: "The connection used for this answer is unavailable" };
   }
@@ -105,19 +105,19 @@ export function submitContinueTurn(
   const { selection: effortSelection, resolution } = effortRes;
 
   const tx = ctx.db.transaction(() => {
-    const replay = repo.findByIdempotency(userId, body.idempotencyKey);
+    const replay = repo.owner.findByIdempotency(userId, body.idempotencyKey);
     if (replay) {
       if (replay.request_digest === requestDigest) {
         return { kind: "replayed" as const, response: JSON.parse(replay.response_json) as Record<string, unknown> };
       }
       return { kind: "idempotency_conflict" as const };
     }
-    const freshBranch = repo.getBranch(branchId);
+    const freshBranch = repo.conversations.getBranch(branchId);
     if (!freshBranch || freshBranch.head_message_id !== assistant.id) {
       return { kind: "stale_head" as const, actualHead: freshBranch?.head_message_id ?? null };
     }
 
-    const run = repo.createRun({
+    const run = repo.runs.createRun({
       chatId,
       branchId,
       parentMessageId: assistant.id,
@@ -135,7 +135,7 @@ export function submitContinueTurn(
         workScope: "chat",
       },
     });
-    const continueMessage = repo.appendMessage({
+    const continueMessage = repo.conversations.appendMessage({
       chatId,
       branchId,
       parentMessageId: assistant.id,
@@ -152,7 +152,7 @@ export function submitContinueTurn(
       },
     });
     ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(continueMessage.id, run.id);
-    repo.setBranchHead(branchId, continueMessage.id);
+    repo.conversations.setBranchHead(branchId, continueMessage.id);
     const response = {
       runId: run.id,
       messageId: continueMessage.id,
@@ -162,7 +162,7 @@ export function submitContinueTurn(
       stateVersion: run.state_version,
       resolution: effortSelection,
     };
-    repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+    repo.owner.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
     return { kind: "accepted" as const, runId: run.id, response };
   });
 

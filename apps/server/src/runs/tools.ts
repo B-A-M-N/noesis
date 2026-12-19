@@ -300,7 +300,7 @@ export async function executeExternalToolCall(params: {
   // 1. Validate arguments first (zero budget charged on malformed JSON).
   const parsed = parseToolArguments(params.rawArgs);
   if (!parsed.ok) {
-    repo.appendEventAuto(params.rootRunId, "tool.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: false,
       durationMs: 0,
@@ -320,7 +320,7 @@ export async function executeExternalToolCall(params: {
   const entry = params.aliasMap.get(params.rawName);
   if (!entry) {
     const errMsg = `Tool "${params.rawName}" is not authorized or has no resolvable approved server; approve it through MCP discovery`;
-    repo.appendEventAuto(params.rootRunId, "tool.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: false,
       durationMs: 0,
@@ -333,7 +333,7 @@ export async function executeExternalToolCall(params: {
   // 3. Validate arguments against the tool's schema before reserving or calling MCP.
   const schemaCheck = validateToolSchema(entry.inputSchema, parsed.value);
   if (!schemaCheck.ok) {
-    repo.appendEventAuto(params.rootRunId, "tool.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: false,
       durationMs: 0,
@@ -351,7 +351,7 @@ export async function executeExternalToolCall(params: {
     params.mcp.approvedTools(entry.serverId).some((t) => t.name === entry.toolName);
   if (!stillApproved) {
     const errMsg = `Tool "${entry.toolName}" authorization was revoked before execution`;
-    repo.appendEventAuto(params.rootRunId, "tool.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: false,
       durationMs: 0,
@@ -364,7 +364,7 @@ export async function executeExternalToolCall(params: {
   // 5. Reserve ONE tool read atomically against rootRunId BEFORE MCP I/O.
   const reservation = reserveToolRead(params.db, params.rootRunId, params.lease);
   if (!reservation.ok) {
-    repo.appendEventAuto(params.rootRunId, "tool.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: false,
       durationMs: 0,
@@ -376,7 +376,7 @@ export async function executeExternalToolCall(params: {
 
   // 6. Execute MCP tool call.
   const startedAt = Date.now();
-  repo.appendEventAuto(params.rootRunId, "tool.started", {
+  repo.runs.appendEventAuto(params.rootRunId, "tool.started", {
     callId: params.callId,
     tool: entry.toolName,
     serverId: entry.serverId,
@@ -384,7 +384,7 @@ export async function executeExternalToolCall(params: {
   });
 
   const result = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, params.signal);
-  repo.appendEventAuto(params.rootRunId, "tool.finished", {
+  repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
     callId: params.callId,
     ok: result.ok,
     durationMs: Date.now() - startedAt,

@@ -96,12 +96,12 @@ export class RunWorker {
       const capacity = Math.max(0, this.maxActiveRuns - this.activeTasks.size);
       if (capacity > 0) {
         const repo = new Repository(this.ctx.db);
-        const queued = repo.listQueuedRuns(Math.min(this.pollBatchSize, capacity));
+        const queued = repo.runs.listQueuedRuns(Math.min(this.pollBatchSize, capacity));
         for (const run of queued) {
           if (!this.running || this.activeTasks.size >= this.maxActiveRuns) break;
-          const claimed = repo.claimRun(run.id, this.workerId, this.leaseMs, this.now());
+          const claimed = repo.runs.claimRun(run.id, this.workerId, this.leaseMs, this.now());
           if (!claimed) continue;
-          const claimedRow = repo.getRun(run.id);
+          const claimedRow = repo.runs.getRun(run.id);
           if (!claimedRow) continue;
 
           const task = this.runWithLease(run.id, claimedRow.fencing_generation).finally(() => {
@@ -184,7 +184,7 @@ export class RunWorker {
       try {
         const frozen = JSON.parse(row.frozen_input_json) as { operation?: string };
         if (frozen.operation === "image_generate" || frozen.operation === "image_edit") {
-          repo.finalizeRunFenced({
+          repo.runs.finalizeRunFenced({
             runId: row.id,
             state: "failed",
             error: "Worker lease expired during image operation; outcome unknown",
@@ -208,7 +208,7 @@ export class RunWorker {
     const renewTimer = setInterval(() => {
       if (controller.signal.aborted) return;
       try {
-        const ok = repo.renewLease(runId, this.workerId, this.leaseMs, fencingGeneration, this.now());
+        const ok = repo.runs.renewLease(runId, this.workerId, this.leaseMs, fencingGeneration, this.now());
         if (!ok) {
           controller.abort();
         }
@@ -219,7 +219,7 @@ export class RunWorker {
     renewTimer.unref?.();
 
     try {
-      const runRow = repo.getRun(runId);
+      const runRow = repo.runs.getRun(runId);
       const frozenOp = runRow?.frozen_input_json
         ? ((JSON.parse(runRow.frozen_input_json) as { operation?: string }).operation ?? null)
         : null;
@@ -258,7 +258,7 @@ export class RunWorker {
       if (uncertain) {
         this.ctx.db.prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?").run(uncertain.id);
       }
-      repo.finalizeRunFenced({
+      repo.runs.finalizeRunFenced({
         runId,
         state: "failed",
         error: safeProviderError(err),

@@ -293,4 +293,3 @@ export function registerSourcesAndMcpRoutes(
     return { evidence };
   });
 }
-

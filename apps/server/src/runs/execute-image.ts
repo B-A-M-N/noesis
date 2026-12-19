@@ -257,12 +257,12 @@ export async function executeImageRun(
 ): Promise<void> {
   const repo = new Repository(deps.db);
   const nowFn = deps.now ?? (() => Date.now());
-  const run = repo.getRun(runId);
+  const run = repo.runs.getRun(runId);
   if (!run) return;
   const frozen = (run.frozen_input_json ? JSON.parse(run.frozen_input_json) : {}) as FrozenImageJob;
 
   const fail = (message: string, statusCode = 422): void => {
-    const fin = repo.finalizeRunFenced({
+    const fin = repo.runs.finalizeRunFenced({
       runId,
       state: signal.aborted ? "cancelled" : "failed",
       error: message,
@@ -281,7 +281,7 @@ export async function executeImageRun(
     });
   };
 
-  const conn = repo.getConnection(frozen.connectionId) as Record<string, unknown> | null;
+  const conn = repo.catalog.getConnection(frozen.connectionId) as Record<string, unknown> | null;
   if (!conn || conn["enabled"] === 0) {
     fail("Image provider connection is unavailable or disabled");
     return;
@@ -383,7 +383,7 @@ export async function executeImageRun(
       revisedPrompt: providerOut.revisedPrompt,
     };
 
-    const fin = repo.finalizeRunFenced({
+    const fin = repo.runs.finalizeRunFenced({
       runId,
       state: "completed",
       leaseOwner: lease.owner,
@@ -575,7 +575,7 @@ export async function executeImageRun(
     requestId: providerOut.requestId,
   };
 
-  const fin = repo.finalizeRunFenced({
+  const fin = repo.runs.finalizeRunFenced({
     runId,
     state: "completed",
     leaseOwner: lease.owner,

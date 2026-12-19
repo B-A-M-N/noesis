@@ -83,12 +83,12 @@ function resolveOwnedChatAndBranch(
   if (!chatId) {
     return { ok: true, chatId: null, branchId: null, projectId: null };
   }
-  const chat = repo.getChat(chatId);
+  const chat = repo.conversations.getChat(chatId);
   if (!chat) return { ok: false, code: 404, message: "Chat not found" };
   if (chat.temporary && chat.temporary_expires_at && chat.temporary_expires_at <= new Date().toISOString()) {
     return { ok: false, code: 404, message: "Temporary chat has expired" };
   }
-  const branches = repo.listBranches(chatId);
+  const branches = repo.conversations.listBranches(chatId);
   let resolvedBranchId = branchId ?? chat.active_branch_id ?? branches[0]?.id ?? null;
   if (branchId && !branches.some((b) => b.id === branchId)) {
     return { ok: false, code: 409, message: "Branch does not belong to the specified chat" };
@@ -158,7 +158,7 @@ function resolveImageModel(
     return { ok: false, message: "Select a configured image model before generating or editing" };
   }
 
-  const conn = repo.getConnection(connectionId) as Record<string, unknown> | null;
+  const conn = repo.catalog.getConnection(connectionId) as Record<string, unknown> | null;
   if (!conn || conn["enabled"] === 0) {
     return { ok: false, message: "Image provider connection is unavailable or disabled" };
   }
@@ -317,7 +317,7 @@ export function registerImageRoutes(
 
     // Check idempotency replay FIRST (before mutable model capability checks so
     // settled replays always return the original result without paying again).
-    const preExisting = repo.findByIdempotency(userId, body.idempotencyKey);
+    const preExisting = repo.owner.findByIdempotency(userId, body.idempotencyKey);
     if (preExisting) {
       if (preExisting.request_digest !== requestDigest) {
         return conflict(reply, "Idempotency key reused with a different payload");
@@ -402,7 +402,7 @@ export function registerImageRoutes(
 
     // Check idempotency replay FIRST (after owner authorization, BEFORE mutable
     // head freshness or capability checks so settled replays never fail or pay again).
-    const preExisting = repo.findByIdempotency(userId, body.idempotencyKey);
+    const preExisting = repo.owner.findByIdempotency(userId, body.idempotencyKey);
     if (preExisting) {
       if (preExisting.request_digest !== requestDigest) {
         return conflict(reply, "Idempotency key reused with a different payload");

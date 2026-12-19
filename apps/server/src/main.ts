@@ -44,7 +44,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // (mode 0600) so headless operators and test harnesses can retrieve it
   // without parsing logs. Bootstrap requires it — there is no
   // unauthenticated owner-creation path.
-  const issuedSecret = new Repository(db).ensureSetupSecretIssued();
+  const issuedSecret = new Repository(db).owner.ensureSetupSecretIssued();
   if (issuedSecret) {
     console.log("[noesis] Setup secret (one-time, required to create the owner account):");
     console.log(`[noesis]   ${issuedSecret}`);
@@ -120,7 +120,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const purgeTemporary = (): void => {
     try {
       const repo = new Repository(db);
-      repo.purgeExpiredTemporaryChats(new Date().toISOString());
+      repo.conversations.purgeExpiredTemporaryChats(new Date().toISOString());
     } catch {
       // keep running; the interval retries
     }

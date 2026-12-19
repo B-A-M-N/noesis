@@ -153,7 +153,7 @@ describe("temporary chat privacy", () => {
     // Do NOT call listChats: purge must happen independently.
     handles.db.prepare("UPDATE chats SET temporary_expires_at = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), chatId);
     const repo = new Repository(handles.db);
-    const purged = repo.purgeExpiredTemporaryChats(new Date().toISOString());
+    const purged = repo.conversations.purgeExpiredTemporaryChats(new Date().toISOString());
     expect(purged).toBeGreaterThanOrEqual(1);
     const row = handles.db.prepare("SELECT id FROM chats WHERE id = ?").get(chatId);
     expect(row).toBeUndefined();

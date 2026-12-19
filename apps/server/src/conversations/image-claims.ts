@@ -52,7 +52,7 @@ export function claimImageGenerateRun(
   input: GenerateClaimInput,
 ): ImageRunClaim {
   const claimTx = db.transaction((): ImageRunClaim => {
-    const existing = repo.findByIdempotency(input.userId, input.idempotencyKey);
+    const existing = repo.owner.findByIdempotency(input.userId, input.idempotencyKey);
     if (existing) {
       if (existing.request_digest !== input.requestDigest) {
         return { kind: "conflict", message: "Idempotency key reused with a different payload" };
@@ -68,9 +68,9 @@ export function claimImageGenerateRun(
     let branchId = input.branchId;
     let projectId = input.projectId;
     if (chatId || branchId) {
-      const scope = repo.getChat(chatId ?? "");
+      const scope = repo.conversations.getChat(chatId ?? "");
       if (!scope) return { kind: "scope_error", code: 404, message: "Chat not found" };
-      const branches = repo.listBranches(chatId!);
+      const branches = repo.conversations.listBranches(chatId!);
       if (branchId && !branches.some((b) => b.id === branchId)) {
         return { kind: "scope_error", code: 409, message: "Branch does not belong to the specified chat" };
       }
@@ -81,17 +81,17 @@ export function claimImageGenerateRun(
         const proj = db.prepare("SELECT id FROM projects WHERE id = ?").get(projectId);
         if (!proj) return { kind: "scope_error", code: 404, message: "Project not found" };
       }
-      const created = repo.createChat(
+      const created = repo.conversations.createChat(
         input.title?.trim() || input.prompt.trim().slice(0, 60) || "Generated image",
         projectId,
         { temporary: false },
       );
       chatId = created.id;
-      branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
+      branchId = created.active_branch_id ?? repo.conversations.listBranches(chatId)[0]!.id;
     }
     if (!chatId || !branchId) return { kind: "scope_error", code: 404, message: "Branch not found" };
 
-    const run = repo.createRun({
+    const run = repo.runs.createRun({
       chatId,
       branchId,
       parentMessageId: null,
@@ -114,7 +114,7 @@ export function claimImageGenerateRun(
         projectId,
       },
     });
-    repo.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
+    repo.owner.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
     return { kind: "accepted", runId: run.id };
   });
   return claimTx();
@@ -148,7 +148,7 @@ export function claimImageEditRun(
   input: EditClaimInput,
 ): ImageRunClaim {
   const claimTx = db.transaction((): ImageRunClaim => {
-    const existing = repo.findByIdempotency(input.userId, input.idempotencyKey);
+    const existing = repo.owner.findByIdempotency(input.userId, input.idempotencyKey);
     if (existing) {
       if (existing.request_digest !== input.requestDigest) {
         return { kind: "conflict", message: "Idempotency key reused with a different payload" };
@@ -176,12 +176,12 @@ export function claimImageEditRun(
     let chatId = freshAsset.chat_id;
     let branchId = freshAsset.branch_id;
     if (!chatId || !branchId) {
-      const created = repo.createChat(freshAsset.title || "Image edit", freshAsset.project_id ?? null, { temporary: false });
+      const created = repo.conversations.createChat(freshAsset.title || "Image edit", freshAsset.project_id ?? null, { temporary: false });
       chatId = created.id;
-      branchId = created.active_branch_id ?? repo.listBranches(chatId)[0]!.id;
+      branchId = created.active_branch_id ?? repo.conversations.listBranches(chatId)[0]!.id;
     }
 
-    const run = repo.createRun({
+    const run = repo.runs.createRun({
       chatId,
       branchId,
       parentMessageId: null,
@@ -210,7 +210,7 @@ export function claimImageEditRun(
         maskBlobRef: input.maskBlobRef,
       },
     });
-    repo.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
+    repo.owner.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
     return { kind: "accepted", runId: run.id };
   });
   return claimTx();

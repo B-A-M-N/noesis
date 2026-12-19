@@ -341,7 +341,7 @@ export function settleAttemptReceipt(
       }
 
       // Single usage_ledger charge attributed to the executing run.
-      repo.recordUsage({
+      repo.usage.recordUsage({
         userId: params.userId,
         runId: params.executingRunId,
         connectionId: params.connectionId,
@@ -354,7 +354,7 @@ export function settleAttemptReceipt(
         priceVersion: params.usage.cost?.priceVersion ?? null,
       });
 
-      repo.appendEventAuto(params.rootRunId, "usage", {
+      repo.runs.appendEventAuto(params.rootRunId, "usage", {
         usage: params.usage,
         attemptId: params.attemptId,
         runId: params.executingRunId,

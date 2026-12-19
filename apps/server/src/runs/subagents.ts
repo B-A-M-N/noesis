@@ -126,7 +126,7 @@ export async function executeSubagentCall(params: {
   // Fast-path budget check before creating a child run row: reserve at least
   // 1 call for the parent's final synthesis. The atomic SQLite check inside
   // `dispatchModelStream` (`reserveMargin: 1`) remains the concurrency guard.
-  const rootRow = repo.getRun(params.rootRunId);
+  const rootRow = repo.runs.getRun(params.rootRunId);
   if (rootRow) {
     const rootBudget = JSON.parse(rootRow.budget_json) as { maxModelCalls: number };
     const rootConsumed = JSON.parse(rootRow.consumed_json) as { modelCalls: number };
@@ -144,7 +144,7 @@ export async function executeSubagentCall(params: {
   // 2. Create the durable child run row (inherits parent lease for crash recovery).
   const childId = newId("run");
   const nowIso = new Date().toISOString();
-  const parentRow = repo.getRun(params.parentRunId);
+  const parentRow = repo.runs.getRun(params.parentRunId);
   const childMaxCalls = params.config.allowedReadTools.length > 0 ? 2 : 1;
 
   params.db
@@ -188,12 +188,12 @@ export async function executeSubagentCall(params: {
   const unregisterAbort = params.registerChildAbort?.(childId, childController);
 
   const startedMs = Date.now();
-  repo.appendEventAuto(params.rootRunId, "subagent.started", {
+  repo.runs.appendEventAuto(params.rootRunId, "subagent.started", {
     callId: params.callId,
     objective: task.slice(0, 500),
     modelId: params.config.modelId,
   });
-  repo.appendEventAuto(params.rootRunId, "subagent.child_run", {
+  repo.runs.appendEventAuto(params.rootRunId, "subagent.child_run", {
     callId: params.callId,
     childRunId: childId,
     modelId: params.config.modelId,
@@ -343,7 +343,7 @@ export async function executeSubagentCall(params: {
         childId,
       );
 
-    repo.appendEventAuto(params.rootRunId, "subagent.result", {
+    repo.runs.appendEventAuto(params.rootRunId, "subagent.result", {
       callId: params.callId,
       childRunId: childId,
       ok,
@@ -351,7 +351,7 @@ export async function executeSubagentCall(params: {
       excerpt: ok ? boundedText.slice(0, 2000) : null,
       usage: res.usage ?? null,
     });
-    repo.appendEventAuto(params.rootRunId, "subagent.finished", {
+    repo.runs.appendEventAuto(params.rootRunId, "subagent.finished", {
       callId: params.callId,
       childRunId: childId,
       durationMs: Date.now() - startedMs,

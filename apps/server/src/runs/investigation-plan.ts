@@ -1,5 +1,8 @@
 import type { PromptTemplate } from "@noesis/runtime";
-import { boundedHeadTail, type ValidatedEvidencePacket } from "./evidence-store.js";
+import { boundedHeadTail, type MaterialFile, type ValidatedEvidencePacket } from "./evidence-store.js";
+
+/** A successful authorized tool read retained for the run (§2.1). */
+export type RemoteReceipt = MaterialFile;
 
 /** Message shape the history reader consumes from the conversation store. */
 export interface PriorHistoryMessage {
@@ -12,12 +15,12 @@ export interface PriorHistoryMessage {
 
 /** Branch-aware prior conversation history (latest turns, bounded per message). */
 export function gatherPriorBranchHistory(
-  repo: { ancestorPath(branchId: string): PriorHistoryMessage[] },
+  repo: { conversations: { ancestorPath(branchId: string): PriorHistoryMessage[] } },
   branchId: string,
   currentUserMessageId: string | null,
   assistantMessageId: string,
 ): string {
-  const path = repo.ancestorPath(branchId);
+  const path = repo.conversations.ancestorPath(branchId);
   const prior = path.filter(
     (m) =>
       m.id !== currentUserMessageId &&
@@ -44,6 +47,18 @@ export function formatEvidencePackets(packets: ValidatedEvidencePacket[]): strin
     .join("\n\n");
 }
 
+/**
+ * Render run-local authorized tool receipts (§2) as a clearly labeled data
+ * section. Tool content stays verbatim and bounded; no credentials, no
+ * connection configuration, no unrelated call arguments.
+ */
+export function formatRemoteReceipts(receipts: RemoteReceipt[]): string {
+  if (receipts.length === 0) return "";
+  return receipts
+    .map((r) => `[receipt] ${r.path}\n${r.content}`)
+    .join("\n\n");
+}
+
 /** Pure stage planner: one bounded input per stage plus a truncation flag. */
 export function buildStageInput(
   stage: PromptTemplate["stage"],
@@ -56,6 +71,8 @@ export function buildStageInput(
     comparisonJson: string | null;
     critiqueJson: string | null;
     synthesisRaw?: string | null;
+    /** Authorized tool receipts gathered in earlier stages (frame/checks). */
+    remoteReceipts?: RemoteReceipt[];
   },
 ): { input: Record<string, unknown>; truncated: boolean } {
   const evidenceText = formatEvidencePackets(ctx.evidencePackets);
@@ -73,7 +90,11 @@ export function buildStageInput(
       return { input: { framed: ctx.frameJson ?? questionWithHistory, sources: b.text }, truncated: b.truncated };
     }
     case "evidence": {
-      const b = boundedHeadTail(ctx.sourceMaterial, 12_000);
+      const receiptsText = formatRemoteReceipts(ctx.remoteReceipts ?? []);
+      const materialText = receiptsText
+        ? `${ctx.sourceMaterial}${ctx.sourceMaterial ? "\n\n" : ""}=== Authorized tool receipts (run-local, from earlier stages) ===\n${receiptsText}`
+        : ctx.sourceMaterial;
+      const b = boundedHeadTail(materialText, 12_000);
       return { input: { question: questionWithHistory, content: b.text }, truncated: b.truncated };
     }
     case "comparison":

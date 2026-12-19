@@ -76,7 +76,7 @@ export async function executeClaimedRun(
   lease: LeaseToken,
 ): Promise<void> {
   const repo = new Repository(deps.db);
-  const run = repo.getRun(runId);
+  const run = repo.runs.getRun(runId);
   if (!run) return;
   if (["completed", "partial", "failed", "cancelled"].includes(run.state)) return;
 
@@ -85,9 +85,9 @@ export async function executeClaimedRun(
   const userId = userRow?.id ?? "unknown";
 
   const connectionId = run.connection_id;
-  const connection = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+  const connection = connectionId ? (repo.catalog.getConnection(connectionId) as Record<string, unknown> | null) : null;
   if (!connection) {
-    repo.finalizeRunFenced({
+    repo.runs.finalizeRunFenced({
       runId,
       state: "failed",
       error: "No connection configured for this run",
@@ -121,7 +121,7 @@ export async function executeClaimedRun(
       responseAllowance: frozen.maxOutputTokens ?? null,
     });
     if (!resolved.ok) {
-      repo.finalizeRunFenced({
+      repo.runs.finalizeRunFenced({
         runId,
         state: "failed",
         error: resolved.message,
@@ -327,7 +327,7 @@ export async function executeClaimedRun(
       "UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')",
     )
     .run(new Date().toISOString(), runId);
-  repo.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.getRun(runId)?.state_version ?? 1 });
+  repo.runs.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.runs.getRun(runId)?.state_version ?? 1 });
 
   const convo: PortableMessage[] = [...initialMessages];
   let fullText = "";
@@ -338,7 +338,7 @@ export async function executeClaimedRun(
   let childCount = 0;
 
   for (;;) {
-    const currentRun = repo.getRun(runId);
+    const currentRun = repo.runs.getRun(runId);
     if (!currentRun || ["cancelled", "failed", "completed", "partial"].includes(currentRun.state) || signal.aborted) {
       finalStatus = "cancelled";
       break;
@@ -367,7 +367,7 @@ export async function executeClaimedRun(
       lease,
       onDelta: (delta) => {
         fullText += delta;
-        repo.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
+        repo.runs.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
       },
     });
 
@@ -399,7 +399,7 @@ export async function executeClaimedRun(
       break;
     }
 
-    const afterRun = repo.getRun(runId);
+    const afterRun = repo.runs.getRun(runId);
     if (round.aborted || signal.aborted || !afterRun || afterRun.state === "cancelled") {
       finalStatus = "cancelled";
       break;
@@ -532,7 +532,7 @@ export async function executeClaimedRun(
     }
 
     // Check if budget is already exhausted after tool cycle (cannot synthesize -> partial, never complete).
-    const postToolRun = repo.getRun(runId);
+    const postToolRun = repo.runs.getRun(runId);
     if (postToolRun) {
       const postConsumed = JSON.parse(postToolRun.consumed_json) as { modelCalls: number };
       if (postConsumed.modelCalls >= budget.maxModelCalls) {
@@ -552,7 +552,7 @@ export async function executeClaimedRun(
           ? "failed"
           : "partial";
 
-  repo.finalizeRunFenced({
+  repo.runs.finalizeRunFenced({
     runId,
     state: terminalState,
     error: runError,
@@ -609,7 +609,7 @@ function resolveSubagentConfig(params: {
       if (!consented) {
         unavailableReason = "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.";
       } else {
-        const childConn = params.repo.getConnection(row.connection_id) as Record<string, unknown> | null;
+        const childConn = params.repo.catalog.getConnection(row.connection_id) as Record<string, unknown> | null;
         if (!childConn || childConn["enabled"] === 0) {
           unavailableReason = "Configured subagent connection is disabled or unavailable.";
         } else {

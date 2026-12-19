@@ -1,16 +1,12 @@
 import { useCallback } from "react";
 import type { Message } from "@noesis/contracts";
 import { api, ApiError } from "../../api.js";
+import type { ConversationNavigation } from "./useConversationNavigation.js";
 import type { ComposerSubmitPayload, ComposerSubmitResult } from "../composer/Composer.js";
 import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
 
-export interface PendingSelectionItem {
-  selectionId: string;
-  revisionId: string;
-  parentAttachmentId: string | null;
-  label: string;
-  delivery: "crop" | "crop_and_overview" | "full";
-}
+import type { PendingSelectionItem } from "../../shared/types.js";
+export type { PendingSelectionItem };
 
 export interface TurnActionsDeps {
   activeChatId: string | null;
@@ -27,9 +23,9 @@ export interface TurnActionsDeps {
   clearPendingImageSelections: () => void;
   lazyChatRef: React.MutableRefObject<{ chatId: string; branchId: string | null } | null>;
   getActiveRunId: () => string | null;
-  nav: { currentGeneration: () => number; isCurrent: (gen: number) => boolean };
+  nav: ConversationNavigation;
   syncUrl: (chatId: string | null, branchId: string | null, projectId: string | null) => void;
-  loadChat: (chatId: string, branchId?: string, pushUrl?: boolean) => Promise<void>;
+  loadChat: (chatId: string, branchId?: string, pushUrl?: boolean, ticket?: number) => Promise<void>;
   refreshChats: () => Promise<void>;
   subscribeToRun: (
     runId: string,
@@ -323,31 +319,41 @@ export function useTurnActions(deps: TurnActionsDeps) {
     [activeChatId, activeBranchId, messages, nav, loadChat, patchState],
   );
 
+  // §1: foreground actions capture a ticket at act time; a later user navigation
+  // invalidates the continuation immediately. Background refreshes (sidebar list)
+  // run without tickets and never open results.
   const handleBranch = useCallback(
     async (msgId: string) => {
       if (!activeChatId) return;
+      const ticket = nav.takeTicket();
       try {
         const r = await api.branchFrom(activeChatId, msgId, `branch_${Date.now()}`, "branch");
-        await loadChat(activeChatId, r.branchId);
+        if (!nav.ticketValid(ticket)) return;
+        await loadChat(activeChatId, r.branchId, true, ticket);
       } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
-    [activeChatId, loadChat, patchState],
+    [activeChatId, loadChat, nav, patchState],
   );
 
   const handleFork = useCallback(
     async (msgId: string) => {
       if (!activeChatId) return;
+      const ticket = nav.takeTicket();
       try {
         const r = await api.branchFrom(activeChatId, msgId, `fork_${Date.now()}`, "fork");
+        if (!nav.ticketValid(ticket)) return;
         await refreshChats();
-        await loadChat(r.chatId, r.branchId);
+        if (!nav.ticketValid(ticket)) return;
+        await loadChat(r.chatId, r.branchId, true, ticket);
       } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
-    [activeChatId, refreshChats, loadChat, patchState],
+    [activeChatId, nav, refreshChats, loadChat, patchState],
   );
 
   const handleRegenerate = useCallback(
@@ -356,32 +362,40 @@ export function useTurnActions(deps: TurnActionsDeps) {
       const idx = messages.findIndex((m) => m.id === assistantId);
       const userMsg = messages.slice(0, idx).reverse().find((m) => m.role === "user");
       if (!userMsg) return;
+      const ticket = nav.takeTicket();
       try {
         const r = await api.regenerate(activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId);
-        await loadChat(activeChatId, r.branchId);
+        if (!nav.ticketValid(ticket)) return;
+        await loadChat(activeChatId, r.branchId, true, ticket);
+        if (!nav.ticketValid(ticket)) return;
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
-    [activeChatId, messages, loadChat, subscribeToRun, patchState],
+    [activeChatId, messages, loadChat, nav, subscribeToRun, patchState],
   );
 
   const handleContinue = useCallback(
     async (assistantId: string) => {
       if (!activeChatId) return;
+      const ticket = nav.takeTicket();
       try {
         const r = await api.continueMessage(activeChatId, assistantId, `cont_${Date.now()}`, {
           branchId: activeBranchId,
           expectedHeadMessageId: assistantId,
         });
-        await loadChat(activeChatId, r.branchId);
+        if (!nav.ticketValid(ticket)) return;
+        await loadChat(activeChatId, r.branchId, true, ticket);
+        if (!nav.ticketValid(ticket)) return;
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
         patchState(() => ({ error: String(err) }));
       }
     },
-    [activeChatId, activeBranchId, loadChat, subscribeToRun, patchState],
+    [activeChatId, activeBranchId, loadChat, nav, subscribeToRun, patchState],
   );
 
   return {

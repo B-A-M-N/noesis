@@ -79,7 +79,7 @@ export function registerSettingsRoutes(
   app.get("/api/v1/usage", async (request) => {
     const userId = currentUser(request);
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    return { usage: repo.sumUsage(userId, since) };
+    return { usage: repo.usage.sumUsage(userId, since) };
   });
 
   app.get("/api/v1/grants", async () => ({
@@ -90,7 +90,7 @@ export function registerSettingsRoutes(
     const body = validate(GrantRequest, request.body, reply);
     if (!body) return;
     if (body.scope === "chat") {
-      if (!repo.getChat(body.scopeId)) return notFound(reply, "Chat not found for grant scope");
+      if (!repo.conversations.getChat(body.scopeId)) return notFound(reply, "Chat not found for grant scope");
     } else if (body.scope === "project") {
       const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId);
       if (!project) return notFound(reply, "Project not found for grant scope");

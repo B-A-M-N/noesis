@@ -26,7 +26,7 @@ export function registerConnectionRoutes(
   repo: Repository,
 ): void {
   app.get("/api/v1/connections", async (request) => ({
-    connections: repo.listConnections(currentUser(request)).map(redactSecrets),
+    connections: repo.catalog.listConnections(currentUser(request)).map(redactSecrets),
   }));
 
   app.post("/api/v1/connections", async (request, reply) => {
@@ -34,7 +34,7 @@ export function registerConnectionRoutes(
     if (!body) return;
     let secretRef: string | null = null;
     if (body.apiKey) secretRef = ctx.vault.encrypt(body.apiKey);
-    const id = repo.createConnection({
+    const id = repo.catalog.createConnection({
       name: body.name,
       kind: body.kind,
       baseUrl: body.baseUrl,
@@ -43,14 +43,14 @@ export function registerConnectionRoutes(
       defaultModelId: body.defaultModelId ?? null,
       ownerUserId: currentUser(request),
     });
-    return reply.code(201).send({ connection: redactSecrets(repo.getConnection(id)) });
+    return reply.code(201).send({ connection: redactSecrets(repo.catalog.getConnection(id)) });
   });
 
   app.patch("/api/v1/connections/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = validate(UpdateConnectionRequest, request.body, reply);
     if (!body) return;
-    const conn = repo.getConnection(id) as Record<string, unknown> | null;
+    const conn = repo.catalog.getConnection(id) as Record<string, unknown> | null;
     if (!conn) return notFound(reply, "Connection not found");
     const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"];
@@ -65,7 +65,7 @@ export function registerConnectionRoutes(
     if (body.defaultModelId !== undefined) { fields.push("default_model_id = ?"); values.push(body.defaultModelId); }
     values.push(id);
     ctx.db.prepare(`UPDATE connections SET ${fields.join(", ")} WHERE id = ?`).run(...values);
-    return { connection: redactSecrets(repo.getConnection(id)) };
+    return { connection: redactSecrets(repo.catalog.getConnection(id)) };
   });
 
   app.delete("/api/v1/connections/:id", async (request, reply) => {
@@ -101,7 +101,7 @@ export function registerConnectionRoutes(
     let apiKey: string | undefined;
     let kind: ConnectionKind;
     if (body.connectionId) {
-      const conn = repo.getConnection(body.connectionId) as Record<string, unknown> | null;
+      const conn = repo.catalog.getConnection(body.connectionId) as Record<string, unknown> | null;
       if (!conn) return notFound(reply, "Connection not found");
       baseUrl = conn["base_url"] as string;
       kind = conn["kind"] as ConnectionKind;
@@ -118,7 +118,7 @@ export function registerConnectionRoutes(
       if (body.connectionId) {
         const now = new Date().toISOString();
         if (models.length > 0) {
-          repo.setConnectionModels(body.connectionId, models, undefined, { mode: "merge" });
+          repo.catalog.setConnectionModels(body.connectionId, models, undefined, { mode: "merge" });
           ctx.db
             .prepare("UPDATE connections SET verified_features_json = ?, updated_at = ? WHERE id = ?")
             .run(JSON.stringify({ modelsListed: models.length, listedAt: now }), now, body.connectionId);
@@ -134,14 +134,14 @@ export function registerConnectionRoutes(
     const { id } = request.params as { id: string };
     const body = validate(SaveModelCatalogRequest, request.body, reply);
     if (!body) return;
-    const conn = repo.getConnection(id) as Record<string, unknown> | null;
+    const conn = repo.catalog.getConnection(id) as Record<string, unknown> | null;
     if (!conn) return notFound(reply, "Connection not found");
     const owner = conn["owner_user_id"] as string | null | undefined;
     if (owner != null && owner !== currentUser(request)) {
       return notFound(reply, "Connection not found");
     }
     try {
-      const saved = repo.setConnectionModels(id, body.modelIds, body.defaultModelId, {
+      const saved = repo.catalog.setConnectionModels(id, body.modelIds, body.defaultModelId, {
         mode: body.mode,
         capabilities: body.capabilities,
       });

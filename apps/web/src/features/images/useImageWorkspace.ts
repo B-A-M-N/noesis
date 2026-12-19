@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../api.js";
-import type { PendingSelectionItem } from "../conversations/useTurnActions.js";
+import type { PendingSelectionItem } from "../../shared/types.js";
 
 export interface ImageWorkspaceState {
   mode: "inspect" | "create";

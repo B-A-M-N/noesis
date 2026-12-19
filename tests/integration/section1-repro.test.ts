@@ -432,7 +432,7 @@ describe("§1 reproduction & regression suite", () => {
     const repo = new Repository(handles.db);
     const { chatId, connectionId } = await createChatAndConn();
     const chatDetail = (await (await api(`/api/v1/chats/${chatId}`)).json()) as { activeBranchId: string };
-    const created = repo.createRun({
+    const created = repo.runs.createRun({
       chatId,
       branchId: chatDetail.activeBranchId,
       parentMessageId: null,
@@ -444,23 +444,23 @@ describe("§1 reproduction & regression suite", () => {
     });
     const runId = created.id;
     // Claim by worker A with fake clock t=1000
-    const claimedA = repo.claimRun(runId, "worker_A", 1000, 1000);
+    const claimedA = repo.runs.claimRun(runId, "worker_A", 1000, 1000);
     expect(claimedA).toBe(true);
-    const runA = repo.getRun(runId)!;
+    const runA = repo.runs.getRun(runId)!;
     expect(runA.fencing_generation).toBe(1);
 
     // Advance fake clock past lease expiry (t=5000) and claim by worker B
-    const claimedB = repo.claimRun(runId, "worker_B", 30_000, 5000);
+    const claimedB = repo.runs.claimRun(runId, "worker_B", 30_000, 5000);
     expect(claimedB).toBe(true);
-    const runB = repo.getRun(runId)!;
+    const runB = repo.runs.getRun(runId)!;
     expect(runB.fencing_generation).toBe(2);
 
     // Worker A tries to renew with stale fencing_generation -> must fail
-    const renewedA = repo.renewLease(runId, "worker_A", 30_000, 1, 5100);
+    const renewedA = repo.runs.renewLease(runId, "worker_A", 30_000, 1, 5100);
     expect(renewedA).toBe(false);
 
     // Worker A tries to finalize with stale fencing_generation -> must fail with lease_lost
-    const finA = repo.finalizeRunFenced({
+    const finA = repo.runs.finalizeRunFenced({
       runId,
       state: "completed",
       leaseOwner: "worker_A",
@@ -469,16 +469,16 @@ describe("§1 reproduction & regression suite", () => {
     expect(finA).toEqual({ ok: false, reason: "lease_lost" });
 
     // Worker B renews and finalizes -> succeeds once; second terminal is rejected
-    const renewedB = repo.renewLease(runId, "worker_B", 30_000, 2, 5100);
+    const renewedB = repo.runs.renewLease(runId, "worker_B", 30_000, 2, 5100);
     expect(renewedB).toBe(true);
-    const finB = repo.finalizeRunFenced({
+    const finB = repo.runs.finalizeRunFenced({
       runId,
       state: "completed",
       leaseOwner: "worker_B",
       fencingGeneration: 2,
     });
     expect(finB.ok).toBe(true);
-    const finB2 = repo.finalizeRunFenced({
+    const finB2 = repo.runs.finalizeRunFenced({
       runId,
       state: "failed",
       leaseOwner: "worker_B",

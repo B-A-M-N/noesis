@@ -169,14 +169,18 @@ export default function App() {
   const nav = useConversationNavigation();
 
   const loadChat = useCallback(
-    async (chatId: string, branchId?: string, pushUrl = true) => {
-      const gen = nav.nextGeneration();
+    async (chatId: string, branchId?: string, pushUrl = true, ticket?: number) => {
+      // User-intent loads carry a ticket and do not advance the generation here
+      // (the ticket itself was the navigation); background loads advance it.
+      const gen = ticket !== undefined ? nav.currentGeneration() : nav.nextGeneration();
       try {
         streamCleanup.current?.();
         streamCleanup.current = null;
         clearPickedSources();
         lazyChatRef.current = null;
         const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
+        // Ticket check: a later user navigation invalidates this load immediately.
+        if (ticket !== undefined && !nav.ticketValid(ticket)) return;
         if (!nav.isCurrent(gen)) return;
         const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
         const resolvedProjectId = res.chat.projectId ?? null;
@@ -209,11 +213,24 @@ export default function App() {
         }
         if (pushUrl) syncUrl(chatId, resolvedBranch, resolvedProjectId);
       } catch (err) {
+        if (ticket !== undefined && !nav.ticketValid(ticket)) return;
         if (!nav.isCurrent(gen)) return;
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
     [clearDeliberateModel, clearPickedSources, nav, streamCleanup, subscribeToRun, syncUrl],
+  );
+
+  /**
+   * User-intent load: captures the ticket at act time, so a delayed response
+   * can never supersede a selection made after the click.
+   */
+  const loadChatForUser = useCallback(
+    (chatId: string, branchId?: string, pushUrl = true) => {
+      const ticket = nav.takeTicket();
+      void loadChat(chatId, branchId, pushUrl, ticket);
+    },
+    [loadChat, nav],
   );
 
   useEffect(() => {
@@ -235,6 +252,9 @@ export default function App() {
   useEffect(() => {
     const onPop = () => {
       const { project, chat, branch } = readUrl();
+      // History traversal restores a prior entry: advance the generation (invalidating
+      // outstanding tickets) but never push another history entry.
+      nav.nextGeneration();
       setState((s) => ({ ...s, activeProjectId: project }));
       if (chat) void loadChat(chat, branch ?? undefined, false);
       else {
@@ -315,31 +335,65 @@ export default function App() {
 
   const handleNewChat = useCallback(
     async (temporary = false, projectId: string | null = null) => {
+      const ticket = nav.takeTicket();
       try {
         const res = await api.createChat("New chat", temporary, temporary ? null : projectId);
+        if (!nav.ticketValid(ticket)) return;
         await refreshChats();
-        await loadChat(res.chat.id);
+        await loadChat(res.chat.id, undefined, true, ticket);
       } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
-    [refreshChats, loadChat],
+    [nav, refreshChats, loadChat],
   );
 
-  const handleDeleteChat = useCallback(async (chatId: string) => {
-    try {
-      await api.deleteChat(chatId);
-      setState((s) => ({
-        ...s,
-        chats: s.chats.filter((c) => c.id !== chatId),
-        activeChatId: s.activeChatId === chatId ? null : s.activeChatId,
-        activeBranchId: s.activeChatId === chatId ? null : s.activeBranchId,
-        messages: s.activeChatId === chatId ? [] : s.messages,
-      }));
-    } catch (err) {
-      setState((s) => ({ ...s, error: String(err) }));
-    }
-  }, []);
+  const handleDeleteChat = useCallback(
+    async (chatId: string) => {
+      const ticket = nav.takeTicket();
+      try {
+        await api.deleteChat(chatId);
+        if (!nav.ticketValid(ticket)) {
+          // The deleted chat was not the user's focus anymore; still refresh the list.
+          setState((s) => ({ ...s, chats: s.chats.filter((c) => c.id !== chatId) }));
+          return;
+        }
+        let clearedActive = false;
+        setState((s) => {
+          clearedActive = s.activeChatId === chatId;
+          const wasActive = s.activeChatId === chatId;
+          return {
+            ...s,
+            chats: s.chats.filter((c) => c.id !== chatId),
+            // Clear the deleted chat only if still selected; preserve another chat chosen during deletion.
+            activeChatId: wasActive ? null : s.activeChatId,
+            activeBranchId: wasActive ? null : s.activeBranchId,
+            activeBranchModelRefId: wasActive ? null : s.activeBranchModelRefId,
+            branches: wasActive ? [] : s.branches,
+            messages: wasActive ? [] : s.messages,
+            streamingMessageId: wasActive ? null : s.streamingMessageId,
+            streamingText: wasActive ? "" : s.streamingText,
+            activeRunId: wasActive ? null : s.activeRunId,
+            runState: wasActive ? "idle" : s.runState,
+            subagentActivity: wasActive ? [] : s.subagentActivity,
+          };
+        });
+        if (clearedActive) {
+          // Detach any stream still running for the deleted chat and replace the
+          // stale URL with the project (or home) location — no new history entry.
+          streamCleanup.current?.();
+          streamCleanup.current = null;
+          const pid = stateRef.current.activeProjectId;
+          syncUrl(null, null, pid, false);
+        }
+      } catch (err) {
+        if (!nav.ticketValid(ticket)) return;
+        setState((s) => ({ ...s, error: String(err) }));
+      }
+    },
+    [nav, streamCleanup, syncUrl],
+  );
 
   const clearWorkspaceForViewSwitch = useCallback((nextProjectId: string | null) => {
     nav.nextGeneration();
@@ -396,7 +450,7 @@ export default function App() {
         activeChatId={state.activeChatId}
         activeProjectId={state.activeProjectId}
         open={state.sidebarOpen}
-        onSelect={(chatId) => void loadChat(chatId)}
+        onSelect={(chatId) => loadChatForUser(chatId)}
         onSelectProject={(pid) => {
           clearWorkspaceForViewSwitch(pid);
           syncUrl(null, null, pid);
@@ -451,7 +505,7 @@ export default function App() {
         onImportChat={async (payload) => {
           const res = await api.importChat(payload);
           await refreshChats();
-          await loadChat(res.chat.id);
+          loadChatForUser(res.chat.id);
         }}
         onDelete={handleDeleteChat}
         onOpenSettings={() => setState((s) => ({ ...s, showSettings: true }))}
@@ -547,7 +601,7 @@ export default function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onSelectSearchResult={(chatId, branchId) => void loadChat(chatId, branchId)}
+        onSelectSearchResult={(chatId, branchId) => loadChatForUser(chatId, branchId)}
         actions={[
           { id: "new-chat", label: "+ New chat", keywords: "create start conversation", run: () => void handleNewChat(false, state.activeProjectId) },
           { id: "temp-chat", label: "⏱ Temp chat", keywords: "temporary private ephemeral", run: () => void handleNewChat(true, null) },
@@ -570,7 +624,7 @@ export default function App() {
             onAskAboutSelections={({ selections, promptSeed, assetChatId, assetBranchId }) => {
               images.adoptSelections(selections, { assetChatId, assetBranchId });
               if (assetChatId && !state.activeChatId) {
-                void loadChat(assetChatId, assetBranchId ?? undefined, true);
+                loadChatForUser(assetChatId, assetBranchId ?? undefined, true);
               }
               setDraftSeed({ text: promptSeed, seq: ++draftSeedSeq.current });
             }}
@@ -578,10 +632,10 @@ export default function App() {
               void images.refreshSavedImages();
               void refreshChats();
               if (!state.activeChatId && info.chatId) {
-                void loadChat(info.chatId, info.branchId ?? undefined, true);
+                loadChatForUser(info.chatId, info.branchId ?? undefined, true);
               }
             }}
-            onOpenChat={(cid, bid) => void loadChat(cid, bid ?? undefined)}
+            onOpenChat={(cid, bid) => loadChatForUser(cid, bid ?? undefined)}
             onClose={images.closeImageWorkspace}
           />
         </Suspense>

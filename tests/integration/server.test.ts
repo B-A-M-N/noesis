@@ -57,72 +57,72 @@ describe("migrations", () => {
 describe("repository", () => {
   it("creates user and verifies password", () => {
     const { hash, salt } = hashPassword("test-password-123");
-    const userId = repo.createUser(hash, salt);
+    const userId = repo.owner.createUser(hash, salt);
     expect(userId).toMatch(/^user_/);
-    const user = repo.getPrimaryUser();
+    const user = repo.owner.getPrimaryUser();
     expect(user).not.toBeNull();
     expect(verifyPassword("test-password-123", { hash: user!.password_hash, salt: user!.password_salt })).toBe(true);
     expect(verifyPassword("wrong", { hash: user!.password_hash, salt: user!.password_salt })).toBe(false);
   });
 
   it("creates chat with branch", () => {
-    const chat = repo.createChat("Test chat", null);
+    const chat = repo.conversations.createChat("Test chat", null);
     expect(chat.id).toMatch(/^chat_/);
-    const branches = repo.listBranches(chat.id);
+    const branches = repo.conversations.listBranches(chat.id);
     expect(branches).toHaveLength(1);
   });
 
   it("appends messages and updates head", () => {
-    const chat = repo.createChat("Msg test", null);
-    const branch = repo.listBranches(chat.id)[0]!;
-    const msg = repo.appendMessage({ chatId: chat.id, branchId: branch.id, parentMessageId: null, role: "user", content: "hello", status: "complete" });
-    repo.setBranchHead(branch.id, msg.id);
-    const updated = repo.getBranch(branch.id);
+    const chat = repo.conversations.createChat("Msg test", null);
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
+    const msg = repo.conversations.appendMessage({ chatId: chat.id, branchId: branch.id, parentMessageId: null, role: "user", content: "hello", status: "complete" });
+    repo.conversations.setBranchHead(branch.id, msg.id);
+    const updated = repo.conversations.getBranch(branch.id);
     expect(updated?.head_message_id).toBe(msg.id);
   });
 
   it("idempotency: replay matching request", () => {
     const digest = "abc123";
-    repo.saveIdempotency("user_1", "key_1", digest, { ok: true });
-    const found = repo.findByIdempotency("user_1", "key_1");
+    repo.owner.saveIdempotency("user_1", "key_1", digest, { ok: true });
+    const found = repo.owner.findByIdempotency("user_1", "key_1");
     expect(found).not.toBeNull();
     expect(found!.request_digest).toBe(digest);
   });
 
   it("idempotency: different digest for same key is distinct row", () => {
-    repo.saveIdempotency("user_1", "key_2", "digest_a", { a: 1 });
-    const found = repo.findByIdempotency("user_1", "key_2");
+    repo.owner.saveIdempotency("user_1", "key_2", "digest_a", { a: 1 });
+    const found = repo.owner.findByIdempotency("user_1", "key_2");
     expect(found!.request_digest).toBe("digest_a");
   });
 
   it("creates run and transitions state", () => {
-    const chat = repo.createChat("Run test", null);
-    const branch = repo.listBranches(chat.id)[0]!;
-    const run = repo.createRun({
+    const chat = repo.conversations.createChat("Run test", null);
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
+    const run = repo.runs.createRun({
       chatId: chat.id, branchId: branch.id, parentMessageId: null,
       workScope: "chat", connectionId: null, modelId: "m1",
       budget: { maxModelCalls: 4, maxToolReads: 6, maxWallClockMs: 300000 },
       frozenInput: { text: "hi" },
     });
     expect(run.state).toBe("queued");
-    const claimed = repo.claimRun(run.id, "worker_1", 30000);
+    const claimed = repo.runs.claimRun(run.id, "worker_1", 30000);
     expect(claimed).toBe(true);
-    const updated = repo.getRun(run.id);
+    const updated = repo.runs.getRun(run.id);
     expect(updated?.state).toBe("running");
   });
 
   it("events persist in sequence", () => {
-    const chat = repo.createChat("Event test", null);
-    const branch = repo.listBranches(chat.id)[0]!;
-    const run = repo.createRun({
+    const chat = repo.conversations.createChat("Event test", null);
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
+    const run = repo.runs.createRun({
       chatId: chat.id, branchId: branch.id, parentMessageId: null,
       workScope: "chat", connectionId: null, modelId: "m1",
       budget: { maxModelCalls: 4, maxToolReads: 6, maxWallClockMs: 300000 },
       frozenInput: {},
     });
-    repo.appendEvent(run.id, 1, "status", { state: "queued" });
-    repo.appendEvent(run.id, 2, "response.delta", { text: "hi" });
-    const events = repo.listEvents(run.id, 0);
+    repo.runs.appendEvent(run.id, 1, "status", { state: "queued" });
+    repo.runs.appendEvent(run.id, 2, "response.delta", { text: "hi" });
+    const events = repo.runs.listEvents(run.id, 0);
     expect(events).toHaveLength(2);
     expect(events[0]!.seq).toBe(1);
     expect(events[1]!.seq).toBe(2);
@@ -131,17 +131,17 @@ describe("repository", () => {
   it("connections store encrypted secret refs", () => {
     const vault = new SecretVault(Buffer.from("a".repeat(32)));
     const encrypted = vault.encrypt("sk-secret-key");
-    const id = repo.createConnection({ name: "Test", kind: "chat_completions", baseUrl: "http://test", secretRef: encrypted, modelIds: ["m1"], defaultModelId: null });
-    const conn = repo.getConnection(id) as Record<string, unknown>;
+    const id = repo.catalog.createConnection({ name: "Test", kind: "chat_completions", baseUrl: "http://test", secretRef: encrypted, modelIds: ["m1"], defaultModelId: null });
+    const conn = repo.catalog.getConnection(id) as Record<string, unknown>;
     expect(conn["secret_ref"]).toBe(encrypted);
     expect(vault.decrypt(conn["secret_ref"] as string)).toBe("sk-secret-key");
   });
 
   it("usage ledger records and sums", () => {
-    repo.recordUsage({ userId: "user_1", runId: null, connectionId: null, modelId: "m1", inputTokens: 100, outputTokens: 200, reasoningTokens: 0, costAmount: null, costCurrency: null, priceVersion: null });
-    repo.recordUsage({ userId: "user_1", runId: null, connectionId: null, modelId: "m1", inputTokens: 50, outputTokens: 100, reasoningTokens: 0, costAmount: null, costCurrency: null, priceVersion: null });
+    repo.usage.recordUsage({ userId: "user_1", runId: null, connectionId: null, modelId: "m1", inputTokens: 100, outputTokens: 200, reasoningTokens: 0, costAmount: null, costCurrency: null, priceVersion: null });
+    repo.usage.recordUsage({ userId: "user_1", runId: null, connectionId: null, modelId: "m1", inputTokens: 50, outputTokens: 100, reasoningTokens: 0, costAmount: null, costCurrency: null, priceVersion: null });
     const since = new Date(Date.now() - 60000).toISOString();
-    const usage = repo.sumUsage("user_1", since);
+    const usage = repo.usage.sumUsage("user_1", since);
     expect(usage.inputTokens).toBe(150);
     expect(usage.outputTokens).toBe(300);
   });
@@ -150,7 +150,7 @@ describe("repository", () => {
 describe("sessions", () => {
   it("creates and resolves session", () => {
     const { hash, salt } = hashPassword("session-test-pw");
-    const userId = repo.createUser(hash, salt);
+    const userId = repo.owner.createUser(hash, salt);
     const { token } = createSession(db, userId, "test-agent");
     const session = resolveSession(db, token);
     expect(session).not.toBeNull();
@@ -159,7 +159,7 @@ describe("sessions", () => {
 
   it("revoked session is rejected", () => {
     const { hash, salt } = hashPassword("revoke-test-pw");
-    const userId = repo.createUser(hash, salt);
+    const userId = repo.owner.createUser(hash, salt);
     const { token, sessionId } = createSession(db, userId, "test-agent");
     revokeSession(db, sessionId);
     const session = resolveSession(db, token);
@@ -168,7 +168,7 @@ describe("sessions", () => {
 
   it("expired session is rejected", () => {
     const { hash, salt } = hashPassword("expire-test-pw");
-    const userId = repo.createUser(hash, salt);
+    const userId = repo.owner.createUser(hash, salt);
     const { token } = createSession(db, userId, "test-agent");
     // Manually expire.
     db.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = (SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1)")

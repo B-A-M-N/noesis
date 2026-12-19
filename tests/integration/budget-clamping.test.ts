@@ -127,9 +127,9 @@ describe("§2 request output/input budget clamping", () => {
 
   it("enforces remaining=root-settled-inFlight-protectedSynthesis and blocks at zero", async () => {
     const repo = new Repository(handles.db);
-    const chat = repo.createChat("Reserve Math", null, { temporary: false });
-    const branch = repo.listBranches(chat.id)[0]!;
-    const run = repo.createRun({
+    const chat = repo.conversations.createChat("Reserve Math", null, { temporary: false });
+    const branch = repo.conversations.listBranches(chat.id)[0]!;
+    const run = repo.runs.createRun({
       chatId: chat.id,
       branchId: branch.id,
       parentMessageId: null,

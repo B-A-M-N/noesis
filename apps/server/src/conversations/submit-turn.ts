@@ -247,14 +247,14 @@ export async function acceptTurn(
   body: TurnRequest,
   userId: string,
 ): Promise<AcceptTurnResult> {
-  const chat = repo.getChat(chatId);
+  const chat = repo.conversations.getChat(chatId);
   if (!chat) return { outcome: "not_found", message: "Chat not found" };
 
   // §2.3: Check idempotent replay BEFORE stale-head checks or recomputing
   // defaults. Scope the digest to operation + chatId + payload so a reused key
   // with different target or content is rejected with 409.
   const requestDigest = digest({ op: "submit_turn", chatId, body });
-  const prior = repo.findByIdempotency(userId, body.idempotencyKey);
+  const prior = repo.owner.findByIdempotency(userId, body.idempotencyKey);
   if (prior) {
     if (prior.request_digest === requestDigest) {
       return { outcome: "replayed", response: JSON.parse(prior.response_json) as Record<string, unknown> };
@@ -264,9 +264,9 @@ export async function acceptTurn(
 
   // Resolve the branch before anything else. An explicit branch wins;
   // otherwise the chat's persisted active branch; otherwise the first.
-  const branchId = body.branchId ?? chat.active_branch_id ?? repo.listBranches(chatId)[0]?.id;
+  const branchId = body.branchId ?? chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id;
   if (!branchId) return { outcome: "not_found", message: "No branch available" };
-  const branch = repo.getBranch(branchId);
+  const branch = repo.conversations.getBranch(branchId);
   if (!branch || branch.chat_id !== chatId) return { outcome: "not_found", message: "Branch not found" };
 
   // Optional edit-and-resend: validate the edited user message belongs to this
@@ -281,7 +281,7 @@ export async function acceptTurn(
         details: { expectedHead: body.expectedHeadMessageId, actualHead: branch.head_message_id },
       };
     }
-    const edited = repo.getMessage(body.editMessageId);
+    const edited = repo.conversations.getMessage(body.editMessageId);
     if (!edited || edited.chat_id !== chatId) {
       return { outcome: "not_found", message: "Edited message not found" };
     }
@@ -290,7 +290,7 @@ export async function acceptTurn(
     }
     // Check visible ancestor path (includes inherited messages from parent branches,
     // e.g. after Regenerate or Branch, while still rejecting cousins/unrelated chats).
-    const onBranch = repo.ancestorPath(branchId).some((m) => m.id === edited.id);
+    const onBranch = repo.conversations.ancestorPath(branchId).some((m) => m.id === edited.id);
     if (!onBranch) {
       return { outcome: "unprocessable", message: "Edited message is not on the selected branch" };
     }
@@ -389,8 +389,8 @@ export async function acceptTurn(
     modelId = catalogRow.model_id;
   } else if (body.connectionId != null) {
     connectionId = body.connectionId;
-    if (!repo.getConnection(connectionId)) return { outcome: "not_found", message: "Connection not found" };
-    modelId = body.modelId ?? (repo.getConnection(connectionId)?.["default_model_id"] as string | null) ?? null;
+    if (!repo.catalog.getConnection(connectionId)) return { outcome: "not_found", message: "Connection not found" };
+    modelId = body.modelId ?? (repo.catalog.getConnection(connectionId)?.["default_model_id"] as string | null) ?? null;
   } else if (body.modelId != null) {
     // Explicit model id without a connection: require exactly one owning
     // connection, otherwise the request is ambiguous.
@@ -412,14 +412,14 @@ export async function acceptTurn(
     // 2. Valid project default_model_ref_id (rejecting stale references rather than silently switching).
     // 3. Single unambiguous enabled connection default.
     const relevantPath = editFrom != null
-      ? (editFrom.parentMessageId != null ? repo.ancestorPath(branchId, editFrom.parentMessageId) : [])
-      : repo.ancestorPath(branchId);
+      ? (editFrom.parentMessageId != null ? repo.conversations.ancestorPath(branchId, editFrom.parentMessageId) : [])
+      : repo.conversations.ancestorPath(branchId);
     for (let i = relevantPath.length - 1; i >= 0; i--) {
       const ancestor = relevantPath[i]!;
       if (ancestor.role !== "assistant" || !ancestor.settings_json) continue;
       const settings = JSON.parse(ancestor.settings_json) as { connectionId?: string | null; model?: string | null };
       if (settings.connectionId && settings.model) {
-        const savedConn = repo.getConnection(settings.connectionId) as Record<string, unknown> | null;
+        const savedConn = repo.catalog.getConnection(settings.connectionId) as Record<string, unknown> | null;
         if (!savedConn || savedConn["enabled"] === 0) {
           return {
             outcome: "unprocessable",
@@ -440,7 +440,7 @@ export async function acceptTurn(
         const catalogRow = ctx.db
           .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
           .get(projRow.default_model_ref_id) as { connection_id: string; model_id: string } | undefined;
-        const projConn = catalogRow ? (repo.getConnection(catalogRow.connection_id) as Record<string, unknown> | null) : null;
+        const projConn = catalogRow ? (repo.catalog.getConnection(catalogRow.connection_id) as Record<string, unknown> | null) : null;
         if (!catalogRow || !projConn || projConn["enabled"] === 0) {
           return {
             outcome: "unprocessable",
@@ -453,7 +453,7 @@ export async function acceptTurn(
       }
     }
     if (modelId == null) {
-      const defaults = repo.listConnections(userId).filter((c) => c["default_model_id"] != null && c["enabled"] !== 0);
+      const defaults = repo.catalog.listConnections(userId).filter((c) => c["default_model_id"] != null && c["enabled"] !== 0);
       if (defaults.length === 1) {
         connectionId = defaults[0]!["id"] as string;
         modelId = defaults[0]!["default_model_id"] as string;
@@ -539,7 +539,7 @@ export async function acceptTurn(
   };
 
   // Resolve parent reasoning capability against the actual catalog row (§2.2).
-  const parentConn = connectionId ? (repo.getConnection(connectionId) as Record<string, unknown> | null) : null;
+  const parentConn = connectionId ? (repo.catalog.getConnection(connectionId) as Record<string, unknown> | null) : null;
   const parentKind = (parentConn?.["kind"] as ConnectionKind | undefined) ?? "chat_completions";
   const effortRes = resolveModelEffort({
     db: ctx.db,
@@ -568,7 +568,9 @@ export async function acceptTurn(
   // Omitted expectedHeadMessageId = "I accept whatever the current head is"
   // (single-client convenience). Explicit null = "I expect an empty branch".
   const expectedHead = body.expectedHeadMessageId === undefined ? branch.head_message_id : body.expectedHeadMessageId;
-  const appended = repo.submitTurn({
+  const appended = repo.conversations.submitTurn(
+    { owner: repo.owner, runs: repo.runs },
+    {
     userId,
     idempotencyKey: body.idempotencyKey,
     requestDigest,

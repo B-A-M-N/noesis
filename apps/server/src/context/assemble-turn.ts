@@ -182,13 +182,13 @@ export function assembleTurnContext(
   if (input.includeHeadMessageId !== undefined) {
     cursor = input.includeHeadMessageId;
   } else if (input.parentMessageId) {
-    const parentRow = repo.getMessage(input.parentMessageId);
+    const parentRow = repo.conversations.getMessage(input.parentMessageId);
     cursor = parentRow?.parent_message_id ?? null;
   }
 
   while (cursor && !visited.has(cursor)) {
     visited.add(cursor);
-    const row = repo.getMessage(cursor);
+    const row = repo.conversations.getMessage(cursor);
     if (!row) break;
     if (row.status !== "streaming") {
       chain.unshift({

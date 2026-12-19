@@ -487,4 +487,66 @@ describe("architecture boundaries (§2.3)", () => {
       }
     }
   });
+
+  it("enforces the cross-feature type boundary via the shared module (positive and negative fixtures)", () => {
+    // 1. Positive fixture: the shared web-only module owns the cross-feature data type.
+    const sharedPath = join(ROOT, "apps/web/src/shared/types.ts");
+    expect(existsSync(sharedPath), "shared/types.ts exists").toBe(true);
+    const sharedSrc = stripComments(readFileSync(sharedPath, "utf8"));
+    expect(sharedSrc).toMatch(/export interface PendingSelectionItem/);
+
+    // 2. Both type-only edges must route through the shared module.
+    const imageHook = join(ROOT, "apps/web/src/features/images/useImageWorkspace.ts");
+    for (const spec of extractImportSpecifiers(readFileSync(imageHook, "utf8"))) {
+      if (spec.includes("PendingSelectionItem")) {
+        expect(spec.includes("/shared/types"), "image hook imports the shared type").toBe(true);
+      }
+      expect(spec.includes("/conversations/"), "image hook must not import conversation internals").toBe(false);
+    }
+
+    // 3. ConversationView may import Composer (documented one-way conversation→composer
+    // public entry point), but the image feature may not import conversation internals —
+    // runtime or type-only.
+    const conversationView = stripComments(
+      readFileSync(join(ROOT, "apps/web/src/features/conversations/ConversationView.tsx"), "utf8"),
+    );
+    expect(conversationView).toMatch(/from "\.\.\/composer\/Composer\.js"/);
+
+    // 4. Negative fixture sanity: no web feature imports another feature's hooks directly.
+    for (const file of collectSourceFiles(join(ROOT, "apps/web/src/features"))) {
+      const rel = relative(ROOT, file);
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        const crossFeatureHook = /\/features\/([a-z]+)\/use[A-Z]/.exec(spec);
+        const ownFeature = /\/features\/([a-z]+)\//.exec(rel)?.[1];
+        if (crossFeatureHook && ownFeature && crossFeatureHook[1] !== ownFeature) {
+          expect.unreachable(`${rel} must not import sibling feature hook ${spec}`);
+        }
+      }
+    }
+  });
+
+  it("keeps db/repository.ts free of forwarding aliases", () => {
+    const repoSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/db/repository.ts"), "utf8"));
+    // The composition owns the five stores; no arrow forwarding methods remain.
+    expect(repoSrc.match(/:\s*(OwnerStore|ConversationStore|RunStore|CatalogStore|UsageStore)\["\w+"\]\s*=\s*\(\.\.\.a\)/g)?.length ?? 0).toBe(0);
+    expect(repoSrc).toMatch(/readonly owner: OwnerStore/);
+    expect(repoSrc).toMatch(/readonly conversations: ConversationStore/);
+    expect(repoSrc).toMatch(/readonly runs: RunStore/);
+    expect(repoSrc).toMatch(/readonly catalog: CatalogStore/);
+    expect(repoSrc).toMatch(/readonly usage: UsageStore/);
+
+    // No caller uses the removed alias surface (e.g. repo.getChat / repo.appendEventAuto).
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src"))) {
+      if (file.endsWith(join("db", "repository.ts"))) continue;
+      const src = readFileSync(file, "utf8");
+      for (const spec of extractImportSpecifiers(src)) {
+        expect(
+          /db\/repository/.test(spec) === false || !/alias/.test(spec),
+          `${relative(ROOT, file)}: repository imports remain store-level`,
+        ).toBe(true);
+      }
+      const repoUses = src.match(/repo\.(?!owner\b|conversations\b|runs\b|catalog\b|usage\b)[a-zA-Z]+\(/g) ?? [];
+      expect(repoUses, `${relative(ROOT, file)} names an owning store explicitly`).toEqual([]);
+    }
+  });
 });

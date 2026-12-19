@@ -179,7 +179,7 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
 
     // Now have replacement fail the run cleanly so pendingGen settles with error, never 201.
     const repo = new Repository(handles.db);
-    repo.finalizeRunFenced({
+    repo.runs.finalizeRunFenced({
       runId: runRow.id,
       state: "failed",
       error: "Replacement aborted",
@@ -222,7 +222,7 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
       fencing_generation: number;
     };
     // Cancel the edit run BEFORE releasing provider response.
-    const cancelRes = repo.cancelRunAtomic(editRun.id, 2, "cancelled before publication");
+    const cancelRes = repo.runs.cancelRunAtomic(editRun.id, 2, "cancelled before publication");
     expect(cancelRes.ok).toBe(true);
     releaseEdit();
 
@@ -535,7 +535,7 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
 
     // Expiry purge deletes temporary chat + cascaded image asset; direct fetch returns 404
     handles.db.prepare("UPDATE chats SET temporary_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(tempChat);
-    const purged = new Repository(handles.db).purgeExpiredTemporaryChats(new Date().toISOString());
+    const purged = new Repository(handles.db).conversations.purgeExpiredTemporaryChats(new Date().toISOString());
     expect(purged).toBe(1);
     expect((await req("GET", `images/${tempGen.json["assetId"]}`)).status).toBe(404);
     expect((await req("GET", `images/revisions/${tempGen.json["revisionId"]}/content`)).status).toBe(404);

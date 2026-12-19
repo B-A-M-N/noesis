@@ -68,7 +68,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease,
   } = params;
   const repo = new Repository(db);
-  const runRow = repo.getRun(runId);
+  const runRow = repo.runs.getRun(runId);
   if (!runRow) return;
 
   const budget = JSON.parse(runRow.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
@@ -77,7 +77,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   db.prepare(
     "UPDATE runs SET state = 'running', state_version = state_version + 1, started_at = COALESCE(started_at, ?) WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')",
   ).run(new Date().toISOString(), runId);
-  repo.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.getRun(runId)?.state_version ?? 1 });
+  repo.runs.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.runs.getRun(runId)?.state_version ?? 1 });
 
   const chatRow = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
   const projectId = chatRow?.project_id ?? null;
@@ -119,7 +119,16 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   let lastEvidenceCount = 0;
   let partial = false;
   let stopReason: string | null = null;
-  let stageMaterialTruncated = material.truncated;
+  // §3.3: track omissions per authoritative stage, not latched across the run.
+  // A short planning summary (frame/checks windows) is not missing material when
+  // the evidence stage saw the full file.
+  const stageWindows: Partial<Record<PromptTemplate["stage"], boolean>> = {};
+  if (material.truncated) {
+    stageWindows.frame = true;
+    stageWindows.checks = true;
+    stageWindows.evidence = true;
+    stageWindows.edits = true;
+  }
 
   const stages: PromptTemplate["stage"][] =
     workScope === "review"
@@ -129,7 +138,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         : ["frame", "checks", "evidence", "comparison", "synthesis"];
 
   for (const stage of stages) {
-    const current = repo.getRun(runId);
+    const current = repo.runs.getRun(runId);
     if (!current || current.state === "cancelled" || signal.aborted) {
       stopReason = "cancelled";
       break;
@@ -164,8 +173,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       comparisonJson,
       critiqueJson,
       synthesisRaw,
+      remoteReceipts,
     });
-    if (built.truncated) stageMaterialTruncated = true;
+    stageWindows[stage] = built.truncated;
     const input = built.input;
     const stepId = newId("step");
     const orderIndex = stages.indexOf(stage);
@@ -206,7 +216,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
     if (!result.ok) {
       partial = true;
-      repo.appendEventAuto(runId, "activity", { summary: `${stage}: output unverified (malformed)`, detail: { stage } });
+      repo.runs.appendEventAuto(runId, "activity", { summary: `${stage}: output unverified (malformed)`, detail: { stage } });
       continue;
     }
 
@@ -226,7 +236,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           if (!coverageLimits.includes(c)) coverageLimits.push(c);
         }
         if (validated.rejected > 0) {
-          repo.appendEventAuto(runId, "activity", {
+          repo.runs.appendEventAuto(runId, "activity", {
             summary: `evidence: ${validated.rejected} proposed items rejected (invented, unmatched, or ambiguous)`,
             detail: { stage, rejected: validated.rejected },
           });
@@ -235,9 +245,23 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           partial = true;
           stopReason = stopReason ?? `Coverage incomplete (${inaccessibleSources.join(", ") || coverageLimits[0]})`;
         }
-        if ((hasScopedInputs || remoteReceipts.length > 0 || result.hadToolCalls) && validated.packets.length === 0) {
+        // §3.1: any of these means the answer lacks supported evidence — mark partial:
+        // - scoped material or receipts existed but nothing validated
+        // - the model proposed evidence items that were ALL rejected (validator counted
+        //   rejections, so proposals existed and none survived)
+        // Genuinely open-ended requests with no evidence claims at all stay eligible
+        // for completion (no proposals, no scoped inputs, no receipts, no tool rounds).
+        const proposedEvidence = validated.rejected > 0;
+        if (
+          (hasScopedInputs || remoteReceipts.length > 0 || result.hadToolCalls || proposedEvidence) &&
+          validated.packets.length === 0
+        ) {
           partial = true;
-          stopReason = stopReason ?? "No proposed evidence could be verified against the authorized sources";
+          stopReason =
+            stopReason ??
+            (proposedEvidence
+              ? `All ${validated.rejected} proposed evidence items were rejected; the answer has no verified support`
+              : "No proposed evidence could be verified against the authorized sources");
         }
         if (evidenceJson.length > lastEvidenceCount) {
           consecutiveNoProgress = 0;
@@ -262,9 +286,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
   }
 
-  // If any scoped file had omitted middle content (bounded head+tail sample),
-  // mark coverage explicitly incomplete so a truncated audit never claims full coverage.
-  if (stageMaterialTruncated && stopReason !== "cancelled") {
+  // §3.3: only an omission at an authoritative coverage stage (evidence; edits for write)
+  // means full file coverage is incomplete. Planning-summary truncation alone (frame/checks
+  // windows are smaller by design) does not taint the run's coverage claim.
+  const evidenceOmitted = stageWindows.evidence === true;
+  const editsOmitted = stageWindows.edits === true;
+  if ((evidenceOmitted || editsOmitted) && stopReason !== "cancelled") {
     const msg = "One or more scoped files exceeded the stage context window and had omitted middle sections; full file coverage is incomplete.";
     if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
     partial = true;
@@ -311,7 +338,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   );
 
   const terminalState = stopReason === "cancelled" ? "cancelled" : partial ? "partial" : "completed";
-  repo.finalizeRunFenced({
+  repo.runs.finalizeRunFenced({
     runId,
     state: terminalState,
     error: stopReason,
@@ -338,7 +365,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
             JSON.stringify(pendingDoc!.editRecords),
             now,
           );
-          repo.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
+          repo.runs.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
         }
       : undefined,
   });

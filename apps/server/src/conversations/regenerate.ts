@@ -21,11 +21,11 @@ export function submitRegenerateTurn(
   userId: string,
   body: z.infer<typeof RegenerateRequest>,
 ): RegenerateOutcome {
-  const chat = repo.getChat(chatId);
+  const chat = repo.conversations.getChat(chatId);
   if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
 
   const requestDigest = digest({ op: "regenerate", chatId, body });
-  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
   if (existing) {
     if (existing.request_digest === requestDigest) {
       return { ok: true, status: 202, response: JSON.parse(existing.response_json) as Record<string, unknown> };
@@ -33,11 +33,11 @@ export function submitRegenerateTurn(
     return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
   }
 
-  const userMessage = repo.getMessage(body.userMessageId);
+  const userMessage = repo.conversations.getMessage(body.userMessageId);
   if (!userMessage || userMessage.chat_id !== chatId) return { ok: false, outcome: "not_found", message: "User message not found" };
   if (userMessage.role !== "user") return { ok: false, outcome: "unprocessable", message: "Regeneration requires a user message" };
 
-  const sourceBranch = repo.getBranch(userMessage.branch_id);
+  const sourceBranch = repo.conversations.getBranch(userMessage.branch_id);
   if (!sourceBranch) return { ok: false, outcome: "not_found", message: "Branch not found" };
 
   const originalRun = (
@@ -95,13 +95,13 @@ export function submitRegenerateTurn(
     null;
 
   if (connectionId && !modelId) {
-    const connRow = repo.getConnection(connectionId) as Record<string, unknown> | null;
+    const connRow = repo.catalog.getConnection(connectionId) as Record<string, unknown> | null;
     modelId = (connRow?.["default_model_id"] as string | null) ?? null;
   }
   if (!connectionId || !modelId) {
     return { ok: false, outcome: "unprocessable", message: "No resolvable model for regeneration; select a model and retry" };
   }
-  const connection = repo.getConnection(connectionId) as Record<string, unknown> | null;
+  const connection = repo.catalog.getConnection(connectionId) as Record<string, unknown> | null;
   if (!connection || connection["enabled"] === 0) {
     return { ok: false, outcome: "unprocessable", message: "The connection used for this turn is unavailable; select another model" };
   }
@@ -131,8 +131,8 @@ export function submitRegenerateTurn(
   const { selection: effortSelection, resolution } = effortRes;
 
   const tx = ctx.db.transaction(() => {
-    const sibling = repo.createBranch(chatId, sourceBranch.id, userMessage.id);
-    const run = repo.createRun({
+    const sibling = repo.conversations.createBranch(chatId, sourceBranch.id, userMessage.id);
+    const run = repo.runs.createRun({
       chatId,
       branchId: sibling.id,
       parentMessageId: userMessage.id,
@@ -149,7 +149,7 @@ export function submitRegenerateTurn(
         regeneratedFrom: userMessage.id,
       },
     });
-    const assistantMessage = repo.appendMessage({
+    const assistantMessage = repo.conversations.appendMessage({
       chatId,
       branchId: sibling.id,
       parentMessageId: userMessage.id,
@@ -166,8 +166,8 @@ export function submitRegenerateTurn(
       },
     });
     ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
-    repo.setBranchHead(sibling.id, assistantMessage.id);
-    repo.updateChat(chatId, { activeBranchId: sibling.id });
+    repo.conversations.setBranchHead(sibling.id, assistantMessage.id);
+    repo.conversations.updateChat(chatId, { activeBranchId: sibling.id });
     const response = {
       runId: run.id,
       messageId: assistantMessage.id,
@@ -177,7 +177,7 @@ export function submitRegenerateTurn(
       stateVersion: run.state_version,
       resolution: effortSelection,
     };
-    repo.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
+    repo.owner.saveIdempotency(userId, body.idempotencyKey, requestDigest, response);
     return { runId: run.id, response };
   });
 

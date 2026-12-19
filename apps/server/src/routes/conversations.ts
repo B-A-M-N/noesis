@@ -63,7 +63,7 @@ export function registerConversationRoutes(
       : body.temporary
         ? new Date(Date.now() + Repository.TEMPORARY_DEFAULT_TTL_MS).toISOString()
         : null;
-    const chat = repo.createChat(body.title ?? "New chat", body.projectId ?? null, {
+    const chat = repo.conversations.createChat(body.title ?? "New chat", body.projectId ?? null, {
       temporary: body.temporary,
       temporaryExpiresAt: expiresAt,
     });
@@ -71,22 +71,22 @@ export function registerConversationRoutes(
   });
 
   app.get("/api/v1/chats", async (request) => {
-    repo.purgeExpiredTemporaryChats(new Date().toISOString());
+    repo.conversations.purgeExpiredTemporaryChats(new Date().toISOString());
     const includeArchived = (request.query as { includeArchived?: string }).includeArchived === "1";
-    return { chats: repo.listChats(includeArchived) };
+    return { chats: repo.conversations.listChats(includeArchived) };
   });
 
   app.get("/api/v1/chats/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branches = repo.listBranches(id);
+    const branches = repo.conversations.listBranches(id);
     const query = (request.query as { branchId?: string }).branchId;
     const resolvedBranchId = query ?? chat.active_branch_id ?? branches[0]?.id;
     if (resolvedBranchId) {
-      const branch = repo.getBranch(resolvedBranchId);
+      const branch = repo.conversations.getBranch(resolvedBranchId);
       if (branch && branch.chat_id === id) {
-        const path = repo.ancestorPath(resolvedBranchId);
+        const path = repo.conversations.ancestorPath(resolvedBranchId);
         const pathMessageIds = new Set(path.map((m) => m.id));
         const liveRunRow = ctx.db.prepare(
           `SELECT id, assistant_message_id, state, state_version
@@ -145,39 +145,39 @@ export function registerConversationRoutes(
       }
       if (query) return notFound(reply, "Branch not found");
     }
-    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
+    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map(toMessageDTO);
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
   app.patch("/api/v1/chats/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const body = request.body as { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null };
-    repo.updateChat(id, body);
-    return { chat: repo.getChat(id) };
+    repo.conversations.updateChat(id, body);
+    return { chat: repo.conversations.getChat(id) };
   });
 
   app.delete("/api/v1/chats/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const runs = repo.listRunsByChat(id);
+    const runs = repo.runs.listRunsByChat(id);
     for (const run of runs) {
       if (["queued", "running", "pausing", "paused", "waiting_input"].includes(run.state)) {
-        repo.updateRunState(run.id, "cancelled", run.state_version, "chat deleted");
+        repo.runs.updateRunState(run.id, "cancelled", run.state_version, "chat deleted");
       }
     }
-    repo.deleteChat(id);
+    repo.conversations.deleteChat(id);
     return { ok: true };
   });
 
   app.get("/api/v1/chats/:id/export", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branches = repo.listBranches(id);
-    const messages = branches.flatMap((b) => repo.listMessages(b.id)).map(toMessageDTO);
+    const branches = repo.conversations.listBranches(id);
+    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map(toMessageDTO);
     const payload = {
       schemaVersion: 1,
       exportedAt: new Date().toISOString(),
@@ -207,10 +207,10 @@ export function registerConversationRoutes(
     const { orderedBranches, orderedMessages } = validated;
 
     const tx = ctx.db.transaction(() => {
-      const created = repo.createChat(body.chat.title, null, { temporary: false });
-      const initialBranch = repo.listBranches(created.id)[0]!;
+      const created = repo.conversations.createChat(body.chat.title, null, { temporary: false });
+      const initialBranch = repo.conversations.listBranches(created.id)[0]!;
       if (body.chat.archived !== undefined || body.chat.pinned !== undefined) {
-        repo.updateChat(created.id, {
+        repo.conversations.updateChat(created.id, {
           ...(body.chat.archived !== undefined ? { archived: body.chat.archived } : {}),
           ...(body.chat.pinned !== undefined ? { pinned: body.chat.pinned } : {}),
         });
@@ -220,14 +220,14 @@ export function registerConversationRoutes(
       for (let i = 1; i < orderedBranches.length; i++) {
         const b = orderedBranches[i]!;
         const mappedParent = b.parentId != null ? branchMap.get(b.parentId)! : null;
-        const newBr = repo.createBranch(created.id, mappedParent, null);
+        const newBr = repo.conversations.createBranch(created.id, mappedParent, null);
         branchMap.set(b.id, newBr.id);
       }
       const msgMap = new Map<string, string>();
       for (const m of orderedMessages) {
         const targetBranch = branchMap.get(m.branchId)!;
         const parentId = m.parentId != null ? msgMap.get(m.parentId)! : null;
-        const inserted = repo.appendMessage({
+        const inserted = repo.conversations.appendMessage({
           chatId: created.id,
           branchId: targetBranch,
           parentMessageId: parentId,
@@ -241,9 +241,9 @@ export function registerConversationRoutes(
       for (const b of orderedBranches) {
         const targetBranch = branchMap.get(b.id)!;
         const mappedHead = b.headMessageId != null ? msgMap.get(b.headMessageId)! : null;
-        if (mappedHead) repo.setBranchHead(targetBranch, mappedHead);
+        if (mappedHead) repo.conversations.setBranchHead(targetBranch, mappedHead);
       }
-      return repo.getChat(created.id)!;
+      return repo.conversations.getChat(created.id)!;
     });
     const chat = tx();
     return reply.code(201).send({ chat });
@@ -266,27 +266,27 @@ export function registerConversationRoutes(
     const body = validate(BranchRequest, request.body, reply);
     if (!body) return;
     const userId = currentUser(request);
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const source = repo.getMessage(body.fromMessageId);
+    const source = repo.conversations.getMessage(body.fromMessageId);
     if (!source || source.chat_id !== id) return notFound(reply, "Source message not found");
-    const sourceBranch = repo.getBranch(source.branch_id);
+    const sourceBranch = repo.conversations.getBranch(source.branch_id);
     if (!sourceBranch) return notFound(reply, "Source branch not found");
 
-    const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+    const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
     if (existing) {
       if (existing.request_digest === digest(body)) return reply.code(201).send(JSON.parse(existing.response_json));
       return conflict(reply, "Idempotency key reused with a different payload");
     }
 
     if (body.mode === "fork") {
-      const path = repo.ancestorPath(sourceBranch.id, body.fromMessageId);
+      const path = repo.conversations.ancestorPath(sourceBranch.id, body.fromMessageId);
       const forkTx = ctx.db.transaction(() => {
-        const newChat = repo.createChat(body.title ?? `${chat.title} (fork)`, null);
-        const newBranch = repo.listBranches(newChat.id)[0]!;
+        const newChat = repo.conversations.createChat(body.title ?? `${chat.title} (fork)`, null);
+        const newBranch = repo.conversations.listBranches(newChat.id)[0]!;
         const idMap = new Map<string, string>();
         for (const msg of path) {
-          const copy = repo.appendMessage({
+          const copy = repo.conversations.appendMessage({
             chatId: newChat.id,
             branchId: newBranch.id,
             parentMessageId: msg.parent_message_id ? idMap.get(msg.parent_message_id) ?? null : null,
@@ -301,19 +301,19 @@ export function registerConversationRoutes(
           idMap.set(msg.id, copy.id);
         }
         const newHead = idMap.get(body.fromMessageId) ?? null;
-        if (newHead) repo.setBranchHead(newBranch.id, newHead);
-        repo.updateChat(newChat.id, { activeBranchId: newBranch.id });
+        if (newHead) repo.conversations.setBranchHead(newBranch.id, newHead);
+        repo.conversations.updateChat(newChat.id, { activeBranchId: newBranch.id });
         const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
-        repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+        repo.owner.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
         return response;
       });
       return reply.code(201).send(forkTx());
     }
 
-    const branch = repo.createBranch(id, sourceBranch.id, body.fromMessageId);
-    repo.updateChat(id, { activeBranchId: branch.id });
+    const branch = repo.conversations.createBranch(id, sourceBranch.id, body.fromMessageId);
+    repo.conversations.updateChat(id, { activeBranchId: branch.id });
     const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    repo.owner.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
     return reply.code(201).send(response);
   });
 
@@ -367,9 +367,9 @@ export function registerConversationRoutes(
       branchId: string;
       resolution: unknown;
     };
-    const freshChat = repo.getChat(id);
+    const freshChat = repo.conversations.getChat(id);
     if (freshChat && freshChat.active_branch_id !== appended.branchId) {
-      repo.updateChat(id, { activeBranchId: appended.branchId });
+      repo.conversations.updateChat(id, { activeBranchId: appended.branchId });
     }
     ctx.enqueueRun(appended.run.id);
     return reply.code(202).send({
@@ -403,7 +403,7 @@ export function registerConversationRoutes(
     const row = ctx.db.prepare("SELECT id, branch_id FROM messages WHERE id = ?").get(id) as { id: string; branch_id: string } | undefined;
     if (!row) return notFound(reply, "Message not found");
     const branch = ctx.db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(row.branch_id) as { chat_id: string } | undefined;
-    if (!branch || !repo.getChat(branch.chat_id)) return notFound(reply, "Message not found");
+    if (!branch || !repo.conversations.getChat(branch.chat_id)) return notFound(reply, "Message not found");
     ctx.db.prepare("UPDATE messages SET context_excluded = ? WHERE id = ?").run(body.excluded ? 1 : 0, id);
     return { ok: true, messageId: id, excluded: body.excluded };
   });

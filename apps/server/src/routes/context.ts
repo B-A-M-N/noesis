@@ -14,12 +14,12 @@ export function registerContextRoutes(
 ): void {
   app.get("/api/v1/chats/:id/context", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const qBranchId = (request.query as { branchId?: string }).branchId;
-    const branchId = qBranchId ?? chat.active_branch_id ?? repo.listBranches(id)[0]?.id;
+    const branchId = qBranchId ?? chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
     if (!branchId) return notFound(reply, "No branch");
-    const branch = repo.getBranch(branchId);
+    const branch = repo.conversations.getBranch(branchId);
     if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
     const assembled = assembleTurnContext(
       { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
@@ -48,11 +48,11 @@ export function registerContextRoutes(
     const { id } = request.params as { id: string };
     const body = validate(ContextPreviewRequest, request.body, reply);
     if (!body) return;
-    const chat = repo.getChat(id);
+    const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branchId = body.branchId ?? chat.active_branch_id ?? repo.listBranches(id)[0]?.id;
+    const branchId = body.branchId ?? chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
     if (!branchId) return notFound(reply, "No branch");
-    const branch = repo.getBranch(branchId);
+    const branch = repo.conversations.getBranch(branchId);
     if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
     if (body.expectedHeadMessageId !== undefined && body.expectedHeadMessageId !== branch.head_message_id) {
       return conflict(reply, "Branch head changed; reload before previewing", {

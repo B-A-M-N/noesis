@@ -13,19 +13,19 @@ export function registerAuthRoutes(
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
 ): void {
-  app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.isBootstrapped(), version: "0.1.0" }));
+  app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.owner.isBootstrapped(), version: "0.1.0" }));
 
   app.post("/api/v1/bootstrap", async (request, reply) => {
-    if (repo.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
+    if (repo.owner.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
     const body = validate(BootstrapRequest, request.body, reply);
     if (!body) return;
-    const storedHash = repo.getSetupSecretHash();
+    const storedHash = repo.owner.getSetupSecretHash();
     if (storedHash == null || hashSetupSecret(body.setupSecret) !== storedHash) {
       return forbidden(reply, "Setup secret does not match the one issued at first start (see the server log)");
     }
     const { hash, salt } = hashPassword(body.password);
-    const userId = repo.createUser(hash, salt);
-    repo.markBootstrapped(storedHash);
+    const userId = repo.owner.createUser(hash, salt);
+    repo.owner.markBootstrapped(storedHash);
     const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
     setSessionCookie(reply, token, expiresAt);
     return reply.code(201).send({ ok: true, userId });
@@ -34,7 +34,7 @@ export function registerAuthRoutes(
   app.post("/api/v1/login", async (request, reply) => {
     const body = validate(LoginRequest, request.body, reply);
     if (!body) return;
-    const user = repo.getPrimaryUser();
+    const user = repo.owner.getPrimaryUser();
     if (!user) return conflict(reply, "Instance not bootstrapped");
     if (!verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt })) {
       return unauthorized(reply, "Invalid password");

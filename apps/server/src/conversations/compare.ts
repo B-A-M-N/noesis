@@ -25,7 +25,7 @@ export function submitCompareTurn(
 ): CompareOutcome {
   const repo = new Repository(ctx.db);
 
-  const existing = repo.findByIdempotency(userId, body.idempotencyKey);
+  const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
   if (existing) {
     if (existing.request_digest === digest(body)) {
       return { ok: true, status: 200, response: JSON.parse(existing.response_json) as Record<string, unknown>, runIds: [] };
@@ -37,20 +37,20 @@ export function submitCompareTurn(
     return { ok: false, outcome: "unprocessable", message: "Compare requires two distinct connections" };
   }
 
-  const connA = repo.getConnection(body.connectionAId) as Record<string, unknown> | null;
-  const connB = repo.getConnection(body.connectionBId) as Record<string, unknown> | null;
+  const connA = repo.catalog.getConnection(body.connectionAId) as Record<string, unknown> | null;
+  const connB = repo.catalog.getConnection(body.connectionBId) as Record<string, unknown> | null;
   if (!connA) return { ok: false, outcome: "not_found", message: "Connection A not found" };
   if (!connB) return { ok: false, outcome: "not_found", message: "Connection B not found" };
   if (connA["enabled"] === 0) return { ok: false, outcome: "unprocessable", message: "Connection A is disabled" };
   if (connB["enabled"] === 0) return { ok: false, outcome: "unprocessable", message: "Connection B is disabled" };
 
   if (!body.branchId) return { ok: false, outcome: "not_found", message: "Branch not found" };
-  const branch = repo.getBranch(body.branchId);
+  const branch = repo.conversations.getBranch(body.branchId);
   if (!branch) return { ok: false, outcome: "not_found", message: "Branch not found" };
-  const chat = repo.getChat(branch.chat_id);
+  const chat = repo.conversations.getChat(branch.chat_id);
   if (!chat) return { ok: false, outcome: "not_found", message: "Chat not found" };
 
-  const branchPath = repo.ancestorPath(branch.id);
+  const branchPath = repo.conversations.ancestorPath(branch.id);
   const parentMessageId = body.parentMessageId !== undefined ? body.parentMessageId : branch.head_message_id;
   if (parentMessageId != null) {
     if (!branchPath.some((m) => m.id === parentMessageId)) {
@@ -177,8 +177,8 @@ export function submitCompareTurn(
     const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
     for (const side of resolvedSides) {
       // Isolated sibling branch sharing the same parent snapshot.
-      const sibling = repo.createBranch(branch.chat_id, branch.id, parentMessageId);
-      const userMessage = repo.appendMessage({
+      const sibling = repo.conversations.createBranch(branch.chat_id, branch.id, parentMessageId);
+      const userMessage = repo.conversations.appendMessage({
         chatId: branch.chat_id,
         branchId: sibling.id,
         parentMessageId,
@@ -187,7 +187,7 @@ export function submitCompareTurn(
         status: "complete",
         settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: "chat", compare: true },
       });
-      const run = repo.createRun({
+      const run = repo.runs.createRun({
         chatId: branch.chat_id,
         branchId: sibling.id,
         parentMessageId: userMessage.id,
@@ -209,7 +209,7 @@ export function submitCompareTurn(
           liveTools: body.liveTools,
         },
       });
-      const assistantMessage = repo.appendMessage({
+      const assistantMessage = repo.conversations.appendMessage({
         chatId: branch.chat_id,
         branchId: sibling.id,
         parentMessageId: userMessage.id,
@@ -226,7 +226,7 @@ export function submitCompareTurn(
         },
       });
       ctx.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessage.id, run.id);
-      repo.setBranchHead(sibling.id, assistantMessage.id);
+      repo.conversations.setBranchHead(sibling.id, assistantMessage.id);
       runs.push({
         runId: run.id,
         messageId: assistantMessage.id,
@@ -236,7 +236,7 @@ export function submitCompareTurn(
       });
     }
     const response = { runs, resolution: resolvedSides[0]!.effortSelection, liveTools: body.liveTools };
-    repo.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
+    repo.owner.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
     return { runs, response };
   });
 
