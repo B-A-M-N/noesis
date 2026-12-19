@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CopyErrorDetails } from "../../components/CopyErrorDetails.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
 import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
@@ -23,6 +24,8 @@ export interface ConversationViewProps {
   streamingMessageId: string | null;
   streamingText: string;
   runState: string;
+  /** Active/last run ID for actionable failure reporting (Copy details). */
+  activeRunId: string | null;
   subagentActivity: SubagentActivityItem[];
   error: string | null;
   sidePanel: null | "context" | "documents";
@@ -35,6 +38,8 @@ export interface ConversationViewProps {
   connectionNameById: Map<string, string>;
   savedImages: Array<{ id: string; title: string; head_revision_id: string | null }>;
   ownerSubagentsDefault: boolean;
+  /** Canonical owner-wide Default reasoning ("" or unset = Auto). */
+  ownerDefaultEffort?: string | null;
   pendingImageSelections: PendingSelectionItem[];
   computeEffectiveAttachmentIds: (rawIds: string[]) => string[];
   pickerFiles: PickerFile[];
@@ -106,6 +111,7 @@ export function ConversationView({
   streamingMessageId,
   streamingText,
   runState,
+  activeRunId,
   subagentActivity,
   error,
   sidePanel,
@@ -118,6 +124,7 @@ export function ConversationView({
   connectionNameById,
   savedImages,
   ownerSubagentsDefault,
+  ownerDefaultEffort,
   pendingImageSelections,
   computeEffectiveAttachmentIds,
   pickerFiles,
@@ -297,6 +304,7 @@ export function ConversationView({
       {error && (
         <div className="error-banner" role="alert">
           {error}
+          <CopyErrorDetails error={error} runId={activeRunId ?? undefined} />
         </div>
       )}
 
@@ -396,6 +404,7 @@ export function ConversationView({
                 onDraftChange={setLiveDraft}
                 subagentsAvailable
                 subagentsDefaultEnabled={ownerSubagentsDefault}
+                ownerDefaultEffort={ownerDefaultEffort}
                 onStop={onStop}
                 isStreaming={runState === "running" && streamingMessageId != null}
                 disabled={false}

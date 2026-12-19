@@ -41,3 +41,34 @@ in this file has been sent upstream; the owner chooses what to share.
   but the rule "emit exactly once, only at completion, keyed by the provider
   correlation ID" generalizes.
 - Upstream status — unknown.
+
+### Playground loses final Responses tool arguments (HI candidate)
+
+- Where — HI Playground `apps/frontend/src/app/dashboard/(console)/playground/api.ts`
+  (tool-delta merger) and `page.tsx` (stream consumer) at HI `502f3939`.
+- Observation — a compatible Responses stream may deliver the complete
+  argument string on `response.output_item.done` with no preceding
+  `response.function_call_arguments.delta` fragments. The Playground parser
+  extracts name and call id from the finished item but discards its
+  arguments, so a final-only call renders with empty arguments. (Source
+  inspection + Noesis-side synthetic reproduction; not live-reproduced
+  against HI.)
+- Noesis resolution (this repository) — `ToolCallAccumulator` treats the done
+  item's arguments as the complete value when no fragments arrived, and never
+  appends the final value on top of accumulated fragments. Added conflict
+  handling: a done item whose `call_id` differs from the buffered identity,
+  or whose arguments are not semantically equivalent (JSON-aware: whitespace
+  and key order ignored) to the accumulated fragments, is REJECTED — no tool
+  chunks are emitted, so a rejected call can never reach MCP execution. The
+  violation is logged with safe identifiers only and the stream continues.
+- Regression evidence — `tests/unit/providers.test.ts` (final-only,
+  duplicate completion, equivalent-JSON acceptance, changed call id, changed
+  arguments) and `tests/integration/responses-conflict.test.ts` (zero tool
+  executions and a completed run for a conflicting stream, positive control
+  for a consistent one). External diagnostic
+  `Noesis-Responses-Check.mjs`: 8/8 (baseline on `cdf3bbc`: 6/8).
+- Reusable part — "final item carries a snapshot; merge fragments + snapshot
+  with semantic equality; reject contradictions" generalizes to any
+  chunked-then-finalized wire format.
+- Upstream status — open candidate for a focused issue (no PR without
+  invitation per HI CONTRIBUTING).

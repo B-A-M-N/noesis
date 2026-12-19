@@ -149,11 +149,14 @@ export class RunWorker {
       // a child renewal, a fresh claim, or a concurrent terminal after
       // discovery is a no-op. Dispatched attempts without a receipt become
       // uncertain in the same transaction; no user-visible message is created.
-      repo.runs.recoverExpiredChild({
+      const childOutcome = repo.runs.recoverExpiredChild({
         runId: child.id,
         cutoffMs: nowMs,
         nowMs,
       });
+      // Structured recovery log: owning operation + safe IDs only (no
+      // prompts, tool args, or user content).
+      if (childOutcome.ok) console.error(`[noesis-worker] recovered child run runId=${child.id} reason=lease_expired_or_parent_terminal`);
     }
 
     // 2. Recover EVERY expired root run (chat/investigation/image alike): a run
@@ -172,7 +175,7 @@ export class RunWorker {
       )
       .all(nowMs) as Array<{ id: string; lease_owner: string; fencing_generation: number }>;
     for (const row of expiredRuns) {
-      repo.runs.recoverExpiredRoot({
+      const rootOutcome = repo.runs.recoverExpiredRoot({
         runId: row.id,
         owner: row.lease_owner,
         fencingGeneration: row.fencing_generation,
@@ -181,6 +184,7 @@ export class RunWorker {
         error: "Worker lease expired while the run was in flight; its outcome is unknown and it was not replayed",
         imageError: "Worker lease expired during image operation; outcome unknown",
       });
+      if (rootOutcome.ok) console.error(`[noesis-worker] recovered root run runId=${row.id} reason=lease_expired_outcome_unknown`);
     }
   }
 

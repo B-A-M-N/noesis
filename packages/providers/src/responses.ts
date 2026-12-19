@@ -257,6 +257,19 @@ export class ResponsesAdapter extends BaseAdapter {
           // Completed arguments are the complete value; never append a
           // duplicate full value on top of the fragments.
           accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null);
+          // A done item that contradicts the buffered identity or arguments
+          // is a provider protocol violation: the call is rejected (never
+          // emitted, so it can never reach MCP execution), the violation is
+          // logged with safe IDs only, and the stream continues — the
+          // consumer observes a response without the untrustworthy call.
+          if (accumulator.conflict != null) {
+            console.error(
+              `[noesis-provider] rejected tool call from provider stream: ${accumulator.conflict.split(" streamed")[0]}`,
+            );
+            accumulator.conflict = null;
+            accumulator.dropConflicted();
+            return [];
+          }
           return accumulator.drain();
         }
         return [];
@@ -345,10 +358,44 @@ export class ResponsesAdapter extends BaseAdapter {
  * - `response.output_item.done` carries both plus the complete `arguments`.
  * Downstream consumers must see only the provider `call_id`.
  */
+
+/**
+ * Deep-equality for JSON values: whitespace and object-key ordering are
+ * never semantic differences. Non-JSON strings compare literally.
+ */
+export function jsonEquivalent(a: string, b: string): boolean {
+  if (a === b) return true;
+  const parse = (s: string): unknown => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa === undefined || pb === undefined) return false;
+  return JSON.stringify(pa) === JSON.stringify(pb)
+    ? true
+    : stableStringify(pa) === stableStringify(pb);
+}
+
+/** Key-order-independent JSON stringify for plain objects/arrays. */
+function stableStringify(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  if (v != null && typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0));
+    return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableStringify(val)}`).join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
 export class ToolCallAccumulator {
   private items = new Map<string, { callId: string | null; name: string | null; args: string; completeArgs: string | null; announced: boolean }>();
   private byItem = new Map<string, string>(); // item id -> internal key
   private nextKey = 0;
+  /** Set when a done item contradicts the buffered identity or arguments. */
+  conflict: string | null = null;
 
   private keyFor(itemId: string, callId: string | null): string {
     if (callId) {
@@ -398,13 +445,32 @@ export class ToolCallAccumulator {
   /**
    * A done item: finalize. Completed arguments are the complete value when
    * fragments were absent; never a duplicate appended on top of them.
+   * A done item that CONTRADICTS the buffered state (different call id, or
+   * a complete value that is not semantically equivalent to the accumulated
+   * fragments) marks the accumulator conflicted: the whole call is rejected
+   * and can never be emitted or executed.
    */
   completeItem(itemId: string, callId: string, completeArgs: string | null): void {
     const key = this.keyFor(itemId, callId || null);
     const entry = this.items.get(key);
     if (!entry) return;
+    // Identity conflict: the same item id cannot complete under a different
+    // call id. Reject rather than silently re-keying the call.
+    if (entry.callId != null && callId && entry.callId !== callId) {
+      this.conflict = `Provider tool call item ${itemId || "(no id)"} began as call_id ${entry.callId} but completed as call_id ${callId}`;
+      return;
+    }
     if (entry.callId == null) entry.callId = callId || null;
-    if (completeArgs != null) entry.completeArgs = completeArgs;
+    // Argument conflict: fragments already accumulated a complete JSON
+    // object and the done item carries a different one. Only reject on
+    // genuinely different JSON; whitespace/key order never conflict.
+    if (completeArgs != null) {
+      if (entry.args.length > 0 && !jsonEquivalent(entry.args, completeArgs)) {
+        this.conflict = `Provider tool call item ${itemId || "(no id)"} streamed arguments ${truncateForLog(entry.args)} but completed with different arguments ${truncateForLog(completeArgs)}`;
+        return;
+      }
+      entry.completeArgs = completeArgs;
+    }
   }
 
   /**
@@ -413,8 +479,20 @@ export class ToolCallAccumulator {
    * alone never execute. Incomplete calls at stream end are dropped, so
    * partial fragments cannot trigger side effects.
    */
+  /** Discard the rejected call's buffered state after a conflict. */
+  dropConflicted(): void {
+    this.items.clear();
+    this.byItem.clear();
+  }
+
   drain(): StreamChunk[] {
     const out: StreamChunk[] = [];
+    // A conflicted accumulator emits nothing: rejected calls can never reach
+    // MCP execution.
+    if (this.conflict != null) {
+      this.items.clear();
+      return out;
+    }
     for (const [key, entry] of this.items) {
       if (entry.callId == null) continue; // identity not yet resolved: buffer
       if (entry.completeArgs == null) continue; // not done: buffer

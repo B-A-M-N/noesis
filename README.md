@@ -30,8 +30,10 @@ pnpm install --frozen-lockfile
 # 2. Build the web client and server
 pnpm build
 
-# 3. Generate a master key OUTSIDE the data directory
-openssl rand -hex 32 > ../noesis-master.key
+# 3. Generate a master key OUTSIDE the data directory — but only if one does
+#    not exist yet. Overwriting an existing key makes previously stored
+#    provider credentials permanently undecryptable, so this guard refuses.
+test -f ../noesis-master.key || openssl rand -hex 32 > ../noesis-master.key
 
 # 4. Start the server (loopback only by default)
 NOESIS_DATA_DIR=./.noesis \
@@ -44,7 +46,7 @@ Open http://127.0.0.1:8787 in your browser.
 
 ### First run
 
-1. The setup screen appears. Paste the setup secret (printed to the server log on first boot, or generate your own) and choose a password of at least 10 characters. There is no default password.
+1. The setup screen appears. Read the one-time setup secret from `setup-secret` inside the data directory (mode 0600; the server log states its path and never prints the value) and choose a password of at least 10 characters. There is no default password. The secret is required exactly once and its file is removed after bootstrap.
 2. After signing in, open **Settings → Connections** and add a model provider:
    - **Name**: any label.
    - **Type**: OpenAI-compatible (Chat Completions) or Native (Responses API).
@@ -57,8 +59,8 @@ Open http://127.0.0.1:8787 in your browser.
 ## Docker deployment
 
 ```bash
-# Generate a master key outside the data volume
-openssl rand -hex 32 > noesis-master.key
+# Generate a master key outside the data volume — never overwrite an existing one
+test -f noesis-master.key || openssl rand -hex 32 > noesis-master.key
 
 # Build and start (loopback-only binding by default)
 docker compose up --build -d
@@ -165,13 +167,29 @@ rm noesis-master.key         # Remove the master key
 
 Or for a source run, delete the `NOESIS_DATA_DIR` directory and the master key file.
 
+## Reasoning defaults
+
+Settings → General → **Default reasoning** stores an owner-wide default that
+survives restarts, browser sessions and backup/restore. Resolution order for
+each message: an explicit choice in the composer → a chat-scoped preference →
+an exact connection+model preference → the owner default → the provider's own
+behavior. **Reset to Auto** clears only the owner default. Chat and model
+preferences are managed through `PUT /api/v1/effort-preference`.
+
 ## Troubleshooting
 
-- **"No master key configured"**: set `NOESIS_MASTER_KEY` to a file path with at least 32 characters, generated with `openssl rand -hex 32`.
-- **"Instance not bootstrapped"**: complete the setup screen first.
-- **Connection test fails**: verify the endpoint URL, API key, and network access. Some endpoints require the `/v1` suffix.
-- **Port already in use**: change `NOESIS_PORT` or stop the conflicting process.
-- **Web client not found**: run `pnpm build` or set `NOESIS_WEB_ROOT` to the built client directory.
+Symptom → check → safe action:
+
+| Symptom | Check | Safe action |
+| --- | --- | --- |
+| Setup screen reappears after restart | `setup-secret` file missing or already consumed | Read the value from `setup-secret` in the data directory **before** bootstrapping; after bootstrap the file is removed and the old value is unusable. If startup failed with "Cannot write the one-time setup secret", fix the data directory permissions and restart — a fresh secret is issued. |
+| "No master key configured" | `NOESIS_MASTER_KEY` unset or file unreadable | Point it at a ≥32-character key file (see quick start). Never overwrite an existing key — stored credentials would become undecryptable. |
+| "Connection test fails" | Endpoint URL, API key, network | Some endpoints require the `/v1` suffix. Test again from Settings → Connections. |
+| A send failed — was it received? | Error banner shows the message and a request ID | Use **Copy details** (request/run ID, time, phase) to quote the failure; the draft is preserved. A rejected submit never reached the provider; an accepted run has a run ID visible in the run detail. |
+| A run shows "outcome unknown" after a crash | Worker lease expired mid-flight | The run is finalized as failed without replay — no duplicate billing. Just resend. |
+| Port already in use | `NOESIS_PORT` conflict | Change `NOESIS_PORT` or stop the conflicting process. |
+| Web client not found | `NOESIS_WEB_ROOT` missing | Run `pnpm build` or set `NOESIS_WEB_ROOT` to the built client directory. |
+| Backup/restore | `POST /api/v1/backup`, `POST /api/v1/restore` | Create a backup into a separate location; verify by restoring and reopening a chat. A failed restore leaves the previous copy usable. |
 
 ## Privacy and security
 

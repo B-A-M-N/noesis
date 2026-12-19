@@ -14,6 +14,8 @@ export function useSession() {
     () => localStorage.getItem(CONNECT_DISMISSED_KEY) === "1",
   );
   const [ownerSubagentsDefault, setOwnerSubagentsDefault] = useState(false);
+  /** Canonical owner-wide Default reasoning ("" = Auto/inherit). */
+  const [ownerDefaultEffort, setOwnerDefaultEffort] = useState<string>("");
 
   const loadOwnerSettings = useCallback(async () => {
     try {
@@ -25,6 +27,8 @@ export function useSession() {
       } else {
         setOwnerSubagentsDefault(false);
       }
+      const rawEffort = res.settings?.["defaultEffort"];
+      setOwnerDefaultEffort(typeof rawEffort === "string" ? rawEffort : "");
     } catch {
       // ignore if unauthenticated or malformed
     }
@@ -59,6 +63,7 @@ export function useSession() {
     dismissConnectScreen,
     reopenConnectScreen,
     ownerSubagentsDefault,
+    ownerDefaultEffort,
     loadOwnerSettings,
   };
 }

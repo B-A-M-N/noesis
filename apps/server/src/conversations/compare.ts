@@ -5,7 +5,7 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { resolveFrozenSources } from "./submit-turn.js";
-import { resolveModelEffort } from "./resolve-model-settings.js";
+import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 import type { FrozenAttachmentRef, FrozenSourceRef } from "../context/assemble-turn.js";
 
 function digest(obj: unknown): string {
@@ -151,12 +151,21 @@ export function submitCompareTurn(
   }> = [];
 
   for (const side of sideSpecs) {
+    // Compare honors the same preference chain as ordinary turns: an explicit
+    // per-request effort wins, otherwise the chat-scoped, model-scoped (per
+    // side — equal model names on different connections stay isolated) and
+    // owner-default preferences apply before Auto/provider behavior. The
+    // model scope keys on the RAW model id, resolved from the catalog row
+    // exactly as submit-turn does.
+    const catalogRow = ctx.db.prepare("SELECT model_id FROM models WHERE id = ?").get(side.modelId) as { model_id: string } | undefined;
+    const rawModelId = catalogRow?.model_id ?? side.modelId;
+    const preference = body.effort == null ? lookupEffortPreference(ctx.db, { userId, chatId: branch.chat_id, connectionId: side.connectionId, modelId: rawModelId }) : null;
     const res = resolveModelEffort({
       db: ctx.db,
       connectionId: side.connectionId,
       modelId: side.modelId,
       connectionKind: (side.connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
-      requestedEffort: body.effort,
+      requestedEffort: body.effort ?? preference ?? undefined,
       detail: body.detail ?? "adaptive",
       workScope: "chat",
       responseAllowance: null,

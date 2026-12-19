@@ -68,7 +68,10 @@ export function ContextPanel({
           imageSelections,
           sourceScopeIds: pickedSourceIds,
           modelRefId: modelRefId || undefined,
-          effort: effort || undefined,
+          // Composer "default" means inherit the saved preference chain —
+          // omitted on the wire so the server resolves it; it is not a
+          // literal enum value.
+          effort: effort === "default" ? undefined : effort || undefined,
           detail: detail || undefined,
           workScope: workScope || undefined,
         }),

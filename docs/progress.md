@@ -57,11 +57,20 @@ regression test for any defect found. The durable cases live in the normal
 offline commands: unit + integration suites (`pnpm test`, `pnpm test:integration`)
 cover server contracts (SSE replay, zombie-run recovery, document CAS,
 tool-call rejection family, evidence identity/pagination chains, peer-scoped
-receipt grouping), and `tests/e2e/navigation-ownership.spec.ts` +
-`tests/e2e/app.spec.ts` cover the browser journeys (held-response races,
-theme persistence, draft isolation). `pnpm verify:offline` runs all of them;
+receipt grouping, Responses tool-call conflicts, default-reasoning
+resolution, startup safety), and `tests/e2e/navigation-ownership.spec.ts` +
+`tests/e2e/default-reasoning.spec.ts` + `tests/e2e/app.spec.ts` cover the
+browser journeys (held-response races, theme persistence, draft isolation,
+settings-to-wire reasoning journeys). `pnpm verify:offline` runs all of them;
 test discovery is glob-based, so new files under `tests/unit` and
 `tests/integration` are picked up automatically.
+
+Daily-use additions (this round): persistent Default reasoning (Settings →
+General → Default reasoning, canonical scoped preference store; the composer
+Default inherits it, one-turn overrides clear after acceptance); the setup
+secret is delivered only through the owner-only setup file (never logs) and
+consumed on bootstrap; error envelopes carry a stable request ID surfaced by
+the client's Copy details.
 
 ## Reproducible failures
 

@@ -6,6 +6,7 @@ import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
 import { badRequest, notFound, validate } from "./http.js";
+import { lookupEffortPreference } from "../conversations/resolve-model-settings.js";
 
 const SettingsUpdate = z.object({
   theme: z.enum(["dark", "light", "system"]).optional(),
@@ -26,7 +27,18 @@ export function registerSettingsRoutes(
   app.get("/api/v1/settings", async (request) => {
     const userId = currentUser(request);
     const row = ctx.db.prepare("SELECT * FROM settings WHERE user_id = ?").get(userId) as Record<string, unknown> | null;
-    return { settings: row ? redactSecrets(row) : null };
+    const settings = row ? (redactSecrets(row) as Record<string, unknown>) : {};
+    // The canonical owner default is the scoped user preference in
+    // effort_preferences. A legacy `settings.default_effort` value is shown
+    // only when no canonical preference supersedes it (no recorded clear):
+    // one normalized `defaultEffort` field for the UI, null = Auto/inherit.
+    const canonical = lookupEffortPreference(ctx.db, { userId, chatId: null, connectionId: null, modelId: null });
+    if (canonical == null) {
+      settings["defaultEffort"] = (settings["default_effort"] as string | null | undefined) ?? null;
+    } else {
+      settings["defaultEffort"] = canonical;
+    }
+    return { settings };
   });
 
   app.put("/api/v1/settings", async (request, reply) => {
@@ -38,7 +50,25 @@ export function registerSettingsRoutes(
     const values: unknown[] = [now];
     if (body.theme != null) { fields.push("theme = ?"); values.push(body.theme); }
     if (body.personalInstructions != null) { fields.push("personal_instructions = ?"); values.push(body.personalInstructions); }
-    if (body.defaultEffort !== undefined) { fields.push("default_effort = ?"); values.push(body.defaultEffort); }
+    // Default reasoning is persisted through the ONE canonical scoped store
+    // (effort_preferences, user scope). The legacy settings.default_effort
+    // column is kept in sync on write for downgrade compatibility, but the
+    // read path prefers the canonical preference (including an explicit
+    // clear, which is authoritative over a legacy value).
+    if (body.defaultEffort !== undefined) {
+      const txn = ctx.db.transaction(() => {
+        ctx.db.prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'user'").run(userId);
+        if (body.defaultEffort != null) {
+          ctx.db
+            .prepare(
+              "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'user', NULL, NULL, NULL, ?, ?)",
+            )
+            .run(newId("pref"), userId, body.defaultEffort, now);
+        }
+        ctx.db.prepare("UPDATE settings SET default_effort = ? WHERE user_id = ?").run(body.defaultEffort, userId);
+      });
+      txn();
+    }
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }

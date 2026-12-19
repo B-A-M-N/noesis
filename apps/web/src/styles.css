@@ -1083,6 +1083,7 @@ button {
     padding: 2px 4px;
   }
   .composer-label-full { display: none; }
+  .composer-label-wide-suffix { display: none; }
   .composer-controls {
     flex-wrap: nowrap;
     overflow-x: auto;

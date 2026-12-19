@@ -46,13 +46,23 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // unauthenticated owner-creation path.
   const issuedSecret = new Repository(db).owner.ensureSetupSecretIssued();
   if (issuedSecret) {
-    console.log("[noesis] Setup secret (one-time, required to create the owner account):");
-    console.log(`[noesis]   ${issuedSecret}`);
+    // The plain secret is delivered ONLY through the owner-only setup file
+    // (mode 0600) — never through routine service logs. If the file cannot be
+    // written the install must not boot half-initialized: the operator gets a
+    // clear, actionable error and a clean retry (the unissued secret is
+    // discarded, so no unbootstrapped state with a dangling hash remains).
+    const secretPath = join(config.dataDir, "setup-secret");
     try {
-      writeFileSync(join(config.dataDir, "setup-secret"), issuedSecret, { mode: 0o600 });
-    } catch {
-      // Log-only fallback; the printed value remains authoritative.
+      writeFileSync(secretPath, issuedSecret, { mode: 0o600 });
+    } catch (cause) {
+      new Repository(db).owner.clearUnissuedSetupSecret();
+      throw new Error(
+        `Cannot write the one-time setup secret to ${secretPath}: ${(cause as Error).message}. ` +
+          "Fix the data directory permissions (or point NOESIS_DATA_DIR at a writable location) and restart; a fresh secret will be issued.",
+      );
     }
+    console.log(`[noesis] One-time setup secret written to ${secretPath} (mode 0600).`);
+    console.log("[noesis] Next: use its value to create the owner account at /setup — it is required once, then consumed.");
   }
 
   const masterKey = resolveMasterKey(config);
@@ -131,6 +141,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
 
   const ctx: ServerContext = {
     db,
+    dataDir: config.dataDir,
     sources,
     mcp,
     vault,

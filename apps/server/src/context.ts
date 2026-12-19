@@ -5,6 +5,7 @@ import type { BlobStore } from "./storage/blobs.js";
 
 export interface ServerContext {
   db: Database.Database;
+  dataDir: string;
   sources: SourceService;
   mcp: McpClientManager;
   vault: SecretVault;

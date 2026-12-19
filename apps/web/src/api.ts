@@ -15,22 +15,30 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     let details: unknown;
+    let requestId: string | undefined;
     try {
-      const body = (await res.json()) as { error?: { message?: string; details?: unknown } };
+      const body = (await res.json()) as { error?: { message?: string; details?: unknown; requestId?: string | null } };
       if (body.error?.message) message = body.error.message;
       details = body.error?.details;
+      requestId = body.error?.requestId ?? undefined;
     } catch {
       // ignore parse errors
     }
-    throw new ApiError(message, res.status, details);
+    throw new ApiError(message, res.status, details, requestId);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly details?: unknown) {
-    super(message);
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly details?: unknown,
+    /** Stable server-generated ID for quoting a failed action in support/logs. */
+    readonly requestId?: string,
+  ) {
+    super(requestId ? `${message} (request ${requestId})` : message);
     this.name = "ApiError";
   }
 }

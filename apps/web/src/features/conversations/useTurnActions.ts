@@ -142,7 +142,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
           text: payload.text,
           branchId: targetBranchId ?? undefined,
           expectedHeadMessageId: head,
-          effort: payload.effort === "auto" ? undefined : payload.effort,
+          // Composer "auto" (Auto) and "default" (inherit the owner Default)
+          // both omit the field, so the server resolves the preference chain:
+          // chat → model → owner default → provider behavior.
+          effort: payload.effort === "auto" || payload.effort === "default" ? undefined : payload.effort,
           detail: payload.detail,
           workScope: payload.workScope,
           attachmentIds: effectiveAttachmentIds,

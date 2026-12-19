@@ -37,6 +37,12 @@ export class OwnerStore {
     return secret;
   }
 
+  /** Discard a hash that was issued but never delivered (failed setup-file write). */
+  clearUnissuedSetupSecret(): void {
+    if (this.isBootstrapped()) return;
+    this.db.prepare("DELETE FROM setup_state WHERE id = 1 AND bootstrapped = 0").run();
+  }
+
   createUser(passwordHash: string, passwordSalt: string): string {
     const id = newId("user");
     const now = new Date().toISOString();

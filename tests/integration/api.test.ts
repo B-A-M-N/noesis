@@ -67,12 +67,14 @@ describe("HTTP API", () => {
     expect(res.status).toBe(201);
     cookie = grabCookie(res);
     expect(cookie).toContain("noesis_session");
+    // The one-time secret is consumed on success: its file is removed.
+    expect(() => issuedSetupSecret(bootstrapDataDir)).toThrow();
   });
 
   it("bootstrap is rejected when already bootstrapped", async () => {
     const res = await api("/api/v1/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "another-password-123" }),
+      body: JSON.stringify({ setupSecret: "noesis-setup-consumed-value", password: "another-password-123" }),
     });
     expect(res.status).toBe(409);
   });

@@ -103,7 +103,7 @@ export default function App() {
   }, []);
 
   const session = useSession();
-  const { connected, setConnected, bootstrap, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, loadOwnerSettings } = session;
+  const { connected, setConnected, bootstrap, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, loadOwnerSettings } = session;
 
   const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
   const activeProjectDefaultModelRefId =
@@ -576,6 +576,8 @@ export default function App() {
         connectionNameById={connectionNameById}
         savedImages={images.savedImages}
         ownerSubagentsDefault={ownerSubagentsDefault}
+        ownerDefaultEffort={ownerDefaultEffort}
+        activeRunId={state.activeRunId}
         pendingImageSelections={images.pendingImageSelections}
         computeEffectiveAttachmentIds={images.computeEffectiveAttachmentIds}
         pickerFiles={pickerFiles}

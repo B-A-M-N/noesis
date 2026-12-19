@@ -20,6 +20,8 @@ export interface ComposerProps {
   onDraftChange?: (draft: ComposerDraftSnapshot) => void;
   subagentsAvailable?: boolean;
   subagentsDefaultEnabled?: boolean;
+  /** Owner-wide Default reasoning shown on the Default trigger. */
+  ownerDefaultEffort?: string | null;
   onStop: () => void;
   isStreaming: boolean;
   disabled: boolean;
@@ -60,9 +62,13 @@ export function Composer({
   onOpenPicker,
   subagentsAvailable = false,
   subagentsDefaultEnabled = false,
+  ownerDefaultEffort = null,
   draftSeed = null,
 }: ComposerProps) {
-  const [effort, setEffort] = useState("auto");
+  // "default" = inherit the saved preference chain (chat → model → owner
+  // default → provider behavior). An explicit Auto or a level is a real
+  // one-turn choice, cleared after its accepted send.
+  const [effort, setEffort] = useState("default");
   const [detail, setDetail] = useState("adaptive");
   const [workScope, setWorkScope] = useState("chat");
   const [subagentsOverride, setSubagentsOverride] = useState<boolean | null>(null);
@@ -173,6 +179,12 @@ export function Composer({
           const cleared = clearAfterSubmit(submittedDraft, result.resolvedBranchId ?? null);
           clearIfUnchanged(submittedGeneration);
           if (cleared && textareaRef.current) textareaRef.current.style.height = "auto";
+          // A one-turn reasoning override is consumed by its accepted send:
+          // the composer returns to Default so the next message inherits the
+          // saved preference chain. Overrides survive rejection or retry
+          // (this branch runs only on "accepted"), and only THIS draft's
+          // choice is cleared — another chat's composer state is untouched.
+          setEffort("default");
         }
       })
       .finally(() => setSubmitPending(false));
@@ -318,6 +330,7 @@ export function Composer({
       <ComposerControls
         effort={effort}
         onEffortChange={setEffort}
+        ownerDefaultEffort={ownerDefaultEffort}
         detail={detail}
         onDetailChange={setDetail}
         workScope={workScope}

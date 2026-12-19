@@ -3,6 +3,7 @@ import { api } from "../../api.js";
 
 const EFFORT_OPTIONS = [
   { value: "auto", label: "Auto" },
+  { value: "default", label: "Default" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -26,6 +27,8 @@ const SCOPE_OPTIONS = [
 export interface ComposerControlsProps {
   effort: string;
   onEffortChange: (v: string) => void;
+  /** Owner-wide Default reasoning (canonical preference); shown on the "Default" trigger. */
+  ownerDefaultEffort?: string | null;
   detail: string;
   onDetailChange: (v: string) => void;
   workScope: string;
@@ -47,6 +50,7 @@ export interface ComposerControlsProps {
 export function ComposerControls({
   effort,
   onEffortChange,
+  ownerDefaultEffort,
   detail,
   onDetailChange,
   workScope,
@@ -103,6 +107,12 @@ export function ComposerControls({
               ))}
             </select>
           </div>
+          {effort === "default" && (
+            <p style={{ fontSize: 12, margin: "8px 0 0" }}>
+              Inherits the Default reasoning from Settings{ownerDefaultEffort ? ` (currently ${ownerDefaultEffort})` : " (currently Auto)"}.
+              A chat or model preference, or a choice made here for one message, wins.
+            </p>
+          )}
           <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "8px 0 0" }}>
             Higher effort explores more but may cost more. Work scope is independent.
           </p>
@@ -163,7 +173,15 @@ export function ComposerControls({
           aria-expanded={showReasoning}
         >
           <span className="composer-label-full">Reasoning · </span>
-          {EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort}
+          {effort === "default" ? (
+            <>
+              <span className="composer-label-full">Default</span>
+              <span className="composer-label-narrow">Default</span>
+              <span className="composer-label-wide-suffix"> · {ownerDefaultEffort ?? "Auto"}</span>
+            </>
+          ) : (
+            EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort
+          )}
         </button>
 
         <button

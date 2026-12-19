@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Connections } from "./Connections.js";
+import { General } from "./General.js";
 import { Subagents } from "./Subagents.js";
 import { Memory } from "./Memory.js";
 import { MCP } from "./MCP.js";
@@ -11,7 +12,7 @@ interface SettingsPanelProps {
   onSettingsChanged?: () => void;
 }
 
-type Tab = "connections" | "subagents" | "memory" | "mcp" | "usage";
+type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "usage";
 
 /**
  * Dialog shell composing the five independent settings tabs.
@@ -58,27 +59,32 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged }: S
         </div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
-          {(["connections", "subagents", "memory", "mcp", "usage"] as Tab[]).map((t) => (
+          {(["general", "connections", "subagents", "memory", "mcp", "usage"] as Tab[]).map((t) => (
             <button
               key={t}
               className={`btn ${tab === t ? "primary" : "ghost"}`}
               onClick={() => setTab(t)}
             >
-              {t === "connections"
-                ? "Connections"
-                : t === "subagents"
-                  ? "Subagents"
-                  : t === "memory"
-                    ? "Memory & Presets"
-                    : t === "mcp"
-                      ? "MCP"
-                      : "Usage"}
+              {t === "general"
+                ? "General"
+                : t === "connections"
+                  ? "Connections"
+                  : t === "subagents"
+                    ? "Subagents"
+                    : t === "memory"
+                      ? "Memory & Presets"
+                      : t === "mcp"
+                        ? "MCP"
+                        : "Usage"}
             </button>
           ))}
         </div>
 
         {error && <div className="error-banner" role="alert">{error}</div>}
 
+        <div hidden={tab !== "general"}>
+          <General onError={handleError} onSettingsChanged={onSettingsChanged} />
+        </div>
         <div hidden={tab !== "connections"}>
           <Connections onModelsChanged={onModelsChanged} onError={handleError} onModelRowsLoaded={setModelRows} />
         </div>

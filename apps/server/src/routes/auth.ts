@@ -6,10 +6,12 @@ import { redactSecrets } from "../storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "../auth/password.js";
 import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "../auth/sessions.js";
 import { conflict, forbidden, unauthorized, validate } from "./http.js";
+import { unlinkSync } from "node:fs";
+import { join } from "node:path";
 
 export function registerAuthRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db">,
+  ctx: Pick<ServerContext, "db" | "dataDir">,
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
 ): void {
@@ -21,11 +23,23 @@ export function registerAuthRoutes(
     if (!body) return;
     const storedHash = repo.owner.getSetupSecretHash();
     if (storedHash == null || hashSetupSecret(body.setupSecret) !== storedHash) {
-      return forbidden(reply, "Setup secret does not match the one issued at first start (see the server log)");
+      return forbidden(
+        reply,
+        "Setup secret does not match the one issued at first start (read the value from the setup-secret file in the data directory, never from service logs)",
+      );
     }
     const { hash, salt } = hashPassword(body.password);
     const userId = repo.owner.createUser(hash, salt);
     repo.owner.markBootstrapped(storedHash);
+    // The delivered one-time secret is consumed: remove its file so the plain
+    // value can never be replayed after bootstrap. Best-effort — the stored
+    // hash no longer matches anything once bootstrapped, but deleting the only
+    // remaining copy of the plain value is the security-relevant step.
+    try {
+      unlinkSync(join(ctx.dataDir, "setup-secret"));
+    } catch {
+      // File already absent; the hash check above still gates bootstrap.
+    }
     const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
     setSessionCookie(reply, token, expiresAt);
     return reply.code(201).send({ ok: true, userId });
