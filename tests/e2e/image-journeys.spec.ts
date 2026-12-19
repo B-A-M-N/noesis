@@ -20,34 +20,43 @@ function issuedSetupSecret(): string {
 async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise<void> {
   await page.goto("/");
   await page
-    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')")
+    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('Connect a model'), h1:has-text('What are you working on?'), textarea[aria-label='Message input']")
     .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
+    .waitFor({ state: "visible", timeout: 15_000 });
   const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
   if (setupVisible) {
     await page.fill("#setup-secret", issuedSetupSecret());
     await page.fill("#password", "e2e-password-123");
     await page.fill("#confirm", "e2e-password-123");
+    const resp = page.waitForResponse((r) => r.url().endsWith("/bootstrap") && r.request().method() === "POST");
     await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
+    expect((await resp).status()).toBe(201);
+    await page
+      .locator("h1:has-text('Connect a model'), textarea[aria-label='Message input']")
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 });
     const skip = page.getByRole("button", { name: "Skip for now" });
     if (await skip.isVisible().catch(() => false)) {
       await skip.click();
-      await page.waitForLoadState("networkidle");
+      await page.locator("textarea[aria-label='Message input']").waitFor({ state: "visible", timeout: 10_000 });
     }
     return;
   }
   const signInVisible = await page.locator("h1:has-text('Sign in')").isVisible().catch(() => false);
   if (signInVisible) {
     await page.fill("#password", "e2e-password-123");
+    const resp = page.waitForResponse((r) => r.url().endsWith("/login") && r.request().method() === "POST");
     await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
+    expect((await resp).status()).toBe(200);
+    await page
+      .locator("h1:has-text('Connect a model'), textarea[aria-label='Message input']")
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 });
   }
   const skip = page.getByRole("button", { name: "Skip for now" });
   if (await skip.isVisible().catch(() => false)) {
     await skip.click();
-    await page.waitForLoadState("networkidle");
+    await page.locator("textarea[aria-label='Message input']").waitFor({ state: "visible", timeout: 10_000 });
   }
 }
 
@@ -117,7 +126,8 @@ test.describe("Outcome-driven image, retry, and multi-model settings journeys", 
         },
       });
       expect(connRes.ok()).toBe(true);
-      const { connection } = (await connRes.json()) as { connection: { id: string } };
+      expect(connRes.status(), "POST /connections status").toBe(201);
+    const { connection } = (await connRes.json()) as { connection: { id: string } };
       await page.request.post(`/api/v1/connections/${connection.id}/models`, {
         data: {
           modelIds: [modelName],
@@ -291,7 +301,8 @@ test.describe("Outcome-driven image, retry, and multi-model settings journeys", 
           modelIds: [modelName],
         },
       });
-      const { connection } = (await connRes.json()) as { connection: { id: string } };
+      expect(connRes.status(), "POST /connections status").toBe(201);
+    const { connection } = (await connRes.json()) as { connection: { id: string } };
       await page.request.post(`/api/v1/connections/${connection.id}/models`, {
         data: {
           modelIds: [modelName],
@@ -384,6 +395,7 @@ test.describe("Outcome-driven image, retry, and multi-model settings journeys", 
         modelIds: sevenModels,
       },
     });
+    expect(connRes.status(), "POST /connections status").toBe(201);
     const { connection } = (await connRes.json()) as { connection: { id: string } };
     await page.request.post(`/api/v1/connections/${connection.id}/models`, {
       data: { modelIds: sevenModels, defaultModelId: sevenModels[0] },

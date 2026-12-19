@@ -95,7 +95,7 @@ export function useRunStream(options: RunStreamOptions) {
           if (!currentSub || currentSub.runId !== runId) return;
           if (subscribedChatId && optionsRef.current.getChatId() !== subscribedChatId) return;
           if (subscribedBranchId && optionsRef.current.getBranchId() !== subscribedBranchId) return;
-          const { patch, setMessages, onTerminalReconcile } = optionsRef.current;
+          const { patch, onTerminalReconcile } = optionsRef.current;
 
           switch (event.type) {
             case "response.delta":
@@ -208,33 +208,13 @@ export function useRunStream(options: RunStreamOptions) {
               cleanupRef.current?.();
               cleanupRef.current = null;
               if (activeSubRef.current?.runId === runId) activeSubRef.current = null;
-              let needsReconcile = false;
-              patch((s) => {
-                const finalId = terminal.finalMessageId ?? s.streamingMessageId;
-                const finalText = finalId === s.streamingMessageId ? s.streamingText : null;
-                if (finalId != null && finalText != null && finalText.length > 0) {
-                  setMessages((messages) =>
-                    messages.map((m) =>
-                      m.id === finalId
-                        ? {
-                            ...m,
-                            content: finalText,
-                            status:
-                              terminal.state === "completed"
-                                ? "complete"
-                                : terminal.state === "cancelled"
-                                  ? "cancelled"
-                                  : "partial",
-                          }
-                        : m,
-                    ),
-                  );
-                } else if (subscribedChatId) {
-                  needsReconcile = true;
-                }
-                return { ...s, runState: terminal.state, activeRunId: null, streamingMessageId: null };
-              });
-              if (needsReconcile && subscribedChatId && onTerminalReconcile) {
+              patch((s) => ({
+                ...s,
+                runState: terminal.state,
+                activeRunId: null,
+                streamingMessageId: null,
+              }));
+              if (subscribedChatId && onTerminalReconcile) {
                 onTerminalReconcile(subscribedChatId, subscribedBranchId);
               }
               break;

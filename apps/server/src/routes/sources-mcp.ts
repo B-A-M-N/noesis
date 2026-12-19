@@ -405,7 +405,10 @@ export function registerSourcesAndMcpRoutes(
     const { id } = request.params as { id: string };
     try {
       const discovery = await mcp.discover(id, true);
-      ctx.db.prepare("UPDATE mcpservers SET discovery_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(discovery), new Date().toISOString(), id);
+      const updatedApproved = mcp.getConfig(id)?.approvedToolNames ?? [];
+      ctx.db
+        .prepare("UPDATE mcpservers SET discovery_json = ?, approved_tools_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(discovery), JSON.stringify(updatedApproved), new Date().toISOString(), id);
       return { discovery };
     } catch (err) {
       return unprocessable(reply, `Discovery failed: ${String(err)}`);

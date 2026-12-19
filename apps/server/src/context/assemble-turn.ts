@@ -41,6 +41,7 @@ export interface AssembleTurnInput {
   imageSelectionsCount?: number;
   connectionId?: string | null;
   modelId?: string | null;
+  detail?: "adaptive" | "brief" | "standard" | "comprehensive" | null;
   maxOutputTokens?: number | null;
   userId?: string | null;
 }
@@ -157,6 +158,12 @@ export function assembleTurnContext(
         .all(userId, input.chatId) as Array<{ content: string }>;
       for (const m of chatMemories) systemParts.push(`Chat memory: ${m.content}`);
     }
+  }
+
+  if (input.detail === "brief") {
+    systemParts.push("Response detail: Brief. Give a concise, direct answer focusing on the conclusion and key facts without filler.");
+  } else if (input.detail === "comprehensive") {
+    systemParts.push("Response detail: Comprehensive. Cover the causal chain, supporting evidence, consequential edge cases, tradeoffs, tests, and limitations where material.");
   }
 
   // Ancestry walk:

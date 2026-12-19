@@ -378,10 +378,17 @@ describe("architecture boundaries (§2.3)", () => {
   });
 
   it("enforces decomposed backend routes/db and isolated frontend feature ownership", () => {
-    // 1. Server routes.ts is registration + shared preHandler only (no inline route handlers or SQL).
+    // 1. Server routes.ts is registration + shared preHandler only (no inline route handlers or SQL),
+    // and no route module may import back from the routes.ts registrar.
     const routesSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/routes.ts"), "utf8"));
     expect(routesSrc).not.toMatch(/\bapp\.(get|post|put|patch|delete)\s*\(/);
     expect(routesSrc).not.toMatch(/\.prepare\s*\(/);
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src/routes"))) {
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        const target = resolveSpecifier(file, spec)?.targetPath;
+        expect(target, `${relative(ROOT, file)} must not import routes.ts`).not.toBe(join(ROOT, "apps/server/src/routes.ts"));
+      }
+    }
 
     // 2. Server db/ owns SQL inside its 5 domain stores; repository.ts is pure composition.
     for (const store of ["owner.ts", "conversations.ts", "runs.ts", "catalog.ts", "usage.ts"]) {
@@ -393,20 +400,26 @@ describe("architecture boundaries (§2.3)", () => {
     // 3. Frontend Settings tabs do not cross-import each other (strict tab isolation).
     const settingsTabs = ["Connections.tsx", "Subagents.tsx", "Memory.tsx", "MCP.tsx", "Usage.tsx"];
     for (const tab of settingsTabs) {
-      const src = readFileSync(join(ROOT, "apps/web/src/features/settings", tab), "utf8");
-      const specs = extractImportSpecifiers(src);
-      for (const other of settingsTabs) {
-        if (other === tab) continue;
-        const stem = other.replace(/\.tsx$/, "");
-        expect(specs.some((s) => s.includes(stem)), `${tab} must not import ${other}`).toBe(false);
+      const file = join(ROOT, "apps/web/src/features/settings", tab);
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        const target = resolveSpecifier(file, spec)?.targetPath ?? "";
+        for (const other of settingsTabs) {
+          if (other === tab) continue;
+          expect(target, `${tab} must not import ${other}`).not.toBe(join(ROOT, "apps/web/src/features/settings", other));
+        }
       }
     }
 
-    // 4. Composer feature stays independent of Settings and Conversations features.
+    // 4. Composer feature stays independent of Settings and Conversations features (resolved paths, including relative).
     const composerFiles = collectSourceFiles(join(ROOT, "apps/web/src/features/composer"));
+    const settingsDir = join(ROOT, "apps/web/src/features/settings");
+    const conversationsDir = join(ROOT, "apps/web/src/features/conversations");
     for (const file of composerFiles) {
-      const specs = extractImportSpecifiers(readFileSync(file, "utf8"));
-      expect(specs.some((s) => s.includes("features/settings") || s.includes("features/conversations"))).toBe(false);
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        const target = resolveSpecifier(file, spec)?.targetPath ?? "";
+        expect(target.startsWith(settingsDir), `${relative(ROOT, file)} must not import features/settings`).toBe(false);
+        expect(target.startsWith(conversationsDir), `${relative(ROOT, file)} must not import features/conversations`).toBe(false);
+      }
     }
 
     // 5. Obsolete god-component files were removed rather than kept as forwarding wrappers.

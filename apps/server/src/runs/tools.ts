@@ -148,18 +148,120 @@ export function parseToolArguments(
   }
 }
 
-/** Basic JSON-Schema required-field & type check against the selected tool's declared schema. */
+function validateSchemaValue(
+  schema: Record<string, unknown>,
+  value: unknown,
+  path: string,
+): { ok: true } | { ok: false; error: string } {
+  if (Array.isArray(schema["enum"])) {
+    const allowed = schema["enum"] as unknown[];
+    if (!allowed.some((v) => v === value)) {
+      return { ok: false, error: `Argument "${path}" must be one of the declared enum values` };
+    }
+  }
+
+  const rawType = schema["type"];
+  const allowedTypes = Array.isArray(rawType)
+    ? (rawType as string[])
+    : typeof rawType === "string"
+      ? [rawType]
+      : null;
+
+  if (allowedTypes) {
+    const matches = allowedTypes.some((t) => {
+      if (t === "null") return value === null;
+      if (t === "boolean") return typeof value === "boolean";
+      if (t === "string") return typeof value === "string";
+      if (t === "number") return typeof value === "number" && Number.isFinite(value);
+      if (t === "integer") return typeof value === "number" && Number.isInteger(value);
+      if (t === "array") return Array.isArray(value);
+      if (t === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
+      return true;
+    });
+    if (!matches) {
+      return { ok: false, error: `Argument "${path}" does not match declared type ${allowedTypes.join("|")}` };
+    }
+  }
+
+  if (typeof value === "number") {
+    if (typeof schema["minimum"] === "number" && value < schema["minimum"]) {
+      return { ok: false, error: `Argument "${path}" (${value}) is below minimum ${schema["minimum"]}` };
+    }
+    if (typeof schema["maximum"] === "number" && value > schema["maximum"]) {
+      return { ok: false, error: `Argument "${path}" (${value}) exceeds maximum ${schema["maximum"]}` };
+    }
+    if (typeof schema["exclusiveMinimum"] === "number" && value <= schema["exclusiveMinimum"]) {
+      return { ok: false, error: `Argument "${path}" (${value}) must be > ${schema["exclusiveMinimum"]}` };
+    }
+    if (typeof schema["exclusiveMaximum"] === "number" && value >= schema["exclusiveMaximum"]) {
+      return { ok: false, error: `Argument "${path}" (${value}) must be < ${schema["exclusiveMaximum"]}` };
+    }
+  }
+
+  if (typeof value === "string") {
+    if (typeof schema["minLength"] === "number" && value.length < schema["minLength"]) {
+      return { ok: false, error: `Argument "${path}" length is below minLength ${schema["minLength"]}` };
+    }
+    if (typeof schema["maxLength"] === "number" && value.length > schema["maxLength"]) {
+      return { ok: false, error: `Argument "${path}" length exceeds maxLength ${schema["maxLength"]}` };
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (typeof schema["minItems"] === "number" && value.length < schema["minItems"]) {
+      return { ok: false, error: `Argument "${path}" has fewer items than minItems ${schema["minItems"]}` };
+    }
+    if (typeof schema["maxItems"] === "number" && value.length > schema["maxItems"]) {
+      return { ok: false, error: `Argument "${path}" exceeds maxItems ${schema["maxItems"]}` };
+    }
+    const itemsSchema = schema["items"];
+    if (itemsSchema && typeof itemsSchema === "object" && !Array.isArray(itemsSchema)) {
+      for (let i = 0; i < value.length; i++) {
+        const res = validateSchemaValue(itemsSchema as Record<string, unknown>, value[i], `${path}[${i}]`);
+        if (!res.ok) return res;
+      }
+    }
+  }
+
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const required = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : [];
+    for (const field of required) {
+      if (!(field in obj) || obj[field] === undefined || obj[field] === null) {
+        return { ok: false, error: `Missing required tool argument "${path ? `${path}.${field}` : field}"` };
+      }
+    }
+    const props =
+      schema["properties"] && typeof schema["properties"] === "object" && !Array.isArray(schema["properties"])
+        ? (schema["properties"] as Record<string, Record<string, unknown>>)
+        : null;
+    if (schema["additionalProperties"] === false && props) {
+      for (const key of Object.keys(obj)) {
+        if (!(key in props)) {
+          return { ok: false, error: `Unexpected tool argument "${path ? `${path}.${key}` : key}"` };
+        }
+      }
+    }
+    if (props) {
+      for (const [key, propSchema] of Object.entries(props)) {
+        if (!(key in obj) || obj[key] === undefined) continue;
+        if (propSchema && typeof propSchema === "object") {
+          const res = validateSchemaValue(propSchema, obj[key], path ? `${path}.${key}` : key);
+          if (!res.ok) return res;
+        }
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+/** Strict JSON-Schema type, bounds, required-field & additionalProperties check without coercion. */
 export function validateToolSchema(
   schema: Record<string, unknown>,
   args: Record<string, unknown>,
 ): { ok: true } | { ok: false; error: string } {
-  const required = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : [];
-  for (const field of required) {
-    if (!(field in args) || args[field] === undefined || args[field] === null) {
-      return { ok: false, error: `Missing required tool argument "${field}"` };
-    }
-  }
-  return { ok: true };
+  return validateSchemaValue(schema, args, "");
 }
 
 export interface ToolExecutionResult {

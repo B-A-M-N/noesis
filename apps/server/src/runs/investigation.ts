@@ -1,24 +1,34 @@
 import type Database from "better-sqlite3";
 import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
-import type { SourceService } from "@noesis/sources";
+import type { McpClientManager, SourceService } from "@noesis/sources";
 import { newId, sha256 } from "@noesis/sources/util";
 import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { persistEvidence } from "../db/source-store.js";
 import { Repository } from "../db/repository.js";
-import { resolveFrozenSourceRefs, type FrozenSourceRef } from "../context/assemble-turn.js";
+import type { BlobStore } from "../storage/blobs.js";
+import { resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
+import { resolveTurnTools } from "./tools.js";
 
 export interface InvestigationFrozenInput {
   text?: string;
+  detail?: string;
+  maxOutputTokens?: number | null;
+  liveTools?: boolean;
   sourceRefs?: FrozenSourceRef[];
+  frozenSourceRefs?: FrozenSourceRef[];
   sourceScopeIds?: string[];
   sourceVersionIds?: string[];
+  attachmentRefs?: FrozenAttachmentRef[];
+  attachmentIds?: string[];
 }
 
 export interface RunInvestigationParams {
   db: Database.Database;
   sources: SourceService;
+  blobs?: BlobStore;
+  mcp?: McpClientManager;
   runId: string;
   chatId: string;
   branchId: string;
@@ -34,14 +44,44 @@ export interface RunInvestigationParams {
   lease?: LeaseToken;
 }
 
+interface MaterialFile {
+  sourceId: string | null;
+  versionId: string | null;
+  path: string;
+  content: string;
+}
+
+interface ValidatedEvidencePacket {
+  id: string;
+  sourceLocator: string;
+  excerpt: string;
+  claim: string;
+  claimType: string;
+  supportsOrConflicts: string;
+}
+
+/** Keep both head and tail of long files so late definitions/callers remain visible within bounds. */
+function boundedHeadTail(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const markerReserve = 48;
+  const usable = Math.max(64, limit - markerReserve);
+  const headLen = Math.floor(usable * 0.6);
+  const tailLen = usable - headLen;
+  const omitted = text.length - headLen - tailLen;
+  return `${text.slice(0, headLen)}\n\n[... ${omitted} chars omitted ...]\n\n${text.slice(text.length - tailLen)}`;
+}
+
 /**
  * Persisted investigation loop for non-chat work scopes (`investigate`, `review`, `write`).
- * Uses frozen source versions (never `latestSnapshot`), dispatches every stage through
- * the unified `dispatchModelStream` path, allocates event sequence numbers atomically,
- * and finalizes once through `finalizeRunFenced`.
+ * Uses frozen source versions AND frozen text attachments, advertises authorized read tools,
+ * preserves head+tail for long files, passes validated evidence packets downstream, enforces
+ * explicit output caps and retry feedback, and fences document+run publication atomically.
  */
 export async function runInvestigation(params: RunInvestigationParams): Promise<void> {
-  const { db, sources, runId, chatId, branchId, assistantMessageId, userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease } = params;
+  const {
+    db, sources, blobs, mcp, runId, chatId, branchId, assistantMessageId,
+    userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease,
+  } = params;
   const repo = new Repository(db);
   const runRow = repo.getRun(runId);
   if (!runRow) return;
@@ -54,11 +94,31 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   ).run(new Date().toISOString(), runId);
   repo.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.getRun(runId)?.state_version ?? 1 });
 
+  const chatRow = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+  const projectId = chatRow?.project_id ?? null;
+
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
-  const sourceMaterial = gatherFrozenSourceMaterial(sources, sourceRefs);
+  const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
+  const sourceMaterial = material.text;
+  const hasScopedInputs = material.files.length > 0;
   const question = frozen.text ?? "";
+  const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "standard";
+  const stageMaxOutputTokens = frozen.maxOutputTokens != null ? frozen.maxOutputTokens : 2048;
+
+  const turnTools = mcp
+    ? resolveTurnTools(
+        { db, mcp },
+        {
+          chatId,
+          projectId,
+          includeDelegation: false,
+          includeExternalTools: frozen.liveTools !== false,
+        },
+      )
+    : { tools: [], aliasMap: new Map(), rejectedTools: [] };
 
   let evidenceJson: string[] = [];
+  let evidencePackets: ValidatedEvidencePacket[] = [];
   let comparisonJson: string | null = null;
   let critiqueJson: string | null = null;
   let frameJson: string | null = null;
@@ -103,12 +163,23 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
 
     const template = TEMPLATES[stage];
-    const input = buildStageInput(stage, { question, sourceMaterial, frameJson, evidenceJson, comparisonJson, critiqueJson, synthesisRaw });
+    const input = buildStageInput(stage, {
+      question,
+      sourceMaterial,
+      frameJson,
+      evidencePackets,
+      comparisonJson,
+      critiqueJson,
+      synthesisRaw,
+    });
     const stepId = newId("step");
     const orderIndex = stages.indexOf(stage);
     db.prepare(
       "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
     ).run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
+
+    const stageTools =
+      stage === "frame" || stage === "checks" || stage === "evidence" ? turnTools.tools : [];
 
     const result = await runStage({
       db,
@@ -118,19 +189,22 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       modelId,
       adapter,
       effortSelection,
+      detail: effectiveDetail,
+      maxOutputTokens: stageMaxOutputTokens,
+      tools: stageTools,
       template,
       input,
       signal,
       lease,
     });
 
+    if (result.leaseLost) return;
+
     db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
       result.ok ? "complete" : "unverified",
       result.ok ? sha256(result.raw).slice(0, 32) : null,
       stepId,
     );
-
-    if (result.leaseLost) return;
 
     if (!result.ok) {
       partial = true;
@@ -143,13 +217,18 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         frameJson = result.raw;
         break;
       case "evidence": {
-        const validated = validateFrozenEvidence(db, sources, branchId, result.raw, sourceRefs, runId);
+        const validated = validateFrozenEvidence(db, sources, branchId, result.raw, material.files, runId);
         evidenceJson = validated.evidenceIds;
+        evidencePackets = validated.packets;
         if (validated.rejected > 0) {
           repo.appendEventAuto(runId, "activity", {
             summary: `evidence: ${validated.rejected} proposed items rejected (invented or unmatched)`,
             detail: { stage, rejected: validated.rejected },
           });
+        }
+        if (hasScopedInputs && validated.packets.length === 0) {
+          partial = true;
+          stopReason = "No proposed evidence could be verified against the authorized sources";
         }
         if (evidenceJson.length > lastEvidenceCount) {
           consecutiveNoProgress = 0;
@@ -174,28 +253,21 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
   }
 
-  // Persist a document revision for Write scope BEFORE reporting terminal success.
   let documentId: string | null = null;
+  let pendingDoc: { docId: string; sections: Array<{ title: string; text: string }>; editRecords: unknown[] } | null = null;
   if (workScope === "write" && (synthesisRaw || editsRaw)) {
     try {
       const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string }) : null;
-      const edits = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
-      const docId = newId("doc");
-      const now = new Date().toISOString();
+      const editsObj = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
+      const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
       const sections: Array<{ title: string; text: string }> = [];
       if (synth?.answer) sections.push({ title: "Synthesis", text: synth.answer });
-      if (edits?.edits) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(edits.edits, null, 2) + "\n```" });
+      if (editsObj) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
       const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
       if (design?.recommendation) sections.push({ title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
       if (sections.length > 0) {
-        db.prepare(
-          "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'markdown', 1, ?, ?)",
-        ).run(docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, now, now);
-        db.prepare(
-          "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
-        ).run(newId("dv"), docId, JSON.stringify(sections), editsRaw ?? "[]", now);
-        documentId = docId;
-        repo.appendEventAuto(runId, "document.revised", { documentId: docId, revision: 1 });
+        pendingDoc = { docId: newId("doc"), sections, editRecords };
+        documentId = pendingDoc.docId;
       }
     } catch {
       // Malformed synthesis/edits JSON should not crash settlement.
@@ -204,7 +276,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
   const answer = renderInvestigationAnswer(
     workScope,
-    { question, evidenceJson, comparisonJson, critiqueJson, frameJson, synthesisRaw, editsRaw },
+    { question, evidenceJson, evidencePackets, comparisonJson, critiqueJson, frameJson, synthesisRaw, editsRaw },
     stopReason,
     partial,
   );
@@ -216,11 +288,30 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     error: stopReason,
     leaseOwner: lease?.owner,
     fencingGeneration: lease?.fencingGeneration,
+    nowMs: Date.now(),
     assistantMessageId,
     finalContent: answer,
     messageStatus: partial ? "partial" : "complete",
     settingsPatch: { model: modelId, connectionId, workScope, effort: effortSelection.effective ?? null },
     terminalPayload: { documentId, stopReason },
+    onAuthorized: pendingDoc
+      ? () => {
+          const now = new Date().toISOString();
+          db.prepare(
+            "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'markdown', 1, ?, ?)",
+          ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, now, now);
+          db.prepare(
+            "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
+          ).run(
+            newId("dv"),
+            pendingDoc!.docId,
+            JSON.stringify(pendingDoc!.sections),
+            JSON.stringify(pendingDoc!.editRecords),
+            now,
+          );
+          repo.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
+        }
+      : undefined,
   });
 }
 
@@ -232,6 +323,9 @@ async function runStage(params: {
   modelId: string | null;
   adapter: ProviderAdapter;
   effortSelection: EffortSelection;
+  detail: "adaptive" | "brief" | "standard" | "comprehensive";
+  maxOutputTokens: number;
+  tools: DispatchRequest["tools"];
   template: PromptTemplate;
   input: Record<string, unknown>;
   signal: AbortSignal;
@@ -240,17 +334,21 @@ async function runStage(params: {
   let feedback: string | null = null;
   let lastRaw = "";
   for (let call = 0; call < 2; call++) {
+    const baseUserPrompt = params.template.user(params.input);
+    const userPrompt = feedback
+      ? `${baseUserPrompt}\n\nPrevious output failed schema validation: ${feedback.slice(0, 600)}. Return ONLY valid JSON matching the required schema.`
+      : baseUserPrompt;
     const messages: PortableMessage[] = [
       { role: "system", parts: [{ kind: "text", text: params.template.system }] },
-      { role: "user", parts: [{ kind: "text", text: params.template.user(feedback ? { ...params.input, __feedback: feedback } : params.input) }] },
+      { role: "user", parts: [{ kind: "text", text: userPrompt }] },
     ];
     const request: DispatchRequest = {
       messages,
-      tools: [],
+      tools: params.tools,
       model: params.modelId ?? params.runId,
       effortSelection: params.effortSelection,
-      detail: "standard",
-      maxOutputTokens: 2048,
+      detail: params.detail,
+      maxOutputTokens: params.maxOutputTokens,
     };
 
     const res = await dispatchModelStream({
@@ -276,21 +374,102 @@ async function runStage(params: {
   return { ok: false, raw: lastRaw };
 }
 
-/** Read strictly from the frozen source versions (never latestSnapshot). */
-function gatherFrozenSourceMaterial(sources: SourceService, sourceRefs: FrozenSourceRef[]): string {
+/** Read strictly from frozen source versions AND frozen non-image attachments (deduplicated). */
+function gatherFrozenMaterial(
+  db: Database.Database,
+  sources: SourceService,
+  blobs: BlobStore | undefined,
+  sourceRefs: FrozenSourceRef[],
+  attachmentRefs: FrozenAttachmentRef[] | undefined,
+  attachmentIds: string[] | undefined,
+): { files: MaterialFile[]; text: string } {
+  const files: MaterialFile[] = [];
+  const seenVersions = new Set<string>();
   const parts: string[] = [];
+
   for (const ref of sourceRefs) {
+    const key = `${ref.sourceId}:${ref.versionId}`;
+    if (seenVersions.has(key)) continue;
+    seenVersions.add(key);
     const snap = sources.getSnapshot(ref.versionId);
     if (!snap) {
       throw new Error(`Frozen source version ${ref.versionId} for ${ref.sourceId} is unavailable`);
     }
     for (const file of snap.files) {
       if (file.excluded) continue;
-      const content = file.content.length > 20_000 ? `${file.content.slice(0, 20_000)}\n[truncated]` : file.content;
-      parts.push(`--- ${file.path} ---\n${content}`);
+      files.push({ sourceId: ref.sourceId, versionId: ref.versionId, path: file.path, content: file.content });
+      parts.push(`--- ${file.path} ---\n${boundedHeadTail(file.content, 20_000)}`);
     }
   }
-  return parts.join("\n\n");
+
+  const resolvedAtts: FrozenAttachmentRef[] =
+    attachmentRefs && attachmentRefs.length > 0
+      ? attachmentRefs
+      : (attachmentIds ?? []).flatMap((attId) => {
+          const row = db
+            .prepare("SELECT id, source_id, source_version_id, blob_ref, normalized_blob_ref, filename, mime_type FROM attachments WHERE id = ?")
+            .get(attId) as
+            | {
+                id: string;
+                source_id: string | null;
+                source_version_id: string | null;
+                blob_ref: string | null;
+                normalized_blob_ref: string | null;
+                filename: string;
+                mime_type: string | null;
+              }
+            | undefined;
+          if (!row) return [];
+          return [
+            {
+              attachmentId: row.id,
+              sourceId: row.source_id,
+              sourceVersionId: row.source_version_id,
+              blobRef: row.blob_ref,
+              normalizedBlobRef: row.normalized_blob_ref,
+              filename: row.filename,
+              mimeType: row.mime_type,
+            },
+          ];
+        });
+
+  for (const att of resolvedAtts) {
+    if (att.mimeType?.startsWith("image/")) continue;
+    if (att.sourceId && att.sourceVersionId) {
+      const key = `${att.sourceId}:${att.sourceVersionId}`;
+      if (seenVersions.has(key)) continue;
+      seenVersions.add(key);
+      const snap = sources.getSnapshot(att.sourceVersionId);
+      if (snap) {
+        for (const file of snap.files) {
+          if (file.excluded) continue;
+          files.push({ sourceId: att.sourceId, versionId: att.sourceVersionId, path: file.path || att.filename, content: file.content });
+          parts.push(`--- ${file.path || att.filename} ---\n${boundedHeadTail(file.content, 20_000)}`);
+        }
+        continue;
+      }
+    }
+    if (att.blobRef && blobs) {
+      const raw = blobs.get(att.blobRef);
+      if (raw) {
+        const content = Buffer.from(raw).toString("utf8");
+        files.push({ sourceId: att.sourceId, versionId: att.sourceVersionId, path: att.filename, content });
+        parts.push(`--- ${att.filename} ---\n${boundedHeadTail(content, 20_000)}`);
+      }
+    }
+  }
+
+  return { files, text: parts.join("\n\n") };
+}
+
+function formatEvidencePackets(packets: ValidatedEvidencePacket[]): string {
+  if (packets.length === 0) return "(none verified)";
+  return packets
+    .map(
+      (p) =>
+        `[${p.id}] ${p.sourceLocator} (${p.claimType}, ${p.supportsOrConflicts}): ${p.claim}\nExcerpt: ${p.excerpt.slice(0, 600)}`,
+    )
+    .join("\n\n");
 }
 
 function buildStageInput(
@@ -299,97 +478,112 @@ function buildStageInput(
     question: string;
     sourceMaterial: string;
     frameJson: string | null;
-    evidenceJson: string[];
+    evidencePackets: ValidatedEvidencePacket[];
     comparisonJson: string | null;
     critiqueJson: string | null;
     synthesisRaw?: string | null;
   },
 ): Record<string, unknown> {
+  const evidenceText = formatEvidencePackets(ctx.evidencePackets);
   switch (stage) {
     case "frame":
-      return { question: ctx.question, context: ctx.sourceMaterial.slice(0, 4000) };
+      return { question: ctx.question, context: boundedHeadTail(ctx.sourceMaterial, 4000) };
     case "checks":
-      return { framed: ctx.frameJson ?? ctx.question, sources: ctx.sourceMaterial.slice(0, 2000) };
+      return { framed: ctx.frameJson ?? ctx.question, sources: boundedHeadTail(ctx.sourceMaterial, 2000) };
     case "evidence":
-      return { question: ctx.question, content: ctx.sourceMaterial.slice(0, 12_000) };
+      return { question: ctx.question, content: boundedHeadTail(ctx.sourceMaterial, 12_000) };
     case "comparison":
-      return { question: ctx.question, evidence: ctx.evidenceJson.join("\n") };
+      return { question: ctx.question, evidence: evidenceText };
     case "critique":
-      return { question: ctx.question, evidence: ctx.evidenceJson.join("\n") };
+      return { question: ctx.question, evidence: evidenceText };
     case "synthesis":
-      return { question: ctx.question, evidence: ctx.evidenceJson.join("\n"), comparison: ctx.comparisonJson ?? "", critique: ctx.critiqueJson ?? "" };
+      return { question: ctx.question, evidence: evidenceText, comparison: ctx.comparisonJson ?? "", critique: ctx.critiqueJson ?? "" };
     case "edits":
-      return { design: ctx.synthesisRaw ?? ctx.comparisonJson ?? ctx.question, sources: ctx.sourceMaterial.slice(0, 8000) };
+      return { design: ctx.synthesisRaw ?? ctx.comparisonJson ?? ctx.question, sources: boundedHeadTail(ctx.sourceMaterial, 8000) };
   }
 }
 
-/** Validate proposed evidence strictly against the frozen source snapshots. */
+/** Validate proposed evidence strictly against the frozen source & attachment material. */
 function validateFrozenEvidence(
   db: Database.Database,
   sources: SourceService,
   branchId: string,
   raw: string,
-  sourceRefs: FrozenSourceRef[],
+  files: MaterialFile[],
   runId: string,
-): { evidenceIds: string[]; rejected: number } {
+): { evidenceIds: string[]; packets: ValidatedEvidencePacket[]; rejected: number } {
   const repo = new Repository(db);
   const evidenceIds: string[] = [];
+  const packets: ValidatedEvidencePacket[] = [];
   let rejected = 0;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { evidenceIds, rejected: 1 };
+    return { evidenceIds, packets, rejected: 1 };
   }
-  const items = (parsed as { evidence?: Array<{ sourceLocator?: string; excerpt?: string; claim?: string }> }).evidence;
-  if (!Array.isArray(items)) return { evidenceIds, rejected: 1 };
+  const items = (
+    parsed as {
+      evidence?: Array<{
+        sourceLocator?: string;
+        excerpt?: string;
+        claim?: string;
+        claimType?: string;
+        supportsOrConflicts?: string;
+      }>;
+    }
+  ).evidence;
+  if (!Array.isArray(items)) return { evidenceIds, packets, rejected: 1 };
 
   for (const item of items) {
     const locator = item.sourceLocator ?? "";
     const excerpt = item.excerpt ?? "";
-    if (excerpt.trim().length === 0 || sourceRefs.length === 0) {
+    if (excerpt.trim().length === 0 || files.length === 0) {
       rejected += 1;
       continue;
     }
-    let matchedFile: { path: string; content: string } | null = null;
-    let matchedSourceId: string | null = null;
-    let matchedVersionId: string | null = null;
-    outer: for (const ref of sourceRefs) {
-      const snap = sources.getSnapshot(ref.versionId);
-      if (!snap) continue;
-      for (const file of snap.files) {
-        if (file.excluded) continue;
-        const locatorNamesFile =
-          locator.length > 0 && (file.path === locator || file.path.endsWith(locator) || locator.endsWith(file.path));
-        if (!locatorNamesFile) continue;
-        if (!file.content.includes(excerpt)) continue;
-        matchedFile = { path: file.path, content: file.content };
-        matchedSourceId = ref.sourceId;
-        matchedVersionId = ref.versionId;
-        break outer;
-      }
+    let matched: MaterialFile | null = null;
+    for (const file of files) {
+      const locatorNamesFile =
+        locator.length > 0 && (file.path === locator || file.path.endsWith(locator) || locator.endsWith(file.path));
+      if (!locatorNamesFile) continue;
+      if (!file.content.includes(excerpt)) continue;
+      matched = file;
+      break;
     }
-    if (!matchedFile || !matchedSourceId || !matchedVersionId) {
+    if (!matched) {
       rejected += 1;
       continue;
     }
-    const evidence = sources.addEvidence({
-      sourceId: matchedSourceId,
-      versionId: matchedVersionId,
-      branchId,
-      locator: matchedFile.path,
+    let evidenceId = newId("ev");
+    if (matched.sourceId && matched.versionId) {
+      const evidence = sources.addEvidence({
+        sourceId: matched.sourceId,
+        versionId: matched.versionId,
+        branchId,
+        locator: matched.path,
+        excerpt,
+        captureMethod: "direct_read",
+      });
+      persistEvidence(db, evidence);
+      evidenceId = evidence.id;
+    }
+    evidenceIds.push(evidenceId);
+    packets.push({
+      id: evidenceId,
+      sourceLocator: matched.path,
       excerpt,
-      captureMethod: "direct_read",
+      claim: item.claim ?? "",
+      claimType: item.claimType ?? "observation",
+      supportsOrConflicts: item.supportsOrConflicts ?? "supports",
     });
-    persistEvidence(db, evidence);
-    evidenceIds.push(evidence.id);
     repo.appendEventAuto(runId, "evidence.added", {
-      evidenceId: evidence.id,
-      locator: evidence.locator,
+      evidenceId,
+      locator: matched.path,
       excerptDigest: sha256(excerpt).slice(0, 16),
     });
   }
-  return { evidenceIds, rejected };
+  return { evidenceIds, packets, rejected };
 }
 
 function renderInvestigationAnswer(
@@ -397,6 +591,7 @@ function renderInvestigationAnswer(
   parts: {
     question: string;
     evidenceJson: string[];
+    evidencePackets: ValidatedEvidencePacket[];
     comparisonJson: string | null;
     critiqueJson: string | null;
     frameJson: string | null;
@@ -432,8 +627,13 @@ function renderInvestigationAnswer(
       }
     }
   }
-  if (parts.evidenceJson.length > 0) {
-    lines.push("", "## Evidence", "", ...parts.evidenceJson.map((id) => `- ${id}`));
+  if (parts.evidencePackets.length > 0) {
+    lines.push(
+      "",
+      "## Evidence",
+      "",
+      ...parts.evidencePackets.map((p) => `- \`${p.id}\` (${p.sourceLocator}): ${p.claim || p.excerpt.slice(0, 120)}`),
+    );
   }
   if (stopReason) {
     lines.push("", `> Stopped: ${stopReason}${partial ? " (partial report from stored findings)" : ""}`);

@@ -20,7 +20,7 @@ import { submitRegenerateTurn } from "../conversations/regenerate.js";
 import { submitContinueTurn } from "../conversations/continue.js";
 import { validateAndOrderImport } from "../conversations/import-chat.js";
 import { conflict, notFound, unprocessable, validate } from "./http.js";
-import { toMessageDTO } from "../routes.js";
+import { toMessageDTO } from "./message-dto.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");

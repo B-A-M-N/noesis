@@ -139,6 +139,8 @@ export async function executeClaimedRun(
     await runInvestigation({
       db: deps.db,
       sources: deps.sources,
+      blobs: deps.blobs,
+      mcp: deps.mcp,
       runId,
       chatId: run.chat_id,
       branchId: run.branch_id,
@@ -158,6 +160,11 @@ export async function executeClaimedRun(
 
   const frozenSourceRefs = frozen.sourceRefs ?? frozen.frozenSourceRefs;
 
+  const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "adaptive";
+  const defaultDetailCap =
+    effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
+  const effectiveMaxOutputTokens = frozen.maxOutputTokens ?? defaultDetailCap;
+
   // Assemble authoritative chat context (shared with preview).
   let initialMessages: PortableMessage[];
   if (frozen.continueOf && typeof frozen.prefix === "string") {
@@ -176,7 +183,8 @@ export async function executeClaimedRun(
         imageSelectionsCount: frozen.imageSelections?.length ?? 0,
         connectionId,
         modelId,
-        maxOutputTokens: frozen.maxOutputTokens,
+        detail: effectiveDetail,
+        maxOutputTokens: effectiveMaxOutputTokens,
         userId,
       },
     );
@@ -214,7 +222,8 @@ export async function executeClaimedRun(
         imageSelectionsCount: frozen.imageSelections?.length ?? 0,
         connectionId,
         modelId,
-        maxOutputTokens: frozen.maxOutputTokens,
+        detail: effectiveDetail,
+        maxOutputTokens: effectiveMaxOutputTokens,
         userId,
       },
     );
@@ -340,8 +349,8 @@ export async function executeClaimedRun(
       tools: turnTools.tools,
       model: modelId,
       effortSelection,
-      detail: (frozen.detail as "adaptive") ?? "adaptive",
-      maxOutputTokens: frozen.maxOutputTokens ?? 4096,
+      detail: effectiveDetail,
+      maxOutputTokens: effectiveMaxOutputTokens,
       temperature: frozen.temperature ?? undefined,
       topP: frozen.topP ?? undefined,
     };

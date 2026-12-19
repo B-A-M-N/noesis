@@ -28,6 +28,7 @@ export interface McpToolDescriptor {
   namespacedName: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  schemaHash?: string;
   approved: boolean;
   annotations?: Record<string, unknown>;
 }
@@ -35,7 +36,10 @@ export interface McpToolDescriptor {
 export interface McpToolResult {
   ok: boolean;
   content: string;
+  structuredContent?: unknown;
   truncated: boolean;
+  peerTruncated?: boolean;
+  hostTruncated?: boolean;
   isError: boolean;
   durationMs: number;
   error?: string;
@@ -169,41 +173,108 @@ export class McpClientManager {
       const cached = this.discoveryCache.get(id);
       if (cached) return cached;
     }
+    const prevDiscovery = this.discoveryCache.get(id);
+    const prevSchemaByTool = new Map<string, string>();
+    if (prevDiscovery) {
+      for (const t of prevDiscovery.tools) {
+        prevSchemaByTool.set(
+          t.name,
+          t.schemaHash ?? sha256(JSON.stringify({ name: t.name, inputSchema: t.inputSchema })),
+        );
+      }
+    }
+
     const client = await this.connect(id);
     const config = this.configs.get(id)!;
-    const toolsResult = await client.listTools({});
-    const resourcesResult = await client.listResources({}).catch(() => ({ resources: [] }));
-    const promptsResult = await client.listPrompts({}).catch(() => ({ prompts: [] }));
+
+    // Follow pagination cursors with cycle & page-count bounds.
+    const MAX_PAGES = 50;
+    const rawTools: Array<Record<string, unknown>> = [];
+    const seenToolCursors = new Set<string>();
+    let toolCursor: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = await client.listTools(toolCursor ? { cursor: toolCursor } : {});
+      if (Array.isArray(res.tools)) rawTools.push(...(res.tools as Array<Record<string, unknown>>));
+      const next = (res as { nextCursor?: string }).nextCursor;
+      if (!next || seenToolCursors.has(next)) break;
+      seenToolCursors.add(next);
+      toolCursor = next;
+    }
+
+    const rawResources: Array<Record<string, unknown>> = [];
+    const seenResCursors = new Set<string>();
+    let resCursor: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = await client.listResources(resCursor ? { cursor: resCursor } : {}).catch(() => null);
+      if (!res) break;
+      if (Array.isArray(res.resources)) rawResources.push(...(res.resources as Array<Record<string, unknown>>));
+      const next = (res as { nextCursor?: string }).nextCursor;
+      if (!next || seenResCursors.has(next)) break;
+      seenResCursors.add(next);
+      resCursor = next;
+    }
+
+    const rawPrompts: Array<Record<string, unknown>> = [];
+    const seenPromptCursors = new Set<string>();
+    let promptCursor: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = await client.listPrompts(promptCursor ? { cursor: promptCursor } : {}).catch(() => null);
+      if (!res) break;
+      if (Array.isArray(res.prompts)) rawPrompts.push(...(res.prompts as Array<Record<string, unknown>>));
+      const next = (res as { nextCursor?: string }).nextCursor;
+      if (!next || seenPromptCursors.has(next)) break;
+      seenPromptCursors.add(next);
+      promptCursor = next;
+    }
 
     const approved = new Set(config.approvedToolNames);
-    const tools: McpToolDescriptor[] = (toolsResult.tools ?? []).map((t) => ({
-      serverId: id,
-      serverName: config.name,
-      name: t.name,
-      namespacedName: `${id}:${t.name}`,
-      description: t.description ?? "",
-      inputSchema: (t.inputSchema ?? {}) as Record<string, unknown>,
-      approved: approved.has(t.name),
-      annotations: (t.annotations as Record<string, unknown> | undefined) ?? undefined,
-    }));
+    const revokedOnSchemaChange = new Set<string>();
+    const tools: McpToolDescriptor[] = rawTools.map((t) => {
+      const name = String(t["name"] ?? "");
+      const inputSchema = (t["inputSchema"] ?? {}) as Record<string, unknown>;
+      const outputSchema = t["outputSchema"] ?? undefined;
+      const schemaHash = sha256(JSON.stringify(outputSchema !== undefined ? { name, inputSchema, outputSchema } : { name, inputSchema }));
+      const prevHash = prevSchemaByTool.get(name);
+      if (approved.has(name) && prevHash !== undefined && prevHash !== schemaHash) {
+        approved.delete(name);
+        revokedOnSchemaChange.add(name);
+      }
+      return {
+        serverId: id,
+        serverName: config.name,
+        name,
+        namespacedName: `${id}:${name}`,
+        description: String(t["description"] ?? ""),
+        inputSchema,
+        schemaHash,
+        approved: approved.has(name),
+        annotations: (t["annotations"] as Record<string, unknown> | undefined) ?? undefined,
+      };
+    });
+
+    if (revokedOnSchemaChange.size > 0) {
+      this.configs.set(id, { ...config, approvedToolNames: Array.from(approved) });
+    }
 
     const discovery: McpDiscovery = {
       serverId: id,
       protocolVersion: (client as unknown as { getServerVersion?: () => { name?: string; version?: string } }).getServerVersion?.()?.version ?? null,
       capabilities: (client as unknown as { getServerCapabilities?: () => Record<string, unknown> }).getServerCapabilities?.() ?? null,
       tools,
-      resources: (resourcesResult.resources ?? []).map((r) => ({
-        uri: r.uri,
-        name: r.name,
-        description: r.description ?? undefined,
-        mimeType: r.mimeType ?? undefined,
+      resources: rawResources.map((r) => ({
+        uri: String(r["uri"] ?? ""),
+        name: String(r["name"] ?? ""),
+        description: r["description"] != null ? String(r["description"]) : undefined,
+        mimeType: r["mimeType"] != null ? String(r["mimeType"]) : undefined,
       })),
-      prompts: (promptsResult.prompts ?? []).map((p) => ({
-        name: p.name,
-        description: p.description ?? undefined,
-        arguments: (p.arguments ?? []).map((a) => ({ name: a.name, required: a.required })),
+      prompts: rawPrompts.map((p) => ({
+        name: String(p["name"] ?? ""),
+        description: p["description"] != null ? String(p["description"]) : undefined,
+        arguments: Array.isArray(p["arguments"])
+          ? (p["arguments"] as Array<{ name: string; required?: boolean }>).map((a) => ({ name: a.name, required: a.required }))
+          : [],
       })),
-      toolSchemaHash: sha256(JSON.stringify(tools.map((t) => ({ name: t.name, schema: t.inputSchema })))),
+      toolSchemaHash: sha256(JSON.stringify(tools.map((t) => ({ name: t.name, schemaHash: t.schemaHash })))),
     };
     this.discoveryCache.set(id, discovery);
     return discovery;
@@ -282,12 +353,37 @@ export class McpClientManager {
       );
       const durationMs = Date.now() - started;
       const text = extractText(result.content);
-      const truncated = text.length > MAX_TOOL_OUTPUT_BYTES;
+      const rawStructured = (result as { structuredContent?: unknown }).structuredContent;
+      let structuredContent: unknown = undefined;
+      let structuredOversized = false;
+      if (rawStructured !== undefined) {
+        try {
+          const serialized = JSON.stringify(rawStructured);
+          if (serialized.length <= MAX_TOOL_OUTPUT_BYTES) {
+            structuredContent = rawStructured;
+          } else {
+            structuredOversized = true;
+          }
+        } catch {
+          // ignore non-serializable structuredContent
+        }
+      }
+      const peerTruncated = Boolean(
+        rawStructured &&
+          typeof rawStructured === "object" &&
+          !Array.isArray(rawStructured) &&
+          (rawStructured as Record<string, unknown>)["truncated"] === true,
+      );
+      const hostTruncated = text.length > MAX_TOOL_OUTPUT_BYTES || structuredOversized;
+      const truncated = peerTruncated || hostTruncated;
       const isError = Boolean(result.isError);
       return {
         ok: !isError,
-        content: truncated ? text.slice(0, MAX_TOOL_OUTPUT_BYTES) : text,
+        content: text.length > MAX_TOOL_OUTPUT_BYTES ? text.slice(0, MAX_TOOL_OUTPUT_BYTES) : text,
+        ...(structuredContent !== undefined ? { structuredContent } : {}),
         truncated,
+        ...(peerTruncated ? { peerTruncated: true } : {}),
+        ...(hostTruncated ? { hostTruncated: true } : {}),
         isError,
         durationMs,
         error: isError ? text.slice(0, 500) : undefined,

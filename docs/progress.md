@@ -278,3 +278,18 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
 - **Permanent regressions & deterministic Continue test**:
   - Refactored `tests/integration/addendum-b.test.ts` Continue test to use a controlled loopback streaming peer returning `finish_reason: "length"` instead of port 9 + direct SQL mutation.
   - Added `tests/integration/review-8560b87-regressions.test.ts` and `tests/e2e/review-8560b87.spec.ts`.
+
+### 2026-12-18 (Audit Kit `ef7c265` Remediation)
+- **MCP protocol & schema enforcement**:
+  - Paginated `McpClientManager.discover()` across `nextCursor` for tools/resources/prompts with cycle and page bounds (`packages/sources/src/mcp.ts`).
+  - Preserved bounded `structuredContent` and `peerTruncated` on `McpToolResult` (`packages/sources/src/mcp.ts`).
+  - Upgraded `validateToolSchema` (`apps/server/src/runs/tools.ts`) to enforce declared types, numeric/string/array bounds, enums, nested properties, and `additionalProperties: false` without coercion.
+  - Revoked tool approval automatically on schema hash change during rediscovery and persisted updated `approved_tools_json` (`packages/sources/src/mcp.ts`, `apps/server/src/routes/sources-mcp.ts`).
+- **Chat response detail & Review/Investigate/Write evidence integrity**:
+  - Wired `detail` (`brief` vs `comprehensive`) into `assembleTurnContext` system guidance and default output caps (`1024` vs `4096`, always honoring explicit `maxOutputTokens` ceilings).
+  - Unified frozen sources AND frozen text attachments in `apps/server/src/runs/investigation.ts`, added `boundedHeadTail` so long-file tails remain visible within stage budgets, advertised authorized read tools, passed validated evidence packets (`id`, `sourceLocator`, `excerpt`, `claim`) to comparison/critique/synthesis, appended validation feedback to retry prompts, marked rejected-only sourced runs `partial`, and fenced Write document+revision publication storing the validated `edits` array.
+- **Terminal reconciliation, DTO cycle removal, and E2E stability**:
+  - Fixed React 19 `needsReconcile` race in `apps/web/src/hooks/useRunStream.ts` so non-streamed Review/Investigate/Write answers render live without reload.
+  - Extracted `apps/server/src/routes/message-dto.ts` to eliminate the `routes/conversations.ts -> routes.ts` import cycle and tightened `tests/unit/arch-boundaries.test.ts`.
+  - Stabilized `tests/e2e/image-journeys.spec.ts` bootstrap/login readiness and added `tests/integration/audit-kit-regressions.test.ts`.
+  - Verified `Noesis-Audit-Probe.mjs --browser`: **21 passed, 0 gaps**.
