@@ -740,3 +740,70 @@ test("Image workflow E2E: Settings capability toggle, Create image, Lasso mask +
     closeProvider();
   }
 });
+
+test("Settings offers all six preferred providers and LongCat streams via Responses", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await openSidebarIfNeeded(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const preset = page.getByLabel("Provider preset", { exact: true });
+  await expect(preset.locator("option")).toContainText(["FreeInferenceStaging", "FreeInference", "OpenCode Go", "OpenRouter", "NVIDIA NIM", "LongCat"]);
+  await preset.selectOption("openrouter");
+  await page.fill("#conn-key", "previous-provider");
+  await preset.selectOption("longcat");
+  await expect(page.locator("#conn-key")).toHaveValue("");
+  await expect(page.locator("#conn-name")).toHaveValue("LongCat");
+  await expect(page.locator("#conn-url")).toHaveValue("https://api.longcat.chat/openai/v1");
+  await expect(page.locator("#conn-kind")).toHaveValue("responses");
+  await expect(page.getByRole("button", { name: "Add connection" })).toBeDisabled();
+
+  const http = await import("node:http");
+  const model = "LongCat-test-" + test.info().project.name;
+  const requests: Array<[string, string | undefined, string]> = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const part of req) raw += part;
+    requests.push([req.url ?? "", req.headers.authorization, raw]);
+    if (req.url === "/openai/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: model }] }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"response.output_text.delta","delta":"LongCat fixture reply"}\n\n');
+    res.end('data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":9,"output_tokens":3}}}\n\n');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  let id = "";
+  try {
+    await page.fill("#conn-url", "http://127.0.0.1:" + port + "/openai/v1");
+    await page.fill("#conn-key", "fixture-only");
+    const created = page.waitForResponse(r => r.url().endsWith("/api/v1/connections") && r.request().method() === "POST");
+    await page.getByRole("button", { name: "Add connection" }).click();
+    id = (await (await created).json()).connection.id;
+    const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "LongCat" }) });
+    await row.getByRole("button", { name: "Test & discover models" }).click();
+    await expect(row.getByRole("option", { name: model })).toBeAttached();
+    expect(requests).toEqual([["/openai/v1/models", "Bearer fixture-only", ""]]);
+    const saved = page.waitForResponse(r => r.url().endsWith("/connections/" + id + "/models"));
+    await row.getByRole("combobox").selectOption(model);
+    expect((await saved).ok()).toBe(true);
+    await page.keyboard.press("Escape");
+    await page.reload();
+    const input = page.getByLabel("Message input", { exact: true });
+    const picker = page.locator("select.model-picker");
+    const option = picker.locator("option", { hasText: model });
+    await expect(option).toHaveCount(1);
+    await picker.selectOption({ label: (await option.textContent())!.trim() });
+    await input.fill("Test LongCat");
+    await input.press("Enter");
+    await expect(page.getByText("LongCat fixture reply", { exact: true })).toBeVisible();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.slice(0, 2)).toEqual(["/openai/v1/responses", "Bearer fixture-only"]);
+    expect(JSON.parse(requests[1]![2])).toMatchObject({ model, stream: true });
+  } finally {
+    if (id) await page.request.delete("/api/v1/connections/" + id);
+    server.closeAllConnections();
+    server.close();
+  }
+});

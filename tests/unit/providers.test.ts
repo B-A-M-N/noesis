@@ -500,3 +500,29 @@ describe("Stream framing, terminal preservation, and per-stream isolation", () =
     expect(seen.filter((c) => c.kind === "finish")).toEqual([{ kind: "finish", reason: "length" }]);
   });
 });
+
+describe("Hosted provider routing", () => {
+  it("uses the Go listing endpoint and keeps session IDs stable per chat and private to Go", async () => {
+    const seen: Array<[string, string | null]> = [];
+    const baseUrl = "https://opencode.ai/inference/go/openai/v1";
+    const fetchImpl: typeof fetch = async (input, init) => {
+      seen.push([String(input), new Headers(init?.headers).get("x-opencode-session")]);
+      if (String(input).endsWith("/models")) return Response.json({ data: [{ id: "test-model" }] });
+      return mockFetch(chatSseBody([JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })]))(input, init);
+    };
+    const catalog = createAdapter("chat_completions", { baseUrl, fetchImpl });
+    expect(await catalog.listModels?.()).toEqual(["test-model"]);
+    for (const [root, chat] of [[baseUrl, "a"], [baseUrl + "/", "a"], [baseUrl, "b"], [baseUrl + "/other", "a"]] as const) {
+      const a = createAdapter("chat_completions", { baseUrl: root, fetchImpl }, chat);
+      const h = await a.stream(makeRequest(), new AbortController().signal);
+      for await (const chunk of h.chunks) if (chunk.kind === "delta") expect(chunk.text).toBe("ok");
+    }
+    expect(seen).toEqual([
+      ["https://opencode.ai/inference/go/v1/models", null],
+      [baseUrl + "/chat/completions", "ses_a"],
+      [baseUrl + "/chat/completions", "ses_a"],
+      [baseUrl + "/chat/completions", "ses_b"],
+      [baseUrl + "/other/chat/completions", null],
+    ]);
+  });
+});

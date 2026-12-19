@@ -1,15 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "../api.js";
 
-interface Preset {
-  id: string;
-  label: string;
-  kind: string;
-  baseUrl: string;
-  requiresKey: boolean;
-  local: boolean;
-  hint: string;
-}
+import type { ProviderPreset as Preset } from "@noesis/contracts";
 
 interface ConnectModelScreenProps {
   onDone: () => void;
@@ -44,6 +36,8 @@ export function ConnectModelScreen({ onDone, onSkip }: ConnectModelScreenProps) 
   }, []);
 
   const pickPreset = (p: Preset) => {
+    setApiKey("");
+    setError(null);
     setPreset(p);
     setName(p.id === "custom" ? "" : p.label);
     setBaseUrl(p.baseUrl);
@@ -158,7 +152,7 @@ export function ConnectModelScreen({ onDone, onSkip }: ConnectModelScreenProps) 
           </div>
           <div className="field">
             <label htmlFor="cm-url">Endpoint</label>
-            <input id="cm-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…/v1" required />
+            <input id="cm-url" value={baseUrl} onChange={(e) => { setBaseUrl(e.target.value); setApiKey(""); }} placeholder="https://…/v1" required />
           </div>
           <div className="field">
             <label htmlFor="cm-key">API key{preset.requiresKey ? "" : " (optional)"}</label>
@@ -169,7 +163,7 @@ export function ConnectModelScreen({ onDone, onSkip }: ConnectModelScreenProps) 
             <button className="btn primary" type="submit" disabled={busy}>
               {busy ? "Testing…" : "Connect"}
             </button>
-            <button className="btn ghost" type="button" onClick={() => setStage("pick")}>
+            <button className="btn ghost" type="button" disabled={busy} onClick={() => { setApiKey(""); setStage("pick"); }}>
               Back
             </button>
           </div>
