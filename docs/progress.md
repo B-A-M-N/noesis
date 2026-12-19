@@ -4,6 +4,8 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+- **Architectural remediation (3a08800 follow-up)**: completed decomposition + deliberate recomposition per the strengthened review. Frontend: `useSession`, `useTheme`, `features/images/useImageWorkspace`, `features/conversations/useChatLifecycle` extracted from App.tsx (695 → 591 lines, composition + wiring only). Backend: image subsystem split into `db/images.ts` (ImageStore SQL owner), `conversations/image-claims.ts` (idempotent claim transactions), thin `routes/images.ts` (859 → 539); investigation split into `runs/evidence-store.ts` (material + evidence persistence), `runs/investigation-plan.ts` (stage planner + branch history), `runs/investigation-report.ts` (renderer), loop file 845 → 478; MCP server/OAuth routes split out of `sources-mcp.ts` into `routes/mcp-servers.ts` (532 → 297 + 252). Acceptance criteria recorded in `docs/requirements.md`; enforced by new `arch-boundaries.test.ts` case (image SQL ownership, investigation decomposition, registrar split, App shell composition, dependency direction). Verified: typecheck clean, image suites 13/13, audit-kit regressions 2/2, arch boundaries 6/6, Noesis audit follow-up probe 16/16.
+
 - **Workspace scaffold**: pnpm workspace, strict TypeScript (TS 7.1.2 native), Node 22 LTS, pinned deps, frozen lockfile.
 - **packages/contracts**: Zod schemas for all enums, records, API requests, events, provider-neutral messages, reasoning capabilities.
 - **packages/providers**: SSE parser (fragmented UTF-8 tolerant), Responses adapter, Chat Completions adapter, effort-to-wire mapping, error classification.

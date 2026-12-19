@@ -1,5 +1,19 @@
 # Noesis Requirements Traceability Matrix
 
+## Architectural remediation acceptance criteria
+
+Mandatory for any decomposition/recomposition work. Enforced by `tests/unit/arch-boundaries.test.ts` ("enforces decomposed image ownership…" case) and reviewed at every extraction.
+
+- **Decompose by responsibility**, not by arbitrary file size: a module owns one thing that changes for one reason (SQL store, claim transaction, stage planner, report renderer, session state).
+- **Recompose through explicit dependencies and narrow public interfaces**: registrars wire stores via constructors; features consume hooks through their returned object; no service locators, no DI frameworks, no event buses, no CQRS.
+- **Single ownership**: navigation generation, draft lifecycle, model resolution, and context assembly each have exactly one owning module; consumers import the owner, never re-implement.
+- **Atomic database transactions stay atomic across extraction**: claim/validation/write sequences move into a single `db.transaction(() => …)` owned by one store or domain function; routes never split a transaction across async handler steps.
+- **No replacement god objects**: extraction that produces an oversized hook, service, or context object is not done; keep extracted units under one responsibility even when that means more files.
+- **No forwarding shims**: temporary forwarding methods are allowed only while callers migrate in the same change set; obsolete wrappers are deleted, never kept as re-exports of moved code.
+- **Dependency direction**: `routes → conversations/db → schema`; domain stores and conversation domain functions never import route modules; frontend features never cross-import sibling features.
+- **Verify behavior before and after each extraction**: typecheck, the targeted integration suites for the moved behavior, and the architecture boundary tests must pass unchanged in the same commit.
+- **Final architectural audit before completion**: rerun the full boundary test suite plus the follow-up audit probe before declaring a decomposition phase done.
+
 One row per observable requirement from Part II. Status: `implemented`, `tested`, `pending`, `blocked`, `failed`.
 
 | ID | Requirement | Location | Test / Procedure | Status | Evidence |

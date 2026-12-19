@@ -4,8 +4,12 @@ import type { Chat, Message } from "@noesis/contracts";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
+import { useSession } from "./hooks/useSession.js";
+import { useTheme } from "./hooks/useTheme.js";
 import { useConversationNavigation } from "./features/conversations/useConversationNavigation.js";
-import { useTurnActions, type PendingSelectionItem } from "./features/conversations/useTurnActions.js";
+import { useUrlSync } from "./features/conversations/useChatLifecycle.js";
+import { useTurnActions } from "./features/conversations/useTurnActions.js";
+import { useImageWorkspace } from "./features/images/useImageWorkspace.js";
 import { ConversationView } from "./features/conversations/ConversationView.js";
 import { SettingsPanel } from "./features/settings/SettingsPanel.js";
 import { Sidebar, type ProjectSummary } from "./components/Sidebar.js";
@@ -42,28 +46,15 @@ interface AppState {
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
   sidebarOpen: boolean;
-  theme: "system" | "light" | "dark";
 }
 
-const THEME_KEY = "noesis-theme";
-
-function syncUrl(chatId: string | null, branchId: string | null, projectId: string | null): void {
-  try {
-    const url = new URL(window.location.href);
-    if (chatId) url.searchParams.set("chat", chatId);
-    else url.searchParams.delete("chat");
-    if (branchId) url.searchParams.set("branch", branchId);
-    else url.searchParams.delete("branch");
-    if (projectId) url.searchParams.set("project", projectId);
-    else url.searchParams.delete("project");
-    if (url.toString() !== window.location.href) {
-      window.history.pushState({}, "", url.toString());
-    }
-  } catch {
-    // ignore in restricted environments
-  }
-}
-
+/**
+ * Application composition only. Session/theme/owner-preference state lives in
+ * `useSession`/`useTheme`, the image journey in `features/images`,
+ * draft/turn behavior in `features/composer` and `features/conversations`,
+ * and stream reconciliation in `hooks/useRunStream`. Each feature owns its
+ * internal behavior; this shell wires them through narrow callbacks.
+ */
 export default function App() {
   const [state, setState] = useState<AppState>({
     bootstrapped: false,
@@ -86,95 +77,33 @@ export default function App() {
     sidePanel: null,
     activeDocId: null,
     sidebarOpen: false,
-    theme: (localStorage.getItem(THEME_KEY) as AppState["theme"]) || "system",
   });
 
-  const [connected, setConnected] = useState<boolean | null>(null);
-  const [connectDismissed, setConnectDismissed] = useState<boolean>(
-    () => localStorage.getItem("noesis-connect-dismissed") === "1",
-  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draftSeed, setDraftSeed] = useState<{ text: string; seq: number } | null>(null);
   const draftSeedSeq = useRef(0);
-  const [imageWorkspace, setImageWorkspace] = useState<{ mode: "inspect" | "create"; assetId: string | null } | null>(null);
-  const [savedImages, setSavedImages] = useState<Array<{ id: string; title: string; head_revision_id: string | null }>>([]);
-  const [ownerSubagentsDefault, setOwnerSubagentsDefault] = useState(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
   const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
 
-  // Scope pending image selections by `(projectId, chatId, branchId)`.
-  const draftScopeKey = `${state.activeProjectId ?? ""}|${state.activeChatId ?? ""}|${state.activeBranchId ?? ""}`;
-  const [selectionsByScope, setSelectionsByScope] = useState<Record<string, PendingSelectionItem[]>>({});
-  const pendingImageSelections = selectionsByScope[draftScopeKey] ?? [];
-  const setPendingImageSelections = useCallback(
-    (updater: PendingSelectionItem[] | ((prev: PendingSelectionItem[]) => PendingSelectionItem[])) => {
-      setSelectionsByScope((map) => {
-        const cur = map[draftScopeKey] ?? [];
-        const next = typeof updater === "function" ? updater(cur) : updater;
-        return { ...map, [draftScopeKey]: next };
-      });
-    },
-    [draftScopeKey],
-  );
+  const { theme, cycleTheme } = useTheme();
 
-  const computeEffectiveAttachmentIds = useCallback(
-    (rawAttachmentIds: string[]) => {
-      const suppressed = new Set(
-        pendingImageSelections
-          .filter((s) => s.delivery === "crop" && s.parentAttachmentId)
-          .map((s) => s.parentAttachmentId!),
-      );
-      return suppressed.size > 0 ? rawAttachmentIds.filter((id) => !suppressed.has(id)) : rawAttachmentIds;
-    },
-    [pendingImageSelections],
-  );
-
-  const refreshSavedImages = useCallback(async () => {
+  const refreshChats = useCallback(async () => {
     try {
-      const res = await api.listImages();
-      setSavedImages(
-        (res.images ?? []).map((img) => ({
-          id: String(img["id"]),
-          title: String(img["title"] ?? "Image"),
-          head_revision_id: (img["head_revision_id"] as string | null) ?? null,
-        })),
-      );
-    } catch {
-      // ignore if unauthenticated
+      const [chatRes, projRes] = await Promise.all([api.listChats(), api.listProjects()]);
+      setState((s) => ({
+        ...s,
+        chats: chatRes.chats,
+        projects: projRes.projects as unknown as ProjectSummary[],
+      }));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) setConnected(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (connected) void refreshSavedImages();
-  }, [connected, refreshSavedImages]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const loadOwnerSettings = useCallback(async () => {
-    try {
-      const res = await api.getSettings();
-      const rawSub = res.settings?.["subagents_json"];
-      if (typeof rawSub === "string" && rawSub.length > 0) {
-        const parsed = JSON.parse(rawSub) as { enabledByDefault?: boolean };
-        setOwnerSubagentsDefault(Boolean(parsed.enabledByDefault));
-      } else {
-        setOwnerSubagentsDefault(false);
-      }
-    } catch {
-      // ignore if unauthenticated or malformed
-    }
-  }, []);
+  const session = useSession();
+  const { connected, setConnected, bootstrap, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, loadOwnerSettings } = session;
 
   const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
   const activeProjectDefaultModelRefId =
@@ -204,25 +133,14 @@ export default function App() {
     handleAttach,
   } = useChatFiles(state.activeChatId);
 
-  useEffect(() => {
-    const root = document.documentElement;
-    if (state.theme === "system") root.removeAttribute("data-theme");
-    else root.setAttribute("data-theme", state.theme);
-    localStorage.setItem(THEME_KEY, state.theme);
-  }, [state.theme]);
+  const { syncUrl, readUrl } = useUrlSync();
 
-  const refreshChats = useCallback(async () => {
-    try {
-      const [chatRes, projRes] = await Promise.all([api.listChats(), api.listProjects()]);
-      setState((s) => ({
-        ...s,
-        chats: chatRes.chats,
-        projects: projRes.projects as unknown as ProjectSummary[],
-      }));
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) setConnected(false);
-    }
-  }, []);
+  const images = useImageWorkspace({
+    activeProjectId: state.activeProjectId,
+    activeChatId: state.activeChatId,
+    activeBranchId: state.activeBranchId,
+    connected,
+  });
 
   const stream = useRunStream({
     patch: (updater) => setState((s) => ({ ...s, ...updater(s) })),
@@ -295,38 +213,30 @@ export default function App() {
         setState((s) => ({ ...s, error: String(err) }));
       }
     },
-    [clearDeliberateModel, clearPickedSources, nav, streamCleanup, subscribeToRun],
+    [clearDeliberateModel, clearPickedSources, nav, streamCleanup, subscribeToRun, syncUrl],
   );
 
   useEffect(() => {
-    api
-      .health()
-      .then((h) => {
-        setState((s) => ({ ...s, bootstrapped: h.bootstrapped }));
-        setConnected(h.bootstrapped);
-        if (h.bootstrapped) {
-          void refreshChats();
-          void loadModelPicker();
-          void loadOwnerSettings();
-          const params = new URLSearchParams(window.location.search);
-          const urlProject = params.get("project");
-          const urlChat = params.get("chat");
-          const urlBranch = params.get("branch") ?? undefined;
-          if (urlProject) setState((s) => ({ ...s, activeProjectId: urlProject }));
-          if (urlChat) void loadChat(urlChat, urlBranch, false);
-        }
-      })
-      .catch(() => setConnected(false));
-  }, [refreshChats, loadModelPicker, loadOwnerSettings, loadChat]);
+    void bootstrap().then((bootstrapped) => {
+      if (bootstrapped) {
+        setState((s) => ({ ...s, bootstrapped: true }));
+        void refreshChats();
+        void loadModelPicker();
+        void loadOwnerSettings();
+        const { project, chat, branch } = readUrl();
+        if (project) setState((s) => ({ ...s, activeProjectId: project }));
+        if (chat) void loadChat(chat, branch ?? undefined, false);
+      }
+    });
+    // Run once: bootstrap is stable and these loaders are stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
-      const params = new URLSearchParams(window.location.search);
-      const urlProject = params.get("project");
-      const urlChat = params.get("chat");
-      const urlBranch = params.get("branch") ?? undefined;
-      setState((s) => ({ ...s, activeProjectId: urlProject }));
-      if (urlChat) void loadChat(urlChat, urlBranch, false);
+      const { project, chat, branch } = readUrl();
+      setState((s) => ({ ...s, activeProjectId: project }));
+      if (chat) void loadChat(chat, branch ?? undefined, false);
       else {
         nav.nextGeneration();
         streamCleanup.current?.();
@@ -336,7 +246,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [loadChat, nav, streamCleanup]);
+  }, [loadChat, nav, streamCleanup, readUrl]);
 
   useEffect(() => {
     if (state.runState === "idle" || state.runState === "running") return;
@@ -362,6 +272,17 @@ export default function App() {
 
   useEffect(() => () => streamCleanup.current?.(), [streamCleanup]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const patchState = useCallback(
     (updater: Parameters<typeof useTurnActions>[0]["patchState"] extends (u: infer U) => void ? U : never) => {
       setState((s) => ({ ...s, ...updater(s) }));
@@ -379,9 +300,9 @@ export default function App() {
     hasConnection,
     selectedModelRow,
     pickedSourceIds,
-    pendingImageSelections,
-    computeEffectiveAttachmentIds,
-    clearPendingImageSelections: useCallback(() => setPendingImageSelections([]), [setPendingImageSelections]),
+    pendingImageSelections: images.pendingImageSelections,
+    computeEffectiveAttachmentIds: images.computeEffectiveAttachmentIds,
+    clearPendingImageSelections: images.clearPendingImageSelections,
     lazyChatRef,
     getActiveRunId: useCallback(() => stateRef.current.activeRunId, []),
     nav,
@@ -420,6 +341,28 @@ export default function App() {
     }
   }, []);
 
+  const clearWorkspaceForViewSwitch = useCallback((nextProjectId: string | null) => {
+    nav.nextGeneration();
+    streamCleanup.current?.();
+    streamCleanup.current = null;
+    clearPickedSources();
+    lazyChatRef.current = null;
+    setState((s) => ({
+      ...s,
+      activeProjectId: nextProjectId,
+      activeChatId: null,
+      activeBranchId: null,
+      activeBranchModelRefId: null,
+      branches: [],
+      messages: [],
+      streamingMessageId: null,
+      streamingText: "",
+      activeRunId: null,
+      runState: "idle",
+      subagentActivity: [],
+    }));
+  }, [clearPickedSources, nav, streamCleanup]);
+
   if (connected === null) {
     return (
       <div className="empty-state">
@@ -433,14 +376,11 @@ export default function App() {
     return (
       <ConnectModelScreen
         onDone={() => {
-          setConnectDismissed(false);
+          reopenConnectScreen();
           void loadModelPicker();
           void refreshChats();
         }}
-        onSkip={() => {
-          setConnectDismissed(true);
-          localStorage.setItem("noesis-connect-dismissed", "1");
-        }}
+        onSkip={dismissConnectScreen}
       />
     );
   }
@@ -458,50 +398,14 @@ export default function App() {
         open={state.sidebarOpen}
         onSelect={(chatId) => void loadChat(chatId)}
         onSelectProject={(pid) => {
-          nav.nextGeneration();
-          streamCleanup.current?.();
-          streamCleanup.current = null;
-          clearPickedSources();
-          lazyChatRef.current = null;
-          setState((s) => ({
-            ...s,
-            activeProjectId: pid,
-            activeChatId: null,
-            activeBranchId: null,
-            activeBranchModelRefId: null,
-            branches: [],
-            messages: [],
-            streamingMessageId: null,
-            streamingText: "",
-            activeRunId: null,
-            runState: "idle",
-            subagentActivity: [],
-          }));
+          clearWorkspaceForViewSwitch(pid);
           syncUrl(null, null, pid);
         }}
         onCreateProject={async (input) => {
           const res = await api.createProject(input);
           await refreshChats();
           const pid = String(res.project["id"]);
-          nav.nextGeneration();
-          streamCleanup.current?.();
-          streamCleanup.current = null;
-          clearPickedSources();
-          lazyChatRef.current = null;
-          setState((s) => ({
-            ...s,
-            activeProjectId: pid,
-            activeChatId: null,
-            activeBranchId: null,
-            activeBranchModelRefId: null,
-            branches: [],
-            messages: [],
-            streamingMessageId: null,
-            streamingText: "",
-            activeRunId: null,
-            runState: "idle",
-            subagentActivity: [],
-          }));
+          clearWorkspaceForViewSwitch(pid);
           syncUrl(null, null, pid);
         }}
         onArchiveProject={async (pid, archived) => {
@@ -590,16 +494,16 @@ export default function App() {
         error={state.error}
         sidePanel={state.sidePanel}
         activeDocId={state.activeDocId}
-        theme={state.theme}
+        theme={theme}
         hasConnection={hasConnection}
         models={models}
         selectedModelId={selectedModelId}
         selectedModelRow={selectedModelRow}
         connectionNameById={connectionNameById}
-        savedImages={savedImages}
+        savedImages={images.savedImages}
         ownerSubagentsDefault={ownerSubagentsDefault}
-        pendingImageSelections={pendingImageSelections}
-        computeEffectiveAttachmentIds={computeEffectiveAttachmentIds}
+        pendingImageSelections={images.pendingImageSelections}
+        computeEffectiveAttachmentIds={images.computeEffectiveAttachmentIds}
         pickerFiles={pickerFiles}
         pickedSourceIds={pickedSourceIds}
         draftSeed={draftSeed}
@@ -607,16 +511,11 @@ export default function App() {
         onSelectModel={selectModel}
         onToggleSidePanel={(panel) => setState((s) => ({ ...s, sidePanel: s.sidePanel === panel ? null : panel }))}
         onCloseSidePanel={() => setState((s) => ({ ...s, sidePanel: null, activeDocId: null }))}
-        onCycleTheme={() =>
-          setState((s) => ({
-            ...s,
-            theme: s.theme === "system" ? "dark" : s.theme === "dark" ? "light" : "system",
-          }))
-        }
+        onCycleTheme={cycleTheme}
         onLoadChat={loadChat}
-        onOpenImage={(assetId) => setImageWorkspace({ mode: "inspect", assetId })}
-        onCreateImage={() => setImageWorkspace({ mode: "create", assetId: null })}
-        onRemoveImageSelection={(id) => setPendingImageSelections((prev) => prev.filter((s) => s.selectionId !== id))}
+        onOpenImage={images.openImage}
+        onCreateImage={images.openCreateImage}
+        onRemoveImageSelection={(id) => images.setPendingImageSelections((prev) => prev.filter((s) => s.selectionId !== id))}
         onTogglePickedSource={togglePickedSource}
         onOpenPicker={() => void loadPickerFiles()}
         onAttach={handleAttach}
@@ -654,39 +553,36 @@ export default function App() {
           { id: "temp-chat", label: "⏱ Temp chat", keywords: "temporary private ephemeral", run: () => void handleNewChat(true, null) },
           { id: "context", label: "Toggle Context", keywords: "inspector tokens preview", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "context" ? null : "context" })) },
           { id: "docs", label: "Toggle Docs", keywords: "documents deliverables", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "documents" ? null : "documents" })) },
-          { id: "create-image", label: "🖼 Create image", keywords: "generate draw picture", run: () => setImageWorkspace({ mode: "create", assetId: null }) },
+          { id: "create-image", label: "🖼 Create image", keywords: "generate draw picture", run: images.openCreateImage },
           { id: "settings", label: "Settings", keywords: "connections models preferences", run: () => setState((s) => ({ ...s, showSettings: true })) },
         ]}
       />
 
-      {imageWorkspace && (
+      {images.imageWorkspace && (
         <Suspense fallback={null}>
           <LazyImageWorkspace
-            mode={imageWorkspace.mode}
-            assetId={imageWorkspace.assetId}
+            mode={images.imageWorkspace.mode}
+            assetId={images.imageWorkspace.assetId}
             chatId={state.activeChatId}
             branchId={state.activeBranchId}
             projectId={state.activeProjectId}
             models={models}
             onAskAboutSelections={({ selections, promptSeed, assetChatId, assetBranchId }) => {
+              images.adoptSelections(selections, { assetChatId, assetBranchId });
               if (assetChatId && !state.activeChatId) {
-                const adoptedScope = `${state.activeProjectId ?? ""}|${assetChatId}|${assetBranchId ?? ""}`;
-                setSelectionsByScope((map) => ({ ...map, [adoptedScope]: selections }));
                 void loadChat(assetChatId, assetBranchId ?? undefined, true);
-              } else {
-                setPendingImageSelections(selections);
               }
               setDraftSeed({ text: promptSeed, seq: ++draftSeedSeq.current });
             }}
             onImageCreated={(info) => {
-              void refreshSavedImages();
+              void images.refreshSavedImages();
               void refreshChats();
               if (!state.activeChatId && info.chatId) {
                 void loadChat(info.chatId, info.branchId ?? undefined, true);
               }
             }}
             onOpenChat={(cid, bid) => void loadChat(cid, bid ?? undefined)}
-            onClose={() => setImageWorkspace(null)}
+            onClose={images.closeImageWorkspace}
           />
         </Suspense>
       )}

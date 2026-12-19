@@ -1,0 +1,76 @@
+import type { ValidatedEvidencePacket } from "./evidence-store.js";
+
+/**
+ * Deterministic user-facing report renderer for investigation runs.
+ * Machine-readable stage records stay in the database; this renders the
+ * durable assistant message with evidence and coverage limits. Extracted
+ * verbatim from `investigation.ts` — behavior-preserving extraction only.
+ */
+export function renderInvestigationAnswer(
+  workScope: "investigate" | "review" | "write",
+  parts: {
+    question: string;
+    evidenceJson: string[];
+    evidencePackets: ValidatedEvidencePacket[];
+    inaccessibleSources: string[];
+    coverageLimits: string[];
+    comparisonJson: string | null;
+    critiqueJson: string | null;
+    frameJson: string | null;
+    synthesisRaw?: string | null;
+    editsRaw?: string | null;
+  },
+  stopReason: string | null,
+  partial: boolean,
+): string {
+  const lines: string[] = [];
+  if (workScope === "review" && parts.critiqueJson) {
+    lines.push("## Independent review", "", "```json", parts.critiqueJson, "```");
+  } else if (workScope === "write") {
+    if (parts.synthesisRaw) {
+      try {
+        const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
+        if (synth.answer) lines.push(synth.answer, "");
+      } catch {
+        lines.push(parts.synthesisRaw, "");
+      }
+    }
+    if (parts.editsRaw) {
+      lines.push("## Exact edits", "", "```json", parts.editsRaw, "```", "");
+    }
+  } else if (parts.comparisonJson) {
+    lines.push("## Comparison", "", "```json", parts.comparisonJson, "```");
+    if (parts.synthesisRaw) {
+      try {
+        const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
+        if (synth.answer) lines.push("", synth.answer, "");
+      } catch {
+        /* keep comparison only */
+      }
+    }
+  }
+  if (parts.evidencePackets.length > 0) {
+    lines.push(
+      "",
+      "## Evidence",
+      "",
+      ...parts.evidencePackets.map((p) => `- \`${p.id}\` (${p.sourceLocator}): ${p.claim || p.excerpt.slice(0, 120)}`),
+    );
+  }
+  if (parts.inaccessibleSources.length > 0 || parts.coverageLimits.length > 0) {
+    lines.push("", "## Coverage limitations", "");
+    for (const src of parts.inaccessibleSources) {
+      lines.push(`- Inaccessible source: \`${src}\``);
+    }
+    for (const lim of parts.coverageLimits) {
+      lines.push(`- ${lim}`);
+    }
+  }
+  if (stopReason) {
+    lines.push("", `> Stopped: ${stopReason}${partial ? " (partial report from stored findings)" : ""}`);
+  }
+  if (lines.length === 0) {
+    lines.push("No supported answer could be produced within the authorized budget. See the run events for what was attempted.");
+  }
+  return lines.join("\n");
+}

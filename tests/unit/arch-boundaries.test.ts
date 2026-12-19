@@ -426,4 +426,65 @@ describe("architecture boundaries (§2.3)", () => {
     expect(existsSync(join(ROOT, "apps/web/src/components/Composer.tsx"))).toBe(false);
     expect(existsSync(join(ROOT, "apps/web/src/components/SettingsPanel.tsx"))).toBe(false);
   });
+
+  it("enforces decomposed image ownership, extracted investigation services, and App shell composition", () => {
+    // 1. Image SQL is owned by db/images.ts (ImageStore); image claim transactions live in
+    // conversations/image-claims.ts; routes/images.ts is a thin parser/authorizer/serializer.
+    for (const file of ["apps/server/src/db/images.ts", "apps/server/src/conversations/image-claims.ts", "apps/server/src/routes/images.ts"]) {
+      expect(existsSync(join(ROOT, file)), `${file} exists`).toBe(true);
+    }
+    const imageRoutesSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/routes/images.ts"), "utf8"));
+    // The registrar constructs its store once at registration; handlers must not
+    // construct stores or run ad-hoc image SQL inline.
+    expect(imageRoutesSrc.match(/new\s+ImageStore\s*\(/g)?.length ?? 0).toBe(1);
+    expect(imageRoutesSrc).not.toMatch(/images\.\w+\s*\.\s*prepare|db\.prepare[\s\S]{0,120}image_(assets|revisions|selections)/);
+    const imageStoreSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/db/images.ts"), "utf8"));
+    expect(imageStoreSrc).toMatch(/\.prepare\s*\(/, "db/images.ts owns image SQL");
+    // Route layer may keep only non-persisting capability lookups; all image_assets/revisions/selections
+    // SQL statements live in the store.
+    expect(imageRoutesSrc).not.toMatch(/image_(assets|revisions|selections)/);
+
+    // 2. Investigation is decomposed: material gathering + evidence validation in evidence-store.ts,
+    // stage planning in investigation-plan.ts, report rendering in investigation-report.ts; the loop
+    // file itself owns no evidence SQL or renderer.
+    for (const file of ["apps/server/src/runs/evidence-store.ts", "apps/server/src/runs/investigation-plan.ts", "apps/server/src/runs/investigation-report.ts"]) {
+      expect(existsSync(join(ROOT, file)), `${file} exists`).toBe(true);
+    }
+    const invSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/runs/investigation.ts"), "utf8"));
+    expect(invSrc).not.toMatch(/function (gatherFrozenMaterial|buildStageInput|validateFrozenEvidence|renderInvestigationAnswer|gatherPriorBranchHistory)\b/);
+    const evidenceSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/runs/evidence-store.ts"), "utf8"));
+    expect(evidenceSrc).toMatch(/persistEvidence\(/, "evidence-store.ts owns durable evidence persistence");
+
+    // 3. Sources/MCP split by responsibility: MCP server + OAuth routes in mcp-servers.ts,
+    // sources/attachments/evidence in sources-mcp.ts — each registrar owns only its endpoints.
+    const mcpRegistrarSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/routes/mcp-servers.ts"), "utf8"));
+    const sourcesRegistrarSrc = stripComments(readFileSync(join(ROOT, "apps/server/src/routes/sources-mcp.ts"), "utf8"));
+    for (const endpoint of [/\/api\/v1\/mcp\/servers/, /\/api\/v1\/mcp\/tools\/call/]) {
+      expect(mcpRegistrarSrc.match(new RegExp(endpoint.source, "g"))?.length ?? 0).toBeGreaterThan(0);
+      expect(sourcesRegistrarSrc.match(new RegExp(endpoint.source, "g"))?.length ?? 0).toBe(0);
+    }
+    expect(sourcesRegistrarSrc.match(/\/api\/v1\/sources/g)?.length ?? 0).toBeGreaterThan(0);
+
+    // 4. Frontend: session/theme/image-journey state extracted from the shell; App.tsx is
+    // composition only — no direct API calls for those concerns and no theme/image state inline.
+    const appSrc = stripComments(readFileSync(join(ROOT, "apps/web/src/App.tsx"), "utf8"));
+    for (const file of ["apps/web/src/hooks/useSession.ts", "apps/web/src/hooks/useTheme.ts", "apps/web/src/features/images/useImageWorkspace.ts"]) {
+      expect(existsSync(join(ROOT, file)), `${file} exists`).toBe(true);
+    }
+    expect(appSrc).not.toMatch(/noesis-theme/);
+    expect(appSrc).not.toMatch(/selectionsByScope/);
+    expect(appSrc).not.toMatch(/noesis-connect-dismissed/);
+
+    // 5. Domain stores never import route modules (dependency direction: routes -> domain only).
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src/db"))) {
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        expect(spec.includes("/routes/"), `${relative(ROOT, file)} must not import routes`).toBe(false);
+      }
+    }
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src/conversations"))) {
+      for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {
+        expect(spec.includes("/routes/"), `${relative(ROOT, file)} must not import routes`).toBe(false);
+      }
+    }
+  });
 });

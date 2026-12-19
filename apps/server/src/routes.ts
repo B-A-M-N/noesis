@@ -11,6 +11,7 @@ import { registerContextRoutes } from "./routes/context.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerConnectionRoutes } from "./routes/connections.js";
 import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
+import { registerMcpRoutes } from "./routes/mcp-servers.js";
 import { registerDocumentRoutes } from "./routes/documents.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
 import { registerImageRoutes } from "./routes/images.js";
@@ -57,6 +58,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerRunRoutes(app, ctx, repo);
   registerConnectionRoutes(app, ctx, repo);
   registerSourcesAndMcpRoutes(app, ctx);
+  registerMcpRoutes(app, ctx);
   registerDocumentRoutes(app, ctx);
   registerProjectAndMemoryRoutes(app, ctx);
   registerImageRoutes(app, ctx, repo, currentUser);
