@@ -5,6 +5,16 @@ import { boundedHeadTail, type MaterialFile, type ValidatedEvidencePacket } from
 export interface RemoteReadMeta {
   /** §4.2: authorized server identity the read resolved to (peer grouping). */
   serverId: string;
+  /** §4.2: the advertised tool name (raw name) that produced this receipt. */
+  toolName: string;
+  /**
+   * §4.2: canonical JSON of the stable (non-pagination) tool arguments —
+   * everything except known pagination fields (offset/nextOffset/cursor/
+   * page/limit when it sizes a page). Different stable arguments are a
+   * different resource and can neither close another read's continuation nor
+   * share its chain.
+   */
+  resourceArgsKey: string;
   /** §4.2: requested page offset for this read (0 = first page). */
   requestedOffset: number;
   /** §4.2: originating tool call id, tying the receipt to one execution. */
@@ -17,6 +27,39 @@ export interface RemoteReadMeta {
 
 export interface RemoteReceipt extends MaterialFile {
   readMeta: RemoteReadMeta;
+}
+
+/** Pagination-ish argument keys stripped before computing a resource identity. */
+const PAGINATION_ARG_KEYS = new Set(["offset", "nextOffset", "cursor", "page", "limit"]);
+
+/** Canonical JSON of the non-pagination (stable) arguments of one tool call. */
+export function stableResourceArgs(args: Record<string, unknown>): string {
+  const stable: Record<string, unknown> = {};
+  for (const k of Object.keys(args).sort()) {
+    if (!PAGINATION_ARG_KEYS.has(k)) stable[k] = args[k];
+  }
+  return JSON.stringify(stable);
+}
+
+/**
+ * §4.2: resource identity for one authorized read — the tuple that must match
+ * for two receipts to participate in the same pagination chain. Includes the
+ * authorized server, the advertised tool name and every stable (non-
+ * pagination) argument. Raw argument values stay private: never rendered,
+ * never logged, never part of user-facing text.
+ */
+export function readResourceKey(input: {
+  sourceId: string | null;
+  versionId: string | null;
+  serverId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}): string {
+  const stable: Record<string, unknown> = {};
+  for (const k of Object.keys(input.args).sort()) {
+    if (!PAGINATION_ARG_KEYS.has(k)) stable[k] = input.args[k];
+  }
+  return JSON.stringify([input.sourceId ?? "", input.versionId ?? "", input.serverId, input.toolName, stable]);
 }
 
 /** Message shape the history reader consumes from the conversation store. */

@@ -120,6 +120,101 @@ export class RunStore {
     return result.changes > 0;
   }
 
+  /**
+   * Recover one expired-lease root run conditionally. Rechecks, inside the
+   * finalize transaction, that the run is still a running non-child with the
+   * exact observed owner/generation and a lease that is still expired at the
+   * cutoff. A renewed lease, a replacement claim (new generation or owner), or
+   * a concurrent terminal makes this a no-op. On success the run, its
+   * dispatched attempt, the assistant placeholder and the terminal event are
+   * written in one transaction (no replay, no redispatch).
+   */
+  recoverExpiredRoot(input: {
+    runId: string;
+    owner: string;
+    fencingGeneration: number;
+    cutoffMs: number;
+    nowMs: number;
+    error: string;
+    imageError?: string;
+  }): { ok: true } | { ok: false; reason: "replaced" | "renewed" | "not_applicable" } {
+    const tx = this.db.transaction(() => {
+      const run = this.getRun(input.runId);
+      if (!run) return { ok: false as const, reason: "not_applicable" as const };
+      if (run.state !== "running" || run.parent_run_id != null) {
+        return { ok: false as const, reason: "not_applicable" as const };
+      }
+      if (run.lease_owner !== input.owner || run.fencing_generation !== input.fencingGeneration) {
+        return { ok: false as const, reason: "replaced" as const };
+      }
+      if (run.lease_expires_at === null || run.lease_expires_at >= input.cutoffMs) {
+        return { ok: false as const, reason: "renewed" as const };
+      }
+      // 1. Fenced, conditionally authorized run write (owner/generation/lease checked again inside).
+      // Image rows keep their specific outcome-unknown error text.
+      const upd = this.db
+        .prepare(
+          `UPDATE runs SET state = 'failed', state_version = state_version + 1,
+           error = CASE
+             WHEN (? IS NOT NULL AND json_extract(frozen_input_json, '$.operation') IN ('image_generate','image_edit'))
+               THEN ? ELSE ? END,
+           finished_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state = 'running' AND parent_run_id IS NULL
+             AND lease_owner = ? AND fencing_generation = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+        )
+        .run(
+          input.imageError ?? null,
+          input.imageError ?? null,
+          input.error,
+          new Date(input.nowMs).toISOString(),
+          input.runId,
+          input.owner,
+          input.fencingGeneration,
+          input.cutoffMs,
+        );
+      if (upd.changes !== 1) return { ok: false as const, reason: "replaced" as const };
+      // 2. Attempts that were still dispatched under this exact lease become
+      // uncertain; never replayed, never re-marked after a receipt.
+      this.db
+        .prepare(
+          `UPDATE attempts SET state = 'uncertain', outcome_unknown = 1
+           WHERE run_id = ? AND state = 'dispatched' AND outcome_unknown = 0 AND received_at IS NULL`,
+        )
+        .run(input.runId);
+      // 3. Assistant placeholder: never a dangling streaming message.
+      const assistantId = run.assistant_message_id ?? null;
+      if (assistantId) {
+        this.db
+          .prepare(
+            `UPDATE messages SET status = CASE WHEN content != '' THEN 'partial' ELSE 'failed' END
+             WHERE id = ? AND status = 'streaming'`,
+          )
+          .run(assistantId);
+      } else {
+        const fallback = this.db
+          .prepare(
+            `SELECT id, content FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(run.branch_id) as { id: string; content: string } | undefined;
+        if (fallback) {
+          this.db
+            .prepare("UPDATE messages SET status = CASE WHEN content != '' THEN 'partial' ELSE 'failed' END WHERE id = ?")
+            .run(fallback.id);
+        }
+      }
+      // 4. Exactly one authoritative terminal (appendEventAuto dedupes).
+      this.appendEventAuto(input.runId, "terminal", {
+        state: "failed",
+        reason: input.error,
+        ...(assistantId ? { finalMessageId: assistantId } : {}),
+      });
+      return { ok: true as const };
+    });
+    return tx();
+  }
+
   finalizeRunFenced(input: {
     runId: string;
     state: "completed" | "partial" | "failed" | "cancelled";

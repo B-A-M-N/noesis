@@ -33,6 +33,36 @@ export interface ResolveModelEffortInput {
   evidenceInScope?: boolean;
 }
 
+/**
+ * One shared read for the stored reasoning-effort preference, used by turn
+ * acceptance, continue and regenerate. Most specific scope wins:
+ * chat → exact model (connection and model both match — no wildcard via a
+ * missing ID) → user. Only non-null efforts are returned; a cleared
+ * preference contributes nothing and resolution falls through to the adapter
+ * default. Callers still apply frozen per-turn intent first.
+ */
+export function lookupEffortPreference(
+  db: Database.Database,
+  input: { userId: string; chatId: string | null; connectionId: string | null; modelId: string | null },
+): EffortRequest | null {
+  const row = db
+    .prepare(
+      `SELECT effort FROM effort_preferences
+       WHERE user_id = ? AND effort IS NOT NULL
+         AND (
+           (scope = 'chat' AND chat_id = ?)
+           OR (scope = 'model' AND connection_id IS NOT NULL AND connection_id = ? AND model_id IS NOT NULL AND model_id = ?)
+           OR scope = 'user'
+         )
+       ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
+       LIMIT 1`,
+    )
+    .get(input.userId, input.chatId, input.connectionId, input.modelId) as
+    | { effort: string }
+    | undefined;
+  return row ? (row.effort as EffortRequest) : null;
+}
+
 export type ResolveModelEffortResult =
   | {
       ok: true;

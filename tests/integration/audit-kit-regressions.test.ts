@@ -87,7 +87,15 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         const events = (handles.db.prepare("SELECT type FROM events WHERE run_id = ?").all(runId) as Array<{ type: string }>).map(
           (e) => e.type,
         );
-        return { state: row.state, events, wire: requests.slice() };
+        const evRows = (handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'terminal'").all(runId) as Array<{ payload_json: string }>);
+        let answer = "";
+        const runRow = handles.db.prepare("SELECT chat_id, branch_id, frozen_input_json FROM runs WHERE id = ?").get(runId) as { chat_id: string; branch_id: string } | undefined;
+        if (runRow) {
+          const last = handles.db.prepare("SELECT content FROM messages WHERE chat_id = ? AND branch_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1").get(runRow.chat_id, runRow.branch_id) as { content?: string } | undefined;
+          answer = last?.content ?? "";
+        }
+        void evRows;
+        return { state: row.state, events, wire: requests.slice(), answer };
       }
       await new Promise((r) => setTimeout(r, 35));
     }
@@ -137,8 +145,30 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         } else if (b["method"] === "tools/call") {
           reads.push(b["params"]);
           const args = ((b["params"] as { arguments?: { path?: string; offset?: number } })?.arguments ?? {}) as { path?: string; offset?: number };
-          const onPagedServer = req.url === "/mcp/b";
-          if ((globalThis as { __pagedMcp?: boolean }).__pagedMcp === true && args.path === "remote.ts" && onPagedServer) {
+          const chainScen = (globalThis as { __chainScenario?: string | undefined }).__chainScenario;
+          if (chainScen === "three") {
+            // Three contiguous terminal pages of one resource.
+            const off = args.offset ?? 1;
+            const texts = [policyRemoteMarker, policyPageTwoB, "CHAIN_PAGE_THREE_911"];
+            result = {
+              content: [{ type: "text", text: texts[off - 1] ?? "" }],
+              structuredContent: {
+                truncated: off < 3,
+                returnedLines: 1,
+                nextOffset: off < 3 ? off + 1 : null,
+                receipt: "STRUCTURED_711",
+              },
+            };
+          } else if (chainScen === "tools" || chainScen === "refs") {
+            // Page 1 (offset 1) of read/dev is truncated; whatever the second
+            // call is (grep or read with ref=prod), it serves a page that can
+            // never close the first read's continuation in identity terms.
+            const first = (args.offset ?? 1) === 1;
+            result = {
+              content: [{ type: "text", text: first ? policyRemoteMarker : policyPageTwoB }],
+              structuredContent: { truncated: first, returnedLines: 1, nextOffset: first ? 2 : null, receipt: "STRUCTURED_711" },
+            };
+          } else if ((globalThis as { __pagedMcp?: boolean }).__pagedMcp === true && args.path === "remote.ts" && req.url === "/mcp/b") {
             // Peer B's two-page resource: page 1 = policyRemoteMarker, page 2 =
             // policyPageTwoB (unique to B), second page terminal.
             const page = (args.offset ?? 1) === 1;
@@ -193,6 +223,60 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         }
         const evPacket = {
           evidence: [{ sourceLocator: "remote.ts", excerpt: policyPageTwoB, claim: "peer B page two", claimType: "observation", supportsOrConflicts: "supports" }],
+          inaccessibleSources: [],
+          coverageLimits: [],
+        };
+        content = JSON.stringify(
+          /frame engineering/.test(sys)
+            ? { ...frame }
+            : /choose discriminating/.test(sys)
+              ? { checks: [] }
+              : /extract evidence/.test(sys)
+                ? evPacket
+                : /compare viable/.test(sys)
+                  ? comparison
+                  : /review independently/.test(sys)
+                    ? critique
+                    : /synthesize a final/.test(sys)
+                      ? synthesis
+                      : { edits: [] },
+        );
+      } else if (mode === "pagedchain") {
+        // §4.2/§4.3 chain-identity scenarios driven by __chainScenario:
+        // - "three": three contiguous pages, all terminal after page 3.
+        // - "tools": page 1 read truncated; frame then issues grep (same
+        //   peer/path) for "page 2" — a different tool must not close the read.
+        // - "refs": page 1 read dev truncated; second read carries ref=prod —
+        //   different stable args must not close the dev read.
+        const sys = (b["messages"] as Array<{ role: string; content: string }>)
+          .filter((m) => m.role === "system")
+          .map((m) => m.content)
+          .join(" ");
+        const toolMsgs = (b["messages"] as Array<{ role: string }>).filter((m) => m.role === "tool").length;
+        const scen = (globalThis as { __chainScenario?: string }).__chainScenario ?? "three";
+        const maxCalls = scen === "three" ? 3 : 2;
+        if (/frame engineering/.test(sys) && toolMsgs < maxCalls) {
+          const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+          const suffix = scen === "tools" && toolMsgs === 1 ? ":grep" : ":read";
+          const alias =
+            ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).find(
+              (t) => t.function?.name?.endsWith(suffix),
+            )?.function?.name ?? "read";
+          const args: Record<string, unknown> = { path: "remote.ts", limit: 1, offset: toolMsgs + 1 };
+          if (scen === "refs" && toolMsgs === 1) args["ref"] = "prod";
+          const call = {
+            index: 0,
+            id: `call_chain_${toolMsgs + 1}`,
+            type: "function",
+            function: { name: alias, arguments: JSON.stringify(args) },
+          };
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(ev({ tool_calls: [call] }, null) + ev({}, "tool_calls") + "data: [DONE]\n\n");
+          return;
+        }
+        const evPacket = {
+          evidence: scen === "three" ? [{ sourceLocator: "remote.ts", excerpt: policyPageTwoB, claim: "page two", claimType: "observation", supportsOrConflicts: "supports" }] : [],
           inaccessibleSources: [],
           coverageLimits: [],
         };
@@ -418,6 +502,56 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     );
     expect(wrongPeer.state).toBe("partial");
     expect(evidenceCount(wrongPeer.runId)).toBe(0);
+  });
+
+  it("5f38969 chain identity: three-page terminal control, tool/ref changes cannot close, warning names the file", async () => {
+    const { connection } = await api("connections", {
+      name: "Fake3",
+      kind: "chat_completions",
+      baseUrl: `${base}/v1`,
+      modelIds: ["fixture"],
+      defaultModelId: "fixture",
+    });
+    const { chat } = await api("chats", { title: "Chain" });
+
+    const chainRun = async (scenario: string) => {
+      (globalThis as { __chainScenario?: string }).__chainScenario = scenario;
+      mode = "pagedchain";
+      requests.length = 0;
+      const { runId } = await api(`chats/${chat.id}/turns`, {
+        text: "Read all lines of remote.ts using pagination and quote only observed text.",
+        workScope: "investigate",
+        detail: "comprehensive",
+        connectionId: connection.id,
+        modelId: "fixture",
+        sourceScopeIds: [],
+        idempotencyKey: randomUUID(),
+      });
+      const outcome = await waitRun(runId);
+      (globalThis as { __chainScenario?: string }).__chainScenario = undefined;
+      mode = "chat";
+      return outcome;
+    };
+
+    // Positive control: a valid three-page terminal chain closes → completed,
+    // and the page-two-only excerpt is accepted.
+    const three = await chainRun("three");
+    expect(three.state).toBe("completed");
+    expect(three.events.filter((t) => t === "evidence.added").length).toBe(1);
+
+    // A grep result on the same peer/path cannot close a read's continuation.
+    const tools = await chainRun("tools");
+    expect(tools.state).toBe("partial");
+    expect(tools.answer).toContain("remote.ts");
+    expect(tools.answer).toContain("remainder");
+
+    // A different ref (stable argument) cannot close the dev read either.
+    const refs = await chainRun("refs");
+    expect(refs.state).toBe("partial");
+    expect(refs.answer).toContain("remote.ts");
+
+    // Resource keys never leak into user-facing text.
+    expect(tools.answer.includes("\u0000")).toBe(false);
   });
   it("differentiates Chat Brief vs Comprehensive and fixes Review/Investigate/Write evidence, tail, retry, cap, partial, and edit array", async () => {
     const { connection } = await api("connections", {

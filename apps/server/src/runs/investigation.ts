@@ -14,7 +14,41 @@ import {
   validateFrozenEvidence,
   type ValidatedEvidencePacket,
 } from "./evidence-store.js";
-import { buildStageInput, gatherPriorBranchHistory, type RemoteReceipt } from "./investigation-plan.js";
+import {
+  buildStageInput,
+  gatherPriorBranchHistory,
+  readResourceKey,
+  stableResourceArgs,
+  type RemoteReceipt,
+} from "./investigation-plan.js";
+
+/**
+ * Prove that joining page segments with "\n" reproduces line-exact source
+ * text: every page must end exactly where the next begins (contiguous
+ * returnedLines tiling) and the peer must have chained its own nextOffset
+ * through the whole set — the tool contract's own continuity statement.
+ * Without that, separator semantics are unknown and segments stay separate.
+ */
+function terminatesAtLineBoundary(ordered: RemoteReceipt[]): boolean {
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1]!;
+    const cur = ordered[i]!;
+    const prevEnd =
+      prev.readMeta.returnedLines != null ? prev.readMeta.requestedOffset + prev.readMeta.returnedLines : null;
+    if (prev.readMeta.nextOffset !== prevEnd || cur.readMeta.requestedOffset !== prevEnd) return false;
+  }
+  return true;
+}
+
+/** Parse a stored canonical stable-args JSON string; malformed input yields a marker object. */
+function safeParseArgs(raw: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return v != null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { __malformed: true };
+  } catch {
+    return { __malformed: true };
+  }
+}
 import { renderInvestigationAnswer, formatCoverageSummary } from "./investigation-report.js";
 
 export type { MaterialFile, ValidatedEvidencePacket } from "./evidence-store.js";
@@ -230,20 +264,26 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         frameJson = result.raw;
         break;
       case "evidence": {
-        // §4.3: group receipt pages by resource identity (same source/version/
-        // path) and merge only PROVEN pagination chains — pages of one resource
-        // whose offsets tile contiguously from 0 without gaps. Their contents
-        // concatenate in offset order so a quote from any covered segment
-        // validates against the merged material; distinct executions, unrelated
-        // peers, or overlapping/gapped chains stay separate entries (never
-        // concatenated to manufacture a match).
+        // §4.3: group receipt pages by full resource identity (source/version/
+        // peer/tool/stable-args) and merge only PROVEN pagination chains whose
+        // separator semantics are known. Contiguous offsets tile a chain, but
+        // tiling alone does NOT prove that concatenating page contents
+        // reproduces the source: tools that omit line terminators make a
+        // direct join invent a line that never existed. Without contract proof
+        // of exact continuity and separator semantics, the original segments
+        // stay separate — a quote must match within one returned segment, and
+        // an excerpt unique to a later page still validates. Distinct peers,
+        // tools, refs or overlapping/gapped chains never corroborate.
         const mergeChainedReceipts = (receipts: RemoteReceipt[]): RemoteReceipt[] => {
           const groups = new Map<string, RemoteReceipt[]>();
           for (const r of receipts) {
-            // Peer identity is part of the resource key: two different servers
-            // reading the "same" path are different resources and can never
-            // corroborate each other or share a pagination chain.
-            const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${r.readMeta.serverId}\u0000${r.path}`;
+            const key = readResourceKey({
+              sourceId: r.sourceId,
+              versionId: r.versionId,
+              serverId: r.readMeta.serverId,
+              toolName: r.readMeta.toolName,
+              args: safeParseArgs(r.readMeta.resourceArgsKey),
+            });
             const list = groups.get(key) ?? [];
             list.push(r);
             groups.set(key, list);
@@ -255,9 +295,6 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
               continue;
             }
             const ordered = [...list].sort((a, b) => a.readMeta.requestedOffset - b.readMeta.requestedOffset);
-            // Contiguity among the pages actually read is what proves one chain;
-            // coverage-from-zero is a separate §4.4 coverage question and must
-            // not gate quote identity.
             let tiled = true;
             for (let i = 1; i < ordered.length; i++) {
               const prev = ordered[i - 1]!;
@@ -270,16 +307,16 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
               }
             }
             // Same execution = same run-stage receipt stream (already run-scoped)
-            // plus a provable contiguous read chain; callIds differ per tool
-            // round inside one stage, so equality is not required for pages the
-            // peer itself chained. Distinct tools or peers would produce
-            // different paths/identities and fail the group key.
-            if (tiled) {
+            // plus a provable contiguous read chain AND known separator
+            // semantics (every page declares returnedLines; the join boundary
+            // is a line boundary the peer proved by chaining nextOffset).
+            const allLinesKnown = ordered.every((r) => r.readMeta.returnedLines != null);
+            if (tiled && allLinesKnown && ordered.length > 1 && terminatesAtLineBoundary(ordered)) {
               const first = ordered[0]!;
               const last = ordered[ordered.length - 1]!;
               merged.push({
                 ...first,
-                content: ordered.map((r) => r.content).join(""),
+                content: ordered.map((r) => r.content).join("\n"),
                 readMeta: {
                   ...first.readMeta,
                   peerTruncated: last.readMeta.peerTruncated,
@@ -384,42 +421,69 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   // stays an unresolved coverage limit. Host-window cuts alone stay silent.
   if (stopReason !== "cancelled") {
     type Page = { receipt: RemoteReceipt; start: number | null; end: number | null; truncated: boolean };
-    // Group by resource identity (source/version/peer/path). Pages of one
-    // resource read in one run-stage stream chain across tool rounds; a page
-    // served by a different authorized peer is a different resource and can
-    // neither close another peer's continuation nor share its chain.
+    // Group by resource identity (source/version/peer/tool/stable-args). Pages
+    // of one resource read in one run-stage stream chain across tool rounds;
+    // a page served by a different peer, produced by a different tool, or
+    // carrying different stable arguments (e.g. a different ref) is a
+    // different resource and can neither close another read's continuation
+    // nor share its chain. The path for user-facing text comes from the
+    // receipt, never from parsing an internal group key.
     const groups = new Map<string, Page[]>();
     for (const r of remoteReceipts) {
       const m = r.readMeta;
-      const key = `${r.sourceId ?? ""}\u0000${r.versionId ?? ""}\u0000${m.serverId}\u0000${r.path}`;
+      const key = readResourceKey({
+        sourceId: r.sourceId,
+        versionId: r.versionId,
+        serverId: m.serverId,
+        toolName: m.toolName,
+        args: safeParseArgs(m.resourceArgsKey),
+      });
       const start = m.returnedLines != null && m.requestedOffset >= 0 ? m.requestedOffset : null;
       const end = start != null && m.returnedLines != null ? start + m.returnedLines : null;
       const list = groups.get(key) ?? [];
       list.push({ receipt: r, start, end, truncated: m.peerTruncated || m.hostTruncated });
       groups.set(key, list);
     }
-    for (const [key, pages] of groups) {
-      const path = key.split("\u0000")[2];
-      const firstTruncated = pages.find((p) => p.receipt.readMeta.peerTruncated);
-      if (!firstTruncated) continue; // only peer-truncation creates a continuation duty
-      const next = firstTruncated.receipt.readMeta.nextOffset;
-      if (next == null) {
-        // Truncated but the peer advertised no continuation position: unknown
-        // semantics — cannot prove coverage.
-        const msg = `Authorized tool read of ${path} was truncated and advertised no continuation position; coverage of the remainder is unknown.`;
-        if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-        partial = true;
-        stopReason = stopReason ?? `Tool read truncated for ${path}`;
-        continue;
-      }
-      // Continuation closed iff some page in this chain STARTS exactly at the
-      // advertised next position (a matching authorized response covers it).
-      const covered = pages.some((p) => p.start === next);
-      if (!covered) {
-        const msg = `Authorized tool read of ${path} returned truncated content (returnedLines=${firstTruncated.receipt.readMeta.returnedLines ?? "unknown"}, nextOffset=${next}); the remainder was not fetched in this run.`;
-        if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-        partial = true;
-        stopReason = stopReason ?? `Tool read truncated for ${path}`;
+    for (const [, pages] of groups) {
+      const path = pages[0]?.receipt.path ?? "unknown source";
+      // Each truncated receipt carries its own continuation duty. A later
+      // receipt for another operation can never close an earlier obligation.
+      for (const page of pages) {
+        if (!page.receipt.readMeta.peerTruncated) continue;
+        const next = page.receipt.readMeta.nextOffset;
+        if (next == null) {
+          // Truncated but the peer advertised no continuation position: unknown
+          // semantics — cannot prove coverage.
+          const msg = `Authorized tool read of ${path} was truncated and advertised no continuation position; coverage of the remainder is unknown.`;
+          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+          partial = true;
+          stopReason = stopReason ?? `Tool read truncated for ${path}`;
+          continue;
+        }
+        // The advertised position is covered only when a compatible page in
+        // this chain STARTS exactly there. Follow that page's own continuation
+        // transitively: page two advertising page three keeps the run partial
+        // until page three is actually read.
+        let expected: number | null = next;
+        const seen = new Set<number>();
+        let resolved = false;
+        while (expected != null && !seen.has(expected)) {
+          seen.add(expected);
+          const covering = pages.find((p) => p.start === expected);
+          if (!covering) break;
+          resolved = !covering.receipt.readMeta.peerTruncated;
+          expected = covering.receipt.readMeta.nextOffset;
+        }
+        if (expected != null && seen.has(expected)) {
+          // Cursor cycle: unknown semantics — cannot prove coverage.
+          resolved = false;
+        }
+        if (!resolved) {
+          const msg = `Authorized tool read of ${path} returned truncated content (returnedLines=${page.receipt.readMeta.returnedLines ?? "unknown"}, nextOffset=${next}); the remainder was not fetched in this run.`;
+          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
+          partial = true;
+          stopReason = stopReason ?? `Tool read truncated for ${path}`;
+        }
       }
       // Chain closed: no coverage limit; the continuation was actually read.
     }
@@ -650,6 +714,8 @@ async function runStage(params: {
               // (different tool rounds/stages) never corroborate each other.
               readMeta: {
                 serverId: toolRes.serverId ?? "",
+                toolName: tc.name,
+                resourceArgsKey: stableResourceArgs(parsedArgs.ok ? parsedArgs.value : { __malformed_raw: tc.args.slice(0, 500) }),
                 peerTruncated: toolRes.peerTruncated === true,
                 hostTruncated: toolRes.hostTruncated === true,
                 returnedLines: toolRes.returnedLines ?? null,

@@ -65,7 +65,11 @@ test discovery is glob-based, so new files under `tests/unit` and
 
 ## Reproducible failures
 
-- None currently. All smoke tests pass.
+- None currently: all offline gates (unit, integration, e2e, performance,
+  restore) pass. Known policy open point (deliberate, not a failing test):
+  an authorized read whose scope cannot be established (e.g. a free-text
+  first-line-only request) keeps the conservative `partial` outcome with a
+  coverage disclosure instead of claiming completion.
 
 ## Remediation round (2026-12-17, spec audit)
 

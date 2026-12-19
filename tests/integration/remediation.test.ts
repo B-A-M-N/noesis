@@ -5,7 +5,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { RunWorker } from "../../apps/server/src/worker.js";
+import { Repository } from "../../apps/server/src/db/repository.js";
 
 /** The server issues a one-time setup secret into its data dir at startup. */
 function issuedSetupSecret(dataDir: string): string {
@@ -454,6 +456,84 @@ describe("F6: crashed worker leaves durable recovery, not a zombie", () => {
     // Control run: with no reachable provider it fails fast, but it must NOT stay queued.
     await waitForRunTerminal(runB, 15_000);
   });
+
+  it("stale recovery is a no-op after a replacement claim (new generation survives)", async () => {
+    const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-replacement");
+    const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+    // A second worker (the real store, same semantics as production claimRun)
+    // takes over with a fresh lease and bumps the fencing generation to 2.
+    const second = new Repository(handles.db);
+    expect(second.runs.claimRun(runId, "replacement", 60_000)).toBe(true);
+    // The stale recovery pass observes generation 1; it must not touch the row.
+    new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+    const run = handles.db.prepare("SELECT state, lease_owner, fencing_generation FROM runs WHERE id = ?").get(runId) as { state: string; lease_owner: string; fencing_generation: number };
+    expect(run.state).toBe("running");
+    expect(run.lease_owner).toBe("replacement");
+    expect(run.fencing_generation).toBe(2);
+    // No terminal published for a live generation.
+    const terminals = handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number };
+    expect(terminals.n).toBe(0);
+    // No attempt was marked uncertain by the stale pass.
+    const attempt = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1").get(runId) as { state: string; outcome_unknown: number };
+    expect(attempt.state).toBe("dispatched");
+    expect(attempt.outcome_unknown).toBe(0);
+  });
+
+  it("renewed lease makes recovery a no-op; same-generation renewal wins", async () => {
+    const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-renewal");
+    const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+    const repo = new Repository(handles.db);
+    // Original owner renews the expired lease before the recovery pass runs.
+    expect(repo.runs.renewLease(runId, "dead_worker", 60_000)).toBe(true);
+    new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 }).recoverExpired();
+    const run = handles.db.prepare("SELECT state, lease_owner FROM runs WHERE id = ?").get(runId) as { state: string; lease_owner: string };
+    expect(run.state).toBe("running");
+    expect(run.lease_owner).toBe("dead_worker");
+    expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n).toBe(0);
+  });
+
+  it("two recovery passes publish exactly one terminal; late original completion cannot double-finalize", async () => {
+    const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-twice");
+    const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+    const worker = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 });
+    worker.recoverExpired();
+    worker.recoverExpired();
+    const run = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string };
+    expect(run.state).toBe("failed");
+    expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n).toBe(1);
+    // Late completion from the original worker is fenced out: run stays failed, one terminal.
+    const repo = new Repository(handles.db);
+    const fenced = repo.runs.finalizeRunFenced({
+      runId,
+      state: "completed",
+      leaseOwner: "dead_worker",
+      fencingGeneration: 1,
+      nowMs: Date.now() + 1000,
+    });
+    expect(fenced.ok).toBe(false);
+    expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number }).n).toBe(1);
+  });
+
+  it("recovered chat assistant message is terminal (partial or failed), never streaming", async () => {
+    const { chatId, branchId, connectionId } = await setupChatWithConnection("zombie-message");
+    const runId = await insertCrashedRunningRun(chatId, branchId, connectionId);
+    // Give the run an assistant placeholder with partial streamed text.
+    const assistantId = `msg_${Date.now()}_p_${randomUUID().slice(0, 8)}`;
+    handles.db
+      .prepare(
+        `INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, created_at)
+         VALUES (?, ?, ?, NULL, 'assistant', 'Partial streamed answer text', 'streaming', ?)`,
+      )
+      .run(assistantId, chatId, branchId, new Date().toISOString());
+    handles.db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantId, runId);
+    const worker = new RunWorker({ db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs }, { pollMs: 60_000 });
+    worker.recoverExpired();
+    const final = handles.db.prepare("SELECT status FROM messages WHERE id = ?").get(assistantId) as { status: string };
+    expect(["partial", "failed"]).toContain(final.status);
+    // Reopened chat shows no streaming assistant message.
+    const streaming = handles.db.prepare("SELECT count(*) AS n FROM messages WHERE chat_id = ? AND role = 'assistant' AND status = 'streaming'").get(chatId) as { n: number };
+    expect(streaming.n).toBe(0);
+  });
 });
 
 describe("F7: stored effort preference applies when the turn is auto", () => {
@@ -522,6 +602,98 @@ describe("F7: stored effort preference applies when the turn is auto", () => {
       expect(t3.status).toBe(202);
       await waitRunTerminal(((await json(t3)) as { runId: string }).runId);
       expect(bodies.some((b) => b.includes("reasoning_effort"))).toBe(false);
+    } finally {
+      prov.close();
+      prov.closeAllConnections?.();
+    }
+  });
+
+  it("5f38969 preference lifecycle: scoped replacement keeps one row; clearing restores the inherited baseline; turn scope rejected", async () => {
+    const bodies: string[] = [];
+    const prov = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        bodies.push(raw);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => prov.listen(0, "127.0.0.1", r));
+    const provPort = (prov.address() as { port: number }).port;
+    try {
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "pref-conn-2", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`,
+          modelIds: ["pref-model"], defaultModelId: "pref-model",
+        }),
+      });
+      const connectionId = (await json(conn)).connection.id;
+      const chatId = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "pref-cycle" }) }))).chat.id;
+      const autoTurn = async (key: string): Promise<string> => {
+        bodies.length = 0;
+        const t = await api(`/api/v1/chats/${chatId}/turns`, {
+          method: "POST",
+          body: JSON.stringify({ text: "auto", workScope: "chat", connectionId, idempotencyKey: key }),
+        });
+        expect(t.status).toBe(202);
+        await waitRunTerminal(((await json(t)) as { runId: string }).runId);
+        const hit = bodies.find((b) => b.includes("reasoning_effort"));
+        if (!hit) return "(unset)";
+        return (JSON.parse(hit) as { reasoning_effort?: string }).reasoning_effort ?? "(unset)";
+      };
+      const rowCount = () =>
+        (handles.db.prepare("SELECT count(*) AS n FROM effort_preferences WHERE scope = 'chat' AND chat_id = ?").get(chatId) as { n: number }).n;
+
+      // Repeated PUTs keep exactly one row per logical key.
+      await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "chat", chatId, effort: "high" }) });
+      await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "chat", chatId, effort: "low" }) });
+      expect(await autoTurn("cycle-key-1")).toBe("low");
+      expect(rowCount()).toBe(1);
+
+      // Clearing removes the preference entirely: the wire falls back to the
+      // inherited adapter default (no reasoning key), not the previous value.
+      await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "chat", chatId, effort: null }) });
+      expect(rowCount()).toBe(0);
+      expect(await autoTurn("cycle-key-2")).toBe("(unset)");
+
+      // Two connections sharing a model name: a model-scoped preference keys
+      // on the exact connection, so the other connection stays unset.
+      const conn2 = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "pref-conn-3", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`,
+          modelIds: ["pref-model"], defaultModelId: "pref-model",
+        }),
+      });
+      const connectionId2 = (await json(conn2)).connection.id;
+      await api("/api/v1/effort-preference", {
+        method: "PUT",
+        body: JSON.stringify({ scope: "model", connectionId: connectionId2, modelId: "pref-model", effort: "high" }),
+      });
+      const rowCountModel = (cid: string) =>
+        (handles.db.prepare("SELECT count(*) AS n FROM effort_preferences WHERE scope = 'model' AND connection_id = ?").get(cid) as { n: number }).n;
+      expect(rowCountModel(connectionId2)).toBe(1);
+      expect(rowCountModel(connectionId)).toBe(0);
+
+      // Rapid writes stay consistent: last write wins, one row.
+      await Promise.all([
+        api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "model", connectionId: connectionId2, modelId: "pref-model", effort: "low" }) }),
+        api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "model", connectionId: connectionId2, modelId: "pref-model", effort: null }) }),
+      ]);
+      expect(rowCountModel(connectionId2)).toBeLessThanOrEqual(1);
+
+      // 'turn' scope is not a persistent preference.
+      const bad = await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "turn", effort: "high" }) });
+      expect(bad.status).toBe(422);
+
+      // chat scope without chatId is rejected explicitly.
+      const missing = await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "chat", effort: "high" }) });
+      expect(missing.status).toBe(422);
     } finally {
       prov.close();
       prov.closeAllConnections?.();

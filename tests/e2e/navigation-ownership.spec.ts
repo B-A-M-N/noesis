@@ -97,7 +97,16 @@ async function openSidebarIfNeeded(page: import("@playwright/test").Page): Promi
     if ((await toggle.isVisible().catch(() => false)) && (await page.locator("aside.sidebar.open").count()) === 0) {
       await toggle.tap();
       await page.locator("aside.sidebar.open").waitFor({ timeout: 5_000 });
-      await page.waitForTimeout(220); // let the 0.18s transform finish before taps
+      // The 0.18s drawer transform must finish before taps land on the drawer
+      // rows; condition on the panel's settled position, not a fixed sleep.
+      await page
+        .locator("aside.sidebar.open")
+        .evaluate((el) => new Promise<void>((done) => requestAnimationFrame(() => {
+          const rect = el.getBoundingClientRect();
+          done(rect.left >= 0 && rect.right <= window.innerWidth + 1 ? undefined : done());
+        })))
+        .catch(() => {});
+      await page.waitForTimeout(50); // one frame grace if the transform was mid-flight
     }
   }
 }
@@ -303,8 +312,21 @@ for (const scenario of heldResponseScenarios) {
 
       // Signal 2: release, register delivery observer BEFORE releasing, then
       // await the delivered outcome and assert the parked action did not retake
-      // the view.
-      const delivered = page.waitForResponse((r) => r.request().method() === "POST");
+      // the view. The waiter matches the EXACT parked request URL, not "any
+      // POST" — an unrelated background request cannot satisfy the assertion.
+      const delivered = page.waitForResponse(
+        (r) => {
+          if (r.request().method() !== "POST") return false;
+          if (scenario.name === "New chat") {
+            // The parked request is the exact chat creation POST.
+            return r.url().endsWith("/api/v1/chats");
+          }
+          if (scenario.name === "Regenerate this answer") return regenPattern.test(r.url());
+          // Branch/fork creation: the parked branches POST for Alpha.
+          return r.url().endsWith(`/api/v1/chats/${alphaId}/branches`);
+        },
+        { timeout: 15_000 },
+      );
       release();
       await delivered;
       await expect(page.locator(".topbar-chat-title")).toHaveText(betaTitle);

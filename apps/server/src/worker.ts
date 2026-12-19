@@ -143,7 +143,8 @@ export class RunWorker {
         .run(row.id);
     }
 
-    // 2. Also handle child runs whose parent/root lease expired or that were left running without a lease.
+    // 1b. Guard: an attempt that already received a receipt is not marked uncertain here.
+    // The conditional store write below rechecks the run's lease before writing anything.
     const orphanedChildren = this.ctx.db
       .prepare(
         `SELECT c.id FROM runs c
@@ -169,35 +170,31 @@ export class RunWorker {
         .run(new Date(nowMs).toISOString(), child.id);
     }
 
-    // 3. Recover EVERY expired root run (chat/investigation/image alike): a run
-    // whose lease lapsed without renewal belongs to a dead worker. Its dispatched
-    // attempt is already uncertain (never replayed, no duplicate charge), so the
-    // run is failed cleanly with a fenced finalize — waiters observe a durable
-    // terminal instead of a zombie 'running' row. Image rows keep their specific
-    // error text for backward compatibility.
+    // 2. Recover EVERY expired root run (chat/investigation/image alike): a run
+    // whose lease lapsed without renewal belongs to a dead worker. Candidates
+    // are discovered with their observed owner/generation; the actual write is
+    // a conditional recovery in the runs store that rechecks running state,
+    // root role, exact owner, generation and lease expiry inside one
+    // transaction. A renewal or a replacement claim (generation 2) makes the
+    // recovery a no-op, so stale recovery can never clobber a live worker or
+    // a newly claimed generation. Image rows keep their specific error text.
     const expiredRuns = this.ctx.db
       .prepare(
-        `SELECT id, frozen_input_json FROM runs
-         WHERE state = 'running'
+        `SELECT id, lease_owner, fencing_generation FROM runs
+         WHERE state = 'running' AND parent_run_id IS NULL
            AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
       )
-      .all(nowMs) as Array<{ id: string; frozen_input_json: string | null }>;
+      .all(nowMs) as Array<{ id: string; lease_owner: string; fencing_generation: number }>;
     const repo = new Repository(this.ctx.db);
     for (const row of expiredRuns) {
-      let operation: string | null = null;
-      try {
-        operation = row.frozen_input_json ? ((JSON.parse(row.frozen_input_json) as { operation?: string }).operation ?? null) : null;
-      } catch {
-        // Ignore malformed JSON; treat as a generic run.
-      }
-      const isImage = operation === "image_generate" || operation === "image_edit";
-      repo.runs.finalizeRunFenced({
+      repo.runs.recoverExpiredRoot({
         runId: row.id,
-        state: "failed",
-        error: isImage
-          ? "Worker lease expired during image operation; outcome unknown"
-          : "Worker lease expired while the run was in flight; its outcome is unknown and it was not replayed",
+        owner: row.lease_owner,
+        fencingGeneration: row.fencing_generation,
+        cutoffMs: nowMs,
         nowMs,
+        error: "Worker lease expired while the run was in flight; its outcome is unknown and it was not replayed",
+        imageError: "Worker lease expired during image operation; outcome unknown",
       });
     }
   }

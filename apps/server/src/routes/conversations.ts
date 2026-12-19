@@ -386,13 +386,58 @@ export function registerConversationRoutes(
   app.put("/api/v1/effort-preference", async (request, reply) => {
     const body = validate(EffortPreferenceRequest, request.body, reply);
     if (!body) return;
+    // Per-turn effort belongs on the turn body, not in a persistent store.
+    if (body.scope === "turn") {
+      return unprocessable(reply, "Per-turn effort belongs on the turn request; only chat, model and user preferences persist");
+    }
     const userId = currentUser(request);
-    const now = new Date().toISOString();
-    ctx.db
-      .prepare(
-        "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, scope, chat_id, connection_id, model_id) DO UPDATE SET effort = excluded.effort, updated_at = excluded.updated_at",
-      )
-      .run(newId("pref"), userId, body.scope, body.chatId ?? null, body.connectionId ?? null, body.modelId ?? null, body.effort, now);
+    // One canonical logical key per scope: user + chat (chat scope) or user +
+    // exact connection AND model (model scope). NULL key fields never match
+    // the UNIQUE index, so the upsert must be scoped explicitly; a clear
+    // (null effort) removes every row for that exact logical key so an older
+    // value cannot be revived by the read filter.
+    const txn = ctx.db.transaction(() => {
+      const now = new Date().toISOString();
+      if (body.scope === "chat") {
+        if (!body.chatId) return false;
+        ctx.db
+          .prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'chat' AND chat_id = ?")
+          .run(userId, body.chatId);
+        if (body.effort != null) {
+          ctx.db
+            .prepare(
+              "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'chat', ?, NULL, NULL, ?, ?)",
+            )
+            .run(newId("pref"), userId, body.chatId, body.effort, now);
+        }
+        return true;
+      }
+      if (body.scope === "model") {
+        if (!body.connectionId || !body.modelId) return false;
+        ctx.db
+          .prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'model' AND connection_id = ? AND model_id = ?")
+          .run(userId, body.connectionId, body.modelId);
+        if (body.effort != null) {
+          ctx.db
+            .prepare(
+              "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'model', NULL, ?, ?, ?, ?)",
+            )
+            .run(newId("pref"), userId, body.connectionId, body.modelId, body.effort, now);
+        }
+        return true;
+      }
+      // user scope
+      ctx.db.prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'user'").run(userId);
+      if (body.effort != null) {
+        ctx.db
+          .prepare(
+            "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'user', NULL, NULL, NULL, ?, ?)",
+          )
+          .run(newId("pref"), userId, body.effort, now);
+      }
+      return true;
+    });
+    if (!txn()) return unprocessable(reply, "chat scope requires chatId; model scope requires both connectionId and modelId");
     return { ok: true };
   });
 

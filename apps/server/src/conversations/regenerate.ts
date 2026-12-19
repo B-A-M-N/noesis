@@ -4,7 +4,7 @@ import type { ConnectionKind, EffortRequest, RegenerateRequest, WorkScope } from
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
-import { resolveModelEffort } from "./resolve-model-settings.js";
+import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -115,20 +115,8 @@ export function submitRegenerateTurn(
   // fall back to the stored effort preference like a fresh turn would.
   let requestedEffort = (userSettings["effort"] as EffortRequest | null | undefined) ?? undefined;
   if (requestedEffort === undefined || requestedEffort === "auto") {
-    const pref = ctx.db
-      .prepare(
-        `SELECT effort FROM effort_preferences
-         WHERE user_id = ? AND effort IS NOT NULL
-           AND (
-             (scope = 'chat' AND chat_id = ?)
-             OR (scope = 'model' AND (? IS NULL OR connection_id = ?) AND (? IS NULL OR model_id = ?))
-             OR scope = 'user'
-           )
-         ORDER BY CASE scope WHEN 'chat' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, updated_at DESC
-         LIMIT 1`,
-      )
-      .get(userId, chatId, connectionId, connectionId, modelId, modelId) as { effort: string } | undefined;
-    if (pref) requestedEffort = pref.effort as EffortRequest;
+    const pref = lookupEffortPreference(ctx.db, { userId, chatId, connectionId, modelId });
+    if (pref) requestedEffort = pref;
   }
   const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
 
