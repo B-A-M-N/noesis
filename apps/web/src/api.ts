@@ -141,11 +141,10 @@ export const api = {
       body: JSON.stringify({ userMessageId, idempotencyKey, ...(assistantMessageId ? { assistantMessageId } : {}) }),
     }),
 
-  compareTurn: (chatId: string, body: Record<string, unknown>) =>
+  compareTurn: (body: Record<string, unknown>) =>
     request<{
-      left: { branchId: string; runId: string; messageId: string };
-      right: { branchId: string; runId: string; messageId: string };
-    }>(`/chats/${encodeURIComponent(chatId)}/compare`, {
+      runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }>;
+    }>("/compare", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -65,9 +65,22 @@ export class McpClientManager {
 
   registerConfig(config: McpServerConfig): void {
     this.configs.set(config.id, config);
+    const cached = this.discoveryCache.get(config.id);
+    if (cached) {
+      const approved = new Set(config.approvedToolNames);
+      cached.tools = cached.tools.map((t) => ({ ...t, approved: approved.has(t.name) }));
+    }
   }
 
   hydrateDiscovery(discovery: McpDiscovery): void {
+    const cfg = this.configs.get(discovery.serverId);
+    if (cfg) {
+      const approved = new Set(cfg.approvedToolNames);
+      discovery = {
+        ...discovery,
+        tools: discovery.tools.map((t) => ({ ...t, approved: approved.has(t.name) })),
+      };
+    }
     this.discoveryCache.set(discovery.serverId, discovery);
   }
 
@@ -198,9 +211,12 @@ export class McpClientManager {
 
   /** List approved tools only. Unknown tools stay disabled pending review. */
   approvedTools(id: string): McpToolDescriptor[] {
+    const cfg = this.configs.get(id);
+    if (!cfg || cfg.disabled) return [];
     const discovery = this.discoveryCache.get(id);
     if (!discovery) return [];
-    return discovery.tools.filter((t) => t.approved);
+    const approved = new Set(cfg.approvedToolNames);
+    return discovery.tools.filter((t) => approved.has(t.name));
   }
 
   private async acquireSlot(): Promise<void> {

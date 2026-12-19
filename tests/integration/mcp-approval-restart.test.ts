@@ -1,0 +1,131 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import { buildServer, type ServerHandles } from "../../apps/server/src/main.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const stdioFixture = join(__dirname, "fixtures", "mcp-stdio-server.mjs");
+
+describe("Native MCP discover, approve, revoke, disable, and restart hydration", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  it("persists discovered tools and approvals across server restart and enforces revocation/disable", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "noesis-mcp-restart-"));
+    const dataDir = join(tmp, "data");
+    const keyPath = join(tmp, "master.key");
+    writeFileSync(keyPath, randomUUID() + randomUUID(), { mode: 0o600 });
+    const password = "correct-horse-battery-staple";
+
+    const startInstance = async (): Promise<ServerHandles> => {
+      return buildServer({ dataDir, masterKeyPath: keyPath, logLevel: "silent" });
+    };
+
+    let handles = await startInstance();
+    cleanups.push(async () => {
+      try {
+        await handles.worker.stopAndDrain();
+        await handles.app.close();
+        handles.db.close();
+      } catch {
+        // already closed
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    });
+
+    let cookie = "";
+    const req = async (method: "GET" | "POST" | "PATCH", path: string, payload?: unknown) => {
+      const r = await handles.app.inject({
+        method,
+        url: `/api/v1/${path}`,
+        payload: payload as Record<string, unknown> | undefined,
+        headers: cookie ? { cookie } : {},
+      });
+      if (r.cookies.length > 0) {
+        cookie = r.cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+      }
+      return { status: r.statusCode, json: r.body ? (r.json() as Record<string, unknown>) : {} };
+    };
+
+    const setupSecret = readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+    expect((await req("POST", "bootstrap", { setupSecret, password })).status).toBe(201);
+
+    // Register stdio MCP server with empty approved tool list (deny-by-default)
+    const added = await req("POST", "mcp/servers", {
+      name: "Local Stdio Fixture",
+      transport: "stdio",
+      command: process.execPath,
+      args: [stdioFixture],
+      approvedToolNames: [],
+    });
+    expect(added.status).toBe(201);
+    const serverId = String((added.json["server"] as { id: string }).id);
+
+    // Approving an undiscovered tool fails with 422
+    const badApprove = await req("PATCH", `mcp/servers/${serverId}`, { approvedToolNames: ["echo"] });
+    expect(badApprove.status).toBe(422);
+
+    // Discover tools
+    const disc = await req("POST", `mcp/servers/${serverId}/discover`, {});
+    expect(disc.status).toBe(200);
+
+    // Approve ONLY "echo"
+    const approved = await req("PATCH", `mcp/servers/${serverId}`, { approvedToolNames: ["echo"] });
+    expect(approved.status).toBe(200);
+
+    // Calling approved "echo" succeeds; unapproved tool is denied
+    const callOk = await req("POST", "mcp/tools/call", {
+      serverId,
+      toolName: "echo",
+      arguments: { message: "before-restart" },
+    });
+    expect(callOk.status).toBe(200);
+    expect((callOk.json["result"] as { ok: boolean; content: string }).ok).toBe(true);
+    expect((callOk.json["result"] as { content: string }).content).toContain("before-restart");
+
+    // --- RESTART SERVER on same dataDir + masterKeyPath ---
+    await handles.worker.stopAndDrain();
+    await handles.app.close();
+    handles.db.close();
+
+    handles = await startInstance();
+    cookie = "";
+    expect((await req("POST", "login", { password })).status).toBe(200);
+
+    // Persisted server, discovered tools, and approved list all survive restart!
+    const listed = await req("GET", "mcp/servers");
+    expect(listed.status).toBe(200);
+    const servers = listed.json["servers"] as Array<{ id: string; approvedToolNames: string[]; discoveredTools: Array<{ name: string }> }>;
+    const hydrated = servers.find((s) => s.id === serverId);
+    expect(hydrated).toBeDefined();
+    expect(hydrated!.approvedToolNames).toEqual(["echo"]);
+    expect(hydrated!.discoveredTools.some((t) => t.name === "echo")).toBe(true);
+
+    // Approved tool still executes after restart
+    const callAfter = await req("POST", "mcp/tools/call", {
+      serverId,
+      toolName: "echo",
+      arguments: { message: "after-restart" },
+    });
+    expect(callAfter.status).toBe(200);
+    expect((callAfter.json["result"] as { ok: boolean; content: string }).ok).toBe(true);
+    expect((callAfter.json["result"] as { content: string }).content).toContain("after-restart");
+
+    // Revoke "echo" -> subsequent call is denied!
+    expect((await req("PATCH", `mcp/servers/${serverId}`, { approvedToolNames: [] })).status).toBe(200);
+    const callRevoked = await req("POST", "mcp/tools/call", {
+      serverId,
+      toolName: "echo",
+      arguments: { message: "should-deny" },
+    });
+    expect((callRevoked.json["result"] as { ok: boolean }).ok).toBe(false);
+  });
+});

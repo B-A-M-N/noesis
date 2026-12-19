@@ -672,12 +672,18 @@ export default function App() {
         }}
         onArchiveProject={async (pid, archived) => {
           await api.updateProject(pid, { archived });
-          if (state.activeProjectId === pid) setState((s) => ({ ...s, activeProjectId: null }));
+          if (state.activeProjectId === pid) {
+            setState((s) => ({ ...s, activeProjectId: null }));
+            syncUrl(state.activeChatId, state.activeBranchId, null);
+          }
           await refreshChats();
         }}
         onDeleteProject={async (pid) => {
           await api.deleteProject(pid, false);
-          if (state.activeProjectId === pid) setState((s) => ({ ...s, activeProjectId: null }));
+          if (state.activeProjectId === pid) {
+            setState((s) => ({ ...s, activeProjectId: null }));
+            syncUrl(state.activeChatId, state.activeBranchId, null);
+          }
           await refreshChats();
         }}
         onNew={handleNewChat}
@@ -728,9 +734,9 @@ export default function App() {
           } catch {
             // ignore network errors on logout
           }
+          setConnected(false);
           setState((s) => ({
             ...s,
-            auth: "login",
             chats: [],
             projects: [],
             activeChatId: null,
@@ -938,15 +944,20 @@ export default function App() {
                         const targetMsg = state.messages.find((m) => m.id === userMessageId);
                         if (!targetMsg) return;
                         try {
-                          const res = await api.compareTurn(state.activeChatId, {
+                          const res = await api.compareTurn({
                             branchId: state.activeBranchId,
                             parentMessageId: targetMsg.parentId ?? null,
                             text: targetMsg.content,
-                            left,
-                            right,
+                            connectionAId: left.connectionId,
+                            modelAId: left.modelId,
+                            connectionBId: right.connectionId,
+                            modelBId: right.modelId,
                             idempotencyKey: `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                           });
-                          await loadChat(state.activeChatId, res.left.branchId, false);
+                          const firstBranch = res.runs[0]?.branchId;
+                          if (firstBranch) {
+                            await loadChat(state.activeChatId, firstBranch, false);
+                          }
                         } catch (err) {
                           setState((s) => ({ ...s, error: err instanceof Error ? err.message : String(err) }));
                         }
