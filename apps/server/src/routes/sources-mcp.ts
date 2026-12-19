@@ -317,7 +317,13 @@ export function registerSourcesAndMcpRoutes(
   // --- MCP servers & OAuth/PKCE client plumbing (§4) ---
 
   app.get("/api/v1/mcp/servers", async () => ({
-    servers: mcp.listConfigs().map(redactSecrets),
+    servers: mcp.listConfigs().map((cfg) => {
+      const disc = mcp.getDiscovery(cfg.id);
+      return {
+        ...(redactSecrets(cfg) as Record<string, unknown>),
+        discoveredTools: disc?.tools ?? [],
+      };
+    }),
   }));
 
   app.post("/api/v1/mcp/servers", async (request, reply) => {
@@ -344,6 +350,55 @@ export function registerSourcesAndMcpRoutes(
       )
       .run(id, body.name, body.transport, body.endpoint ?? null, body.command ?? null, JSON.stringify(body.args ?? []), body.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now);
     return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport }) });
+  });
+
+  const McpUpdateServerSchema = z.object({
+    approvedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
+    disabled: z.boolean().optional(),
+  });
+
+  app.patch("/api/v1/mcp/servers/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(McpUpdateServerSchema, request.body, reply);
+    if (!body) return;
+    const cfg = mcp.getConfig(id);
+    const dbRow = ctx.db
+      .prepare("SELECT id, discovery_json, approved_tools_json, disabled FROM mcpservers WHERE id = ?")
+      .get(id) as { id: string; discovery_json: string | null; approved_tools_json: string | null; disabled: number } | undefined;
+    if (!cfg || !dbRow) return notFound(reply, "MCP server not found");
+
+    let nextApproved = cfg.approvedToolNames;
+    if (body.approvedToolNames !== undefined) {
+      const disc = mcp.getDiscovery(id) ?? (dbRow.discovery_json ? (JSON.parse(dbRow.discovery_json) as { tools?: Array<{ name: string }> }) : null);
+      const declared = new Set((disc?.tools ?? []).map((t) => t.name));
+      const unique = Array.from(new Set(body.approvedToolNames));
+      for (const name of unique) {
+        if (!declared.has(name)) {
+          return unprocessable(reply, `Tool "${name}" is not in the discovered tool list for server "${cfg.name}"; run Discover first`);
+        }
+      }
+      nextApproved = unique;
+    }
+    const nextDisabled = body.disabled !== undefined ? body.disabled : Boolean(cfg.disabled);
+    const now = new Date().toISOString();
+    ctx.db
+      .prepare("UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, id);
+    mcp.registerConfig({
+      ...cfg,
+      approvedToolNames: nextApproved,
+      disabled: nextDisabled,
+    });
+    if (nextDisabled) {
+      await mcp.disconnect(id).catch(() => {});
+    }
+    const updatedCfg = mcp.getConfig(id)!;
+    return {
+      server: {
+        ...(redactSecrets(updatedCfg) as Record<string, unknown>),
+        discoveredTools: mcp.getDiscovery(id)?.tools ?? [],
+      },
+    };
   });
 
   app.post("/api/v1/mcp/servers/:id/discover", async (request, reply) => {

@@ -67,6 +67,14 @@ export class McpClientManager {
     this.configs.set(config.id, config);
   }
 
+  hydrateDiscovery(discovery: McpDiscovery): void {
+    this.discoveryCache.set(discovery.serverId, discovery);
+  }
+
+  getDiscovery(id: string): McpDiscovery | undefined {
+    return this.discoveryCache.get(id);
+  }
+
   unregisterConfig(id: string): void {
     this.configs.delete(id);
     this.discoveryCache.delete(id);

@@ -61,6 +61,9 @@ export function SettingsPanel({ onClose, onModelsChanged }: SettingsPanelProps) 
   const [mcpTransport, setMcpTransport] = useState<"streamable_http" | "stdio">("streamable_http");
   const [mcpEndpoint, setMcpEndpoint] = useState("");
   const [mcpCommand, setMcpCommand] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpBearerToken, setMcpBearerToken] = useState("");
+  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -194,20 +197,86 @@ export function SettingsPanel({ onClose, onModelsChanged }: SettingsPanelProps) 
       setError("MCP server name is required.");
       return;
     }
+    let parsedArgs: string[] | undefined;
+    if (mcpTransport === "stdio" && mcpArgs.trim()) {
+      const trimmed = mcpArgs.trim();
+      if (trimmed.startsWith("[")) {
+        try {
+          const arr = JSON.parse(trimmed) as unknown;
+          if (!Array.isArray(arr) || !arr.every((x) => typeof x === "string")) {
+            setError("Stdio arguments JSON must be an array of strings.");
+            return;
+          }
+          parsedArgs = arr;
+        } catch {
+          setError("Invalid JSON array for stdio arguments.");
+          return;
+        }
+      } else {
+        parsedArgs = trimmed.split(/\s+/).filter(Boolean);
+      }
+    }
     try {
+      setError(null);
       await api.addMcpServer({
         name: mcpName,
         transport: mcpTransport,
         endpoint: mcpTransport === "streamable_http" ? mcpEndpoint : undefined,
+        bearerToken: mcpTransport === "streamable_http" && mcpBearerToken.trim() ? mcpBearerToken.trim() : undefined,
         command: mcpTransport === "stdio" ? mcpCommand : undefined,
+        args: parsedArgs,
         approvedToolNames: [],
       });
       setMcpName("");
       setMcpEndpoint("");
       setMcpCommand("");
+      setMcpArgs("");
+      setMcpBearerToken("");
       await load();
     } catch (err) {
       setError(String(err));
+    }
+  };
+
+  const discoverMcpServer = async (id: string) => {
+    setMcpBusyId(id);
+    setError(null);
+    try {
+      await api.discoverMcp(id);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpBusyId(null);
+    }
+  };
+
+  const toggleMcpTool = async (serverId: string, currentApproved: string[], toolName: string, approve: boolean) => {
+    setMcpBusyId(serverId);
+    setError(null);
+    const next = approve
+      ? Array.from(new Set([...currentApproved, toolName]))
+      : currentApproved.filter((t) => t !== toolName);
+    try {
+      await api.updateMcpServer(serverId, { approvedToolNames: next });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpBusyId(null);
+    }
+  };
+
+  const toggleMcpDisabled = async (serverId: string, disabled: boolean) => {
+    setMcpBusyId(serverId);
+    setError(null);
+    try {
+      await api.updateMcpServer(serverId, { disabled });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpBusyId(null);
     }
   };
 
@@ -686,14 +755,79 @@ export function SettingsPanel({ onClose, onModelsChanged }: SettingsPanelProps) 
               MCP servers extend Noesis with external tools. Local stdio servers run on the backend machine.
               Tools are denied by default until explicitly approved.
             </p>
-            {mcpServers.map((server) => (
-              <div key={String(server["id"])} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
-                <strong>{String(server["name"])}</strong>
-                <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>
-                  {String(server["transport"])}
-                </span>
-              </div>
-            ))}
+            {mcpServers.map((server) => {
+              const sid = String(server["id"]);
+              const sname = String(server["name"]);
+              const disabled = Boolean(server["disabled"]);
+              const approved = Array.isArray(server["approvedToolNames"])
+                ? (server["approvedToolNames"] as string[])
+                : [];
+              const discovered = Array.isArray(server["discoveredTools"])
+                ? (server["discoveredTools"] as Array<{ name: string; description?: string }>)
+                : [];
+              const isBusy = mcpBusyId === sid;
+              return (
+                <div key={sid} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div>
+                      <strong>{sname}</strong>
+                      <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>
+                        {String(server["transport"])}{disabled ? " · disabled" : ""}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        style={{ fontSize: 12, padding: "2px 8px" }}
+                        disabled={isBusy || disabled}
+                        onClick={() => void discoverMcpServer(sid)}
+                      >
+                        {isBusy ? "Working…" : discovered.length > 0 ? "Refresh tools" : "Discover"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        style={{ fontSize: 12, padding: "2px 8px" }}
+                        disabled={isBusy}
+                        onClick={() => void toggleMcpDisabled(sid, !disabled)}
+                      >
+                        {disabled ? "Enable" : "Disable"}
+                      </button>
+                    </div>
+                  </div>
+                  {discovered.length > 0 ? (
+                    <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        Discovered tools ({approved.length}/{discovered.length} approved):
+                      </div>
+                      {discovered.map((t) => {
+                        const isApproved = approved.includes(t.name);
+                        return (
+                          <label key={t.name} style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Approve tool ${t.name} on ${sname}`}
+                              checked={isApproved}
+                              disabled={isBusy}
+                              onChange={(e) => void toggleMcpTool(sid, approved, t.name, e.target.checked)}
+                            />
+                            <span>
+                              <code>{t.name}</code>
+                              {t.description ? <span style={{ color: "var(--text-muted)" }}> — {t.description}</span> : null}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-muted)" }}>
+                      No tools discovered yet. Click Discover to enumerate tools before approving.
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "16px 0" }} />
             <div className="field">
               <label htmlFor="mcp-name">Name</label>
@@ -717,6 +851,31 @@ export function SettingsPanel({ onClose, onModelsChanged }: SettingsPanelProps) 
                 <input id="mcp-command" value={mcpCommand} onChange={(e) => setMcpCommand(e.target.value)} placeholder="/usr/local/bin/my-mcp-server" />
               </div>
             )}
+            <details style={{ marginBottom: 10 }}>
+              <summary style={{ fontSize: 12, color: "var(--text-muted)", cursor: "pointer" }}>Advanced options</summary>
+              {mcpTransport === "stdio" ? (
+                <div className="field" style={{ marginTop: 6 }}>
+                  <label htmlFor="mcp-args">Arguments (space-separated or JSON string array)</label>
+                  <input
+                    id="mcp-args"
+                    value={mcpArgs}
+                    onChange={(e) => setMcpArgs(e.target.value)}
+                    placeholder='e.g. --flag value or ["--flag", "value"]'
+                  />
+                </div>
+              ) : (
+                <div className="field" style={{ marginTop: 6 }}>
+                  <label htmlFor="mcp-bearer">Bearer token (write-only, encrypted at rest)</label>
+                  <input
+                    id="mcp-bearer"
+                    type="password"
+                    value={mcpBearerToken}
+                    onChange={(e) => setMcpBearerToken(e.target.value)}
+                    placeholder="Optional bearer token"
+                  />
+                </div>
+              )}
+            </details>
             <button className="btn primary" onClick={addMcp}>Add MCP server</button>
           </div>
         )}

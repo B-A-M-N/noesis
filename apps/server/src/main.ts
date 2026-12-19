@@ -61,6 +61,57 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const sources = new SourceService();
   hydrateSources(db, blobs, sources);
   const mcp = new McpClientManager();
+  // Hydrate persisted MCP server configs and discovery snapshots across restarts.
+  try {
+    const mcpRows = db
+      .prepare(
+        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json FROM mcpservers",
+      )
+      .all() as Array<{
+      id: string;
+      name: string;
+      transport: "stdio" | "streamable_http";
+      endpoint: string | null;
+      command: string | null;
+      args_json: string | null;
+      cwd: string | null;
+      secret_ref: string | null;
+      approved_tools_json: string | null;
+      disabled: number;
+      discovery_json: string | null;
+    }>;
+    for (const row of mcpRows) {
+      let bearerToken: string | undefined;
+      if (row.secret_ref) {
+        try {
+          bearerToken = vault.decrypt(row.secret_ref);
+        } catch {
+          // leave undefined if vault key mismatch
+        }
+      }
+      mcp.registerConfig({
+        id: row.id,
+        name: row.name,
+        transport: row.transport,
+        endpoint: row.endpoint ?? undefined,
+        command: row.command ?? undefined,
+        args: row.args_json ? (JSON.parse(row.args_json) as string[]) : [],
+        cwd: row.cwd ?? undefined,
+        bearerToken,
+        approvedToolNames: row.approved_tools_json ? (JSON.parse(row.approved_tools_json) as string[]) : [],
+        disabled: row.disabled === 1,
+      });
+      if (row.discovery_json) {
+        try {
+          mcp.hydrateDiscovery(JSON.parse(row.discovery_json) as Parameters<typeof mcp.hydrateDiscovery>[0]);
+        } catch {
+          // ignore corrupt cached discovery
+        }
+      }
+    }
+  } catch {
+    // mcpservers table may not exist on minimal test fixtures
+  }
 
   const cancelRun: (runId: string) => boolean = (runId) => worker.abortRun(runId);
 
