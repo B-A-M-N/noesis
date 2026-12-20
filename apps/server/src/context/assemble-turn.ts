@@ -336,9 +336,24 @@ export function assembleTurnContext(
   const attachmentBlocks: string[] = [];
   const imageParts: ContentPart[] = [];
   const attachmentWarnings: Array<{ attachmentId: string; filename: string; reason: string }> = [];
+  // Frozen refs bypass ID lookup but MUST still prove liveness at dispatch
+  // time: a deleted attachment (or its source) cannot ride a frozen
+  // reference into a request (§2).
+  const liveAttachment = (attachmentId: string): boolean =>
+    db.prepare("SELECT 1 FROM attachments WHERE id = ?").get(attachmentId) != null;
+
   const attRefs: FrozenAttachmentRef[] =
     input.attachmentRefs && input.attachmentRefs.length > 0
-      ? input.attachmentRefs
+      ? input.attachmentRefs.map((ref) => {
+          if (!liveAttachment(ref.attachmentId)) {
+            throw new Error(`Attachment ${ref.attachmentId} (${ref.filename}) is unavailable or revoked`);
+          }
+          // Its backing source row must still exist when one is claimed.
+          if (ref.sourceId && !db.prepare("SELECT 1 FROM sources WHERE id = ?").get(ref.sourceId)) {
+            throw new Error(`Attachment ${ref.attachmentId} (${ref.filename}) is unavailable or revoked`);
+          }
+          return ref;
+        })
       : (input.attachmentIds ?? []).map((attachmentId) => {
           const row = db
             .prepare(

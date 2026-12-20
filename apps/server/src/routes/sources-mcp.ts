@@ -249,6 +249,9 @@ export function registerSourcesAndMcpRoutes(
       ctx.db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
       if (row.source_id) {
         ctx.db.prepare("DELETE FROM sources WHERE id = ?").run(row.source_id);
+        // Same eviction contract as the sources route: the assembler's SQL
+        // liveness check still refuses if eviction fails (defense in depth).
+        sources.evictSource(row.source_id);
       }
     });
     remove();

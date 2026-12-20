@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
 import type { ContentPart, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
 import type { McpClientManager, SourceService } from "@noesis/sources";
-import { newId, sha256 } from "@noesis/sources/util";
+import { estimateTokens, newId, sha256 } from "@noesis/sources/util";
+import { cropRegionPng } from "../storage/images.js";
 import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
@@ -68,6 +69,22 @@ export interface InvestigationFrozenInput {
   sourceVersionIds?: string[];
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
+  /** Accepted image region selections (crop materialization for stages). */
+  imageSelections?: Array<{
+    selectionId: string;
+    revisionId: string;
+    assetId: string;
+    parentAttachmentId?: string | null;
+    label: string;
+    note: string;
+    kind: string;
+    bbox: { x: number; y: number; width: number; height: number };
+    blobRef: string;
+    maskBlobRef: string | null;
+    delivery: "crop" | "crop_and_overview" | "full";
+  }>;
+  /** Instruction/pin snapshot captured at acceptance (§3). */
+  frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
 }
 
 export interface RunInvestigationParams {
@@ -130,10 +147,20 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   // pinnedItems) — same selectApplicablePins source, same `Pinned
   // instruction:` prefix, each ID exactly once per stage request (check 9),
   // no LIMIT truncation (check 10).
-  const standingInstructions = [
-    ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
-    ...selectApplicablePins(db, { projectId, chatId, branchId }).map((p) => `Pinned instruction: ${p.text}`),
-  ];
+  // Accepted instructions win: when the run captured a frozen snapshot at
+  // acceptance, later edits/pins/removals cannot widen or rewrite the work
+  // (§3). Live resolution remains only for legacy runs without a snapshot.
+  const frozenInstructions = (frozen as { frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }> | null })
+    .frozenInstructions;
+  const standingInstructions: string[] = frozenInstructions
+    ? [
+        ...frozenInstructions.filter((i) => i.kind === "instruction").map((i) => i.text),
+        ...frozenInstructions.filter((i) => i.kind === "pin").map((p) => `Pinned instruction: ${p.text}`),
+      ]
+    : [
+        ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
+        ...selectApplicablePins(db, { projectId, chatId, branchId }).map((p) => `Pinned instruction: ${p.text}`),
+      ];
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
@@ -145,7 +172,45 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   // selections stay suppressed; revisions/masks were validated at
   // acceptance, so execution only reproduces exactly what was accepted.
   const stageImageParts: ContentPart[] = [];
+  // Authorized image region selections: materialize the accepted crop (and
+  // overview for crop_and_overview) exactly as the chat path does, so a
+  // crop-only submission still delivers the selected pixels to the analysis
+  // stage (§3, parity). Crop-only suppresses the whole-parent attachment.
+  const frozenSelections = frozen.imageSelections;
+  const cropOnlySelections = new Set<string>();
+  if (frozenSelections && blobs) {
+    const emittedOverviews = new Set<string>();
+    for (const sel of frozenSelections) {
+      const srcBytes = blobs.get(sel.blobRef);
+      if (!srcBytes) continue;
+      if (sel.delivery === "full" || sel.delivery === "crop_and_overview") {
+        if (!emittedOverviews.has(sel.revisionId)) {
+          emittedOverviews.add(sel.revisionId);
+          stageImageParts.push({ kind: "text", text: `[Image overview · revision ${sel.revisionId}]` });
+          stageImageParts.push({ kind: "image", data: Buffer.from(srcBytes).toString("base64"), mediaType: "image/png" });
+        }
+      }
+      if (sel.delivery !== "full") {
+        const maskBytes = sel.maskBlobRef ? blobs.get(sel.maskBlobRef) : null;
+        const cropped = await cropRegionPng(srcBytes, sel.bbox, maskBytes);
+        const labelText = sel.note
+          ? `[Selected region ${sel.label} (${cropped.box.x},${cropped.box.y} ${cropped.box.width}x${cropped.box.height}): ${sel.note}]`
+          : `[Selected region ${sel.label} (${cropped.box.x},${cropped.box.y} ${cropped.box.width}x${cropped.box.height})]`;
+        stageImageParts.push({ kind: "text", text: labelText });
+        stageImageParts.push({ kind: "image", data: cropped.png.toString("base64"), mediaType: "image/png" });
+        if (sel.delivery === "crop") cropOnlySelections.add(sel.parentAttachmentId ?? sel.revisionId);
+      }
+    }
+  }
+
   for (const att of (frozen.attachmentRefs ?? []) as Array<{ attachmentId: string; blobRef: string | null; normalizedBlobRef: string | null; mimeType: string | null; filename: string }>) {
+    // Deleted attachments must not ride frozen refs into stage wires (§2).
+    if (!db.prepare("SELECT 1 FROM attachments WHERE id = ?").get(att.attachmentId)) {
+      throw new Error(`Attachment ${att.attachmentId} (${att.filename}) is unavailable or revoked`);
+    }
+    // Crop-only delivery: the accepted plan sends the selected region, not
+    // the whole parent image.
+    if (cropOnlySelections.has(att.attachmentId)) continue;
     if (!att.mimeType?.startsWith("image/") || !blobs) continue;
     const targetRef = att.normalizedBlobRef ?? att.blobRef;
     if (!targetRef) continue;
@@ -162,6 +227,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       const row = db
         .prepare("SELECT blob_ref, normalized_blob_ref, mime_type FROM attachments WHERE id = ?")
         .get(attId) as { blob_ref: string | null; normalized_blob_ref: string | null; mime_type: string | null } | undefined;
+      if (!row) {
+        throw new Error(`Attachment ${attId} is unavailable or revoked`);
+      }
       if (!row?.mime_type?.startsWith("image/") || !blobs) continue;
       const targetRef = row.normalized_blob_ref ?? row.blob_ref;
       if (!targetRef) continue;
@@ -252,6 +320,34 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
     return null;
   };
+
+  // Essential-context refusal for structured analysis (§3, parity): with a
+  // KNOWN window, the mandatory per-stage material (standing instructions,
+  // question, scoped sources/files, output reserve) must fit before ANY
+  // provider request. Otherwise the run fails with exactly what cannot fit
+  // and zero outbound calls, instead of silently evicting accepted content.
+  {
+    const modelRow = connectionId
+      ? db
+          .prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?")
+          .get(connectionId, modelId) as { context_tokens: number | null } | undefined
+      : undefined;
+    const windowTokens = modelRow?.context_tokens ?? null;
+    if (windowTokens != null) {
+      const fixed =
+        estimateTokens(standingInstructions.join("\n")) +
+        estimateTokens(question) +
+        estimateTokens(sourceMaterial) +
+        (resolvedStageResponseTokens ?? defaultDetailCap);
+      if (fixed > windowTokens) {
+        throw new Error(
+          `Essential context exceeds the model window: required ~${fixed} tokens, available ${windowTokens}` +
+            ` (instructions ~${estimateTokens(standingInstructions.join("\n"))}, sources+files ~${estimateTokens(sourceMaterial)}, output reserve ${resolvedStageResponseTokens ?? defaultDetailCap}).` +
+            ` Narrow the pinned instructions or attached material before sending.`,
+        );
+      }
+    }
+  }
 
   for (const stage of stages) {
     const current = repo.runs.getRun(runId);
@@ -727,6 +823,10 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
             JSON.stringify(pendingDoc!.editRecords),
             now,
           );
+          // Bind the citation anchor AFTER the version row exists (FK):
+          // citations on the producing answer must resolve through THIS
+          // version, not "the first document on the branch" (§4, provenance).
+          db.prepare("UPDATE runs SET generated_document_version_id = ? WHERE id = ?").run(versionId, runId);
           // Evidence → claims → deliverable (audit handoff): every validated
           // packet becomes a typed claim row linked to its excerpt, and the
           // decision/document version records a dependency edge on each

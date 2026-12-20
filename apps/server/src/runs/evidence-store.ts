@@ -69,9 +69,22 @@ export function gatherFrozenMaterial(
     }
   }
 
+  // Deleted attachments must not reach any request through the structured
+  // path either: frozen refs prove liveness before their bytes are read (§2).
+  const attachmentLives = (attachmentId: string): boolean =>
+    db.prepare("SELECT 1 FROM attachments WHERE id = ?").get(attachmentId) != null;
+
   const resolvedAtts: FrozenAttachmentRef[] =
     attachmentRefs && attachmentRefs.length > 0
-      ? attachmentRefs
+      ? attachmentRefs.filter((ref) => {
+          if (!attachmentLives(ref.attachmentId)) {
+            throw new Error(`Attachment ${ref.attachmentId} (${ref.filename}) is unavailable or revoked`);
+          }
+          if (ref.sourceId && !db.prepare("SELECT 1 FROM sources WHERE id = ?").get(ref.sourceId)) {
+            throw new Error(`Attachment ${ref.attachmentId} (${ref.filename}) is unavailable or revoked`);
+          }
+          return true;
+        })
       : (attachmentIds ?? []).flatMap((attId) => {
           const row = db
             .prepare("SELECT id, source_id, source_version_id, blob_ref, normalized_blob_ref, filename, mime_type FROM attachments WHERE id = ?")
