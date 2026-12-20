@@ -151,20 +151,20 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
   if (run.state_version !== body.expectedStateVersion) return conflict(reply, "State version mismatch", { expected: body.expectedStateVersion, actual: run.state_version });
 
   switch (body.action) {
+    // Pause/steer/resume have no durable checkpoint implementation: no stage
+    // boundary persists a resumable cursor, no consumer reads steer text at
+    // execution time. The old handler flipped state and dropped an activity
+    // event — advertising control the run does not actually honor. Until the
+    // durable loop exists these actions are rejected explicitly (§F:
+    // "disable misleading controls and reject unsupported commands"); the UI
+    // never offered them.
     case "pause":
-      if (run.state !== "running") return unprocessable(reply, `Cannot pause from ${run.state}`);
-      repo.runs.updateRunState(id, "pausing", run.state_version);
-      break;
     case "resume":
-      if (run.state !== "paused" && run.state !== "pausing") return unprocessable(reply, `Cannot resume from ${run.state}`);
-      repo.runs.updateRunState(id, "running", run.state_version);
-      ctx.enqueueRun(id);
-      break;
     case "steer":
-      if (!body.steerText) return unprocessable(reply, "steerText required");
-      repo.runs.appendEventAuto(id, "activity", { summary: `Steering: ${body.steerText}` });
-      ctx.db.prepare("UPDATE steps SET status = 'invalidated' WHERE run_id = ? AND status = 'pending'").run(id);
-      break;
+      return unprocessable(
+        reply,
+        `Run action "${body.action}" is not supported in this build: durable pause/steer is not implemented. Cancellation remains fully supported.`,
+      );
     case "cancel": {
       const res = repo.runs.cancelRunAtomic(id, run.state_version, "cancelled by user");
       if (!res.ok) {

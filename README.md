@@ -8,7 +8,7 @@ Noesis owns conversation state, investigation records, and deliverable revisions
 
 - **Conversational chat** with real incremental streaming, Markdown rendering, and syntax highlighting during generation.
 - **Reasoning as a real control**: a composer selector maps Auto/Low/Medium/High/Maximum to the model's native effort, with a deterministic, inspectable resolver. Response detail (Adaptive/Brief/Standard/Comprehensive) and work scope (Chat/Investigate/Review/Write) are independent.
-- **Sources**: upload text, Markdown, code, JSON, CSV, PDF, images, or ZIP/directory snapshots. Local full-text search, path matching, literal search, and Python/TypeScript symbol extraction. ZIP import enforces traversal, symlink, nested-archive, and bomb bounds.
+- **Sources**: upload text, Markdown, code, JSON, CSV, images, or ZIP/directory snapshots. Local full-text search, path matching, literal search, and Python/TypeScript symbol extraction. ZIP import enforces traversal, symlink, nested-archive, and bomb bounds. PDFs are rejected with an explicit unsupported response (text extraction with page references is not implemented yet).
 - **Native MCP**: connect MCP servers over stdio or Streamable HTTP. Deny-by-default tool authority, bounded output/time/concurrency, clean environment for local launches.
 - **Durable runs**: leased worker with fencing, atomic budget reservations, idempotent turn submission, event replay with cursors, and crash recovery that exposes uncertain attempts instead of promising exactly-once execution.
 - **Deliverables**: versioned documents with scoped regeneration, conflict views, exact-edit records with dependency ordering, and Markdown/JSON export from one versioned record.

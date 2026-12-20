@@ -87,7 +87,13 @@ export function registerConversationRoutes(
     if (resolvedBranchId) {
       const branch = repo.conversations.getBranch(resolvedBranchId);
       if (branch && branch.chat_id === id) {
-        const path = repo.conversations.ancestorPath(resolvedBranchId);
+        // Interactive read uses a bounded latest page anchored to the
+        // requested head (§G). Full fidelity stays on the export and model
+        // assembly paths; `truncated` tells the client older history exists
+        // and can be fetched by walking parents from the oldest returned row.
+        const page = repo.conversations.ancestorPage(resolvedBranchId, 80);
+        const path = page.messages;
+        const historyTruncated = page.truncated;
         const pathMessageIds = new Set(path.map((m) => m.id));
         const liveRunRow = ctx.db.prepare(
           `SELECT id, assistant_message_id, state, state_version
@@ -142,6 +148,10 @@ export function registerConversationRoutes(
           headMessageId: branch.head_message_id,
           activeRun,
           branchModelRefId,
+          // Bounded-page contract: true means older ancestors exist beyond
+          // this page and can be backfilled from the oldest returned row.
+          historyTruncated: page.truncated,
+          oldestMessageId: path[0]?.id ?? null,
         };
       }
       if (query) return notFound(reply, "Branch not found");

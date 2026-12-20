@@ -36,7 +36,15 @@ export class UsageStore {
     );
   }
 
-  sumUsage(userId: string, sinceIso: string): { inputTokens: number; outputTokens: number; costAmount: number | null } {
+  sumUsage(userId: string, sinceIso: string): {
+    inputTokens: number;
+    outputTokens: number;
+    costAmount: number | null;
+    /** Token totals grouped per currency; mixing currencies into one number is meaningless. */
+    costByCurrency: Array<{ currency: string; amount: number }>;
+    /** Settled rows with no price information at all (distinct from amount 0). */
+    unpricedCount: number;
+  } {
     const row = this.db
       .prepare(
         `SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -44,6 +52,29 @@ export class UsageStore {
          FROM usage_ledger WHERE user_id = ? AND recorded_at >= ?`,
       )
       .get(userId, sinceIso) as { input_tokens: number; output_tokens: number; cost_amount: number | null };
-    return { inputTokens: row.input_tokens, outputTokens: row.output_tokens, costAmount: row.cost_amount };
+    // Per-currency totals (§D): costs in different currencies are separate
+    // sums; the flat costAmount only remains meaningful when one currency
+    // is present (or none).
+    const currencyRows = this.db
+      .prepare(
+        `SELECT COALESCE(cost_currency, 'unknown') AS currency, SUM(cost_amount) AS amount
+         FROM usage_ledger WHERE user_id = ? AND recorded_at >= ? AND cost_amount IS NOT NULL
+         GROUP BY COALESCE(cost_currency, 'unknown') ORDER BY currency`,
+      )
+      .all(userId, sinceIso) as Array<{ currency: string; amount: number }>;
+    const unpriced = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM usage_ledger
+         WHERE user_id = ? AND recorded_at >= ? AND cost_amount IS NULL
+           AND (input_tokens > 0 OR output_tokens > 0)`,
+      )
+      .get(userId, sinceIso) as { n: number };
+    return {
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      costAmount: row.cost_amount,
+      costByCurrency: currencyRows,
+      unpricedCount: unpriced.n,
+    };
   }
 }

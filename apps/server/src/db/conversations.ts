@@ -168,6 +168,40 @@ export class ConversationStore {
     return this.db.prepare("SELECT * FROM branches WHERE chat_id = ? ORDER BY created_at").all(chatId) as BranchRow[];
   }
 
+  /**
+   * Bounded latest page (§G): the interactive chat read returns the most
+   * recent `limit` ancestors of the branch head — a stable cursor pinned to
+   * the requested head — instead of the full transcript. Membership comes
+   * from the same parent-walk with a cycle bound; full fidelity remains
+   * available through export and model assembly (ancestorPath).
+   */
+  ancestorPage(branchId: string, limit = 80, upToMessageId?: string | null): { messages: MessageRow[]; headId: string | null; truncated: boolean } {
+    const branch = this.getBranch(branchId);
+    if (!branch) return { messages: [], headId: null, truncated: false };
+    const stopAt = upToMessageId ?? branch.head_message_id;
+    const visited = new Set<string>();
+    const chain: string[] = [];
+    let cursor: string | null = stopAt;
+    while (cursor && !visited.has(cursor) && chain.length < limit) {
+      visited.add(cursor);
+      chain.push(cursor);
+      const row = this.db.prepare("SELECT parent_message_id FROM messages WHERE id = ?").get(cursor) as { parent_message_id: string | null } | undefined;
+      if (!row) break;
+      cursor = row.parent_message_id;
+    }
+    if (chain.length === 0) return { messages: [], headId: stopAt, truncated: false };
+    const truncated = cursor != null && cursor !== chain[0];
+    const placeholders = chain.map(() => "?").join(",");
+    const rows = this.db.prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`).all(...chain) as MessageRow[];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const ordered: MessageRow[] = [];
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const m = byId.get(chain[i]!);
+      if (m) ordered.push(m);
+    }
+    return { messages: ordered, headId: stopAt, truncated };
+  }
+
   ancestorPath(branchId: string, upToMessageId?: string | null): MessageRow[] {
     const branch = this.getBranch(branchId);
     if (!branch) return [];

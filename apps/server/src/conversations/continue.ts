@@ -69,10 +69,21 @@ export function submitContinueTurn(
   }
 
   const originalRun = ctx.db
-    .prepare("SELECT connection_id, model_id, budget_json, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
+    .prepare("SELECT id, state, connection_id, model_id, budget_json, frozen_input_json FROM runs WHERE assistant_message_id = ? LIMIT 1")
     .get(assistant.id) as
-    | { connection_id: string | null; model_id: string | null; budget_json: string | null; frozen_input_json: string | null }
+    | { id: string; state: string; connection_id: string | null; model_id: string | null; budget_json: string | null; frozen_input_json: string | null }
     | undefined;
+  // Serialize against the original run (§A): continuing an answer that is
+  // still streaming would append to an unsettled message — the same race
+  // the ordinary submit path rejects with an actionable conflict.
+  if (originalRun && (originalRun.state === "queued" || originalRun.state === "running")) {
+    return {
+      ok: false,
+      outcome: "conflict",
+      message: "The original answer has not finished; wait for it or stop it before continuing",
+      details: { activeRunId: originalRun.id, state: originalRun.state },
+    };
+  }
   const originalFrozen = originalRun?.frozen_input_json
     ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
     : {};

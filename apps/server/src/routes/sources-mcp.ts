@@ -165,6 +165,19 @@ export function registerSourcesAndMcpRoutes(
       });
     }
 
+    // PDF detection by signature AND name (§C): raw PDF bytes must never be
+    // indexed as UTF-8 text — the model would receive binary noise as
+    // "evidence" and search would match it. Bounded extraction with page
+    // provenance is not implemented yet, so PDFs are refused with an
+    // explicit, actionable reason instead of a silently wrong ingestion.
+    const isPdf =
+      (bytes.length >= 5 && String(bytes.slice(0, 5)) === "%PDF-") || /\.pdf$/i.test(filename);
+    if (isPdf) {
+      return unprocessable(
+        reply,
+        "PDF files are not supported for indexing yet: text extraction with page references is not implemented. Convert the document to plain text or Markdown before uploading.",
+      );
+    }
     const record = sources.createSource({
       chatId: uploadChatId,
       projectId: uploadChat?.project_id ?? null,

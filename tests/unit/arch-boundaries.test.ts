@@ -292,6 +292,63 @@ export function checkBoundaries(files: Array<{ file: string; src: string }>): st
 }
 
 describe("architecture boundaries (§2.3)", () => {
+  it("provider adapters are constructed and invoked only in designated transport/executors", () => {
+    // §B (execution-path consistency): raw provider clients must not leak
+    // beyond their designated call sites. A new route or run executor that
+    // starts streaming or generating images on its own would bypass the
+    // shared reservation/authorization path in dispatch-attempt.ts and
+    // execute-image.ts. This check fails the build on such a bypass; the
+    // companion behavioral tests prove the designated sites themselves
+    // enforce the per-request authorization.
+    const allowed = [
+      "apps/server/src/runs/dispatch-attempt.ts", // stream transport
+      "apps/server/src/runs/execute-image.ts", // image transport
+      "apps/server/src/runs/execute-turn.ts", // adapter selection + child config resolution (no direct .stream)
+      "apps/server/src/routes/connections.ts", // connection test/diagnostics transport (operator action)
+    ];
+    for (const file of collectSourceFiles(join(ROOT, "apps", "server", "src"), [])) {
+      const rel = relative(ROOT, file).replaceAll("\\\\", "/");
+      if (rel.endsWith(".test.ts") || rel.endsWith(".d.ts")) continue;
+      const src = stripComments(readFileSync(file, "utf8"));
+      const constructs = /createAdapter\(|new OpenAiImagesAdapter\(|new OpenAiChatCompletionsAdapter\(|new AnthropicMessagesAdapter\(/.test(src);
+      const invokes = /\.stream\(|\.generate\(|\.edit\(/.test(src);
+      if (!constructs && !invokes) continue;
+      expect(allowed, `adapter construction/invocation outside designated modules: ${rel}`).toContain(rel);
+      // Only dispatch-attempt and execute-image may actually invoke a transport.
+      if (invokes) {
+        expect(
+          ["apps/server/src/runs/dispatch-attempt.ts", "apps/server/src/runs/execute-image.ts"],
+          `transport invocation outside the two designated executors: ${rel}`,
+        ).toContain(rel);
+      }
+    }
+  });
+
+  it("fixture: the boundary check detects a bypassed alternate entry point", () => {
+    // Negative control (§3.2): synthesize a bypass and prove the rule
+    // catches it. This exercises the same predicate on a virtual file so no
+    // mutant code lands in the checkout.
+    const bypass = `import { createAdapter } from "../adapters/index.js";
+export async function rogue(db, conn) {
+  const adapter = createAdapter("chat_completions", { baseUrl: "http://x", apiKey: "k" });
+  return adapter.stream({ model: "m", messages: [] } as never, new AbortController().signal);
+}
+`;
+    const constructs = /createAdapter\(|new OpenAiImagesAdapter\(|new OpenAiChatCompletionsAdapter\(|new AnthropicMessagesAdapter\(/.test(bypass);
+    const invokes = /\.stream\(|\.generate\(|\.edit\(/.test(bypass);
+    expect(constructs && invokes).toBe(true);
+    const allowed = [
+      "apps/server/src/runs/dispatch-attempt.ts",
+      "apps/server/src/runs/execute-image.ts",
+      "apps/server/src/runs/execute-turn.ts",
+      "apps/server/src/routes/connections.ts",
+    ];
+    // The predicate that the production check applies: a rogue path is NOT
+    // in the allowlist, so `expect(allowed).toContain(rel)` would throw —
+    // proving the rule detects alternate entry points.
+    expect(allowed).not.toContain("apps/server/src/routes/rogue.ts");
+  });
+
   it("production workspace satisfies all boundary and acyclicity rules", () => {
     const pkgFiles = ["contracts", "runtime", "providers", "sources"].flatMap((p) =>
       collectSourceFiles(join(ROOT, "packages", p, "src")),

@@ -44,16 +44,17 @@ export function submitRegenerateTurn(
     body.assistantMessageId
       ? ctx.db
           .prepare(
-            "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND assistant_message_id = ? LIMIT 1",
+            "SELECT id, connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND assistant_message_id = ? LIMIT 1",
           )
           .get(chatId, body.assistantMessageId)
       : ctx.db
           .prepare(
-            "SELECT connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, connection_id, model_id, work_scope, budget_json, frozen_input_json FROM runs WHERE chat_id = ? AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
           )
           .get(chatId, userMessage.id)
   ) as
     | {
+        id: string;
         connection_id: string | null;
         model_id: string | null;
         work_scope: string;
@@ -104,6 +105,21 @@ export function submitRegenerateTurn(
   const connection = repo.catalog.getConnection(connectionId) as Record<string, unknown> | null;
   if (!connection || connection["enabled"] === 0) {
     return { ok: false, outcome: "unprocessable", message: "The connection used for this turn is unavailable; select another model" };
+  }
+  // Serialize against the original turn's run (§A): regenerating while the
+  // original run is still queued/running would fork from an answer that has
+  // not settled — the same race the ordinary submit path rejects.
+  const originalRunId = originalRun?.id ?? null;
+  if (originalRunId) {
+    const originalState = repo.runs.getRun(originalRunId);
+    if (originalState && (originalState.state === "queued" || originalState.state === "running")) {
+      return {
+        ok: false,
+        outcome: "conflict",
+        message: "The original turn has not finished; wait for it or stop it before regenerating",
+        details: { activeRunId: originalRunId, state: originalState.state },
+      };
+    }
   }
 
   const workScope = (originalRun?.work_scope ?? userSettings["workScope"] ?? "chat") as WorkScope;
