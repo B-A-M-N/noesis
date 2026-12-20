@@ -53,7 +53,26 @@ beforeAll(async () => {
         } catch { return ""; }
       })();
       let events: Array<Record<string, unknown>>;
-      if (raw.includes("function_call_output")) {
+      if (first.startsWith("scenario:positive")) {
+        // Healthy control: ONE consistent call, exact arguments, then a
+        // final answer after the correlated tool output arrives. The alias
+        // travels in the user text: this server's collided alias is owned
+        // by the sibling test's server in the shared alias map, so
+        // tools[0] is not necessarily this server's tool.
+        const alias = first.trim().split(/\s+/)[1] ?? "echo";
+        const arg = JSON.stringify({ message: "marker_positive" });
+        events = raw.includes("function_call_output")
+          ? [
+              { type: "response.output_text.delta", delta: "POSITIVE_ANSWER" },
+              { type: "response.completed", response: { status: "completed", usage: { input_tokens: 2, output_tokens: 2 } } },
+            ]
+          : [
+              { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_P", call_id: "call_P", name: alias, arguments: "" } },
+              { type: "response.function_call_arguments.delta", output_index: 0, item_id: "item_P", delta: arg },
+              { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_P", call_id: "call_P", name: alias, arguments: arg } },
+              { type: "response.completed", response: { status: "completed", usage: { input_tokens: 2, output_tokens: 2 } } },
+            ];
+      } else if (raw.includes("function_call_output") || (first === "scenario:prior_conflict" && !raw.includes("ACK_OK"))) {
         // Follow-up round after tool execution: final answer.
         events = [
           { type: "response.output_text.delta", delta: "ACK_OK" },
@@ -141,10 +160,12 @@ function toolEvents(runId: string): number {
 }
 
 describe("conflicting Responses tool calls never execute", () => {
-  it("a done item that changes call_id produces zero tool executions and a completed run", async () => {
+  it.each([false, true])("rejected-only turn settles partial with earlier answer = %s", async (prior) => {
+    captures.length = 0;
+    providerRequests = 0;
     const conn = (await json(await api("/api/v1/connections", {
       method: "POST",
-      body: JSON.stringify({ name: "conflict-resp", kind: "responses", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["conflict-model"], defaultModelId: "conflict-model" }),
+      body: JSON.stringify({ name: `conflict-resp-${prior}`, kind: "responses", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["conflict-model"], defaultModelId: "conflict-model" }),
     }))) as { connection: { id: string } };
     const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
       method: "POST",
@@ -152,6 +173,21 @@ describe("conflicting Responses tool calls never execute", () => {
     }))) as { models: Array<{ id: string }> };
     const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "conflict" }) }))) as { chat: { id: string } };
 
+    if (prior) {
+      const seed = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          text: "scenario:prior_conflict",
+          workScope: "chat",
+          connectionId: conn.connection.id,
+          modelRefId: saved.models[0]!.id,
+          idempotencyKey: randomUUID(),
+        }),
+      });
+      expect(seed.status).toBe(202);
+      const { runId } = await seed.json() as { runId: string };
+      expect((await waitRun(runId)).state).toBe("completed");
+    }
     const marker = `scenario:single_conflict ${randomUUID().slice(0, 8)}`;
     const turn = (await json(await api(`/api/v1/chats/${chat.chat.id}/turns`, {
       method: "POST",
@@ -171,7 +207,14 @@ describe("conflicting Responses tool calls never execute", () => {
     // rejected call never dispatched.
     expect(state.state).toBe("partial");
     expect(state.error ?? "").toContain("rejected");
-    expect(providerRequests).toBe(1);
+    expect(providerRequests).toBe(prior ? 2 : 1);
+    expect(captures.at(-1)).toContain(marker);
+    expect(captures.at(-1)?.includes("ACK_OK")).toBe(prior);
+    const msg = handles.db.prepare(
+      "SELECT m.status, m.content FROM messages m JOIN runs r ON r.assistant_message_id = m.id WHERE r.id = ?",
+    ).get(turn.runId);
+    expect(msg).toMatchObject({ status: "partial", content: "" });
+    expect(handles.db.prepare("SELECT 1 FROM events WHERE run_id = ? AND type = 'terminal'").all(turn.runId)).toHaveLength(1);
     expect(toolEvents(turn.runId)).toBe(0);
   });
 
@@ -288,30 +331,71 @@ describe("conflicting Responses tool calls never execute", () => {
     expect(started).toBeLessThanOrEqual(1);
   });
 
-  it("a consistent done item executes normally (positive control)", async () => {
+  it("a consistent call executes at the peer exactly once with correlated output (positive control)", async () => {
+    // Same peer-audited standard as the sibling test: actual MCP invocation,
+    // exact arguments, correlated function_call_output, completed run with a
+    // nonempty expected answer, exactly one terminal event.
+    const auditPath = join(dir, `audit-positive-${randomUUID().slice(0, 8)}`);
+    const added = (await json(await api("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({
+        name: `positive-mgr-${randomUUID().slice(0, 8)}`,
+        transport: "stdio",
+        command: process.execPath,
+        args: [stdioFixture, auditPath],
+        approvedToolNames: ["echo"],
+      }),
+    }))) as { server: { id: string } };
+    const disc = await api(`/api/v1/mcp/servers/${added.server.id}/discover`, { method: "POST", body: JSON.stringify({}) });
+    expect(disc.status).toBe(200);
+
+    // The advertised alias is the namespaced tool name "<serverId>:echo"
+    // (runs/tools.ts), so the fixture must call it back under that exact
+    // alias for the run to resolve it to this server's echo tool.
+    const positiveAlias = `${added.server.id}:echo`;
+
+    providerRequests = 0;
+    captures.length = 0;
     const conn = (await json(await api("/api/v1/connections", {
       method: "POST",
-      body: JSON.stringify({ name: "consistent-resp", kind: "responses", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["consistent-model"], defaultModelId: "consistent-model" }),
+      body: JSON.stringify({ name: `positive-resp-${randomUUID().slice(0, 8)}`, kind: "responses", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["positive-model"], defaultModelId: "positive-model" }),
     }))) as { connection: { id: string } };
     const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
       method: "POST",
-      body: JSON.stringify({ modelIds: ["consistent-model"], defaultModelId: "consistent-model" }),
+      body: JSON.stringify({ modelIds: ["positive-model"], defaultModelId: "positive-model" }),
     }))) as { models: Array<{ id: string }> };
-    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "consistent" }) }))) as { chat: { id: string } };
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "positive" }) }))) as { chat: { id: string } };
     const turn = (await json(await api(`/api/v1/chats/${chat.chat.id}/turns`, {
       method: "POST",
       body: JSON.stringify({
-        text: "consistent call",
+        text: `scenario:positive ${positiveAlias}`,
         workScope: "chat",
         connectionId: conn.connection.id,
         modelRefId: saved.models[0]!.id,
-        idempotencyKey: `consistent-${randomUUID()}`,
+        idempotencyKey: `positive-${randomUUID()}`,
       }),
     }))) as { runId: string };
     const state = await waitRun(turn.runId);
-    // Consistent identity + valid arguments: the run settles normally (the
-    // tool round would follow the same acceptance path as ordinary calls).
-    expect(["completed", "partial", "failed", "cancelled"]).toContain(state.state);
-    expect(state.state).not.toBe("failed");
+
+    // Completed run with the expected nonempty answer, exactly one terminal.
+    expect(state.state).toBe("completed");
+    const msg = handles.db.prepare(
+      "SELECT m.status, m.content FROM messages m JOIN runs r ON r.assistant_message_id = m.id WHERE r.id = ?",
+    ).get(turn.runId) as { status: string; content: string };
+    expect(msg).toMatchObject({ status: "complete", content: "POSITIVE_ANSWER" });
+    expect((handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(turn.runId) as { n: number }).n).toBe(1);
+
+    // ACTUAL peer invocations: exactly one echo with the exact arguments.
+    const calls = readFileSync(auditPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as [string, { message?: string }]);
+    expect(calls).toEqual([["echo", { message: "marker_positive" }]]);
+
+    // Exactly two provider requests; the answer round carries the result
+    // correlated to the consistent call id.
+    expect(providerRequests).toBe(2);
+    const outputs = ((JSON.parse(captures[1] ?? "{}") as { input?: Array<{ type: string; call_id?: string; output?: string }> }).input ?? [])
+      .filter((p) => p.type === "function_call_output");
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0]!.call_id).toBe("call_P");
+    expect(outputs[0]!.output).toContain("marker_positive");
   });
 });

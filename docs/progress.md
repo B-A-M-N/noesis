@@ -4,6 +4,49 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+### 2026-12-19 (Multi-turn rejection scope + peer-audited positive control)
+
+Independent review of the addendum commit reproduced a multi-turn false
+completion: a rejected-only tool round in a chat that already contained a
+successful assistant answer settled `completed` with the prior answer's
+text satisfying a conversation-wide check, and the assistant row/status
+diverged from the run state. Root cause in `execute-turn.ts` — the
+rejection check scanned the whole `convo` history instead of the current
+run's own output, and `messageStatus` was computed through a separate
+`rejectedOnlyTerminal` flag.
+
+Fix (upstream patch applied and verified): the terminal decision now uses
+only this run's accumulated `fullText`; `messageStatus` mirrors the same
+`finalStatus`, removing the divergent-state family. Regression coverage is
+`it.each([false, true])("rejected-only turn settles partial with earlier
+answer = %s")` in `tests/integration/responses-conflict.test.ts`
+(reproduced failing-before: run `completed` with empty content; passes
+after; negative control — reverting to the conversation-wide check fails
+the `earlier answer = true` case again).
+
+The standalone consistent-tool-call positive control was raised to the
+same peer-audited standard as the sibling test (it previously accepted
+any non-failed outcome): actual MCP invocation audited at the stdio peer
+(`[["echo", { message: "marker_positive" }]]` exactly once), exact
+arguments, correlated `function_call_output` (call_P, marker content),
+completed run with the expected nonempty answer, exactly one terminal
+event, exactly two provider requests. Fixture note: the advertised alias
+is the namespaced `<serverId>:echo`, so the fixture reads the alias from
+the user marker rather than `tools[0]` (cross-server alias-map order makes
+`tools[0]` unstable).
+
+Sibling audit for the same defect family (2026-12-19): no remaining
+conversation-wide text scans (`convo` is append-only in `execute-turn.ts`);
+run/message terminals are written in one fenced transaction
+(`finalizeRunFenced`) from the same `finalStatus`; investigation stages
+and subagents already treat rejected-only rounds as failures/unverified;
+image runs dispatch through a separate executor and regeneration/continue
+reuse `executeClaimedRun`, so the correction covers them.
+
+Verification at this commit: supplied diagnostic 2/2, conflict suite 5/5,
+153 unit, 213 integration, both reasoning journeys, Responses check 8/8,
+tsc/lint clean.
+
 ### 2026-12-19 (Addendum: rejected tool-only honesty, visible fallback notice, diagnostics contract)
 Scope note: three focused corrections on top of the daily-use closure, driven by `Noesis-3eb5e7a-check.sh` (2/10 initial → all ported cases green) plus the persistent browser journey. All provider traffic loopback-only; synthetic 409 bodies ≠ real user data.
 
