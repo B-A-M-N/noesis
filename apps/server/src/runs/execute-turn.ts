@@ -336,6 +336,11 @@ export async function executeClaimedRun(
   let finalStatus: "complete" | "partial" | "cancelled" | "failed" = "partial";
   let runError: string | null = null;
   let childCount = 0;
+  // Provider tool calls rejected by protocol validation this turn. Safe
+  // identifiers only (ids/lengths) — never raw argument values. A rejected
+  // call is not evidence and must not become an empty successful answer.
+  const rejectedToolCalls: Array<{ itemId: string; callId: string | null; reason: string; round: number }> = [];
+  let roundIndex = 0;
 
   for (;;) {
     const currentRun = repo.runs.getRun(runId);
@@ -411,8 +416,24 @@ export async function executeClaimedRun(
       break;
     }
 
+    roundIndex += 1;
+
+    for (const r of round.rejectedToolCalls) rejectedToolCalls.push({ ...r, round: roundIndex });
+
     // No tool calls -> final answer round!
     if (round.toolCalls.length === 0) {
+      // A tool-only response whose every call was rejected must not become an
+      // unexplained empty success: no usable text, no eligible call — persist
+      // partial with the safe explanation and emit exactly one terminal.
+      if (
+        rejectedToolCalls.length > 0 &&
+        !round.text.trim() &&
+        !convo.some((m) => m.role === "assistant" && m.parts.some((p) => (p as { kind?: string }).kind === "text" && String((p as { text?: string }).text ?? "").trim()))
+      ) {
+        finalStatus = "partial";
+        runError = `Provider tool call rejected by protocol validation (${rejectedToolCalls.length} call${rejectedToolCalls.length === 1 ? "" : "s"} rejected; no usable output).`;
+        break;
+      }
       finalStatus = round.finishReason === "stop" ? "complete" : "partial";
       break;
     }
@@ -552,6 +573,9 @@ export async function executeClaimedRun(
           ? "failed"
           : "partial";
 
+  // Rejected-only tool rounds keep the assistant row honest: it is never
+  // "complete" with empty content. The explanation travels via runError.
+  const rejectedOnlyTerminal = rejectedToolCalls.length > 0 && !fullText.trim();
   repo.runs.finalizeRunFenced({
     runId,
     state: terminalState,
@@ -560,7 +584,7 @@ export async function executeClaimedRun(
     fencingGeneration: lease.fencingGeneration,
     assistantMessageId,
     finalContent: fullText,
-    messageStatus: finalStatus,
+    messageStatus: rejectedOnlyTerminal ? "partial" : finalStatus,
     settingsPatch: {
       finishReason: lastFinishReason ?? null,
       model: modelId,

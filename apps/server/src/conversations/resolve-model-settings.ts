@@ -292,7 +292,10 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
   if (selection.wire && input.connectionKind === "chat_completions" && selection.wire.field === "reasoning.effort") {
     selection.wire = { field: "reasoning_effort", value: selection.wire.value };
   }
-  selection.explanation = `Model reasoning capability is unverified; forwarding requested ${requested} effort.`;
+  // Informational only — NOT a fallback: no inherited preference was adapted,
+  // so this must not render as a visible fallback notice in the UI. The
+  // requested effort is forwarded unchanged.
+  selection.explanation = "";
   return {
     ok: true,
     selection,

@@ -268,7 +268,17 @@ export class ResponsesAdapter extends BaseAdapter {
             console.error(
               `[noesis-provider] rejected tool call from provider stream: ${accumulator.describeRejection(outcome.rejection)}`,
             );
-            return [];
+            // Typed signal so the run layer can persist an honest terminal
+            // state instead of an empty successful answer. Safe identifiers
+            // only — never raw argument values.
+            return [
+              {
+                kind: "protocol_violation",
+                itemId: outcome.rejection.itemId,
+                callId: "callId" in outcome.rejection ? outcome.rejection.callId : null,
+                reason: accumulator.describeRejection(outcome.rejection),
+              },
+            ];
           }
           return accumulator.drain();
         }

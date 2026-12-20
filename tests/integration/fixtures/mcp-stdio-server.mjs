@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // Minimal MCP stdio server fixture for integration tests.
 // Implements echo, read_file, and an unapproved tool.
+// Optional second argv: a path to append every tools/call as one JSON line
+// (name + arguments) so tests can count ACTUAL invocations at the peer.
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { readFileSync } from "node:fs";
+import { readFileSync, appendFileSync } from "node:fs";
+
+const auditPath = process.argv[2] ?? null;
 
 const server = new Server(
   { name: "noesis-test-mcp", version: "1.0.0" },
@@ -44,6 +48,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+  if (auditPath) {
+    try { appendFileSync(auditPath, JSON.stringify([name, args]) + "\n"); } catch { /* audit is best-effort */ }
+  }
   if (name === "echo") {
     const message = (args && args.message) ? args.message : "";
     return { content: [{ type: "text", text: message }] };

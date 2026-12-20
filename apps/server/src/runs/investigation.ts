@@ -247,6 +247,15 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
     if (result.leaseLost) return;
 
+    // Rejected provider tool calls are a safe, bounded limitation to record:
+    // the stage cannot treat them as evidence and the run keeps partial state.
+    if (result.rejectedToolCalls && result.rejectedToolCalls.length > 0) {
+      repo.runs.appendEventAuto(runId, "activity", {
+        summary: `${stage}: provider tool call rejected by protocol validation`,
+        detail: { stage, reasons: result.rejectedToolCalls.slice(0, 5) },
+      });
+    }
+
     db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
       result.ok ? "complete" : "unverified",
       result.ok ? sha256(result.raw).slice(0, 32) : null,
@@ -634,7 +643,7 @@ async function runStage(params: {
   input: Record<string, unknown>;
   signal: AbortSignal;
   lease?: LeaseToken;
-}): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean }> {
+}): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean; rejectedToolCalls?: string[] }> {
   let feedback: string | null = null;
   let lastRaw = "";
   let hadToolCalls = false;
@@ -681,6 +690,18 @@ async function runStage(params: {
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };
       if (!res.ok) return { ok: false, raw: res.text || lastRaw, hadToolCalls };
+
+      // Rejected provider tool calls are not evidence: if the round offered
+      // no executable call and no usable text, stop instead of letting an
+      // empty response flow into structured validation.
+      if (res.toolCalls.length === 0 && res.rejectedToolCalls.length > 0 && !res.text.trim()) {
+        return {
+          ok: false,
+          raw: lastRaw,
+          hadToolCalls,
+          rejectedToolCalls: res.rejectedToolCalls.map((r) => r.reason),
+        };
+      }
 
       if (res.toolCalls.length > 0 && params.mcp && params.aliasMap.size > 0) {
         hadToolCalls = true;

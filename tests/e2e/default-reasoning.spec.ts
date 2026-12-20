@@ -11,7 +11,10 @@ import { bootstrapIfNeeded, openSidebarIfNeeded } from "./helpers.js";
  * save path drives the real provider request.
  */
 
+// Six provider sends plus settings/model-picker flows: 60s default is too tight
+// on the mobile viewport.
 test("Default reasoning: Settings High drives the wire, one-turn override, High again", async ({ page }) => {
+  test.setTimeout(120_000);
   await bootstrapIfNeeded(page);
 
   // Capture the actual outbound provider request body.
@@ -116,27 +119,67 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     expect((JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort).toBe("high");
 
-    // A model change does not disturb the saved owner default: switching the
-    // picker still sends High for a Default send.
-    const picker2 = page.locator("select.model-picker");
-    if (await picker2.isVisible().catch(() => false)) {
-      const options = picker2.locator("option");
-      // Only exercise a model change when exactly one OTHER selectable model
-      // row exists (the fixture's own). A shared page may carry rows from
-      // other tests whose providers are already closed — sending to those
-      // would hang through no defect of this feature.
-      const count = await options.count();
-      if (count === 2) {
-        const otherLabel = (await options.nth(1).textContent())?.trim();
-        if (otherLabel) {
-          await picker2.selectOption({ label: otherLabel });
-          await textarea.fill("after model change");
-          await textarea.press("Enter");
-          await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
-          expect((JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort).toBe("high");
-        }
-      }
+    // A model change (controlled): declared low-only, registered under this
+    // test's own fixture provider. Selecting its exact reference must send
+    // the model's supported behavior (NOT the inherited High) and surface
+    // the server's fallback explanation — without disturbing the saved High.
+    const secondModel = `${modelId}-lowonly`;
+    const limitedConn = (await (await page.request.post("/api/v1/connections", {
+      data: { name: `journey-limited-${secondModel}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [secondModel], defaultModelId: secondModel },
+    })).json()) as { connection: { id: string } };
+    const limitedSave = await (await page.request.post(`/api/v1/connections/${limitedConn.connection.id}/models`, {
+      data: { modelIds: [secondModel], defaultModelId: secondModel, capabilities: [{ modelId: secondModel, reasoning: { kind: "enum", levels: ["low"] } }] },
+    })).json() as { models: Array<{ id: string; model_id: string }> };
+    const limitedRef = limitedSave.models.find((m) => m.model_id === secondModel)!.id;
+    await page.reload();
+    const picker3 = page.locator("select.model-picker");
+    await picker3.waitFor({ state: "visible", timeout: 10_000 });
+    // Wait for the async catalog load to resolve a default BEFORE selecting:
+    // a selection made during load is overwritten by the finishing render.
+    await expect.poll(async () => picker3.inputValue(), { timeout: 10_000 }).not.toBe("");
+    await picker3.selectOption({ value: limitedRef });
+    await expect(picker3).toHaveValue(limitedRef);
+    {
+      const accepted = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/turns") && (r.request().postData() ?? "").includes("after model change"));
+      await textarea.fill("after model change");
+      await textarea.press("Enter");
+      const resp = await accepted;
+      expect(resp.status()).toBe(202);
+      // The 202 is acceptance; the provider request is dispatched async by
+      // the worker. Wait for THIS turn's body to land, then read it.
+      await expect.poll(() => captured.length, { timeout: 15_000 }).toBe(4);
+      const sent = JSON.parse(captured.at(-1) ?? "{}") as { model?: string; reasoning_effort?: string };
+      // Exact destination + model field: the low-only model, supported Low.
+      expect(sent.model).toBe(secondModel);
+      expect(sent.reasoning_effort).not.toBe("high");
+      // The server explains the fallback in the accepted resolution.
+      const resolution = (await resp.json()) as { resolution?: { explanation?: string; requested?: string; effective?: string | null } };
+      expect(resolution.resolution?.explanation ?? "").toContain("not supported");
+      // Provenance: inherited preference recorded as requested; effective is
+      // the model's supported level.
+      expect(resolution.resolution?.requested).toBe("high");
+      expect(resolution.resolution?.effective).toBe("low");
+      // Visible notice, scoped to this turn.
+      await expect(page.getByTestId("fallback-notice")).toBeVisible();
+      await expect(page.getByTestId("fallback-notice")).toContainText(/not supported by this model|saved preference is unchanged/i);
+      await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     }
+    // Return to the capable model: Default sends go back to High; the notice
+    // is cleared (scoped to the accepted turn).
+    const picker4 = page.locator("select.model-picker");
+    // hasText is a substring match and the low-only id CONTAINS the base id —
+    // select the option whose text starts with the base model id exactly.
+    const capableOption = picker4.locator("option").filter({ hasText: new RegExp(`^${modelId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `) }).first();
+    const capableLabel = (await capableOption.textContent())?.trim();
+    if (capableLabel) await picker4.selectOption({ label: capableLabel });
+    await textarea.fill("back to capable");
+    await textarea.press("Enter");
+    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
+    // The next accepted send supersedes the notice; wait for its dispatch
+    // body before reading the wire (the visible reply can precede it).
+    await expect.poll(() => captured.length, { timeout: 15_000 }).toBe(5);
+    expect((JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort).toBe("high");
+    await expect(page.getByTestId("fallback-notice")).toHaveCount(0);
 
     // Reset to Auto in Settings → wire sends nothing for Default sends.
     // The gear button (aria-label "Settings") lives in the sidebar; on narrow
@@ -156,6 +199,34 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     const afterReset = JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string };
     expect(afterReset.reasoning_effort).toBeUndefined();
+
+    // Diagnostics contract: a synthetic stale-head 409 keeps the request ID
+    // and the server's code/retry decision; the private display marker never
+    // reaches the clipboard payload.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async (s: string) => { (window as unknown as { __review?: string }).__review = s; } },
+      });
+    });
+    await page.route("**/api/v1/chats/*/turns", (route) =>
+      route.fulfill({
+        status: 409,
+        json: { error: { message: "Synthetic stale head PRIVATE_REVIEW_MARKER", code: "conflict", requestId: "req-fixture42", retryable: false } },
+      }),
+    );
+    await textarea.fill("diagnostics check");
+    await textarea.press("Enter");
+    await page.getByRole("button", { name: "Copy error details" }).click({ timeout: 7000 });
+    const copied = await page.evaluate(() => (window as unknown as { __review?: string }).__review ?? "");
+    const info = JSON.parse(copied) as { retryable?: boolean; code?: string | null; requestId?: string };
+    // Server decision wins: code preserved, explicit false preserved, marker excluded.
+    expect(info.code).toBe("conflict");
+    expect(info.retryable).toBe(false);
+    expect(info.requestId).toBe("req-fixture42");
+    expect(copied).not.toContain("PRIVATE_REVIEW_MARKER");
+    // Draft preserved, no automatic resubmission.
+    await expect(textarea).toHaveValue("diagnostics check");
   } finally {
     provider.close();
     provider.closeAllConnections?.();

@@ -167,6 +167,51 @@ describe("persistent default reasoning", () => {
     expect(get.settings["defaultEffort"]).toBeNull();
   });
 
+  it("restart with a legacy-only default: fresh login sees it in Settings and the provider request carries it", async () => {
+    const userId = (handles.db.prepare("SELECT id FROM users LIMIT 1").get() as { id: string }).id;
+    handles.db.prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'user'").run(userId);
+    handles.db.prepare("UPDATE settings SET default_effort = 'medium' WHERE user_id = ?").run(userId);
+    // Actual server restart — page reload is not equivalent (the shared
+    // reader must fold the legacy column in a fresh process, and the client
+    // must re-login from scratch).
+    await handles.app.close();
+    handles.db.close();
+    handles = await buildServer({ dataDir: join(dir, "data"), masterKeyPath: join(dir, "master.key"), host: "127.0.0.1", port: 0, logLevel: "silent" });
+    await handles.app.listen({ host: "127.0.0.1", port: 0 });
+    const address = handles.app.server.address();
+    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+    cookie = "";
+    const auth = await api("/api/v1/login", { method: "POST", body: JSON.stringify({ password: "correct horse battery staple" }) });
+    expect(auth.status).toBe(200);
+    cookie = auth.headers.get("set-cookie")?.split(";")[0] ?? "";
+    const get = (await json(await api("/api/v1/settings"))) as { settings: Record<string, unknown> };
+    expect(get.settings["defaultEffort"]).toBe("medium");
+    const a = await makeConnection("restart-legacy");
+    wireBodies.length = 0;
+    await sendTurn(await newChat("restart-legacy-turn"), a.connectionId, a.modelRefId, randomUUID());
+    // Destination identity: this test's own provider fixture is the only one
+    // bound to these connections, so any wire hit is this dispatch.
+    expect(wireBodies.length).toBe(1);
+    const sent = JSON.parse(wireBodies[0]!) as { reasoning_effort?: string; model?: string };
+    expect(sent.reasoning_effort).toBe("medium");
+    expect(sent.model).toBe("shared-model");
+  });
+
+  it("cross-route clear: PUT /effort-preference {scope:'user',effort:null} clears what PUT /settings wrote", async () => {
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ defaultEffort: "high" }) });
+    let get = (await json(await api("/api/v1/settings"))) as { settings: Record<string, unknown> };
+    expect(get.settings["defaultEffort"]).toBe("high");
+    const put = await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "user", effort: null }) });
+    expect(put.status).toBe(200);
+    get = (await json(await api("/api/v1/settings"))) as { settings: Record<string, unknown> };
+    expect(get.settings["defaultEffort"]).toBeNull();
+    // And the reverse: a later PUT /settings set is visible via the same reader.
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ defaultEffort: "low" }) });
+    get = (await json(await api("/api/v1/settings"))) as { settings: Record<string, unknown> };
+    expect(get.settings["defaultEffort"]).toBe("low");
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ defaultEffort: null }) });
+  });
+
   it("turn resolution order: override > chat > model > owner default > auto; Off is explicit", async () => {
     const a = await makeConnection("reasoning-A");
     const b = await makeConnection("reasoning-B");

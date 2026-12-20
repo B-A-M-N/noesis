@@ -320,6 +320,11 @@ export async function executeSubagentCall(params: {
     } else if (res.text.length > 0) {
       outcome = "completed";
       childState = "completed";
+    } else if (res.rejectedToolCalls.length > 0) {
+      // Tool-only response whose calls were all rejected by protocol
+      // validation: a failed child, never an empty successful result.
+      outcome = "failed";
+      childState = "failed";
     } else {
       outcome = "failed";
       childState = "failed";

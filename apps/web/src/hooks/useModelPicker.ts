@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { api } from "../api.js";
 
 const STORAGE_KEY = "noesis-model";
@@ -101,6 +101,9 @@ export function useModelPicker(
   const selectedModelId = validDeliberate || validBranchModel || validProjectDefault || autoSelectedModelId;
   const selectedModelRow = models.find((m) => m.id === selectedModelId) ?? null;
 
+  const deliberateRef = useRef<string>("");
+  deliberateRef.current = deliberateModelId;
+
   return {
     connectionsLoaded,
     hasConnection,
@@ -111,5 +114,8 @@ export function useModelPicker(
     selectModel,
     clearDeliberateModel,
     loadModelPicker,
+    /** Current explicit pick, for callers that must distinguish "pick made
+     * before a load began" from "pick made while a load was in flight". */
+    getDeliberateModelId: useCallback(() => deliberateRef.current, []),
   };
 }

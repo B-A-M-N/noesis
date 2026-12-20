@@ -22,6 +22,14 @@ export interface PendingToolCall {
   args: string;
 }
 
+/** A provider tool call rejected by identity/argument validation this round. */
+export interface RejectedToolCall {
+  itemId: string;
+  callId: string | null;
+  /** Safe, bounded explanation (identifiers/lengths only). */
+  reason: string;
+}
+
 export type ReserveAttemptResult =
   | {
       ok: true;
@@ -423,6 +431,8 @@ export interface StreamDispatchResult {
   finishReason: string;
   usage: AttemptUsage | null;
   toolCalls: PendingToolCall[];
+  /** Provider tool calls rejected this round (safe identifiers only). */
+  rejectedToolCalls: RejectedToolCall[];
   aborted: boolean;
   budgetExhausted?: boolean;
   leaseLost?: boolean;
@@ -447,7 +457,7 @@ export async function dispatchModelStream(params: {
   onDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
-    return { ok: false, text: "", finishReason: "cancelled", usage: null, toolCalls: [], aborted: true };
+    return { ok: false, text: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
   }
 
   // Estimate input tokens conservatively from messages + tool definitions.
@@ -480,6 +490,7 @@ export async function dispatchModelStream(params: {
       finishReason: reservation.reason,
       usage: null,
       toolCalls: [],
+      rejectedToolCalls: [],
       aborted: reservation.reason === "inactive",
       budgetExhausted:
         reservation.reason === "budget_exhausted" ||
@@ -499,7 +510,7 @@ export async function dispatchModelStream(params: {
   // Recheck abort BEFORE touching transport so a pre-dispatch cancel refunds cleanly.
   if (params.signal.aborted) {
     cancelPreDispatchAttempt(params.db, attemptId);
-    return { ok: false, attemptId, text: "", finishReason: "cancelled", usage: null, toolCalls: [], aborted: true };
+    return { ok: false, attemptId, text: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
   }
 
   markAttemptDispatched(params.db, attemptId);
@@ -508,6 +519,7 @@ export async function dispatchModelStream(params: {
   let finishReason = "unknown";
   let usage: AttemptUsage | null = null;
   const pendingCalls = new Map<string, PendingToolCall>();
+  const rejectedToolCalls: RejectedToolCall[] = [];
 
   try {
     const handle = await params.adapter.stream(clampedRequest, params.signal);
@@ -534,6 +546,14 @@ export async function dispatchModelStream(params: {
           pendingCalls.set(chunk.callId, entry);
           break;
         }
+        case "protocol_violation": {
+          // Provider validated this tool call as a protocol violation
+          // (identity/argument contradiction). It never becomes executable;
+          // keep the safe record so the run layer can explain an honest
+          // terminal state instead of an empty success.
+          rejectedToolCalls.push({ itemId: chunk.itemId, callId: chunk.callId, reason: chunk.reason });
+          break;
+        }
         case "tool_call_end":
           break;
       }
@@ -557,6 +577,7 @@ export async function dispatchModelStream(params: {
       finishReason: params.signal.aborted ? "cancelled" : finishReason,
       usage,
       toolCalls: [...pendingCalls.values()],
+      rejectedToolCalls,
       aborted: params.signal.aborted,
     };
   } catch (err) {
@@ -569,6 +590,7 @@ export async function dispatchModelStream(params: {
       finishReason: params.signal.aborted ? "cancelled" : "error",
       usage,
       toolCalls: [],
+      rejectedToolCalls: [],
       aborted: params.signal.aborted,
       error: message,
     };

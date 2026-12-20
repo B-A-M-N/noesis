@@ -1128,3 +1128,26 @@ button {
 
 .empty-state h1 { font-size: 24px; }
 }
+
+/* Reasoning fallback notice: scoped to the accepted turn, cleared by the
+   dismiss button or any chat navigation/reload. */
+.fallback-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--warning, #b8860b);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning, #b8860b) 12%, transparent);
+  font-size: 13px;
+}
+.fallback-notice span { flex: 1; }
+.fallback-notice button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--fg);
+  font-size: 13px;
+  padding: 2px 6px;
+}

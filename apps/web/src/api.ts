@@ -17,15 +17,26 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     let message = `HTTP ${res.status}`;
     let details: unknown;
     let requestId: string | undefined;
+    let code: string | undefined;
+    let serverRetryable: boolean | undefined;
     try {
-      const body = (await res.json()) as { error?: { message?: string; details?: unknown; requestId?: string | null } };
+      const body = (await res.json()) as {
+        error?: { message?: string; details?: unknown; requestId?: string | null; code?: unknown; retryable?: unknown };
+      };
       if (body.error?.message) message = body.error.message;
       details = body.error?.details;
       requestId = body.error?.requestId ?? undefined;
+      // Stable server decision code, allowlisted form: lowercase identifiers
+      // only. Arbitrary server strings never reach the clipboard surface.
+      if (typeof body.error?.code === "string" && /^[a-z0-9_]+$/.test(body.error.code)) code = body.error.code;
+      // Preserve an explicit false; the server knows its own retry policy.
+      if (typeof body.error?.retryable === "boolean") serverRetryable = body.error.retryable;
     } catch {
       // ignore parse errors
     }
-    throw new ApiError(message, res.status, details, requestId);
+    const err = new ApiError(message, res.status, details, requestId, code);
+    if (serverRetryable !== undefined) err.serverRetryable = serverRetryable;
+    throw err;
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -44,6 +55,9 @@ export class ApiError extends Error {
     super(requestId ? `${message} (request ${requestId})` : message);
     this.name = "ApiError";
   }
+
+  /** Explicit server retry decision (true/false); undefined = unknown. */
+  serverRetryable?: boolean;
 }
 
 /**
@@ -58,7 +72,18 @@ export function toConversationError(
   operation: string,
 ): ConversationError {
   if (err instanceof ApiError) {
-    const retryable = err.status >= 500 || err.status === 429 ? true : err.status === 409 || err.status === 408 ? true : err.status >= 400 && err.status < 500 ? false : undefined;
+    // The server's explicit decision always wins — it knows the actual
+    // policy (idempotency conflicts, stale heads, paid actions are NOT
+    // blanket-retryable despite generic 409/408 heuristics). When absent:
+    // 5xx/429 retryable, 4xx not, unknown stays omitted.
+    const retryable =
+      err.serverRetryable !== undefined
+        ? err.serverRetryable
+        : err.status >= 500 || err.status === 429
+          ? true
+          : err.status >= 400 && err.status < 500
+            ? false
+            : undefined;
     return {
       message: err.message,
       status: err.status,

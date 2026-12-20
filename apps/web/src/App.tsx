@@ -43,6 +43,7 @@ interface AppState {
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
   error: ConversationError | null;
+  fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
@@ -74,6 +75,7 @@ export default function App() {
     runStateVersion: 0,
     subagentActivity: [],
     error: null,
+    fallbackNotice: null,
     showSettings: false,
     sidePanel: null,
     activeDocId: null,
@@ -123,7 +125,10 @@ export default function App() {
     selectModel,
     clearDeliberateModel,
     loadModelPicker,
+    getDeliberateModelId,
   } = useModelPicker(activeProjectDefaultModelRefId, state.activeBranchModelRefId);
+  /** Explicit-pick state at the moment a chat load began (see loadChat). */
+  const pickAtStartRef = useRef(false);
 
   const {
     pickerFiles,
@@ -171,6 +176,9 @@ export default function App() {
 
   const loadChat = useCallback(
     async (chatId: string, branchId?: string, pushUrl = true, token = nav.capture()) => {
+      // Whether the user had an explicit model pick when this load began: a
+      // pick made DURING the load is newer intent than the branch default.
+      pickAtStartRef.current = Boolean(getDeliberateModelId());
       // §2: navigation (the caller's `begin()`) and loading are separate. A
       // user-intent load carries the originating token and must re-verify it
       // after every await before touching visible state. A lower-level load
@@ -188,7 +196,12 @@ export default function App() {
         const branchChanged =
           stateRef.current.activeChatId !== chatId ||
           (resolvedBranch != null && stateRef.current.activeBranchId !== resolvedBranch);
-        if (branchChanged && res.branchModelRefId) clearDeliberateModel();
+        // A branch's recorded model resets the picker only for a pick made
+        // BEFORE this load began. A pick made while the load was in flight is
+        // the user's current intent — never clobber it (the background load
+        // resolving late must not revert a selection made after page load).
+        const hadPickAtLoadStart = pickAtStartRef.current;
+        if (branchChanged && res.branchModelRefId && hadPickAtLoadStart) clearDeliberateModel();
         setState((s) => !nav.isCurrent(token) ? s : ({
           ...s,
           activeProjectId: resolvedProjectId,
@@ -204,6 +217,7 @@ export default function App() {
           runStateVersion: res.activeRun?.stateVersion ?? 0,
           subagentActivity: [],
           error: null,
+          fallbackNotice: null,
           sidebarOpen: false,
         }));
         if (res.activeRun) {
@@ -567,6 +581,7 @@ export default function App() {
         runState={state.runState}
         subagentActivity={state.subagentActivity}
         error={state.error}
+        fallbackNotice={state.fallbackNotice}
         sidePanel={state.sidePanel}
         activeDocId={state.activeDocId}
         theme={theme}
@@ -586,6 +601,7 @@ export default function App() {
         draftSeed={draftSeed}
         onToggleSidebar={() => setState((s) => ({ ...s, sidebarOpen: !s.sidebarOpen }))}
         onSelectModel={selectModel}
+        onDismissFallbackNotice={() => setState((s) => (s.fallbackNotice ? { ...s, fallbackNotice: null } : s))}
         onToggleSidePanel={(panel) => setState((s) => ({ ...s, sidePanel: s.sidePanel === panel ? null : panel }))}
         onCloseSidePanel={() => setState((s) => ({ ...s, sidePanel: null, activeDocId: null }))}
         onCycleTheme={cycleTheme}

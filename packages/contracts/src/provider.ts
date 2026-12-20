@@ -52,6 +52,13 @@ export const StreamChunk = z.discriminatedUnion("kind", [
     argumentsDelta: z.string(),
   }),
   z.object({ kind: z.literal("tool_call_end"), callId: ID }),
+  z.object({
+    kind: z.literal("protocol_violation"),
+    /** Safe identifiers only — never raw argument values. */
+    itemId: z.string(),
+    callId: z.string().nullable(),
+    reason: z.string(),
+  }),
   z.object({ kind: z.literal("usage"), usage: z.object({ inputTokens: z.number().int(), outputTokens: z.number().int(), reasoningTokens: z.number().int().nullable().optional() }) }),
   z.object({ kind: z.literal("finish"), reason: z.enum(["stop", "length", "tool_calls", "content_filter", "unknown"]) }),
 ]);

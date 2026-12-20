@@ -44,6 +44,7 @@ export interface TurnActionsDeps {
     sidePanel: null | "context" | "documents";
     activeDocId: string | null;
     error: ConversationError | null;
+    fallbackNotice: { runId: string; explanation: string } | null;
   }) => Partial<{
     activeChatId: string | null;
     activeBranchId: string | null;
@@ -54,6 +55,7 @@ export interface TurnActionsDeps {
     sidePanel: null | "context" | "documents";
     activeDocId: string | null;
     error: ConversationError | null;
+    fallbackNotice: { runId: string; explanation: string } | null;
   }>) => void;
 }
 
@@ -192,6 +194,15 @@ export function useTurnActions(deps: TurnActionsDeps) {
           chatId: targetChatId,
           branchId: res.branchId ?? targetBranchId,
         });
+        // Real fallback only: the accepted turn's resolution explains when an
+        // inherited default was adapted for this target model. Scope the
+        // notice to this accepted turn — a later navigation/reload clears it,
+        // and the saved preference itself is unchanged.
+        if (res.resolution?.explanation) {
+          patchState(() => ({ fallbackNotice: { runId: res.runId, explanation: res.resolution.explanation } }));
+        } else {
+          patchState(() => ({ fallbackNotice: null }));
+        }
         return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

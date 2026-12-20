@@ -28,6 +28,8 @@ export interface ConversationViewProps {
   activeRunId: string | null;
   subagentActivity: SubagentActivityItem[];
   error: ConversationError | null;
+  /** Explanation for a real reasoning fallback on the accepted turn (scoped; cleared on navigation). */
+  fallbackNotice: { runId: string; explanation: string } | null;
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
   theme: "system" | "light" | "dark";
@@ -47,6 +49,7 @@ export interface ConversationViewProps {
   draftSeed: { text: string; seq: number } | null;
   onToggleSidebar: () => void;
   onSelectModel: (opaqueId: string) => void;
+  onDismissFallbackNotice: () => void;
   onToggleSidePanel: (panel: "context" | "documents") => void;
   onCloseSidePanel: () => void;
   onCycleTheme: () => void;
@@ -114,6 +117,7 @@ export function ConversationView({
   activeRunId,
   subagentActivity,
   error,
+  fallbackNotice,
   sidePanel,
   activeDocId,
   theme,
@@ -132,6 +136,7 @@ export function ConversationView({
   draftSeed,
   onToggleSidebar,
   onSelectModel,
+  onDismissFallbackNotice,
   onToggleSidePanel,
   onCloseSidePanel,
   onCycleTheme,
@@ -305,6 +310,19 @@ export function ConversationView({
         <div className="error-banner" role="alert">
           {error.message}
           <CopyErrorDetails error={error} runId={activeRunId ?? undefined} />
+        </div>
+      )}
+
+      {fallbackNotice && (
+        <div className="fallback-notice" role="status" data-testid="fallback-notice">
+          <span>{fallbackNotice.explanation}</span>
+          <button
+            type="button"
+            aria-label="Dismiss fallback notice"
+            onClick={() => onDismissFallbackNotice()}
+          >
+            ✕
+          </button>
         </div>
       )}
 
