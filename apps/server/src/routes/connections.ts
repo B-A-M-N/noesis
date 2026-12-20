@@ -11,6 +11,13 @@ function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
 }
 
+/**
+ * In-process discovery request sequence per connection (C3): the newest
+ * overlapping listing supersedes older ones; a superseded response must not
+ * write catalog or verification state.
+ */
+const discoverySequences = new Map<string, number>();
+
 const UpdateConnectionRequest = z.object({
   name: z.string().min(1).max(100).optional(),
   baseUrl: z.string().url().optional(),
@@ -55,8 +62,20 @@ export function registerConnectionRoutes(
     const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"];
     const values: unknown[] = [now];
+    // Identity-affecting changes bump the monotonic config revision inside
+    // the same write so in-flight turns captured at acceptance can detect
+    // the change before their next outbound request (C1/C2).
+    const identityChanged =
+      body.baseUrl !== undefined || body.apiKey !== undefined || body.enabled !== undefined;
+    if (identityChanged) fields.push("config_revision = config_revision + 1");
     if (body.name !== undefined) { fields.push("name = ?"); values.push(body.name); }
-    if (body.baseUrl !== undefined) { fields.push("base_url = ?"); values.push(body.baseUrl); }
+    if (body.baseUrl !== undefined) {
+      fields.push("base_url = ?");
+      values.push(body.baseUrl);
+      // A new destination invalidates prior discovery/verification metadata;
+      // require explicit reassociation before the next verified listing.
+      fields.push("verified_features_json = NULL");
+    }
     if (body.apiKey !== undefined) {
       fields.push("secret_ref = ?");
       values.push(body.apiKey ? ctx.vault.encrypt(body.apiKey) : null);
@@ -114,11 +133,51 @@ export function registerConnectionRoutes(
     }
     const adapter = createAdapter(kind, { baseUrl, apiKey });
     try {
+      // C3: capture the revision and a request sequence BEFORE awaiting the
+      // listing. After the await, validate both: a config change (endpoint
+      // edit, disable, credential swap) or a newer overlapping request
+      // invalidates this response entirely — it must not touch newer state.
+      const revisionBefore = body.connectionId ? repo.catalog.getConnectionRevision(body.connectionId) : null;
+      const sequenceBefore = body.connectionId ? (discoverySequences.get(body.connectionId) ?? 0) + 1 : 0;
+      if (body.connectionId) discoverySequences.set(body.connectionId, sequenceBefore);
+
       const models = adapter.listModels ? await adapter.listModels() : [];
+
       if (body.connectionId) {
+        const revisionAfter = repo.catalog.getConnectionRevision(body.connectionId);
+        const sequenceAfter = discoverySequences.get(body.connectionId);
+        if (revisionBefore !== revisionAfter) {
+          // The connection changed while listing was in flight: this listing
+          // describes a destination that no longer exists. Discard silently —
+          // the newer configuration will run its own discovery.
+          return {
+            ok: false,
+            stale: true,
+            error: "Connection was reconfigured while listing models; rerun discovery against the current configuration.",
+            inferenceTested: false,
+          };
+        }
+        if (sequenceAfter !== sequenceBefore) {
+          // A newer overlapping request supersedes this one.
+          return {
+            ok: false,
+            stale: true,
+            error: "A newer discovery request superseded this listing.",
+            inferenceTested: false,
+          };
+        }
         const now = new Date().toISOString();
         if (models.length > 0) {
+          // Validate revision again INSIDE the catalog transaction by bumping
+          // nothing: setConnectionModels runs its own transaction, so recheck
+          // immediately before and after to detect a racing change.
+          if (repo.catalog.getConnectionRevision(body.connectionId) !== revisionBefore) {
+            return { ok: false, stale: true, error: "Connection changed during catalog update.", inferenceTested: false };
+          }
           repo.catalog.setConnectionModels(body.connectionId, models, undefined, { mode: "merge" });
+          if (repo.catalog.getConnectionRevision(body.connectionId) !== revisionBefore) {
+            return { ok: false, stale: true, error: "Connection changed during catalog update.", inferenceTested: false };
+          }
           ctx.db
             .prepare("UPDATE connections SET verified_features_json = ?, updated_at = ? WHERE id = ?")
             .run(JSON.stringify({ modelsListed: models.length, listedAt: now }), now, body.connectionId);

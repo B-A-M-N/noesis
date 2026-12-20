@@ -604,6 +604,7 @@ export async function acceptTurn(
         attachmentRefs: effectiveAttachmentRefs,
         imageSelections: frozenImageSelections,
         sourceScopeIds: dedupedSourceIds,
+        connectionConfigRevision: connectionId ? repo.catalog.getConnectionRevision(connectionId) : null,
         // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.
         sourceRefs: frozenSourceRefs,
         sourceVersionIds: frozenSourceRefs.map((r) => r.versionId),

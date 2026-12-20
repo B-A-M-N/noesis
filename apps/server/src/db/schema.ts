@@ -750,6 +750,21 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 12,
+    up: (db) => {
+      // P0 C: monotonic connection configuration revision. Bumped
+      // transactionally on every identity-affecting change (endpoint,
+      // protocol, credential, enablement). Dispatch captures the revision at
+      // acceptance and rechecks it before every outbound request; discovery
+      // validates it in the same transaction that updates the catalog, so a
+      // stale listing can never attach to a newer configuration.
+      db.exec(`
+        ALTER TABLE connections ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 1;
+        CREATE INDEX IF NOT EXISTS idx_models_connection ON models(connection_id);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

@@ -24,6 +24,8 @@ export interface ExecuteTurnDeps {
 
 interface FrozenTurnInput {
   text?: string;
+  /** Connection revision captured at acceptance (C2 pre-dispatch recheck). */
+  connectionConfigRevision?: number | null;
   effortSelection?: unknown;
   detail?: string;
   workScope?: string;
@@ -98,12 +100,43 @@ export async function executeClaimedRun(
     return;
   }
 
+  const frozen = JSON.parse(run.frozen_input_json ?? "{}") as FrozenTurnInput;
+
+  // C2: the connection must still be enabled and unmodified since the turn
+  // was accepted. A disabled or reconfigured connection never receives I/O:
+  // the run settles partial with a recoverable explanation and no automatic
+  // rerouting or retry.
+  const acceptedRevision = frozen.connectionConfigRevision;
+  const recheck = (conn: Record<string, unknown> | null): string | null => {
+    if (!conn) return "Connection removed after this turn was accepted";
+    if (conn["enabled"] === 0) return "Connection was disabled after this turn was accepted";
+    if (
+      acceptedRevision != null &&
+      repo.catalog.getConnectionRevision(connectionId!) != null &&
+      repo.catalog.getConnectionRevision(connectionId!) !== acceptedRevision
+    ) {
+      return "Connection was reconfigured after this turn was accepted; reload the composer and resend";
+    }
+    return null;
+  };
+  const initialRejection = recheck(connection);
+  if (initialRejection) {
+    repo.runs.finalizeRunFenced({
+      runId,
+      state: "partial",
+      error: initialRejection,
+      leaseOwner: lease.owner,
+      fencingGeneration: lease.fencingGeneration,
+      assistantMessageId,
+    });
+    return;
+  }
+
   const baseUrl = String(connection["base_url"]);
   const kind = connection["kind"] as ConnectionKind;
   const apiKey = connection["secret_ref"] ? deps.vault.decrypt(String(connection["secret_ref"])) : undefined;
   const adapter = createAdapter(kind, { baseUrl, apiKey }, run.chat_id);
 
-  const frozen = JSON.parse(run.frozen_input_json ?? "{}") as FrozenTurnInput;
   const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
   const modelId = run.model_id ?? "default";
 
@@ -342,6 +375,18 @@ export async function executeClaimedRun(
     const currentRun = repo.runs.getRun(runId);
     if (!currentRun || ["cancelled", "failed", "completed", "partial"].includes(currentRun.state) || signal.aborted) {
       finalStatus = "cancelled";
+      break;
+    }
+
+    // C2: recheck before EVERY outbound request, not only the first — a
+    // disable or reconfiguration mid-run must stop the next round from
+    // reaching the revoked destination.
+    const midRejection = recheck(
+      connectionId ? (repo.catalog.getConnection(connectionId) as Record<string, unknown> | null) : null,
+    );
+    if (midRejection) {
+      finalStatus = "partial";
+      runError = midRejection;
       break;
     }
 

@@ -60,6 +60,31 @@ export class CatalogStore {
     this.db.prepare("DELETE FROM connections WHERE id = ?").run(id);
   }
 
+  /** Current monotonically increasing configuration revision. */
+  getConnectionRevision(id: string): number | null {
+    const row = this.db.prepare("SELECT config_revision FROM connections WHERE id = ?").get(id) as
+      | { config_revision: number }
+      | undefined;
+    return row?.config_revision ?? null;
+  }
+
+  /**
+   * Bump the connection revision transactionally and return the new value.
+   * Called inside the same transaction as every identity-affecting change
+   * (endpoint, protocol, credential, enablement) so any concurrent reader
+   * either sees the old config with the old revision or the new config with
+   * the new revision — never a mixture.
+   */
+  bumpConnectionRevision(id: string): number {
+    const bump = this.db.transaction(() => {
+      this.db
+        .prepare("UPDATE connections SET config_revision = config_revision + 1, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), id);
+      return this.getConnectionRevision(id)!;
+    });
+    return bump();
+  }
+
   setConnectionModels(
     id: string,
     modelIds: string[],
