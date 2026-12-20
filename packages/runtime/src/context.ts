@@ -173,6 +173,27 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
     (sourceText ? estimateTokens(`Attached source material:\n\n${sourceText}`) : 0) +
     (attachText ? estimateTokens(`Attached files:\n\n${attachText}`) : 0);
 
+  // Essential-context refusal (audit modes): with a KNOWN window, if the
+  // fixed essential content (system + pins + current request + sources +
+  // attachments) plus the output reserve cannot fit, no outbound request may
+  // happen with silently evicted required material. The caller surfaces
+  // exactly what cannot fit so the user narrows the selection.
+  if (input.contextTokens != null) {
+    const essential =
+      used +
+      fixedCost +
+      estimateTokens(input.currentRequest) +
+      input.outputReserve +
+      input.overheadReserve;
+    if (essential > input.contextTokens) {
+      throw new Error(
+        `Essential context exceeds the model window: required ~${essential} tokens, available ${input.contextTokens}` +
+          ` (system/pins ~${used}, sources+files ~${fixedCost}, output reserve ${input.outputReserve}, overhead ${input.overheadReserve}).` +
+          ` Narrow the pinned instructions or attached material before sending.`,
+      );
+    }
+  }
+
   // History is mandatory unless the window is known and cannot fit it: drop
   // whole oldest messages first, never silently truncate pinned material
   // (the current request is never droppable). Excluded IDs leave history

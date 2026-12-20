@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import type { ContentPart, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
 import type { McpClientManager, SourceService } from "@noesis/sources";
 import { newId, sha256 } from "@noesis/sources/util";
 import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
@@ -139,12 +139,50 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
   const sourceMaterial = material.text;
   const hasScopedInputs = material.files.length > 0;
+  // Authorized image parts for the analysis stages (audit modes): gathered
+  // ONCE from the frozen attachment refs with the same rules as the chat
+  // path (normalized derivative preferred, wire mime preserved). Crop-only
+  // selections stay suppressed; revisions/masks were validated at
+  // acceptance, so execution only reproduces exactly what was accepted.
+  const stageImageParts: ContentPart[] = [];
+  for (const att of (frozen.attachmentRefs ?? []) as Array<{ attachmentId: string; blobRef: string | null; normalizedBlobRef: string | null; mimeType: string | null; filename: string }>) {
+    if (!att.mimeType?.startsWith("image/") || !blobs) continue;
+    const targetRef = att.normalizedBlobRef ?? att.blobRef;
+    if (!targetRef) continue;
+    const raw = blobs.get(targetRef);
+    if (!raw || raw.byteLength === 0) continue;
+    stageImageParts.push({
+      kind: "image",
+      data: Buffer.from(raw).toString("base64"),
+      mediaType: att.normalizedBlobRef && att.normalizedBlobRef !== att.blobRef ? "image/png" : att.mimeType,
+    });
+  }
+  if (!frozen.attachmentRefs?.length) {
+    for (const attId of (frozen.attachmentIds ?? []) as string[]) {
+      const row = db
+        .prepare("SELECT blob_ref, normalized_blob_ref, mime_type FROM attachments WHERE id = ?")
+        .get(attId) as { blob_ref: string | null; normalized_blob_ref: string | null; mime_type: string | null } | undefined;
+      if (!row?.mime_type?.startsWith("image/") || !blobs) continue;
+      const targetRef = row.normalized_blob_ref ?? row.blob_ref;
+      if (!targetRef) continue;
+      const raw = blobs.get(targetRef);
+      if (!raw || raw.byteLength === 0) continue;
+      stageImageParts.push({
+        kind: "image",
+        data: Buffer.from(raw).toString("base64"),
+        mediaType: row.normalized_blob_ref && row.normalized_blob_ref !== row.blob_ref ? "image/png" : row.mime_type,
+      });
+    }
+  }
   const question = frozen.text ?? "";
   const priorHistory = gatherPriorBranchHistory(repo, branchId, runRow.parent_message_id, assistantMessageId);
   const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "standard";
   const defaultDetailCap =
     effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
-  const stageMaxOutputTokens = frozen.maxOutputTokens != null ? frozen.maxOutputTokens : defaultDetailCap;
+  // ONE output policy (audit effort): resolved responseTokens wins over the
+  // silent detail-cap fallback when the user did not pin an explicit value.
+  const resolvedStageResponseTokens = effortSelection.responseTokens ?? null;
+  const stageMaxOutputTokens = frozen.maxOutputTokens ?? resolvedStageResponseTokens ?? defaultDetailCap;
 
   const turnTools = mcp
     ? resolveTurnTools(
@@ -291,6 +329,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       signal,
       lease,
       acceptedConnectionRevision: acceptedRevision,
+      imageParts: stageImageParts,
     });
 
     if (result.leaseLost) return;
@@ -678,15 +717,40 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           db.prepare(
             "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
           ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, documentFormat, now, now);
+          const versionId = newId("dv");
           db.prepare(
             "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
           ).run(
-            newId("dv"),
+            versionId,
             pendingDoc!.docId,
             JSON.stringify(pendingDoc!.sections),
             JSON.stringify(pendingDoc!.editRecords),
             now,
           );
+          // Evidence → claims → deliverable (audit handoff): every validated
+          // packet becomes a typed claim row linked to its excerpt, and the
+          // decision/document version records a dependency edge on each
+          // supporting claim. The exported revision can then name the exact
+          // evidence and its frozen source version — a fresh reader no longer
+          // needs the original session to verify what the answer relied on.
+          for (const packet of evidencePackets) {
+            const claimId = newId("claim");
+            db.prepare(
+              "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
+            ).run(claimId, branchId, packet.claim, packet.claimType, JSON.stringify([packet.id]), packet.supportsOrConflicts === "conflicts" ? "disputed" : "supported", now);
+            db.prepare(
+              "INSERT INTO claim_evidence (claim_id, evidence_id, relation) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            ).run(claimId, packet.id, packet.supportsOrConflicts);
+            db.prepare(
+              "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
+            ).run(newId("dep"), versionId, claimId, now);
+            const excerptRow = db.prepare("SELECT source_version_id FROM excerpts WHERE id = ?").get(packet.id) as { source_version_id: string } | undefined;
+            if (excerptRow) {
+              db.prepare(
+                "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'claim', ?, 'source_version', ?)",
+              ).run(newId("dep"), claimId, excerptRow.source_version_id, now);
+            }
+          }
           repo.runs.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
         }
       : undefined,
@@ -716,6 +780,10 @@ async function runStage(params: {
   lease?: LeaseToken;
   /** Revision captured at acceptance, for the per-request reservation recheck. */
   acceptedConnectionRevision?: number | null;
+  /** Frozen image attachments authorized at acceptance (audit modes): the
+   * stage that examines the material must actually receive the pixels, not
+   * a text-only placeholder while the preview showed an image. */
+  imageParts: ContentPart[];
 }): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean; rejectedToolCalls?: string[] }> {
   let feedback: string | null = null;
   let lastRaw = "";
@@ -746,7 +814,11 @@ async function runStage(params: {
           },
         ],
       },
-      { role: "user", parts: [{ kind: "text", text: userPrompt }] },
+      // Authorized image parts ride on the SAME final user turn as the stage
+      // prompt (audit modes: non-chat wires carried zero images while the
+      // preview showed them). Crop-only suppression and revision checks
+      // already happened at acceptance; execution cannot widen it.
+      { role: "user", parts: [...(params.imageParts.length > 0 ? params.imageParts : []), { kind: "text", text: userPrompt }] },
     ];
 
     // Bounded external read-tool rounds within this stage (separate from JSON validation retry).
