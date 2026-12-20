@@ -103,8 +103,13 @@ export function registerSettingsRoutes(
 
   app.get("/api/v1/usage", async (request) => {
     const userId = currentUser(request);
+    // Trailing-24h view; the ENFORCED daily cap window starts at UTC midnight
+    // (owner clock) — both are labeled so the numbers cannot be confused.
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    return { usage: repo.usage.sumUsage(userId, since) };
+    return {
+      usage: repo.usage.sumUsage(userId, since),
+      windows: { display: "last-24h", enforcedDailyCap: "utc-midnight" },
+    };
   });
 
   app.get("/api/v1/grants", async () => ({

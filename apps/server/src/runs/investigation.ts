@@ -363,9 +363,24 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
     const consumed = JSON.parse(current.consumed_json) as { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number };
     const elapsed = Date.now() - startedAt;
+    // Real open-question accounting (§E): the frame stage's structured
+    // output separates user statements, assumptions and hypotheticals; the
+    // focused question plus explicit unresolved assumptions are the open
+    // questions that later checks can actually change. A constant 1 could
+    // both stop useful investigations early and overclaim progress.
+    let openQuestionCount = 1;
+    if (frameJson) {
+      try {
+        const frame = JSON.parse(frameJson) as { focusedQuestion?: string | null; workingAssumptions?: string[]; hypotheticals?: string[] };
+        openQuestionCount =
+          (frame.focusedQuestion ? 1 : 0) + (frame.workingAssumptions?.length ?? 0);
+      } catch {
+        openQuestionCount = 1;
+      }
+    }
     const limitCheck = shouldStop({
       consecutiveNoProgressCycles: consecutiveNoProgress,
-      openQuestions: 1,
+      openQuestions: openQuestionCount,
       answeredQuestions: evidenceJson.length > 0 ? 1 : 0,
       budgetRemaining: { modelCalls: budget.maxModelCalls - consumed.modelCalls, toolReads: budget.maxToolReads - consumed.toolReads },
       cancelled: false,

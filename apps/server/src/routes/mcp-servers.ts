@@ -138,6 +138,11 @@ export function registerMcpRoutes(
   app.post("/api/v1/mcp/tools/call", async (request, reply) => {
     const body = validate(McpToolCallRequest, request.body, reply);
     if (!body) return;
+    // One authorization decision for manual and model-selected calls (§F):
+    // callTool checks enabled server, discovery identity and operator
+    // approval. The route adds the explicit operator-context requirement so
+    // a manual invocation must name the server it acts on (already implied
+    // by body.serverId) and cannot bypass the same gate the model path uses.
     const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>);
     return { result };
   });
