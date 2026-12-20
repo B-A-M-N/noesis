@@ -29,20 +29,21 @@ let baseUrl: string;
 let cookie = "";
 let dir = "";
 
-function sseServer(): HttpServer {
+function sseServer(observe?: (raw: string) => Promise<void>, withEvidence = false): HttpServer {
   // Structured-stage replies must satisfy each stage's schema so an ample
   // window genuinely completes (a schema-invalid reply is a partial for
   // different reasons than the fit rule under test).
   const stageReplies: Array<Record<string, unknown>> = [
     { question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null },
-    { evidence: [], inaccessibleSources: [], coverageLimits: [] },
+    { evidence: withEvidence ? [{ sourceLocator: "note.txt", excerpt: "BETWEENMARK027", claim: "The note contains BETWEENMARK027", claimType: "observation", supportsOrConflicts: "supports" }] : [], inaccessibleSources: [], coverageLimits: [] },
     { independentFindings: ["s"], strongestObjection: "none", disagreementsResolved: [], disagreementsUnresolved: [], sameModelReview: true },
   ];
   let n = 0;
   return createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
-    req.on("end", () => {
+    req.on("end", async () => {
+      await observe?.(raw);
       const reply = stageReplies[Math.min(n++, stageReplies.length - 1)]!;
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(
@@ -112,93 +113,65 @@ async function makeConnection(name: string, baseUrlFixture: string): Promise<str
 }
 
 describe("acceptance round 2 contracts", () => {
-  it("blocks later stage requests after attachment deletion between stages", async () => {
-    const fixture = sseServer();
+  it.each([false, true])("checks attachment liveness after stage one (remove=%s)", async (remove) => {
+    const requests: string[] = [];
+    let signalArrival!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((resolve) => { signalArrival = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const fixture = sseServer(async (body) => {
+      requests.push(body);
+      if (requests.length === 1) {
+        signalArrival();
+        await held;
+      }
+    }, true);
     await new Promise<void>((r) => fixture.listen(0, "127.0.0.1", r));
-    const addr = fixture.address() as { port: number };
-    const root = `http://127.0.0.1:${addr.port}`;
     try {
-      const connId = await makeConnection("between-" + randomUUID().slice(0, 8), root);
+      const addr = fixture.address() as { port: number };
+      const connId = await makeConnection("between-" + randomUUID().slice(0, 8), `http://127.0.0.1:${addr.port}`);
       const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "between" }) });
+      expect(chatRes.status).toBe(201);
       const chat = (await json(chatRes)).chat as { id: string };
-      const chatBranchId = branchIdOf(chat.id);
+      const marker = "BETWEENMARK027";
       const form = new FormData();
-      form.append("file", new Blob(["BETWEENMARK027 unique text"], { type: "text/plain" }), "note.txt");
-      const upRes = await fetch(`${baseUrl}/api/v1/sources/upload?chatId=${chat.id}`, { method: "POST", headers: { cookie }, body: form });
-      expect(upRes.status).toBe(201);
-      const att = (await upRes.json()) as { attachment?: { id: string }; id?: string };
-      const attId = (att.attachment?.id ?? att.id)!;
-
-      // Hold the FIRST response until the attachment is deleted, so the run
-      // is mid-flight when the dependency disappears.
-      let releaseFirst!: () => void;
-      const held = new Promise<void>((r) => (releaseFirst = r));
-      let firstSeen = false;
-      const heldServer: HttpServer = createServer(function heldServer(req, res) {
-        let raw = "";
-        req.on("data", (c) => (raw += c));
-        req.on("end", () => {
-          const finish = () => {
-            res.writeHead(200, { "content-type": "text/event-stream" });
-            res.end(
-              `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
-                `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-            );
-          };
-          if (!firstSeen) {
-            firstSeen = true;
-            void held.then(finish);
-          } else {
-            finish();
-          }
-        });
-      });
-      await new Promise<void>((r) => heldServer.listen(0, "127.0.0.1", r));
-      const heldAddr = heldServer.address() as { port: number };
-      // Repoint the connection, then delete the attachment BEFORE releasing
-      // the first response — exactly the audit's "between" ordering.
-      await api(`/api/v1/connections/${connId}`, {
-        method: "PATCH",
-        body: JSON.stringify({ baseUrl: `http://127.0.0.1:${heldAddr.port}` }),
-      });
-      void heldServer;
-      await handles.worker.start();
-      const turnRes = await api(`/api/v1/chats/${chat.id}/turns`, {
+      form.append("file", new Blob([marker], { type: "text/plain" }), "note.txt");
+      const upload = await fetch(`${baseUrl}/api/v1/sources/upload?chatId=${chat.id}`, { method: "POST", headers: { cookie }, body: form });
+      expect(upload.status).toBe(201);
+      const attachmentId = (await json(upload)).attachmentId;
+      expect(attachmentId).toBeTruthy();
+      handles.worker.start();
+      const turn = await api(`/api/v1/chats/${chat.id}/turns`, {
         method: "POST",
         body: JSON.stringify({
-          branchId: chatBranchId,
-          text: "question",
-          workScope: "investigate",
-          connectionId: connId,
-          modelId: "fixture",
-          maxOutputTokens: 512,
-          idempotencyKey: "between-" + randomUUID(),
+          branchId: branchIdOf(chat.id), text: "question", workScope: "review",
+          connectionId: connId, modelId: "fixture", maxOutputTokens: 512,
+          attachmentIds: [attachmentId], idempotencyKey: "between-" + randomUUID(),
         }),
       });
-      expect([202, 422]).toContain(turnRes.status);
-      if (turnRes.status === 202) {
-        const { runId } = (await json(turnRes)) as { runId: string };
-        // Wait until the first stage's request reached the fixture, then
-        // delete the attachment and release the held response.
-        await new Promise((r) => setTimeout(r, 400));
-        await api(`/api/v1/attachments/${attId}`, { method: "DELETE" });
-        releaseFirst();
-        for (let i = 0; i < 200; i++) {
-          const run = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
-          if (run && ["completed", "partial", "failed", "cancelled"].includes(run.state)) break;
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        const run = handles.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null };
-        // The run must not sail through on prepared material: either it
-        // stops (partial) naming the removed input, or never dispatches.
-        expect(["partial", "failed"]).toContain(run.state);
+      expect(turn.status).toBe(202);
+      const runId = (await json(turn)).runId as string;
+      await arrived;
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain(marker);
+      if (remove) {
+        const deletion = await api(`/api/v1/attachments/${attachmentId}`, { method: "DELETE" });
+        expect(deletion.status).toBe(200);
+        expect(handles.db.prepare("SELECT id FROM attachments WHERE id = ?").get(attachmentId)).toBeUndefined();
       }
-      await handles.worker.stopAndDrain();
+      release();
+      const readState = () => (handles.db.prepare("SELECT state FROM runs WHERE id=?").get(runId) as { state: string }).state;
+      await expect.poll(readState, { timeout: 8000 }).toMatch(/^(completed|partial|failed|cancelled)$/);
+      expect(requests).toHaveLength(remove ? 1 : 3);
+      if (remove) expect(["partial", "failed"]).toContain(readState());
+      else expect(readState()).toBe("completed");
     } finally {
+      release();
+      await handles.worker.stopAndDrain();
       fixture.closeAllConnections();
-      fixture.close();
+      await new Promise<void>((resolve) => fixture.close(() => resolve()));
     }
-  });
+  }, 15000);
 
   it("fails closed for a legacy queued image job without an accepted revision", async () => {
     const fixture = sseServer();
@@ -328,29 +301,10 @@ describe("acceptance round 2 contracts", () => {
   });
 
   it("refuses an impossible structured stage before transport but completes with an ample window", async () => {
-    const fixture = sseServer();
+    const seen: string[] = [];
+    const fixture = sseServer(async (raw) => { seen.push(raw); });
     await new Promise<void>((r) => fixture.listen(0, "127.0.0.1", r));
     const addr = fixture.address() as { port: number };
-    const seen: number[] = [];
-    const counting: HttpServer = createServer((req, res) => {
-      let raw = "";
-      req.on("data", (c) => (raw += c));
-      req.on("end", () => {
-        try {
-          const body = JSON.parse(raw) as { max_tokens?: number; max_completion_tokens?: number };
-          const out = body.max_tokens ?? body.max_completion_tokens;
-          if (Number.isFinite(out)) seen.push(out as number);
-        } catch {
-          // ignore
-        }
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(
-          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
-            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-        );
-      });
-    });
-    await new Promise<void>((r) => counting.listen(0, "127.0.0.1", r));
     try {
       const connId = await makeConnection("window-" + randomUUID().slice(0, 8), `http://127.0.0.1:${addr.port}`);
       const modelRef = handles.db.prepare("SELECT id FROM models WHERE connection_id = ?").get(connId) as { id: string };
@@ -385,6 +339,7 @@ describe("acceptance round 2 contracts", () => {
       handles.db.prepare("UPDATE models SET context_tokens = 560 WHERE id = ?").run(modelRef.id);
       const chat2Res = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "window tiny" }) });
       const chat2 = (await json(chat2Res)).chat as { id: string };
+      expect(seen).toHaveLength(3);
       const before = seen.length;
       const tinyRes = await api(`/api/v1/chats/${chat2.id}/turns`, {
         method: "POST",
@@ -415,8 +370,6 @@ describe("acceptance round 2 contracts", () => {
     } finally {
       fixture.closeAllConnections();
       fixture.close();
-      counting.closeAllConnections();
-      counting.close();
     }
   });
 
@@ -439,4 +392,153 @@ describe("acceptance round 2 contracts", () => {
     expect(single.costByCurrency).toHaveLength(1);
     handles.db.prepare("DELETE FROM usage_ledger WHERE id LIKE 'lg_usd_%'").run();
   });
+  // Round 3 contracts: shared per-request authorization in ordinary chat.
+
+  it("chat stops carrying deleted attachment bytes after the tool round (rounds \u00a7rounds)", async () => {
+    // chat_completions fixture: round 1 returns one tool call, round 2 text.
+    const requests: string[] = [];
+    const marker = "CHATROUNDMARK031";
+    // Hold the FIRST provider response until the grant is revoked and the
+    // attachment deleted \u2014 the deletion lands between rounds, exactly as
+    // the probe's ordering.
+    let releaseFirst!: () => void;
+    const held = new Promise<void>((r) => (releaseFirst = r));
+    const toolFixture: HttpServer = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", async () => {
+        requests.push(raw);
+        if (requests.length === 1) {
+          await held;
+        }
+        const first = requests.length === 1;
+        const delta = first
+          ? { tool_calls: [{ index: 0, id: "call_a", type: "function", function: { name: growAlias, arguments: "{}" } }] }
+          : { content: "Completion" };
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: first ? "tool_calls" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => toolFixture.listen(0, "127.0.0.1", r));
+    const addr = toolFixture.address() as { port: number };
+    const connId = await makeConnection("chatround-" + randomUUID().slice(0, 8), `http://127.0.0.1:${addr.port}`);
+    handles.db.prepare("UPDATE models SET tools=1 WHERE connection_id=?").run(connId);
+    // In-memory SDK double (no real MCP peer). Unique alias per test: the
+    // alias map is global state, and a collision would misdirect the call.
+    let toolHits = 0;
+    const growAlias = "demo_inspect_" + randomUUID().slice(0, 6);
+    handles.mcp.registerConfig({ id: "inert-round3-" + randomUUID().slice(0, 6), name: "demo", transport: "streamable_http", approvedToolNames: ["inspect"] });
+    const cfgId = handles.mcp.listConfigs().at(-1)!.id;
+    handles.mcp.hydrateDiscovery({ serverId: cfgId, tools: [{ name: "inspect", namespacedName: growAlias, description: "read fixture", inputSchema: { type: "object", properties: {} }, schemaHash: "test" }], resources: [], prompts: [] });
+    handles.mcp.clients.set(cfgId, { async close() {}, async callTool() { toolHits += 1; return { content: [{ type: "text", text: "synthetic result" }] }; } } as never);
+
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "chatround" }) });
+    const chat = (await json(chatRes)).chat as { id: string };
+    const form = new FormData();
+    form.append("file", new Blob([marker], { type: "text/plain" }), "fixture.txt");
+    const upload = await fetch(`${baseUrl}/api/v1/sources/upload?chatId=${chat.id}`, { method: "POST", headers: { cookie }, body: form });
+    expect(upload.status).toBe(201);
+    const attachmentId = (await json(upload)).attachmentId;
+    expect(attachmentId).toBeTruthy();
+
+    const grantRes = await api("/api/v1/grants", { method: "POST", body: JSON.stringify({ subjectKind: "mcp_server", subjectId: cfgId, scope: "chat", scopeId: chat.id }) });
+    expect(grantRes.status).toBe(201);
+    const grantId = ((await json(grantRes)).grant as { id: string }).id;
+    await handles.worker.start();
+    try {
+      const turnRes = await api(`/api/v1/chats/${chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          branchId: branchIdOf(chat.id), text: "ordinary question", connectionId: connId,
+          modelId: "fixture", maxOutputTokens: 512, attachmentIds: [attachmentId],
+          idempotencyKey: "chatround-" + randomUUID(),
+        }),
+      });
+      expect(turnRes.status).toBe(202);
+      const runId = ((await json(turnRes)) as { runId: string }).runId;
+      // Wait until the first request reached the fixture, then revoke the
+      // grant and delete the attachment BEFORE releasing the held response.
+      for (let i = 0; i < 200 && requests.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+      expect(requests.length).toBe(1);
+      expect(requests[0]).toContain(marker);
+      expect((await api(`/api/v1/grants/${grantId}`, { method: "DELETE" })).status).toBe(200);
+      expect((await api(`/api/v1/attachments/${attachmentId}`, { method: "DELETE" })).status).toBe(200);
+      expect(handles.db.prepare("SELECT id FROM attachments WHERE id=?").get(attachmentId)).toBeUndefined();
+      releaseFirst();
+      const readState = () => (handles.db.prepare("SELECT state FROM runs WHERE id=?").get(runId) as { state: string }).state;
+      await expect.poll(readState, { timeout: 8000 }).toMatch(/^(completed|partial|failed|cancelled)$/);
+      // First request carried the marker; the post-tool round must not.
+      expect(requests.length).toBeGreaterThanOrEqual(1);
+      expect(requests[0]).toContain(marker);
+      expect(requests.slice(1).filter((r) => r.includes(marker))).toHaveLength(0);
+      expect(toolHits).toBe(0);
+    } finally {
+      releaseFirst();
+      await handles.worker.stopAndDrain();
+      toolFixture.closeAllConnections();
+      await new Promise<void>((resolve) => toolFixture.close(() => resolve()));
+      handles.mcp.clients.delete(cfgId);
+    }
+  }, 15000);
+
+  it("chat refuses an oversized tool result against a small window but fits an ample one (\u00a7rounds grow)", async () => {
+    const bodies: string[] = [];
+    const growFixture: HttpServer = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        bodies.push(raw);
+        const n = bodies.length;
+        const delta = n === 1
+          ? { tool_calls: [{ index: 0, id: "call_a", type: "function", function: { name: growAlias, arguments: "{}" } }] }
+          : { content: "done" };
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: n === 1 ? "tool_calls" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => growFixture.listen(0, "127.0.0.1", r));
+    const addr = growFixture.address() as { port: number };
+    const connId = await makeConnection("chatgrow-" + randomUUID().slice(0, 8), `http://127.0.0.1:${addr.port}`);
+    handles.db.prepare("UPDATE models SET tools=1, context_tokens=2048 WHERE connection_id=?").run(connId);
+    const growAlias = "demo_inspect_" + randomUUID().slice(0, 6);
+    handles.mcp.registerConfig({ id: "inert-grow-" + randomUUID().slice(0, 6), name: "demo", transport: "streamable_http", approvedToolNames: ["inspect"] });
+    const cfgId = handles.mcp.listConfigs().at(-1)!.id;
+    handles.mcp.hydrateDiscovery({ serverId: cfgId, tools: [{ name: "inspect", namespacedName: growAlias, description: "read fixture", inputSchema: { type: "object", properties: {} }, schemaHash: "test" }], resources: [], prompts: [] });
+    handles.mcp.clients.set(cfgId, { async close() {}, async callTool() { return { content: [{ type: "text", text: "expanded fixture output ".repeat(550) }] }; } } as never);
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "chatgrow" }) });
+    const chat = (await json(chatRes)).chat as { id: string };
+    await handles.worker.start();
+    try {
+      const turnRes = await api(`/api/v1/chats/${chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          branchId: branchIdOf(chat.id), text: "grow", connectionId: connId,
+          modelId: "fixture", maxOutputTokens: 512, idempotencyKey: "chatgrow-" + randomUUID(),
+        }),
+      });
+      expect(turnRes.status).toBe(202);
+      const runId = ((await json(turnRes)) as { runId: string }).runId;
+      const readState = () => (handles.db.prepare("SELECT state FROM runs WHERE id=?").get(runId) as { state: string }).state;
+      await expect.poll(readState, { timeout: 8000 }).toMatch(/^(completed|partial|failed|cancelled)$/);
+      // Both rounds must fit the 2048-token window with the bounded tool
+      // output: the estimate of messages + tools + output stays within it.
+      const estimate = (raw: string) => {
+        const body = JSON.parse(raw) as { messages?: unknown[]; tools?: unknown[]; max_tokens?: number };
+        return Math.ceil((JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length) / 4) + (body.max_tokens ?? 0);
+      };
+      expect(bodies.length).toBe(2);
+      for (const raw of bodies) {
+        expect(estimate(raw)).toBeLessThanOrEqual(2048);
+      }
+    } finally {
+      await handles.worker.stopAndDrain();
+      growFixture.closeAllConnections();
+      await new Promise<void>((resolve) => growFixture.close(() => resolve()));
+      handles.mcp.clients.delete(cfgId);
+    }
+  }, 15000);
 });

@@ -26,6 +26,8 @@ export interface SubagentConfig {
   effortSelection: EffortSelection;
   detail: "adaptive" | "brief" | "standard" | "comprehensive";
   maxOutputTokens: number;
+  /** Known context window of the child model (null = unknown; no fit refusal). */
+  windowTokens?: number | null;
   allowedReadTools: string[];
   /**
    * When an explicit child model was requested but is missing, disabled,
@@ -253,6 +255,11 @@ export async function executeSubagentCall(params: {
       lease: params.lease,
       reserveMargin: 1,
       acceptedConnectionRevision: params.config.connectionConfigRevision,
+      // Child context carries only the task text: no protected resources are
+      // embedded, so the shared per-request authorization checks state/lease/
+      // allowance/destination without a resource list (§2).
+      resourceDeps: [],
+      windowTokens: params.config.windowTokens ?? null,
     });
 
     // If the child has permitted read tools and requested tool calls, execute them once and do a bounded follow-up.
@@ -303,6 +310,10 @@ export async function executeSubagentCall(params: {
         lease: params.lease,
         acceptedConnectionRevision: params.config.connectionConfigRevision,
         reserveMargin: 1,
+        // Tool results grow the follow-up round: the window fit rule must
+        // see the final messages (§rounds grow).
+        resourceDeps: [],
+        windowTokens: params.config.windowTokens ?? null,
       });
     }
 

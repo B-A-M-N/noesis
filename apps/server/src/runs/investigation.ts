@@ -173,6 +173,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     ...((frozen.attachmentIds ?? []) as string[]).map((id: string) => ({ kind: "attachment" as const, id })),
     ...((frozen.attachmentRefs ?? []) as Array<{ attachmentId: string }>).map((r) => ({ kind: "attachment" as const, id: r.attachmentId })),
     ...sourceRefs.map((r) => ({ kind: "source" as const, id: r.sourceId })),
+    // A crop suppresses parent DELIVERY, never its authorization dependency
+    // (§derived): the parent attachment must stay live for the selected
+    // region to remain authorized.
+    ...((frozen.imageSelections ?? []) as Array<{ parentAttachmentId?: string | null }>)
+      .map((sel) => sel.parentAttachmentId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+      .map((id: string) => ({ kind: "attachment" as const, id })),
   ];
   const sourceMaterial = material.text;
   const hasScopedInputs = material.files.length > 0;
@@ -734,7 +741,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   }
 
   let documentId: string | null = null;
-  let pendingDoc: { docId: string; sections: Array<{ title: string; text: string }>; editRecords: unknown[] } | null = null;
+  let pendingDoc: {
+    docId: string;
+    sections: Array<{ id: string; title: string; text: string }>;
+    /** Section ID ← claim (evidence packet) that substantiates it, when the section's text came from that packet. */
+    sectionClaims: Array<{ sectionId: string; claimId: string; relation: string }>;
+    editRecords: unknown[];
+  } | null = null;
   // D: honor the explicitly requested write format (frozen at acceptance)
   // instead of always creating markdown. Unknown values fall back
   // conservatively to markdown.
@@ -747,13 +760,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string }) : null;
       const editsObj = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
       const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
-      const sections: Array<{ title: string; text: string }> = [];
-      if (synth?.answer) sections.push({ title: "Synthesis", text: synth.answer });
+      const sections: Array<{ id: string; title: string; text: string }> = [];
+      if (synth?.answer) sections.push({ id: newId("sec"), title: "Synthesis", text: synth.answer });
       // §5: an empty edits array carries no content — skip the section instead
       // of publishing a fenced JSON shell.
-      if (editsObj && editRecords.length > 0) sections.push({ title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
+      if (editsObj && editRecords.length > 0) sections.push({ id: newId("sec"), title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
       const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
-      if (design?.recommendation) sections.push({ title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
+      if (design?.recommendation) sections.push({ id: newId("sec"), title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
       // §4.3: share the limitations disclosure between chat and document. A
       // partial document publishes its gaps; a document with nothing useful and
       // nothing supported is withheld entirely.
@@ -764,7 +777,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         partial,
       });
       if (coverageSummary.trim().length > 0) {
-        sections.push({ title: "Limitations", text: coverageSummary });
+        sections.push({ id: newId("sec"), title: "Limitations", text: coverageSummary });
       }
       const hasSupportedContent = sections.some(
         (s) => s.title !== "Limitations" && s.text.trim().length > 0,
@@ -781,7 +794,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         pendingDoc = null;
         documentId = null;
       } else if (sections.length > 0 && (hasSupportedContent || !partial)) {
-        pendingDoc = { docId: newId("doc"), sections, editRecords };
+        pendingDoc = { docId: newId("doc"), sections, sectionClaims: [], editRecords };
         documentId = pendingDoc.docId;
       } else if (!hasSupportedContent) {
         // Withhold: nothing useful supported content — do not fabricate a document.
@@ -868,6 +881,14 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           // needs the original session to verify what the answer relied on.
           for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
             const claimId = newId("claim");
+            // Section-level attribution (§append): a claim whose statement
+            // appears in a section's text binds THAT section, so a later
+            // edit can carry per-section evidence forward individually.
+            for (const sec of pendingDoc!.sections) {
+              if (sec.text.includes(packet.claim)) {
+                pendingDoc!.sectionClaims.push({ sectionId: sec.id, claimId, relation: packet.supportsOrConflicts });
+              }
+            }
             db.prepare(
               "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
             ).run(claimId, branchId, packet.claim, packet.claimType, JSON.stringify([packet.id]), packet.supportsOrConflicts === "conflicts" ? "disputed" : "supported", now);
@@ -889,6 +910,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
                 "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'claim', ?, 'source_version', ?)",
               ).run(newId("dep"), claimId, excerptRow.source_version_id, now);
             }
+          }
+          // Seed the section→claim map for revision 1 (§append): the
+          // revision writer copies per section from here.
+          for (const sc of pendingDoc!.sectionClaims) {
+            db.prepare(
+              "INSERT OR IGNORE INTO section_claims (version_id, section_id, claim_id, relation) VALUES (?, ?, ?, ?)",
+            ).run(versionId, sc.sectionId, sc.claimId, sc.relation);
           }
           repo.runs.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
         }
@@ -1031,6 +1059,7 @@ async function runStage(params: {
         lease: params.lease,
         acceptedConnectionRevision: params.acceptedConnectionRevision,
         resourceDeps: params.resourceDeps,
+        windowTokens: params.stageWindowTokens,
       });
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };

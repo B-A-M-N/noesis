@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
 import type { ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
+import { estimateTokens } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import type { SecretVault } from "../storage/vault.js";
@@ -399,6 +400,46 @@ export async function executeClaimedRun(
     .run(new Date().toISOString(), runId);
   repo.runs.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.runs.getRun(runId)?.state_version ?? 1 });
 
+  // Resource dependencies bound to every chat round (§rounds): each
+  // attachment/source whose bytes the prepared context carries. The
+  // reservation transaction re-validates them before EVERY dispatch, so a
+  // deletion during the first provider call stops the post-tool round from
+  // replaying withdrawn bytes.
+  const chatResourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }> = [
+    ...((frozen.attachmentIds ?? []) as string[]).map((id: string) => ({ kind: "attachment" as const, id })),
+    ...((frozen.attachmentRefs ?? []) as Array<{ attachmentId: string }>).map((r) => ({ kind: "attachment" as const, id: r.attachmentId })),
+    ...((frozenSourceRefs ?? []) as Array<{ sourceId: string }>).map((r) => ({ kind: "source" as const, id: r.sourceId })),
+    // A crop suppresses parent DELIVERY, never its authorization dependency
+    // (§derived): the parent attachment must stay live for the selected
+    // region to remain authorized.
+    ...((frozen.imageSelections ?? []) as Array<{ parentAttachmentId?: string | null }>)
+      .map((sel) => sel.parentAttachmentId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+      .map((id: string) => ({ kind: "attachment" as const, id })),
+  ];
+  // Known context window for the final-payload fit rule (§window).
+  let chatWindowTokens: number | null = null;
+  {
+    const mRow = deps.db
+      .prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?")
+      .get(connectionId, modelId) as { context_tokens: number | null } | undefined;
+    chatWindowTokens = mRow?.context_tokens ?? null;
+  }
+  // Chat-scoped MCP grant recheck (§rounds revoke-grant): tools were
+  // enumerated at turn start; a grant revoked while the first call is in
+  // flight must stop the model from invoking the tool afterwards.
+  const chatGrantRevoked = (): boolean => {
+    const rows = deps.db
+      .prepare(
+        `SELECT subject_id FROM grants
+         WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
+           AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
+      )
+      .all(run.chat_id, projectId ?? "") as Array<{ subject_id: string }>;
+    const revoked = new Set(rows.map((r) => r.subject_id));
+    return [...turnTools.aliasMap.values()].some((e) => revoked.has(e.serverId));
+  };
+
   const convo: PortableMessage[] = [...initialMessages];
   let fullText = "";
   let totalUsage: AttemptUsage | null = null;
@@ -438,6 +479,12 @@ export async function executeClaimedRun(
       topP: frozen.topP ?? undefined,
     };
 
+    if (turnTools.aliasMap.size > 0 && chatGrantRevoked()) {
+      finalStatus = "partial";
+      runError = "MCP server grant was revoked after this turn started; tool use stopped. Reapprove and resend if intended.";
+      break;
+    }
+
     const round = await dispatchModelStream({
       db: deps.db,
       executingRunId: runId,
@@ -449,6 +496,8 @@ export async function executeClaimedRun(
       signal: composedSignal,
       lease,
       acceptedConnectionRevision: acceptedRevision,
+      resourceDeps: chatResourceDeps,
+      windowTokens: chatWindowTokens,
       onDelta: (delta) => {
         fullText += delta;
         repo.runs.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
@@ -484,6 +533,15 @@ export async function executeClaimedRun(
     }
 
     const afterRun = repo.runs.getRun(runId);
+    // A revoked destination (disabled, reconfigured, or a legacy row without
+    // an accepted revision) is NOT a user cancellation: settle partial with
+    // the recoverable explanation instead of "cancelled".
+    if (!round.ok && round.finishReason === "connection_unauthorized") {
+      finalStatus = "partial";
+      runError = round.error ?? "Destination no longer authorized for this turn";
+      break;
+    }
+
     if (round.aborted || signal.aborted || !afterRun || afterRun.state === "cancelled") {
       finalStatus = "cancelled";
       break;
@@ -597,8 +655,36 @@ export async function executeClaimedRun(
 
     // Execute external MCP tool calls sequentially with atomic `reserveToolRead`.
     let hadMalformed = false;
+    // Chat-scoped grant liveness is re-checked per call (§rounds): a grant
+    // revoked while the provider call was in flight must not reach the SDK.
+    const revokedServerIds = new Set(
+      (
+        deps.db
+          .prepare(
+            `SELECT subject_id FROM grants
+             WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
+               AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
+          )
+          .all(run.chat_id, projectId ?? "") as Array<{ subject_id: string }>
+      ).map((r) => r.subject_id),
+    );
     for (const ec of externalCalls) {
       if (signal.aborted) break;
+      const grantEntry = turnTools.aliasMap.get(ec.name);
+      if (grantEntry && revokedServerIds.has(grantEntry.serverId)) {
+        resultByCallId.set(ec.callId, {
+          content: "MCP server grant was revoked after this turn started; the tool call was not executed.",
+          isError: true,
+        });
+        repo.runs.appendEventAuto(runId, "tool.finished", {
+          callId: ec.callId,
+          ok: false,
+          durationMs: 0,
+          resultDigest: null,
+          error: "MCP server grant revoked after turn start",
+        });
+        continue;
+      }
       const tr = await executeExternalToolCall({
         db: deps.db,
         mcp: deps.mcp,
@@ -615,12 +701,31 @@ export async function executeClaimedRun(
     }
 
     // Preserve exact original tool call order when appending tool results.
+    // Bound optional tool output to the known context window (§rounds grow):
+    // an oversized tool result must shrink with a visible truncation marker
+    // so the follow-up round fits instead of silently overflowing the model
+    // window. Required material stays; only the bounded result text is cut.
+    const assistantMsgEstimate = estimateTokens(JSON.stringify(convo)) + estimateTokens(JSON.stringify(turnTools.tools));
+    const toolContentBudgetTokens =
+      chatWindowTokens != null && chatWindowTokens > 0
+        ? Math.max(0, Math.floor(chatWindowTokens) - assistantMsgEstimate - effectiveMaxOutputTokens - 128)
+        : null;
+    const boundedResults = [...resultByCallId.entries()];
+    const perResultBudget =
+      toolContentBudgetTokens != null && boundedResults.length > 0
+        ? Math.max(64, Math.floor(toolContentBudgetTokens / boundedResults.length))
+        : null;
     const toolResultMessages: PortableMessage[] = [];
     for (const tc of round.toolCalls) {
       const res = resultByCallId.get(tc.callId) ?? { content: "Tool call cancelled", isError: true };
+      let content = res.content;
+      if (perResultBudget != null && estimateTokens(content) > perResultBudget) {
+        const maxChars = Math.max(200, perResultBudget * 4);
+        content = `${content.slice(0, maxChars)}\n[tool output truncated to fit the model context window; ${content.length - maxChars} characters omitted]`;
+      }
       toolResultMessages.push({
         role: "tool",
-        parts: [{ kind: "tool_result", callId: tc.callId, content: res.content, isError: res.isError }],
+        parts: [{ kind: "tool_result", callId: tc.callId, content, isError: res.isError }],
       });
     }
     convo.push(...toolResultMessages);
@@ -779,6 +884,12 @@ function resolveSubagentConfig(params: {
     effortSelection: childEffortSelection,
     detail: params.detail,
     maxOutputTokens: childMaxOut,
+    windowTokens: (() => {
+      const row = params.deps.db
+        .prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?")
+        .get(connectionId, modelId) as { context_tokens: number | null } | undefined;
+      return row?.context_tokens ?? null;
+    })(),
     allowedReadTools: params.frozenSubagents?.allowedReadTools ?? [],
     unavailableReason,
   };

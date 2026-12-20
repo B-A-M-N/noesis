@@ -106,6 +106,13 @@ export function reserveModelAttempt(
     /** Configuration revision captured at acceptance (legacy jobs: null). */
     acceptedConnectionRevision?: number | null;
     /**
+     * Model context window for the final-payload fit rule (§window). When
+     * set, the estimated input plus the clamped output reservation must fit
+     * the window — not just the input budget — because tool results and
+     * stage templates grow the real payload between rounds.
+     */
+    windowTokens?: number | null;
+    /**
      * Resource dependencies bound to THIS request: every attachment/source
      * reference whose bytes are about to go out. Each must still be live
      * and authorized at the reservation-to-dispatch transition (audit
@@ -236,8 +243,9 @@ export function reserveModelAttempt(
       )
       .get(rootRunId) as { out_res: number; in_res: number };
 
-    // Input token bound check (including unresolved reservations).
     const estIn = Math.max(0, Math.floor(params.estimatedInputTokens ?? 0));
+
+    // Input token bound check (including unresolved reservations).
     if (budget.maxInputTokens != null) {
       const remainingIn = budget.maxInputTokens - consumed.inputTokens - inFlight.in_res;
       if (remainingIn <= 0 || (estIn > 0 && estIn > remainingIn)) {
@@ -275,6 +283,24 @@ export function reserveModelAttempt(
         return { ok: false, reason: "token_limit_exceeded", message: "Output token budget exhausted" };
       }
       allowedOutput = Math.min(allowedOutput, remainingOut);
+    }
+
+    // Final-payload fit (§window): the accepted contract is that the actual
+    // serialized request fits the model's context window. The estimate
+    // covers the real messages and tool schemas (including tool results
+    // appended after earlier rounds) plus the output cap about to be
+    // reserved. Keep this separate from budget.maxInputTokens: a large
+    // budget on a small-window model must still be refused. Must run AFTER
+    // the output clamp so the projection uses the tokens actually held.
+    if (params.windowTokens != null && params.windowTokens > 0) {
+      const projected = estIn + allowedOutput;
+      if (projected > Math.floor(params.windowTokens)) {
+        return {
+          ok: false,
+          reason: "token_limit_exceeded",
+          message: `Request cannot fit the model context window (estimated input ${estIn} + reserved output ${allowedOutput} exceeds ${Math.floor(params.windowTokens)}); reduce attachments, tool output or the output cap and resend`,
+        };
+      }
     }
 
     // Owner daily cap (E): the reservation is the enforcement point across
@@ -316,6 +342,25 @@ export function reserveModelAttempt(
           ok: false,
           reason: "daily_cap_exceeded",
           message: `Owner daily token cap reached (${settled.n} settled + ${inFlightAll.n} reserved; cap ${capRow.cap})`,
+        };
+      }
+    }
+
+    // Legacy fail-closed (§legacy-chat): a queued job without the accepted
+    // revision cannot authorize dispatch against whatever the connection is
+    // configured to NOW. A missing historical revision is unrecoverable
+    // from today's state — the row predates destination binding. Stop
+    // before any I/O with a recoverable resubmit explanation. (Jobs saved
+    // before config revisions existed are preserved read-only in history.)
+    if (params.connectionId && params.acceptedConnectionRevision == null) {
+      const cfgRow = db
+        .prepare("SELECT config_revision FROM connections WHERE id = ?")
+        .get(params.connectionId) as { config_revision: number | null } | undefined;
+      if (cfgRow && cfgRow.config_revision != null) {
+        return {
+          ok: false,
+          reason: "connection_unauthorized",
+          message: "This run predates destination binding and has no accepted connection revision; resend the turn to bind it to the current destination",
         };
       }
     }
@@ -603,6 +648,8 @@ export async function dispatchModelStream(params: {
   acceptedConnectionRevision?: number | null;
   /** Resource identities whose bytes ride THIS request; re-validated in the reservation transaction. */
   resourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
+  /** Model context window; when known, input + reserved output must fit (§window). */
+  windowTokens?: number | null;
   onDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
@@ -633,6 +680,7 @@ export async function dispatchModelStream(params: {
     connectionId: params.connectionId,
     acceptedConnectionRevision: params.acceptedConnectionRevision,
     resourceDeps: params.resourceDeps,
+    windowTokens: params.windowTokens,
   });
 
   if (!reservation.ok) {

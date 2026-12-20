@@ -123,7 +123,15 @@ export class McpClientManager {
 
   private async connect(id: string): Promise<Client> {
     const existing = this.clients.get(id);
-    if (existing) return existing;
+    // A cached client must never bypass current state (audit queue): a
+    // disabled or approval-removed server must reject even with a warm
+    // connection in the map.
+    const currentConfig = this.configs.get(id);
+    if (existing && currentConfig && !currentConfig.disabled) return existing;
+    if (existing) {
+      void existing.close().catch(() => {});
+      this.clients.delete(id);
+    }
     const config = this.configs.get(id);
     if (!config) throw new Error(`MCP server ${id} is not registered`);
     if (config.disabled) throw new Error(`MCP server ${config.name} is disabled`);
@@ -404,24 +412,28 @@ export class McpClientManager {
 
     const started = Date.now();
     await this.acquireSlot(signal);
-    // Re-read authorization AFTER the (possibly long) queue wait and before
-    // any transport work (audit queue): revocation, disablement or approval
-    // removal that happened while waiting must stop the call here.
-    const liveConfig = this.configs.get(id);
-    if (!liveConfig || liveConfig.disabled) {
-      throw new Error(`MCP server ${liveConfig?.name ?? config.name} is disabled`);
-    }
-    const liveDiscovery = this.discoveryCache.get(id);
-    const liveDescriptor = liveDiscovery?.tools.find((t) => t.name === toolName);
-    if (!liveDescriptor || !liveDescriptor.approved) {
-      throw new Error(`Tool ${toolName} on ${liveConfig.name} is no longer approved; re-run discovery and reapprove`);
-    }
+    // The protected region begins IMMEDIATELY after acquisition (audit
+    // capacity): every later condition, listener, connect and call must run
+    // inside try so the finally releases the slot exactly once — even on
+    // denial. A waiter that never acquired capacity must not release.
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), MAX_TOOL_DURATION_MS);
     const onExternalAbort = () => timeout.abort();
-    signal?.addEventListener("abort", onExternalAbort, { once: true });
-
     try {
+      // Re-read authorization AFTER the (possibly long) queue wait and before
+      // any transport work (audit queue): revocation, disablement or approval
+      // removal that happened while waiting must stop the call here.
+      const liveConfig = this.configs.get(id);
+      if (!liveConfig || liveConfig.disabled) {
+        throw new Error(`MCP server ${liveConfig?.name ?? config.name} is disabled`);
+      }
+      const liveDiscovery = this.discoveryCache.get(id);
+      const liveDescriptor = liveDiscovery?.tools.find((t) => t.name === toolName);
+      if (!liveDescriptor || !liveDescriptor.approved) {
+        throw new Error(`Tool ${toolName} on ${liveConfig.name} is no longer approved; re-run discovery and reapprove`);
+      }
+      signal?.addEventListener("abort", onExternalAbort, { once: true });
+
       const client = await this.connect(id);
       const result = await client.callTool(
         { name: toolName, arguments: args },
@@ -471,7 +483,7 @@ export class McpClientManager {
         ? "Tool call cancelled"
         : timeout.signal.aborted
           ? `Tool call exceeded ${MAX_TOOL_DURATION_MS}ms`
-          : `Tool call failed: ${String(err)}`;
+          : `Tool call denied: ${String(err)}`;
       return { ok: false, content: "", truncated: false, isError: true, durationMs, error: message };
     } finally {
       clearTimeout(timer);
