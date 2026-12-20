@@ -108,8 +108,8 @@ export class ConversationStore {
   /**
    * The ONE deletion path for explicit delete, project cascade and TTL
    * expiry. Transactionally clears dependent rows the schema cannot cascade
-   * (pins scoped to the chat, chat-scope memories, usage ledger rows whose
-   * runs belong to the chat, FTS), then deletes the chat — the FK graph
+   * (pins scoped to the chat or any of its branches, chat-scope memories,
+   * FTS), then deletes the chat — the FK graph
    * cascades branches, messages, runs/attempts/steps/events, attachments,
    * documents, sources, questions, claims, decisions and now drafts.
    * Callers cancel active runs through the worker BEFORE calling this.
@@ -118,12 +118,19 @@ export class ConversationStore {
     const tx = this.db.transaction(() => {
       this.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(id);
       this.db.prepare("DELETE FROM pins WHERE scope = 'chat' AND scope_id = ?").run(id);
+      // Branch-scoped pins die with their chat too — the probe showed a
+      // deleted chat's branch pins surviving into the next backup.
+      this.db
+        .prepare("DELETE FROM pins WHERE scope = 'branch' AND scope_id IN (SELECT id FROM branches WHERE chat_id = ?)")
+        .run(id);
       this.db
         .prepare("DELETE FROM memories WHERE scope = 'chat' AND scope_id = ?")
         .run(id);
-      this.db
-        .prepare("DELETE FROM usage_ledger WHERE run_id IN (SELECT id FROM runs WHERE chat_id = ?)")
-        .run(id);
+      // Aggregate usage accounting is deliberately RETAINED: the probe showed
+      // a deleted chat zeroing inputTokens/outputTokens for the period. The
+      // ledger carries no message text; only its run linkage disappears when
+      // the FK cascade removes the runs. Costs stay attributable to the user.
+      this.db.prepare("UPDATE usage_ledger SET run_id = NULL WHERE run_id IN (SELECT id FROM runs WHERE chat_id = ?)").run(id);
       this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
     });
     tx();

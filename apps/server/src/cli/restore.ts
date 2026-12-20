@@ -16,7 +16,7 @@
  * NOESIS_MASTER_KEY so encrypted secrets can be decrypted.
  */
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { renameSync, rmSync } from "node:fs";
 import { stageRestore } from "../db/backup-service.js";
@@ -39,10 +39,22 @@ if (!existsSync(backupPath)) {
   process.exit(1);
 }
 
-if (existsSync(dataDirArg) && existsSync(join(dataDirArg, "noesis.db"))) {
-  console.error(`[noesis] REFUSING: target already contains a database: ${dataDirArg}`);
-  console.error("[noesis] Stop the running server and restore into an EMPTY directory.");
-  process.exit(1);
+if (existsSync(dataDirArg)) {
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(dataDirArg);
+  } catch (err) {
+    console.error(`[noesis] REFUSING: restore target is not readable: ${dataDirArg}`);
+    process.exit(1);
+  }
+  // An EMPTY (or freshly created) directory is a valid target; anything with
+  // content — the probe's synthetic marker.txt, another instance's database —
+  // is never replaced or deleted.
+  if (entries.length > 0) {
+    console.error(`[noesis] REFUSING: restore target is not empty: ${dataDirArg}`);
+    console.error("[noesis] Restore into a NEW EMPTY directory. Existing directories are never replaced or deleted.");
+    process.exit(1);
+  }
 }
 mkdirSync(dataDirArg, { recursive: true });
 

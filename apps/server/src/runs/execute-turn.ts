@@ -167,6 +167,27 @@ export async function executeClaimedRun(
     effortSelection = resolved.selection;
   }
 
+  const budget = JSON.parse(run.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
+
+  // E: the wall-clock deadline must arm for investigation scopes too — the
+  // probe showed a held first stage running at 1806 ms against a 500 ms
+  // budget. Compose the worker cancellation signal with the deadline here so
+  // both the chat round loop and every investigation stage abort.
+  const deadlineController = new AbortController();
+  const deadlineTimer =
+    budget.maxWallClockMs > 0
+      ? setTimeout(() => deadlineController.abort(), Math.max(1, budget.maxWallClockMs))
+      : null;
+  deadlineTimer?.unref?.();
+  const composedSignal = signal.addEventListener
+    ? (() => {
+        const composed = new AbortController();
+        signal.addEventListener("abort", () => composed.abort(), { once: true });
+        deadlineController.signal.addEventListener("abort", () => composed.abort(), { once: true });
+        return composed.signal;
+      })()
+    : signal;
+
   // Delegate non-chat scopes to the persisted investigation pipeline.
   if (workScope !== "chat") {
     await runInvestigation({
@@ -185,7 +206,8 @@ export async function executeClaimedRun(
       effortSelection,
       workScope,
       frozen,
-      signal,
+      signal: composedSignal,
+      hasDeadline: deadlineTimer !== null,
       lease,
     });
     return;
@@ -308,28 +330,6 @@ export async function executeClaimedRun(
 
   const chatRow = deps.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(run.chat_id) as { project_id: string | null } | undefined;
   const projectId = chatRow?.project_id ?? null;
-  const budget = JSON.parse(run.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
-
-  // E: arm the root wall-clock deadline. The pre-dispatch check alone cannot
-  // interrupt a waiting stream, so a timer aborts the same signal the owner's
-  // cancellation uses. Any usable prefix is preserved by the finalization
-  // below; the reason travels via runError.
-  const deadlineController = new AbortController();
-  const deadlineTimer =
-    budget.maxWallClockMs > 0
-      ? setTimeout(() => deadlineController.abort(), Math.max(1, budget.maxWallClockMs))
-      : null;
-  deadlineTimer?.unref?.();
-  // Compose the worker's cancellation signal with the deadline: either aborts
-  // the dispatch. Cancellation reason stays distinct in the run state.
-  const composedSignal = signal.addEventListener
-    ? (() => {
-        const composed = new AbortController();
-        signal.addEventListener("abort", () => composed.abort(), { once: true });
-        deadlineController.signal.addEventListener("abort", () => composed.abort(), { once: true });
-        return composed.signal;
-      })()
-    : signal;
 
   // Delegation policy: off by default; never advertise when maxModelCalls <= 1 (unaffordable).
   const delegationRequested = frozen.subagents?.enabled === true;

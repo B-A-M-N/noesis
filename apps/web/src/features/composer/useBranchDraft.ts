@@ -77,6 +77,8 @@ export function useBranchDraft({
   pendingSubmitBranchRef,
 }: UseBranchDraftOptions) {
   const [text, setTextState] = useState("");
+  const textStateRef = useRef("");
+  textStateRef.current = text;
   const draftVersionRef = useRef<number>(0);
   const currentScopeRef = useRef<{
     projectId: string | null;
@@ -185,7 +187,31 @@ export function useBranchDraft({
 
   const setDraftAttachments = useCallback((attachmentIds: string[]) => {
     const targetBranch = currentScopeRef.current.branchId;
-    if (targetBranch) draftAttachmentIds.set(targetBranch, attachmentIds);
+    if (!targetBranch) return;
+    const previous = draftAttachmentIds.get(targetBranch);
+    draftAttachmentIds.set(targetBranch, attachmentIds);
+    // H: attachment-only and remove-only edits must persist. Text edits have
+    // a debounce timer that carries the snapshot; when only the chips
+    // changed, schedule the save ourselves so a reload restores (or drops)
+    // exactly what the composer shows — the probe saw `upload alone` leave
+    // no row at all and a removal resurrect the chip after reload.
+    if (JSON.stringify(previous) === JSON.stringify(attachmentIds)) return;
+    const latest = draftTimers.get(targetBranch);
+    const text = latest ? latest.value : textStateRef.current;
+    if (latest) {
+      window.clearTimeout(latest.timerId);
+      draftTimers.delete(targetBranch);
+    }
+    const versionAtEdit = ++draftVersionRef.current;
+    cancelDraftTimer(targetBranch);
+    const timerId = window.setTimeout(() => {
+      const current = draftTimers.get(targetBranch);
+      if (current && current.timerId === timerId) draftTimers.delete(targetBranch);
+      if (currentScopeRef.current.branchId !== targetBranch) return;
+      if (draftVersionRef.current !== versionAtEdit) return;
+      enqueueDraftSave(targetBranch, text);
+    }, 500);
+    draftTimers.set(targetBranch, { timerId, value: text });
   }, []);
 
   const updateDraft = useCallback(

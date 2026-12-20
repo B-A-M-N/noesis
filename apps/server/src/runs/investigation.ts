@@ -6,7 +6,7 @@ import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
-import { applicableInstructionParts, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import { applicableInstructionParts, branchPinParts, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
@@ -59,6 +59,8 @@ export interface InvestigationFrozenInput {
   /** Explicitly requested document format (Write mode), frozen at acceptance. */
   writeFormat?: string | null;
   maxOutputTokens?: number | null;
+  /** Connection revision captured at acceptance (C2 pre-stage recheck). */
+  connectionConfigRevision?: number | null;
   liveTools?: boolean;
   sourceRefs?: FrozenSourceRef[];
   frozenSourceRefs?: FrozenSourceRef[];
@@ -85,6 +87,8 @@ export interface RunInvestigationParams {
   workScope: "investigate" | "review" | "write";
   frozen: InvestigationFrozenInput;
   signal: AbortSignal;
+  /** True when the composed signal includes the wall-clock deadline (E). */
+  hasDeadline?: boolean;
   lease?: LeaseToken;
 }
 
@@ -102,6 +106,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     db, sources, blobs, mcp, runId, chatId, branchId, assistantMessageId,
     userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease,
   } = params;
+  const hasDeadline = params.hasDeadline === true;
   const repo = new Repository(db);
   const runRow = repo.runs.getRun(runId);
   if (!runRow) return;
@@ -119,7 +124,10 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
   // D: the ONE selection rule for standing instructions, shared with the
   // chat path and the context preview. Computed once per run.
-  const standingInstructions = applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary));
+  const standingInstructions = [
+    ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
+    ...branchPinParts(db, branchId),
+  ];
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
@@ -182,10 +190,35 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         ? ["frame", "evidence", "comparison", "synthesis", "edits"]
         : ["frame", "checks", "evidence", "comparison", "synthesis"];
 
+  // C2: the connection must remain enabled and unmodified since acceptance —
+  // checked before the first stage and again before every subsequent stage,
+  // exactly like the execute-turn round loop. A disabled or reconfigured
+  // connection never receives further I/O; the run settles partial.
+  const acceptedRevision = frozen.connectionConfigRevision as number | undefined;
+  const connectionUsable = (): string | null => {
+    const conn = repo.catalog.getConnection(connectionId!) as Record<string, unknown> | null;
+    if (!conn) return "Connection removed after this turn was accepted";
+    if (conn["enabled"] === 0) return "Connection was disabled after this turn was accepted";
+    if (
+      acceptedRevision != null &&
+      repo.catalog.getConnectionRevision(connectionId!) != null &&
+      repo.catalog.getConnectionRevision(connectionId!) !== acceptedRevision
+    ) {
+      return "Connection was reconfigured after this turn was accepted; reload the composer and resend";
+    }
+    return null;
+  };
+
   for (const stage of stages) {
     const current = repo.runs.getRun(runId);
     if (!current || current.state === "cancelled" || signal.aborted) {
       stopReason = "cancelled";
+      break;
+    }
+    const connRejection = connectionUsable();
+    if (connRejection) {
+      stopReason = connRejection;
+      partial = true;
       break;
     }
     const consumed = JSON.parse(current.consumed_json) as { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number };
@@ -606,7 +639,20 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     partial,
   );
 
-  const terminalState = stopReason === "cancelled" ? "cancelled" : partial ? "partial" : "completed";
+  // A wall-clock deadline abort is NOT a user cancellation: the probe showed
+  // a 500 ms budget settling "cancelled", which falsely implies the owner
+  // stopped the run. The deadline timer fires before the run can finish, so
+  // when the composed signal aborted with no other stop reason recorded and
+  // the loop reached finalization mid-stage, classify it as a timeout
+  // (partial), not a user stop. An explicit user stop passes stopReason
+  // "cancelled" only when the worker or cancel route aborted first AND the
+  // run row already left the running set — the loop check above catches
+  // that case at the next stage boundary. Here, an abort with no recorded
+  // owner cancellation and a pending stage means time ran out.
+  const runCancelled = repo.runs.getRun(runId)?.state === "cancelled";
+  const timedOut = hasDeadline && signal.aborted && !runCancelled;
+  const terminalState = timedOut ? "partial" : stopReason === "cancelled" ? "cancelled" : partial ? "partial" : "completed";
+  if (timedOut && stopReason === "cancelled") stopReason = "active wall time limit reached";
   repo.runs.finalizeRunFenced({
     runId,
     state: terminalState,

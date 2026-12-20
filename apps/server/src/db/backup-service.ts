@@ -122,19 +122,37 @@ export async function sanitizeSnapshot(
     // drafts FK): a purged conversation leaves no unsent prompt behind.
     snap.prepare("DELETE FROM drafts WHERE branch_id NOT IN (SELECT id FROM branches)").run();
 
-    // Default sanitization (P0 A4): sessions and pending setup state never
-    // travel in a snapshot. Stored provider/MCP credentials are stripped and
+    // Default sanitization (P0 A4): sessions never travel in a snapshot. A
+    // PENDING setup_state row (bootstrapped = 0, a half-finished first
+    // launch) is dropped, but a COMPLETED one is preserved: the probe showed
+    // a restored instance reporting bootstrapped=false while the owner
+    // verifier still worked — an incoherent auth state where /setup would
+    // offer to create a second owner. Stored provider/MCP credentials are
+    // stripped and
     // credential-dependent connections start disabled until reconfigured on
     // restore. The owner account verifier is PRESERVED so local sign-in
     // keeps working. The master key never enters a backup: it lives outside
     // the data directory by contract.
     const sanitized = snap.transaction(() => {
-      for (const t of ["sessions", "setup_state"]) {
-        const has = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
-        if (has) snap.prepare(`DELETE FROM ${t}`).run();
-      }
+      const hasSessions = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
+      if (hasSessions) snap.prepare("DELETE FROM sessions").run();
+      const hasSetup = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'setup_state'").get();
+      if (hasSetup) snap.prepare("DELETE FROM setup_state WHERE bootstrapped = 0").run();
       snap.prepare("UPDATE connections SET secret_ref = NULL").run();
       snap.prepare("UPDATE mcpservers SET secret_ref = NULL").run();
+      // OAuth state (tokens, client registrations, secret references) is a
+      // credential: it must not travel in a snapshot any more than a
+      // connection secret does (probe: non-null oauth columns { metadata: 1,
+      // refs: 1 } in the restored DB). Servers keep their identity and
+      // approval records; they simply require reauthorization after restore.
+      const hasOAuth = snap
+        .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='mcpservers'")
+        .get() as { n: number };
+      if (hasOAuth.n > 0) {
+        const cols = (snap.prepare("PRAGMA table_info(mcpservers)").all() as Array<{ name: string }>).map((c) => c.name);
+        if (cols.includes("oauth_json")) snap.prepare("UPDATE mcpservers SET oauth_json = NULL").run();
+        if (cols.includes("oauth_secret_ref")) snap.prepare("UPDATE mcpservers SET oauth_secret_ref = NULL").run();
+      }
       snap.prepare("UPDATE connections SET enabled = 0").run();
     });
     sanitized();
@@ -248,8 +266,19 @@ export async function createBackup(
     const finalDbHash = sha256File(snapshotPath);
     if (finalDbHash !== dbHashBefore) throw new Error("Snapshot changed during backup");
 
-    // Publish atomically: previous good backup stays until this rename.
+    // Publish atomically. An occupied destination is a hard refusal — the
+    // probe showed a prior design renaming a directory holding unrelated
+    // synthetic files aside and deleting it. Only a previous backup of our
+    // own (manifest + database) may be replaced, and even that is retired
+    // under a sibling name first.
     if (existsSync(destination)) {
+      const occupied = readdirSync(destination);
+      const looksLikeBackup =
+        occupied.includes("noesis.db") &&
+        occupied.includes("manifest.json");
+      if (!looksLikeBackup) {
+        return { ok: false, message: `Refusing backup: destination exists and is not a prior Noesis backup: ${destination}` };
+      }
       const retired = `${destination}.retired-${process.pid}-${Date.now()}`;
       renameSync(destination, retired);
       try {

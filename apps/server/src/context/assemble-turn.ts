@@ -156,7 +156,28 @@ export function applicableInstructionParts(
       for (const m of chatMemories) parts.push(`Chat memory: ${m.content}`);
     }
   }
+
+  // Branch pins are hard constraints for EVERY work scope, not only the chat
+  // path — the probe showed a pinned marker reaching the context preview but
+  // zero of the five investigation/review/write stage payloads.
+  if (projectId) {
+    const projectPins = db
+      .prepare("SELECT text FROM pins WHERE scope = 'project' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
+      .all(projectId) as Array<{ text: string }>;
+    for (const p of projectPins) parts.push(`Pinned instruction: ${p.text}`);
+  }
+  const chatPins = db
+    .prepare("SELECT text FROM pins WHERE scope = 'chat' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
+    .all(chatId) as Array<{ text: string }>;
+  for (const p of chatPins) parts.push(`Pinned instruction: ${p.text}`);
   return parts;
+}
+
+/** Branch-scoped pins for the given branch (called by the stage builder). */
+export function branchPinParts(db: Database.Database, branchId: string): string[] {
+  return (db
+    .prepare("SELECT text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
+    .all(branchId) as Array<{ text: string }>).map((p) => `Pinned instruction: ${p.text}`);
 }
 
 export function assembleTurnContext(
