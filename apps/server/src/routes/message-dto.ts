@@ -50,6 +50,30 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
     // producing run by message ID, then the document version THAT RUN
     // generated. Never fall back to "any document on the branch" — an
     // unrelated earlier answer must not acquire a later document's evidence.
+    // Exact message links first (audit restore-links): an evidence-backed
+    // answer cites what IT used, whether or not a document was created.
+    const linked = db
+      .prepare(
+        `SELECT ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id
+         FROM message_claims mc
+         JOIN claims c ON c.id = mc.claim_id
+         JOIN claim_evidence ce ON ce.claim_id = c.id
+         JOIN excerpts e ON e.id = ce.evidence_id
+         WHERE mc.message_id = ?
+         ORDER BY c.created_at ASC`,
+      )
+      .all(messageId) as Array<Record<string, unknown>>;
+    if (linked.length > 0) {
+      return linked.map((r) => ({
+        evidenceId: r.evidence_id,
+        statement: r.statement,
+        locator: r.locator,
+        excerptPreview: (r.excerpt as string ?? "").slice(0, 120),
+        sourceVersionId: r.source_version_id,
+        sourceId: r.source_id,
+        relation: r.relation,
+      }));
+    }
     const runRow = db
       .prepare("SELECT id, generated_document_version_id FROM runs WHERE assistant_message_id = ?")
       .get(messageId) as { id: string; generated_document_version_id: string | null } | undefined | null;

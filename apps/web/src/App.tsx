@@ -179,7 +179,7 @@ export default function App() {
   const nav = useConversationNavigation();
 
   const loadChat = useCallback(
-    async (chatId: string, branchId?: string, pushUrl = true, token = nav.capture()) => {
+    async (chatId: string, branchId?: string, pushUrl = true, token = nav.capture(), aroundMessageId?: string) => {
       // H: a load NOT preceded by composer-owned creation is a navigation to
       // an EXISTING chat — the fresh-screen draft must not leak into it.
       if (!composerOwnedChatRef.current) composerOwnedChatRef.current = false;
@@ -191,7 +191,11 @@ export default function App() {
       // after every await before touching visible state. A lower-level load
       // never allocates a token on completion.
       try {
-        const res = await api.getChat(branchId ? `${chatId}?branchId=${encodeURIComponent(branchId)}` : chatId);
+        const params = new URLSearchParams();
+        if (branchId) params.set("branchId", branchId);
+        if (aroundMessageId) params.set("aroundMessageId", aroundMessageId);
+        const qs = params.toString();
+        const res = await api.getChat(qs ? `${chatId}?${qs}` : chatId);
         if (!nav.isCurrent(token)) return;
         // Only a still-current load may detach streams or touch the lazy draft.
         streamCleanup.current?.();
@@ -249,9 +253,9 @@ export default function App() {
    * in-flight continuation becomes non-current the moment the user acts.
    */
   const loadChatForUser = useCallback(
-    (chatId: string, branchId?: string, pushUrl = true) => {
+    (chatId: string, branchId?: string, pushUrl = true, aroundMessageId?: string) => {
       const token = nav.begin();
-      void loadChat(chatId, branchId, pushUrl, token);
+      void loadChat(chatId, branchId, pushUrl, token, aroundMessageId);
     },
     [loadChat, nav],
   );
@@ -480,7 +484,7 @@ export default function App() {
         activeChatId={state.activeChatId}
         activeProjectId={state.activeProjectId}
         open={state.sidebarOpen}
-        onSelect={(chatId) => loadChatForUser(chatId)}
+        onSelect={(chatId, branchId, messageId) => loadChatForUser(chatId, branchId, true, messageId)}
         onSelectProject={(pid) => {
           clearWorkspaceForViewSwitch(pid);
           syncUrl(null, null, pid);
@@ -654,7 +658,7 @@ export default function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onSelectSearchResult={(chatId, branchId) => loadChatForUser(chatId, branchId)}
+        onSelectSearchResult={(chatId, branchId, messageId) => loadChatForUser(chatId, branchId, true, messageId)}
         actions={[
           { id: "new-chat", label: "+ New chat", keywords: "create start conversation", run: () => void handleNewChat(false, state.activeProjectId) },
           { id: "temp-chat", label: "⏱ Temp chat", keywords: "temporary private ephemeral", run: () => void handleNewChat(true, null) },

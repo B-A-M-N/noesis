@@ -83,6 +83,29 @@ export function registerConversationRoutes(
     if (!chat) return notFound(reply, "Chat not found");
     const branches = repo.conversations.listBranches(id);
     const query = (request.query as { branchId?: string }).branchId;
+    // Around-message read (audit older): a search hit deep in a long branch
+    // must open on ITS neighborhood, not the latest page. The hit must be a
+    // member of the requested branch's ancestry — forks get their own read.
+    const aroundMessageId = (request.query as { aroundMessageId?: string }).aroundMessageId;
+    if (aroundMessageId) {
+      const hitBranch = repo.conversations.getMessage(aroundMessageId)?.branch_id;
+      if (!hitBranch || hitBranch !== (query ?? chat.active_branch_id)) {
+        return notFound(reply, "Search hit is not on this branch");
+      }
+      const page = repo.conversations.ancestorPage(hitBranch, 80, aroundMessageId);
+      return {
+        chat,
+        branches,
+        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        activeBranchId: hitBranch,
+        headMessageId: repo.conversations.getBranch(hitBranch)?.head_message_id ?? null,
+        activeRun: null,
+        branchModelRefId: null,
+        historyTruncated: page.truncated,
+        oldestMessageId: page.messages[0]?.id ?? null,
+        anchorMessageId: aroundMessageId,
+      };
+    }
     const resolvedBranchId = query ?? chat.active_branch_id ?? branches[0]?.id;
     if (resolvedBranchId) {
       const branch = repo.conversations.getBranch(resolvedBranchId);
@@ -93,7 +116,6 @@ export function registerConversationRoutes(
         // and can be fetched by walking parents from the oldest returned row.
         const page = repo.conversations.ancestorPage(resolvedBranchId, 80);
         const path = page.messages;
-        const historyTruncated = page.truncated;
         const pathMessageIds = new Set(path.map((m) => m.id));
         const liveRunRow = ctx.db.prepare(
           `SELECT id, assistant_message_id, state, state_version
@@ -272,6 +294,9 @@ export function registerConversationRoutes(
        FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
        WHERE message_fts MATCH ? AND c.temporary = 0 ORDER BY rank LIMIT ?`,
     ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
+    // Message hits carry their own IDs so the client can request the
+    // neighborhood around the exact hit (audit older) instead of just the
+    // chat's latest page.
     // Title-only search (audit flow): a chat whose title matches but which
     // has no matching message must still be findable — the title is a
     // first-class local search target.

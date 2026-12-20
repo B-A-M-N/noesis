@@ -19,7 +19,7 @@ interface SidebarProps {
   activeChatId: string | null;
   activeProjectId: string | null;
   open: boolean;
-  onSelect: (chatId: string, branchId?: string) => void;
+  onSelect: (chatId: string, branchId?: string, messageId?: string) => void;
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (input: { name: string; icon?: string; color?: string }) => Promise<void>;
   onArchiveProject: (projectId: string, archived: boolean) => Promise<void>;
@@ -243,7 +243,11 @@ export function Sidebar({
                   className="chat-item"
                   style={{ width: "100%", textAlign: "left", flexDirection: "column", alignItems: "flex-start" }}
                   onClick={() => {
-                    onSelect(String(r["chat_id"]), r["branch_id"] ? String(r["branch_id"]) : undefined);
+                    onSelect(
+                      String(r["chat_id"]),
+                      r["branch_id"] ? String(r["branch_id"]) : undefined,
+                      r["id"] ? String(r["id"]) : undefined,
+                    );
                     setSearchQuery("");
                   }}
                 >

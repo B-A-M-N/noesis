@@ -11,7 +11,7 @@ export interface CommandPaletteAction {
 interface CommandPaletteProps {
   open: boolean;
   actions: CommandPaletteAction[];
-  onSelectSearchResult: (chatId: string, branchId?: string) => void;
+  onSelectSearchResult: (chatId: string, branchId?: string, messageId?: string) => void;
   onClose: () => void;
 }
 
@@ -72,7 +72,11 @@ export function CommandPalette({ open, actions, onSelectSearchResult, onClose }:
       subtitle: String(r["content"] ?? "").slice(0, 90),
       run: () => {
         onClose();
-        onSelectSearchResult(String(r["chat_id"]), r["branch_id"] ? String(r["branch_id"]) : undefined);
+        onSelectSearchResult(
+          String(r["chat_id"]),
+          r["branch_id"] ? String(r["branch_id"]) : undefined,
+          r["id"] ? String(r["id"]) : undefined,
+        );
       },
     }));
     return [...matchedActions, ...matchedResults];

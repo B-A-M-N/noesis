@@ -328,6 +328,14 @@ export const MIGRATIONS: Migration[] = [
         CREATE INDEX idx_dependencies_to ON dependencies(to_id, to_kind);
         CREATE INDEX idx_dependencies_from ON dependencies(from_id, from_kind);
 
+        CREATE TABLE IF NOT EXISTS message_claims (
+          message_id TEXT NOT NULL,
+          claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          PRIMARY KEY (message_id, claim_id, relation)
+        );
+        CREATE INDEX IF NOT EXISTS idx_message_claims_message ON message_claims(message_id);
+
         CREATE TABLE decisions (
           id TEXT PRIMARY KEY,
           branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
@@ -809,6 +817,48 @@ export const MIGRATIONS: Migration[] = [
         `UPDATE usage_ledger SET state = 'uncertain'
           WHERE state = 'dispatch_uncertain'`,
       ).run();
+      db.prepare(
+        `UPDATE usage_ledger SET reserved_total_tokens = (
+            SELECT COALESCE(a.reserved_input_tokens, 0) + COALESCE(a.reserved_output_tokens, 0)
+            FROM attempts a WHERE a.id = usage_ledger.attempt_id
+          )
+          WHERE state IN ('hold', 'uncertain') AND (reserved_total_tokens IS NULL OR reserved_total_tokens = 0)`,
+      ).run();
+    },
+  },
+  {
+    // v15 (acceptance round 2): message-to-claim links so evidence-backed
+    // answers carry their citations independently of document creation, and
+    // the forward hold repair for installations that already ran the
+    // ORIGINAL migration 13 (744c783 release) — that version omitted the
+    // actual 'uncertain' state and the unpriced-amount fix.
+    version: 15,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS message_claims (
+          message_id TEXT NOT NULL,
+          claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          PRIMARY KEY (message_id, claim_id, relation)
+        );
+        CREATE INDEX IF NOT EXISTS idx_message_claims_message ON message_claims(message_id);
+      `);
+      // Normalize the unresolved state vocabulary first (original 13 wrote
+      // 'dispatch_uncertain'; the worker settles 'uncertain').
+      db.prepare(`UPDATE usage_ledger SET state = 'uncertain' WHERE state = 'dispatch_uncertain'`).run();
+      // Insert missing holds for open attempts with no usage reported and
+      // no ledger row (original 13's IN list missed 'uncertain').
+      db.prepare(
+        `INSERT OR IGNORE INTO usage_ledger (id, user_id, attempt_id, state, recorded_at)
+          SELECT 'ledger-' || a.id,
+            COALESCE((SELECT user_id FROM usage_ledger LIMIT 1), (SELECT id FROM users ORDER BY created_at ASC LIMIT 1)),
+            a.id, 'hold', a.created_at
+          FROM attempts a
+          WHERE a.usage_json IS NULL
+            AND a.state IN ('reserved', 'dispatched', 'received', 'uncertain')
+            AND NOT EXISTS (SELECT 1 FROM usage_ledger l WHERE l.attempt_id = a.id)`,
+      ).run();
+      // Repair missing amounts from each attempt's recorded reservation.
       db.prepare(
         `UPDATE usage_ledger SET reserved_total_tokens = (
             SELECT COALESCE(a.reserved_input_tokens, 0) + COALESCE(a.reserved_output_tokens, 0)

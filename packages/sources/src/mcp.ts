@@ -68,11 +68,27 @@ export class McpClientManager {
   private callQueue: Array<() => void> = [];
 
   registerConfig(config: McpServerConfig): void {
+    const previous = this.configs.get(config.id);
     this.configs.set(config.id, config);
     const cached = this.discoveryCache.get(config.id);
     if (cached) {
       const approved = new Set(config.approvedToolNames);
       cached.tools = cached.tools.map((t) => ({ ...t, approved: approved.has(t.name) }));
+    }
+    // A disablement or approval removal must not leave a warm client that
+    // callTool-after-wait would happily reuse (audit queue): revoke the
+    // cached transport so the next connection re-reads current state.
+    if (previous && (previous.disabled !== config.disabled || previous.approvedToolNames.join("\u0000") !== config.approvedToolNames.join("\u0000"))) {
+      const client = this.clients.get(config.id);
+      if (client && typeof (client as { close?: unknown }).close === "function") {
+        void client.close().catch(() => {});
+      }
+      this.clients.delete(config.id);
+      const transport = this.transports.get(config.id);
+      if (transport) {
+        void transport.close().catch(() => {});
+        this.transports.delete(config.id);
+      }
     }
   }
 
@@ -290,17 +306,66 @@ export class McpClientManager {
     return discovery.tools.filter((t) => approved.has(t.name));
   }
 
-  private async acquireSlot(): Promise<void> {
+  /**
+   * Cancellable slot acquisition (audit queue): a waiter whose abort fires
+   * while queued must leave the queue and must not consume a slot when it
+   * is later granted. Waiters are resolved with an aborted flag; a granted
+   * waiter that was cancelled releases the slot immediately for the next
+   * caller instead of parking a phantom active call.
+   */
+  private async acquireSlot(signal?: AbortSignal): Promise<void> {
+    // Check an already-fired signal directly: an abort that happened before
+    // registration can otherwise be missed.
+    if (signal?.aborted) throw new Error("Tool call cancelled");
     if (this.activeCalls < MAX_CONCURRENT_TOOLS) {
       this.activeCalls += 1;
       return;
     }
-    const { promise, resolve } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<{ granted: boolean }>();
+    const entry = { signal, granted: false, release: () => {} };
     this.callQueue.push(() => {
+      if (entry.signal?.aborted) {
+        // Granted after cancellation: hand the slot straight to the next
+        // waiter (or drop it) — never mark this call active.
+        resolve({ granted: false });
+        const next = this.callQueue.shift();
+        if (next) next();
+        return;
+      }
+      entry.granted = true;
       this.activeCalls += 1;
-      resolve();
+      entry.release = () => {};
+      resolve({ granted: true });
     });
-    await promise;
+    const onAbort = () => {
+      const idx = this.callQueue.indexOf(grantFn);
+      if (idx >= 0) {
+        // Still queued: leave the line so later callers keep their turn.
+        this.callQueue.splice(idx, 1);
+        resolve({ granted: false });
+      }
+    };
+    const grantFn = () => {
+      if (entry.signal?.aborted) {
+        resolve({ granted: false });
+        const next = this.callQueue.shift();
+        if (next) next();
+        return;
+      }
+      entry.granted = true;
+      this.activeCalls += 1;
+      resolve({ granted: true });
+    };
+    // Replace the pushed closure with the named grant function so the abort
+    // listener can find and remove it.
+    this.callQueue[this.callQueue.length - 1] = grantFn;
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const outcome = await promise;
+      if (!outcome.granted) throw new Error("Tool call cancelled");
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   private releaseSlot(): void {
@@ -338,7 +403,19 @@ export class McpClientManager {
     }
 
     const started = Date.now();
-    await this.acquireSlot();
+    await this.acquireSlot(signal);
+    // Re-read authorization AFTER the (possibly long) queue wait and before
+    // any transport work (audit queue): revocation, disablement or approval
+    // removal that happened while waiting must stop the call here.
+    const liveConfig = this.configs.get(id);
+    if (!liveConfig || liveConfig.disabled) {
+      throw new Error(`MCP server ${liveConfig?.name ?? config.name} is disabled`);
+    }
+    const liveDiscovery = this.discoveryCache.get(id);
+    const liveDescriptor = liveDiscovery?.tools.find((t) => t.name === toolName);
+    if (!liveDescriptor || !liveDescriptor.approved) {
+      throw new Error(`Tool ${toolName} on ${liveConfig.name} is no longer approved; re-run discovery and reapprove`);
+    }
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), MAX_TOOL_DURATION_MS);
     const onExternalAbort = () => timeout.abort();

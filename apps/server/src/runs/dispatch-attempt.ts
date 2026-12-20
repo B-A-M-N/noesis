@@ -105,12 +105,46 @@ export function reserveModelAttempt(
     connectionId?: string | null;
     /** Configuration revision captured at acceptance (legacy jobs: null). */
     acceptedConnectionRevision?: number | null;
+    /**
+     * Resource dependencies bound to THIS request: every attachment/source
+     * reference whose bytes are about to go out. Each must still be live
+     * and authorized at the reservation-to-dispatch transition (audit
+     * "between": deletion after preparation must stop later requests).
+     */
+    resourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
   },
 ): ReserveAttemptResult {
   const nowMs = params.nowMs ?? Date.now();
   const margin = Math.max(0, params.reserveMargin ?? 0);
 
-  const tx = db.transaction((): ReserveAttemptResult => {
+    const tx = db.transaction((): ReserveAttemptResult => {
+    // Resource-liveness authorization (audit between): every attachment or
+    // source whose content is bound to THIS request must still exist in
+    // authoritative SQL. A cached snapshot or prepared payload cannot
+    // confer access; deletion between rounds must block the next request.
+    if (params.resourceDeps) {
+      for (const dep of params.resourceDeps) {
+        if (dep.kind === "attachment") {
+          const live = db.prepare("SELECT id FROM attachments WHERE id = ?").get(dep.id);
+          if (!live) {
+            return {
+              ok: false,
+              reason: "connection_unauthorized",
+              message: `Attachment ${dep.id} was removed after this run started; later requests were stopped. Resend without it if intended.`,
+            };
+          }
+        } else {
+          const live = db.prepare("SELECT id FROM sources WHERE id = ?").get(dep.id);
+          if (!live) {
+            return {
+              ok: false,
+              reason: "connection_unauthorized",
+              message: `Source ${dep.id} was removed after this run started; later requests were stopped. Resend without it if intended.`,
+            };
+          }
+        }
+      }
+    }
     // Per-request authorization (check 8): the connection must still be
     // enabled and unmodified at the moment THIS request is reserved —
     // including investigation stages, tool-round follow-ups, validation
@@ -567,6 +601,8 @@ export async function dispatchModelStream(params: {
   reserveMargin?: number;
   /** Revision captured at turn acceptance; null on legacy jobs (enabled-only check). */
   acceptedConnectionRevision?: number | null;
+  /** Resource identities whose bytes ride THIS request; re-validated in the reservation transaction. */
+  resourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
   onDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
@@ -596,6 +632,7 @@ export async function dispatchModelStream(params: {
     providerMaxOutputTokens,
     connectionId: params.connectionId,
     acceptedConnectionRevision: params.acceptedConnectionRevision,
+    resourceDeps: params.resourceDeps,
   });
 
   if (!reservation.ok) {

@@ -289,12 +289,19 @@ export async function executeImageRun(
   // Per-request authorization (check 8 family): a disabled or reconfigured
   // connection must not receive the image transport either.
   const acceptedImageRevision = (frozen as { connectionConfigRevision?: number | null }).connectionConfigRevision;
-  if (acceptedImageRevision != null) {
-    const currentRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
-    if (currentRevision != null && currentRevision !== acceptedImageRevision) {
-      fail("Image connection was reconfigured after this run was accepted");
-      return;
-    }
+  // Fail closed for legacy persisted shapes (audit legacy-destination): a
+  // queued image job without an accepted revision has no provable
+  // destination. Dispatching it against TODAY'S configuration could send
+  // the queued content to a replacement endpoint. Stop safely and require
+  // deliberate resubmission; never infer a historical revision.
+  if (acceptedImageRevision == null) {
+    fail("This queued image job predates destination binding; open the composer and resend it to a specific provider");
+    return;
+  }
+  const currentRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
+  if (currentRevision != null && currentRevision !== acceptedImageRevision) {
+    fail("Image connection was reconfigured after this run was accepted");
+    return;
   }
   const secretRef = conn["secret_ref"] as string | null | undefined;
   const apiKey = secretRef ? deps.vault.decrypt(secretRef) : undefined;

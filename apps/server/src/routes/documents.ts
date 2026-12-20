@@ -209,18 +209,19 @@ export function registerDocumentRoutes(
         return { status: "conflict" as const, actual: doc["current_revision"] as number };
       }
       const target = ctx.db
-        .prepare("SELECT sections_json, edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
-        .get(id, body.targetRevision) as { sections_json: string; edit_records_json: string } | undefined;
+        .prepare("SELECT id, sections_json, edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
+        .get(id, body.targetRevision) as { id: string; sections_json: string; edit_records_json: string } | undefined;
       if (!target) return { status: "not_found" as const, msg: `Revision ${body.targetRevision} not found` };
 
       const newRevision = (doc["current_revision"] as number) + 1;
       const now = new Date().toISOString();
+      const newVersionId = newId("dv");
       ctx.db
         .prepare(
           "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?)",
         )
         .run(
-          newId("dv"),
+          newVersionId,
           id,
           newRevision,
           body.baseRevision,
@@ -229,6 +230,18 @@ export function registerDocumentRoutes(
           body.changeSummary ?? `Restored from revision ${body.targetRevision}`,
           now,
         );
+      // Restored evidence (audit restore-links): the new revision carries the
+      // TARGET revision's own dependency set — identical sections must keep
+      // the evidence that originally substantiated them.
+      for (const edge of ctx.db
+        .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
+        .all(target.id) as Array<{ claim_id: string }>) {
+        ctx.db
+          .prepare(
+            "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
+          )
+          .run(newId("dep"), newVersionId, edge.claim_id, now);
+      }
       ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
       return { status: "ok" as const, currentRevision: newRevision };
     });

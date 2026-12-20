@@ -164,6 +164,16 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
+  // Resource dependencies for EVERY stage request (audit between): each
+  // attachment/source whose bytes the prepared material carries. The
+  // reservation transaction re-validates these before each dispatch, so a
+  // deletion after preparation stops later requests instead of replaying
+  // the prepared payload.
+  const resourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }> = [
+    ...((frozen.attachmentIds ?? []) as string[]).map((id: string) => ({ kind: "attachment" as const, id })),
+    ...((frozen.attachmentRefs ?? []) as Array<{ attachmentId: string }>).map((r) => ({ kind: "attachment" as const, id: r.attachmentId })),
+    ...sourceRefs.map((r) => ({ kind: "source" as const, id: r.sourceId })),
+  ];
   const sourceMaterial = material.text;
   const hasScopedInputs = material.files.length > 0;
   // Authorized image parts for the analysis stages (audit modes): gathered
@@ -243,6 +253,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
   }
   const question = frozen.text ?? "";
+  // Known model context window for the final-payload fit rule (null when
+  // the model has no recorded context size — no refusal is then possible).
+  let windowTokens: number | null = null;
   const priorHistory = gatherPriorBranchHistory(repo, branchId, runRow.parent_message_id, assistantMessageId);
   const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "standard";
   const defaultDetailCap =
@@ -332,7 +345,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           .prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?")
           .get(connectionId, modelId) as { context_tokens: number | null } | undefined
       : undefined;
-    const windowTokens = modelRow?.context_tokens ?? null;
+    // Known model window (hoisted so the per-stage final-payload fit rule
+    // can use it; null = unknown window, no refusal).
+    windowTokens = modelRow?.context_tokens ?? null;
     if (windowTokens != null) {
       const fixed =
         estimateTokens(standingInstructions.join("\n")) +
@@ -437,10 +452,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       remoteReceipts,
       template,
       input,
+      stage,
       signal,
       lease,
       acceptedConnectionRevision: acceptedRevision,
       imageParts: stageImageParts,
+      stageWindowTokens: windowTokens,
+      resourceDeps,
     });
 
     if (result.leaseLost) return;
@@ -848,7 +866,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           // supporting claim. The exported revision can then name the exact
           // evidence and its frozen source version — a fresh reader no longer
           // needs the original session to verify what the answer relied on.
-          for (const packet of evidencePackets) {
+          for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
             const claimId = newId("claim");
             db.prepare(
               "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
@@ -856,6 +874,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
             db.prepare(
               "INSERT INTO claim_evidence (claim_id, evidence_id, relation) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             ).run(claimId, packet.id, packet.supportsOrConflicts);
+            // Message-level link independent of any document (audit
+            // restore-links): the reopened ANSWER must resolve its own
+            // citations even when the run produced no deliverable.
+            db.prepare(
+              "INSERT OR IGNORE INTO message_claims (message_id, claim_id, relation) VALUES (?, ?, ?)",
+            ).run(assistantMessageId, claimId, packet.supportsOrConflicts);
             db.prepare(
               "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
             ).run(newId("dep"), versionId, claimId, now);
@@ -868,7 +892,26 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           }
           repo.runs.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
         }
-      : undefined,
+      : // No document produced: evidence-backed answers still publish their
+        // claims with message-level links (§5 handoff) so the reopened
+        // answer can cite what substantiates it.
+        evidencePackets.length > 0
+          ? () => {
+              const now = new Date().toISOString();
+              for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
+                const claimId = newId("claim");
+                db.prepare(
+                  "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
+                ).run(claimId, branchId, packet.claim, packet.claimType, JSON.stringify([packet.id]), packet.supportsOrConflicts === "conflicts" ? "disputed" : "supported", now);
+                db.prepare(
+                  "INSERT INTO claim_evidence (claim_id, evidence_id, relation) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                ).run(claimId, packet.id, packet.supportsOrConflicts);
+                db.prepare(
+                  "INSERT OR IGNORE INTO message_claims (message_id, claim_id, relation) VALUES (?, ?, ?)",
+                ).run(assistantMessageId, claimId, packet.supportsOrConflicts);
+              }
+            }
+          : undefined,
   });
 }
 
@@ -891,6 +934,8 @@ async function runStage(params: {
   remoteReceipts: RemoteReceipt[];
   template: PromptTemplate;
   input: Record<string, unknown>;
+  /** Stage name for diagnostics in the final-payload fit refusal. */
+  stage: string;
   signal: AbortSignal;
   lease?: LeaseToken;
   /** Revision captured at acceptance, for the per-request reservation recheck. */
@@ -899,6 +944,15 @@ async function runStage(params: {
    * stage that examines the material must actually receive the pixels, not
    * a text-only placeholder while the preview showed an image. */
   imageParts: ContentPart[];
+  /** Known model context window for the final-payload fit rule (null = unknown). */
+  stageWindowTokens: number | null;
+  /**
+   * Resource identities whose bytes ride every stage request (audit
+   * between): validated against live SQL at each dispatch transition, so
+   * deletion after preparation stops later requests instead of replaying
+   * prepared material.
+   */
+  resourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
 }): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean; rejectedToolCalls?: string[] }> {
   let feedback: string | null = null;
   let lastRaw = "";
@@ -938,6 +992,24 @@ async function runStage(params: {
 
     // Bounded external read-tool rounds within this stage (separate from JSON validation retry).
     for (let toolRound = 0; toolRound < 4; toolRound++) {
+      // Final-payload fit rule (audit window): estimate the ACTUAL messages
+      // about to be serialized (plus tool schemas and the requested output
+      // cap) against the model's known window. The pre-loop estimate covers
+      // standing material; this check catches per-stage template growth and
+      // feedback so an impossible request is refused before transport with
+      // the exact shortfall instead of silently overflowing.
+      if (params.stageWindowTokens != null) {
+        const finalEstimate =
+          estimateTokens(JSON.stringify(messages)) +
+          estimateTokens(JSON.stringify(params.tools)) +
+          params.maxOutputTokens;
+        if (finalEstimate > params.stageWindowTokens) {
+          throw new Error(
+            `Structured stage "${params.stage}" does not fit the model window: final request ~${finalEstimate} tokens, available ${params.stageWindowTokens} (output reserve ${params.maxOutputTokens}).` +
+              ` Narrow the instructions or attached material before sending.`,
+          );
+        }
+      }
       const request: DispatchRequest = {
         messages,
         tools: params.tools,
@@ -958,6 +1030,7 @@ async function runStage(params: {
         signal: params.signal,
         lease: params.lease,
         acceptedConnectionRevision: params.acceptedConnectionRevision,
+        resourceDeps: params.resourceDeps,
       });
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };

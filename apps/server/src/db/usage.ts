@@ -69,10 +69,15 @@ export class UsageStore {
            AND (input_tokens > 0 OR output_tokens > 0)`,
       )
       .get(userId, sinceIso) as { n: number };
+    // Compatibility scalar (audit currency): only meaningful for exactly one
+    // known currency. Mixed currencies or an unknown unit must NOT collapse
+    // into a single number the UI could render as a total.
+    const distinctCurrencies = new Set(currencyRows.map((c) => c.currency));
+    const singleKnown = distinctCurrencies.size === 1 && !distinctCurrencies.has("unknown") ? currencyRows[0]! : null;
     return {
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
-      costAmount: row.cost_amount,
+      costAmount: singleKnown ? singleKnown.amount : null,
       costByCurrency: currencyRows,
       unpricedCount: unpriced.n,
     };
