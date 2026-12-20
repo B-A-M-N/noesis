@@ -25,14 +25,6 @@ let prov: HttpServer;
 let provPort = 0;
 const wireBodies: string[] = [];
 
-const stagePayloads: Array<Record<string, unknown>> = [
-  { answer: "Supported answer.", strongestSupport: "none", consequentialUncertainties: [], conditions: [], coverageSummary: "partial", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] },
-];
-const structuredTail: Record<string, Array<Record<string, unknown>>> = {
-  investigate: [{ checks: [] }],
-  review: [{ independentFindings: [], strongestObjection: "n/a", disagreementsResolved: [], disagreementsUnresolved: [], sameModelReview: true }],
-  write: [{ edits: [] }],
-};
 
 async function api(path: string, init: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
@@ -191,5 +183,67 @@ describe("P0 context: preview agrees with every execution mode", () => {
         if (doc) expect(doc.format).toBe("decision_record");
       }
     }
+  });
+
+  // Probe kit b6f5f1e checks 9+10: a pin ID reached the wire TWICE (once via
+  // standing instructions, once via pinnedItems), and the 11th of eleven
+  // equal-length pins was silently dropped by a LIMIT 10.
+  it("each pin ID appears exactly once per wire payload and eleven pins all arrive", async () => {
+    const project = (await json(await api("/api/v1/projects", { method: "POST", body: JSON.stringify({ name: "pin-dup" }) }))) as { project: { id: string } };
+    const conn = (await json(await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ name: "pin-fixture", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["pin-model"], defaultModelId: "pin-model" }),
+    }))) as { connection: { id: string } };
+    const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["pin-model"], defaultModelId: "pin-model" }),
+    }))) as { models: Array<{ id: string }> };
+    const chat = (await json(await api("/api/v1/chats", {
+      method: "POST",
+      body: JSON.stringify({ title: "pin-dedup", projectId: project.project.id }),
+    }))) as { chat: { id: string } };
+
+    await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "project", scopeId: project.project.id, text: "PIN_PROJ_UNIQUE" }) });
+    await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "chat", scopeId: chat.chat.id, text: "PIN_CHAT_UNIQUE" }) });
+
+    const body = {
+      text: "pin check",
+      workScope: "chat",
+      connectionId: conn.connection.id,
+      modelRefId: saved.models[0]!.id,
+      idempotencyKey: `pin-dedup-${randomUUID()}`,
+    };
+    const preview = (await json(await api(`/api/v1/chats/${chat.chat.id}/context/preview`, { method: "POST", body: JSON.stringify(body) }))) as { preview: { messages: Array<{ preview: string }> } };
+    const previewText = preview.preview.messages.map((m) => m.preview).join("\n");
+    expect(previewText.split("PIN_PROJ_UNIQUE").length - 1).toBe(1);
+    expect(previewText.split("PIN_CHAT_UNIQUE").length - 1).toBe(1);
+
+    wireBodies.length = 0;
+    currentMode = "chat";
+    const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, { method: "POST", body: JSON.stringify(body) });
+    expect(sent.status).toBe(202);
+    const { runId } = (await sent.json()) as { runId: string };
+    expect((await waitRun(runId)).state).toBe("completed");
+    expect(wireBodies.length).toBe(1);
+    expect(wireBodies[0]!.split("PIN_PROJ_UNIQUE").length - 1).toBe(1);
+    expect(wireBodies[0]!.split("PIN_CHAT_UNIQUE").length - 1).toBe(1);
+
+    // Check 10: eleven equal-length pins — none may be silently truncated.
+    const chatDetail = (await json(await api(`/api/v1/chats/${chat.chat.id}`))) as { chat: { active_branch_id: string } };
+    const branchId = chatDetail.chat.active_branch_id;
+    const pins11 = Array.from({ length: 11 }, (_, i) => `PIN11_${String(i + 1).padStart(2, "0")}_END`);
+    for (const text of pins11) {
+      await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "branch", scopeId: branchId, text }) });
+    }
+    wireBodies.length = 0;
+    const sent2 = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ ...body, idempotencyKey: `pin-eleven-${randomUUID()}` }),
+    });
+    expect(sent2.status).toBe(202);
+    const { runId: runId2 } = (await sent2.json()) as { runId: string };
+    expect((await waitRun(runId2)).state).toBe("completed");
+    const wire = wireBodies[0] ?? "";
+    for (const marker of pins11) expect(wire).toContain(marker);
   });
 });

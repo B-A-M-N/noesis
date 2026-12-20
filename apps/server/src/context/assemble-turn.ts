@@ -157,27 +157,40 @@ export function applicableInstructionParts(
     }
   }
 
-  // Branch pins are hard constraints for EVERY work scope, not only the chat
-  // path — the probe showed a pinned marker reaching the context preview but
-  // zero of the five investigation/review/write stage payloads.
-  if (projectId) {
-    const projectPins = db
-      .prepare("SELECT text FROM pins WHERE scope = 'project' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-      .all(projectId) as Array<{ text: string }>;
-    for (const p of projectPins) parts.push(`Pinned instruction: ${p.text}`);
-  }
-  const chatPins = db
-    .prepare("SELECT text FROM pins WHERE scope = 'chat' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-    .all(chatId) as Array<{ text: string }>;
-  for (const p of chatPins) parts.push(`Pinned instruction: ${p.text}`);
+  // Pins render through exactly ONE path per request: assembleTurnContext's
+  // pinnedItems (runtime emits them right after the system frame). Standing
+  // instructions no longer duplicate project/chat pin text (check 9: a pin
+  // ID appears exactly once per wire payload, counted across both paths).
   return parts;
+}
+
+/** The single ordered pin selection: project → chat → branch, stable by id. */
+export function selectApplicablePins(
+  db: Database.Database,
+  scopes: { projectId: string | null; chatId: string | null; branchId: string | null },
+): Array<{ id: string; scope: string; text: string }> {
+  const out: Array<{ id: string; scope: string; text: string }> = [];
+  const seen = new Set<string>();
+  const grab = (scope: string, scopeId: string | null): void => {
+    if (!scopeId) return;
+    for (const p of db
+      .prepare("SELECT id, text FROM pins WHERE scope = ? AND scope_id = ? ORDER BY created_at ASC, id ASC")
+      .all(scope, scopeId) as Array<{ id: string; text: string }>) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        out.push({ id: p.id, scope, text: p.text });
+      }
+    }
+  };
+  grab("project", scopes.projectId);
+  grab("chat", scopes.chatId);
+  grab("branch", scopes.branchId);
+  return out;
 }
 
 /** Branch-scoped pins for the given branch (called by the stage builder). */
 export function branchPinParts(db: Database.Database, branchId: string): string[] {
-  return (db
-    .prepare("SELECT text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-    .all(branchId) as Array<{ text: string }>).map((p) => `Pinned instruction: ${p.text}`);
+  return selectApplicablePins(db, { projectId: null, chatId: null, branchId }).map((p) => `Pinned instruction: ${p.text}`);
 }
 
 export function assembleTurnContext(
@@ -255,22 +268,16 @@ export function assembleTurnContext(
 
   const excludedMessageIds = chain.filter((m) => m.context_excluded === 1).map((m) => m.id);
 
-  // Applicable pins across project -> chat -> branch scopes (deterministic order).
-  const pinnedItems: Array<{ id: string; text: string }> = [];
-  if (chatRow?.project_id) {
-    const projectPins = db
-      .prepare("SELECT id, text FROM pins WHERE scope = 'project' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-      .all(chatRow.project_id) as Array<{ id: string; text: string }>;
-    pinnedItems.push(...projectPins);
-  }
-  const chatPins = db
-    .prepare("SELECT id, text FROM pins WHERE scope = 'chat' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-    .all(input.chatId) as Array<{ id: string; text: string }>;
-  pinnedItems.push(...chatPins);
-  const branchPins = db
-    .prepare("SELECT id, text FROM pins WHERE scope = 'branch' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT 10")
-    .all(input.branchId) as Array<{ id: string; text: string }>;
-  pinnedItems.push(...branchPins);
+  // Applicable pins: the SAME selection object as the standing instructions
+  // above — one rendering path per request, each ID exactly once. The
+  // runtime renders pinnedItems after the system frame; systemParts no
+  // longer duplicates project/chat pin text, so the wire carries each pin
+  // exactly once and distinct pins with equal text stay distinct.
+  const pinnedItems = selectApplicablePins(db, {
+    projectId: chatRow?.project_id ?? null,
+    chatId: input.chatId,
+    branchId: input.branchId,
+  }).map((p) => ({ id: p.id, text: p.text }));
 
   // Frozen source snapshots — strictly by explicit (sourceId, versionId) pair.
   const sourceBlocks: string[] = [];
