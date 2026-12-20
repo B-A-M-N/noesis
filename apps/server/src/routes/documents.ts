@@ -226,6 +226,25 @@ export function registerDocumentRoutes(
     const title = String(doc["title"] ?? id);
 
     if (body.format === "json") {
+      // Frozen evidence chain (audit handoff): the export names the exact
+      // claims, their excerpts with locators, the frozen source version IDs
+      // and the dependency edges, so a fresh reader can verify the decision
+      // against the authorized material without the original session.
+      const versionId = String(version["id"] ?? "");
+      const evidenceRows = ctx.db
+        .prepare(
+          `SELECT e.id, e.source_id, e.source_version_id, e.locator, e.excerpt, e.truncated, e.retrieved_at,
+                  ce.relation, c.statement, c.id AS claim_id, c.type AS claim_type, c.status AS claim_status
+           FROM dependencies d
+           JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
+           JOIN claim_evidence ce ON ce.claim_id = c.id
+           JOIN excerpts e ON e.id = ce.evidence_id
+           WHERE d.from_id = ?`,
+        )
+        .all(versionId) as Array<Record<string, unknown>>;
+      const dependencyRows = ctx.db
+        .prepare("SELECT from_id, from_kind, to_id, to_kind FROM dependencies WHERE from_id = ?")
+        .all(versionId) as Array<Record<string, unknown>>;
       reply.header("content-type", "application/json; charset=utf-8");
       reply.header("content-disposition", `attachment; filename="${safeFilename(title, id, revision, "json")}"`);
       return {
@@ -236,6 +255,21 @@ export function registerDocumentRoutes(
         createdAt: version["created_at"],
         sections,
         editRecords,
+        evidence: evidenceRows.map((r) => ({
+          evidenceId: r.id,
+          claimId: r.claim_id,
+          statement: r.statement,
+          claimType: r.claim_type,
+          claimStatus: r.claim_status,
+          relation: r.relation,
+          sourceId: r.source_id,
+          frozenSourceVersionId: r.source_version_id,
+          locator: r.locator,
+          excerpt: r.excerpt,
+          truncated: r.truncated === 1,
+          retrievedAt: r.retrieved_at,
+        })),
+        dependencies: dependencyRows,
         exportMeta: {
           revision,
           freshness: "snapshot",

@@ -27,7 +27,20 @@ export function registerSettingsRoutes(
   app.get("/api/v1/settings", async (request) => {
     const userId = currentUser(request);
     const row = ctx.db.prepare("SELECT * FROM settings WHERE user_id = ?").get(userId) as Record<string, unknown> | null;
-    const settings = row ? (redactSecrets(row) as Record<string, unknown>) : {};
+    // Typed public settings (audit flow): the settings row has NO secret
+    // columns — the generic "contains token" redaction was mangling the
+    // numeric usage cap into "[redacted]" so clients could not read back
+    // their own limit. Allowlist the public columns explicitly.
+    const settings: Record<string, unknown> = row
+      ? {
+          personalInstructions: row["personal_instructions"],
+          defaultDetail: row["default_detail"],
+          sendOnEnter: row["send_on_enter"],
+          usageCapTokensPerDay: row["usage_cap_tokens_per_day"],
+          // Owner subagent default drives the composer toggle; not a secret.
+          subagents: row["subagents_json"] ? JSON.parse(String(row["subagents_json"])) : null,
+        }
+      : { subagents: null };
     // One normalized owner default from the ONE shared reader: canonical
     // user-scope preference, falling back to the legacy column only when no
     // canonical row exists at all. Distinguishes missing/cleared/set and

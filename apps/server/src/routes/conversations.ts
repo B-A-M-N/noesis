@@ -137,7 +137,7 @@ export function registerConversationRoutes(
         return {
           chat,
           branches,
-          messages: path.map(toMessageDTO),
+          messages: path.map((m) => toMessageDTO(m, ctx.db)),
           activeBranchId: resolvedBranchId,
           headMessageId: branch.head_message_id,
           activeRun,
@@ -146,7 +146,7 @@ export function registerConversationRoutes(
       }
       if (query) return notFound(reply, "Branch not found");
     }
-    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map(toMessageDTO);
+    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map((m) => toMessageDTO(m, ctx.db));
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
@@ -181,7 +181,7 @@ export function registerConversationRoutes(
     const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const branches = repo.conversations.listBranches(id);
-    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map(toMessageDTO);
+    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map((m) => toMessageDTO(m, ctx.db));
     const payload = {
       schemaVersion: 1,
       exportedAt: new Date().toISOString(),
@@ -262,7 +262,31 @@ export function registerConversationRoutes(
        FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
        WHERE message_fts MATCH ? AND c.temporary = 0 ORDER BY rank LIMIT ?`,
     ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
-    return { results: rows.map(redactSecrets) };
+    // Title-only search (audit flow): a chat whose title matches but which
+    // has no matching message must still be findable — the title is a
+    // first-class local search target.
+    const titleRows = ctx.db
+      .prepare(
+        `SELECT id, title, created_at, updated_at FROM chats
+         WHERE temporary = 0 AND title LIKE ? ESCAPE '\\' LIMIT ?`,
+      )
+      .all(`%${body.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`, body.limit) as Array<Record<string, unknown>>;
+    const seenChats = new Set(rows.map((r) => r.chat_id as string));
+    const results = rows.map(redactSecrets);
+    for (const t of titleRows) {
+      if (seenChats.has(t.id as string)) continue;
+      seenChats.add(t.id as string);
+      results.push({
+        id: null,
+        chat_id: t.id,
+        branch_id: null,
+        role: "chat_title",
+        content: t.title,
+        created_at: t.created_at,
+        chat_title: t.title,
+      });
+    }
+    return { results };
   });
 
   app.post("/api/v1/chats/:id/branches", async (request, reply) => {

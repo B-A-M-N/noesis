@@ -66,6 +66,9 @@ async function setupChatWithTurns(): Promise<{ chatId: string; branchId: string;
   const chatId = (await json(chat)).chat.id;
   const msgIds: string[] = [];
   for (let i = 0; i < 2; i++) {
+    // Causal serialization: a successor on the same branch requires the
+    // predecessor settled. Unreachable fixture URL keeps the run queued, so
+    // settle it deterministically before the next submission.
     const t = await api(`/api/v1/chats/${chatId}/turns`, {
       method: "POST",
       body: JSON.stringify({ text: `turn ${i}`, workScope: "chat", connectionId, idempotencyKey: `addb-${chatId}-${i}` }),
@@ -73,6 +76,7 @@ async function setupChatWithTurns(): Promise<{ chatId: string; branchId: string;
     expect(t.status).toBe(202);
     const body = await json(t);
     msgIds.push(body.messageId); // assistant message id; user message precedes it
+    handles.db.prepare("UPDATE runs SET state = 'completed', finished_at = ? WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')").run(new Date().toISOString(), body.runId);
   }
   const detail = await json(await api(`/api/v1/chats/${chatId}`));
   return { chatId, branchId: detail.branches[0].id, msgIds };

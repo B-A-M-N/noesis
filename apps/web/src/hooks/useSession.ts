@@ -20,10 +20,13 @@ export function useSession() {
   const loadOwnerSettings = useCallback(async () => {
     try {
       const res = await api.getSettings();
-      const rawSub = res.settings?.["subagents_json"];
+      // Typed settings expose the owner subagent default as an object.
+      const rawSub = res.settings?.["subagents"] as { enabledByDefault?: boolean } | string | null | undefined;
       if (typeof rawSub === "string" && rawSub.length > 0) {
         const parsed = JSON.parse(rawSub) as { enabledByDefault?: boolean };
         setOwnerSubagentsDefault(Boolean(parsed.enabledByDefault));
+      } else if (rawSub && typeof rawSub === "object") {
+        setOwnerSubagentsDefault(Boolean(rawSub.enabledByDefault));
       } else {
         setOwnerSubagentsDefault(false);
       }

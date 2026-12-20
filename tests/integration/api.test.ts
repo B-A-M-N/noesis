@@ -125,9 +125,12 @@ describe("HTTP API", () => {
       body: JSON.stringify({ text: "Hello", workScope: "chat", idempotencyKey: "api-test-turn-1" }),
     });
     expect(turnRes.status).toBe(202);
-    const body = (await turnRes.json()) as { runId: string; resolution: { effective: string } };
+    const body = (await turnRes.json()) as { runId: string; resolution: { effective: string | null } };
     expect(body.runId).toMatch(/^run_/);
-    expect(body.resolution.effective).toBe("medium");
+    // Unverified model capability: Auto claims NO native level (wire field
+    // absent); the effective level stays null instead of a synthesized
+    // "medium" that the provider never confirmed.
+    expect(body.resolution.effective).toBeNull();
   });
 
   it("idempotent turn replay returns same response", async () => {

@@ -20,26 +20,26 @@ export function Subagents({ modelRows, onSettingsChanged, onError }: SubagentsTa
     void api
       .getSettings()
       .then((settingsRes) => {
-        const rawSub = settingsRes.settings?.["subagents_json"];
-        if (typeof rawSub === "string" && rawSub.length > 0) {
-          try {
-            const parsed = JSON.parse(rawSub) as {
-              enabledByDefault?: boolean;
-              modelRefId?: string | null;
-              effort?: string | null;
-              maxChildren?: number;
-              crossProviderConsent?: boolean;
-              allowedReadTools?: string[];
-            };
-            setEnabledByDefault(Boolean(parsed.enabledByDefault));
-            setModelRefId(parsed.modelRefId ?? "");
-            setEffort(parsed.effort ?? "");
-            setMaxChildren(parsed.maxChildren === 1 ? 1 : 2);
-            setCrossProviderConsent(Boolean(parsed.crossProviderConsent));
-            setAllowedReadTools((parsed.allowedReadTools ?? []).join(", "));
-          } catch {
-            // ignore malformed stored JSON
-          }
+        // Typed settings return the subagent preference as an object (legacy
+        // string form still tolerated).
+        const rawSub = settingsRes.settings?.["subagents"] as
+          | { enabledByDefault?: boolean; modelRefId?: string | null; effort?: string | null; maxChildren?: number; crossProviderConsent?: boolean; allowedReadTools?: string[] }
+          | string
+          | null
+          | undefined;
+        const parsed =
+          typeof rawSub === "string" && rawSub.length > 0
+            ? (JSON.parse(rawSub) as { enabledByDefault?: boolean; modelRefId?: string | null; effort?: string | null; maxChildren?: number; crossProviderConsent?: boolean; allowedReadTools?: string[] })
+            : rawSub && typeof rawSub === "object"
+              ? rawSub
+              : null;
+        if (parsed) {
+          setEnabledByDefault(Boolean(parsed.enabledByDefault));
+          setModelRefId(parsed.modelRefId ?? "");
+          setEffort(parsed.effort ?? "");
+          setMaxChildren(parsed.maxChildren === 1 ? 1 : 2);
+          setCrossProviderConsent(Boolean(parsed.crossProviderConsent));
+          setAllowedReadTools((parsed.allowedReadTools ?? []).join(", "));
         }
       })
       .catch((err) => onError(String(err)));

@@ -1135,6 +1135,12 @@ describe("F3: stale branch head yields 409 before appends", () => {
       body: JSON.stringify({ text: "seed", workScope: "chat", connectionId: connBody.connection.id, idempotencyKey: "stale-0001" }),
     });
     expect(t0.status).toBe(202);
+    // Causal serialization: settle the seed run so the successor can append
+    // (unreachable fixture URL would otherwise leave it queued).
+    handles.db.prepare("UPDATE runs SET state = 'completed', finished_at = ? WHERE id = ? AND state NOT IN ('completed','partial','failed','cancelled')").run(
+      new Date().toISOString(),
+      ((await t0.json()) as { runId: string }).runId,
+    );
     const chatDetail = (await json(await api(`/api/v1/chats/${chatId}`)));
     const headId: string = chatDetail.branches[0].head_message_id;
     expect(headId).toBeTruthy();
