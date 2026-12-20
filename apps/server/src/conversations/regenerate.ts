@@ -114,9 +114,13 @@ export function submitRegenerateTurn(
   // Frozen intent first (the composer's choice at send time); for auto/absent,
   // fall back to the stored effort preference like a fresh turn would.
   let requestedEffort = (userSettings["effort"] as EffortRequest | null | undefined) ?? undefined;
+  let effortInherited = false;
   if (requestedEffort === undefined || requestedEffort === "auto") {
     const pref = lookupEffortPreference(ctx.db, { userId, chatId, connectionId, modelId });
-    if (pref) requestedEffort = pref;
+    if (pref) {
+      requestedEffort = pref;
+      effortInherited = true;
+    }
   }
   const sourceScopeIds = Array.isArray(originalFrozen["sourceScopeIds"]) ? (originalFrozen["sourceScopeIds"] as string[]) : [];
 
@@ -126,6 +130,7 @@ export function submitRegenerateTurn(
     modelId,
     connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
     requestedEffort,
+    inherited: effortInherited,
     detail,
     workScope,
     responseAllowance: typeof originalFrozen["maxOutputTokens"] === "number" ? originalFrozen["maxOutputTokens"] : null,

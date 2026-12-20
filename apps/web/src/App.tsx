@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError } from "./api.js";
+import { api, ApiError, toConversationError } from "./api.js";
+import type { ConversationError } from "./shared/types.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
@@ -41,7 +42,7 @@ interface AppState {
   runState: string;
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
-  error: string | null;
+  error: ConversationError | null;
   showSettings: boolean;
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
@@ -216,7 +217,7 @@ export default function App() {
         // Retain the current view if the new GET failed (§2.2): only a current
         // token may surface the error.
         if (!nav.isCurrent(token)) return;
-        setState((s) => nav.isCurrent(token) ? { ...s, error: String(err) } : s);
+        setState((s) => (nav.isCurrent(token) ? { ...s, error: toConversationError(err, "load_chat") } : s));
       }
     },
     [clearDeliberateModel, clearPickedSources, nav, streamCleanup, subscribeToRun, syncUrl],
@@ -351,7 +352,7 @@ export default function App() {
         await loadChat(res.chat.id, undefined, true, token);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        setState((s) => ({ ...s, error: String(err) }));
+        setState((s) => ({ ...s, error: toConversationError(err, "new_chat") }));
       }
     },
     [nav, refreshChats, loadChat],
@@ -395,7 +396,7 @@ export default function App() {
         }
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        setState((s) => ({ ...s, error: String(err) }));
+        setState((s) => ({ ...s, error: toConversationError(err, "delete_chat") }));
       }
     },
     [nav, streamCleanup, syncUrl],

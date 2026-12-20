@@ -123,32 +123,14 @@ async function selectChatViaDrawer(
 ): Promise<void> {
   await openSidebarIfNeeded(page);
   const item = page.getByRole("button", { name: title, exact: true }).first();
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await item.scrollIntoViewIfNeeded().catch(() => {});
-    const box = await item.boundingBox().catch(() => null);
-    const vp = page.viewportSize();
-    if (box && vp && box.y >= 0 && box.y + box.height <= vp.height) {
-      await activate(page, item);
-      try {
-        await page.waitForURL((u) => u.searchParams.get("chat") === chatId, { timeout: 5_000 });
-        return;
-      } catch {
-        // tap missed (item moved); retry
-      }
-    }
-    await page.waitForTimeout(200);
-  }
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await activate(page, item);
-      await page.waitForURL((u) => u.searchParams.get("chat") === chatId, { timeout: 10_000 });
-      return;
-    } catch {
-      await item.scrollIntoViewIfNeeded().catch(() => {});
-      await page.waitForTimeout(200);
-    }
-  }
-  throw new Error(`could not select ${title} via drawer`);
+  // One actionable activation: settle the drawer, scroll the item into the
+  // viewport, wait for it to be enabled, then activate once. The exact
+  // acknowledgement is the URL carrying THIS chat id; a failure is a real
+  // defect, not something to paper over with repeated taps (§5.3).
+  await item.scrollIntoViewIfNeeded().catch(() => {});
+  await item.waitFor({ state: "visible", timeout: 10_000 });
+  await activate(page, item);
+  await page.waitForURL((u) => u.searchParams.get("chat") === chatId, { timeout: 15_000 });
 }
 
 /** Tap on touch contexts, click otherwise (§5.1). */
@@ -251,7 +233,7 @@ for (const scenario of heldResponseScenarios) {
     // Let background bootstrap publishes settle so the drawer state is stable
     // before opening it (a late publish would close it again).
     await page.waitForLoadState("networkidle").catch(() => {});
-    await page.waitForTimeout(250);
+    await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
     if (scenario.needsAssistant) {
       // Transcript actions require the assistant message; no generous swallow
       // (§5.3) — a fixture failure must fail the test.
@@ -259,7 +241,6 @@ for (const scenario of heldResponseScenarios) {
     }
 
     try {
-      let barrierAccepted = false;
       const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
       const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
       const endpointGlob = scenario.name === "New chat" ? "**/api/v1/chats" : "**/api/v1/chats/*/branches";
@@ -281,25 +262,19 @@ for (const scenario of heldResponseScenarios) {
       if (scenario.name === "Regenerate this answer") await page.route(regenPattern, routeHandler);
 
       if (scenario.name === "New chat") {
-        // Drawer header buttons can be swallowed by a re-render or by a late
-        // background publish closing the drawer; re-verify the drawer is
-        // on-screen and retry until the request is accepted (signal 1).
-        for (let attempt = 0; attempt < 4 && !barrierAccepted; attempt++) {
-          await openSidebarIfNeeded(page);
-          const btn = page.getByRole("button", { name: "+ New chat" }).first();
-          await btn.scrollIntoViewIfNeeded().catch(() => {});
-          const box = await btn.boundingBox().catch(() => null);
-          const vp = page.viewportSize();
-          if (box && vp && box.y >= 0 && box.y + box.height <= vp.height && !barrierAccepted) {
-            await activate(page, btn);
-            barrierAccepted = await Promise.race([
-              acceptedBarrier.then(() => true, () => false),
-              page.waitForTimeout(2_000).then(() => barrierAccepted),
-            ]);
-          }
-        }
+        // One actionable activation of the drawer header button, then wait
+        // for the EXACT acknowledgement (the parked POST acceptance). If the
+        // drawer were closed or the tap swallowed, that is a real defect —
+        // the timeout fails the test rather than hiding it behind retries.
+        await openSidebarIfNeeded(page);
+        const btn = page.getByRole("button", { name: "+ New chat" }).first();
+        await btn.scrollIntoViewIfNeeded().catch(() => {});
+        await btn.waitFor({ state: "visible", timeout: 10_000 });
+        await activate(page, btn);
+        await acceptedBarrier;
       } else {
         await activate(page, page.getByRole("button", { name: scenario.name, exact: true }).first());
+        await acceptedBarrier;
       }
 
       // Signal 1: the action POST was accepted and is now parked.
@@ -401,7 +376,7 @@ for (const scenario of lateCompletionScenarios) {
     await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
     await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
     await page.waitForLoadState("networkidle").catch(() => {});
-    await page.waitForTimeout(250);
+    await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
     if (scenario.needsAssistant) {
       await page.getByText("REGEN reply").first().waitFor({ timeout: 15_000 });
     }
@@ -409,7 +384,6 @@ for (const scenario of lateCompletionScenarios) {
     try {
       const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
       const { promise: releaseBarrier, resolve: release } = Promise.withResolvers<void>();
-      let barrierAccepted = false;
 
       let parkedBody: unknown = null;
       const routeHandler = async (route: import("@playwright/test").Route) => {
@@ -421,7 +395,6 @@ for (const scenario of lateCompletionScenarios) {
           return;
         }
         signalAccepted();
-        barrierAccepted = true;
         await releaseBarrier;
         await route.fulfill({ response: res });
       };
@@ -435,19 +408,16 @@ for (const scenario of lateCompletionScenarios) {
       } else if (scenario.name === "save as document") {
         await activate(page, page.getByRole("button", { name: "Save as document", exact: true }).first());
       } else {
-        // Move via the chat options menu select.
+        // Move via the chat options menu select: one actionable activation,
+        // then the menu's appearance IS the acknowledgement that the tap
+        // landed. The parked-request barrier follows; no retry loop.
         const optionsButton = page.getByRole("button", { name: `Options for ${seeded.alphaTitle}`, exact: true }).first();
         await openSidebarIfNeeded(page);
-        for (let attempt = 0; attempt < 4 && !barrierAccepted; attempt++) {
-          await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
-          await activate(page, optionsButton);
-          const select = page.getByRole("combobox", { name: `Move ${seeded.alphaTitle} to project` });
-          if (await select.isVisible({ timeout: 3_000 }).catch(() => false)) {
-            await select.selectOption(String(projectId));
-            break;
-          }
-          await page.waitForTimeout(200);
-        }
+        await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
+        await activate(page, optionsButton);
+        const select = page.getByRole("combobox", { name: `Move ${seeded.alphaTitle} to project` });
+        await select.waitFor({ state: "visible", timeout: 10_000 });
+        await select.selectOption(String(projectId));
       }
       await acceptedBarrier;
 
@@ -501,9 +471,15 @@ for (const scenario of lateCompletionScenarios) {
       const marker = `MARKER-${randomUUID().slice(0, 8)}`;
       await page.locator("textarea[aria-label='Message input']").fill(marker);
       await page.keyboard.press("Enter");
-      await page.waitForTimeout(600);
-      const betaDetail = await page.request.get(`/api/v1/chats/${betaId}`);
-      const betaText = JSON.stringify(await betaDetail.json());
+      // The persisted result is the acknowledgement: poll the Beta detail API
+      // until the marker is stored (bounded), then assert.
+      let betaText = "";
+      for (let i = 0; i < 40; i++) {
+        const betaDetail = await page.request.get(`/api/v1/chats/${betaId}`);
+        betaText = JSON.stringify(await betaDetail.json());
+        if (betaText.includes(marker)) break;
+        await page.waitForTimeout(100);
+      }
       expect(betaText).toContain(marker);
     } finally {
       closeProvider?.();
@@ -519,7 +495,7 @@ test("delayed send followed by a turn lands only in the selected chat (360x740 p
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
   await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await page.waitForTimeout(250);
+  await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
 
   // Settle background traffic BEFORE parking any request — a parked POST
   // keeps the network busy and networkidle would never fire.
@@ -578,7 +554,7 @@ test("held A → B → A round trip with an Alpha draft keeps the draft in Alpha
   await page.goto(`/?chat=${alphaId}&branch=${alphaBranchId}`);
   await page.locator("textarea[aria-label='Message input']").waitFor({ timeout: 10_000 });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await page.waitForTimeout(250);
+  await expect(page.locator("textarea[aria-label='Message input']")).toBeEnabled({ timeout: 10_000 });
 
   // Park Alpha's draft persistence (PUT /drafts) after server acceptance.
   const { promise: acceptedBarrier, resolve: signalAccepted } = Promise.withResolvers<void>();
@@ -638,36 +614,35 @@ test("delete clears stale chat and branch URL without a new history entry", asyn
   const deleteResponse = page.waitForResponse(
     (r) => r.request().method() === "DELETE" && r.url().endsWith(`/${alphaId}`),
   );
-  // Open the chat's options menu; retry until the popover actually renders
-  // (a force tap on a moving drawer item can otherwise land without effect).
+  // Open the chat's options menu with one actionable activation; the menu
+  // rendering IS the acknowledgement. The DELETE response listener below is
+  // the exact acknowledgement of the deletion itself.
   const optionsButton = page.getByRole("button", { name: `Options for ${alphaTitle}`, exact: true }).first();
-  for (let attempt = 0; attempt < 4; attempt++) {
-    await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
-    const box = await optionsButton.boundingBox().catch(() => null);
-    const vp = page.viewportSize();
-    if (box && vp && box.y >= 0 && box.y + box.height <= vp.height) {
-      // Actionable tap (no force): hit-testing guarantees the touch lands on
-      // this exact ⋮ button even when the list re-sorts under it.
-      await activate(page, optionsButton);
-      const menu = page.getByRole("menu");
-      if (await menu.isVisible({ timeout: 3_000 }).catch(() => false)) break;
-    }
-    await page.waitForTimeout(200);
-  }
+  await optionsButton.scrollIntoViewIfNeeded().catch(() => {});
+  await activate(page, optionsButton);
   // Scope the click to the open popover menu so sidebar "Delete project …"
   // buttons from accumulated fixture data can never absorb it.
   await activate(page, page.getByRole("menu").getByRole("button", { name: "Delete", exact: true }));
   expect((await deleteResponse).status()).toBeLessThan(300);
 
-  await page.waitForTimeout(500);
+  // The URL change is the persisted result's acknowledgement; wait for it
+  // instead of sleeping, then verify history behavior.
+  await page.waitForURL((u) => u.searchParams.get("chat") !== alphaId, { timeout: 10_000 });
   const url = new URL(page.url());
   expect(url.searchParams.get("chat")).not.toBe(alphaId);
   expect(page.url()).not.toContain(alphaBranchId);
   // §5.3: verify history length and Back, not just disappearance of the ID.
   const historyIndex = await page.evaluate(() => window.history.length);
   await page.goBack();
-  await page.waitForTimeout(300);
-  expect(await page.evaluate(() => window.history.length)).toBeLessThanOrEqual(historyIndex);
+  // Popstate handling is synchronous-ish but the replaceState lands a tick
+  // later; poll history length instead of sleeping a fixed 300ms.
+  let lengthAfter = historyIndex;
+  for (let i = 0; i < 20; i++) {
+    lengthAfter = await page.evaluate(() => window.history.length);
+    if (lengthAfter <= historyIndex) break;
+    await page.waitForTimeout(50);
+  }
+  expect(lengthAfter).toBeLessThanOrEqual(historyIndex);
 });
 
 test("history traversal restores prior chat without pushing a new entry", async ({ page }) => {

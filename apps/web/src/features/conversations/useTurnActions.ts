@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import type { Message } from "@noesis/contracts";
-import { api, ApiError } from "../../api.js";
+import { api, ApiError, toConversationError } from "../../api.js";
+import type { ConversationError } from "../../shared/types.js";
 import type { ConversationNavigation } from "./useConversationNavigation.js";
 import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
 import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
@@ -42,7 +43,7 @@ export interface TurnActionsDeps {
     activeRunId: string | null;
     sidePanel: null | "context" | "documents";
     activeDocId: string | null;
-    error: string | null;
+    error: ConversationError | null;
   }) => Partial<{
     activeChatId: string | null;
     activeBranchId: string | null;
@@ -52,7 +53,7 @@ export interface TurnActionsDeps {
     activeRunId: string | null;
     sidePanel: null | "context" | "documents";
     activeDocId: string | null;
-    error: string | null;
+    error: ConversationError | null;
   }>) => void;
 }
 
@@ -90,12 +91,12 @@ export function useTurnActions(deps: TurnActionsDeps) {
     async (payload: ComposerSubmitPayload): Promise<ComposerSubmitResult> => {
       if (hasConnection && !selectedModelRow) {
         const message = "Choose a model in the header before sending.";
-        patchState(() => ({ error: message }));
+        patchState(() => ({ error: { message, operation: "send_turn" } }));
         return { outcome: "rejected", message };
       }
       if (!selectedModelRow) {
         const message = "Select a configured model before sending.";
-        patchState(() => ({ error: message }));
+        patchState(() => ({ error: { message, operation: "send_turn" } }));
         return { outcome: "rejected", message };
       }
       patchState(() => ({ error: null }));
@@ -128,7 +129,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
             syncUrl(targetChatId, targetBranchId, activeProjectId);
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            if (nav.isCurrent(submitToken)) patchState(() => ({ error: message }));
+            if (nav.isCurrent(submitToken)) patchState(() => ({ error: toConversationError(err, "send_turn") }));
             return { outcome: "rejected", message };
           }
         }
@@ -194,8 +195,8 @@ export function useTurnActions(deps: TurnActionsDeps) {
         return { outcome: "accepted", resolvedBranchId: res.branchId ?? targetBranchId };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(message);
-        if (nav.isCurrent(submitToken)) patchState(() => ({ error: message }));
+        const uncertain = !(err instanceof ApiError) || err.status >= 500 || /network|failed to fetch|aborted/i.test(err?.["cause"] as string ?? message);
+        if (nav.isCurrent(submitToken)) patchState(() => ({ error: toConversationError(err, "send_turn") }));
         return uncertain
           ? { outcome: "uncertain", message, resolvedBranchId: targetBranchId }
           : { outcome: "rejected", message, resolvedBranchId: targetBranchId };
@@ -229,7 +230,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
     } catch (err) {
       patchState(() => ({ runState: "idle", activeRunId: null }));
       if (activeChatId) void loadChat(activeChatId, activeBranchId ?? undefined, false);
-      if (!(err instanceof ApiError)) patchState(() => ({ error: String(err) }));
+      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "cancel_run") }));
     }
   }, [activeRunId, runStateVersion, activeChatId, activeBranchId, loadChat, patchState]);
 
@@ -261,7 +262,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
           ? { sidePanel: "documents", activeDocId: String(res.document["id"]) }
           : {});
       } catch (err) {
-        if (nav.isCurrent(token)) patchState(() => ({ error: String(err) }));
+        if (nav.isCurrent(token)) patchState(() => ({ error: toConversationError(err, "branch") }));
       }
     },
     [activeChatId, activeBranchId, nav, patchState],
@@ -293,7 +294,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         }
         return true;
       } catch (err) {
-        if (nav.isCurrent(actionToken)) patchState(() => ({ error: String(err) }));
+        if (nav.isCurrent(actionToken)) patchState(() => ({ error: toConversationError(err, "compare") }));
         return false;
       }
     },
@@ -333,7 +334,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         }
       } catch (err) {
         if (nav.isCurrent(actionToken)) {
-          patchState(() => ({ error: err instanceof Error ? err.message : String(err) }));
+          patchState(() => ({ error: toConversationError(err, "compare") }));
         }
       }
     },
@@ -353,7 +354,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         await loadChat(activeChatId, r.branchId, true, token);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        patchState(() => ({ error: String(err) }));
+        patchState(() => ({ error: toConversationError(err, "branch") }));
       }
     },
     [activeChatId, loadChat, nav, patchState],
@@ -371,7 +372,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         await loadChat(r.chatId, r.branchId, true, token);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        patchState(() => ({ error: String(err) }));
+        patchState(() => ({ error: toConversationError(err, "fork") }));
       }
     },
     [activeChatId, nav, refreshChats, loadChat, patchState],
@@ -392,7 +393,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        patchState(() => ({ error: String(err) }));
+        patchState(() => ({ error: toConversationError(err, "regenerate") }));
       }
     },
     [activeChatId, messages, loadChat, nav, subscribeToRun, patchState],
@@ -413,7 +414,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         subscribeToRun(r.runId, r.messageId);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
-        patchState(() => ({ error: String(err) }));
+        patchState(() => ({ error: toConversationError(err, "continue") }));
       }
     },
     [activeChatId, activeBranchId, loadChat, nav, subscribeToRun, patchState],

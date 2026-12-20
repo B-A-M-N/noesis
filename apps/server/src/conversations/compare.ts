@@ -151,32 +151,68 @@ export function submitCompareTurn(
   }> = [];
 
   for (const side of sideSpecs) {
+    // Model identity normalization happens ONCE per side, against THAT side's
+    // own connection: an opaque catalog reference resolves to (connection_id,
+    // model_id) and the raw id must belong to the selected connection. A raw
+    // model id is used as-is. Ambiguous or cross-connection input is rejected
+    // before either side dispatches; a global catalog lookup that could
+    // silently cross connections is never performed.
+    let rawModelId: string;
+    let effortInherited = false;
+    const refRow = ctx.db
+      .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+      .get(side.modelId) as { connection_id: string; model_id: string } | undefined;
+    if (refRow) {
+      // Opaque catalog reference: must belong to the side's connection.
+      if (refRow.connection_id !== side.connectionId) {
+        return {
+          ok: false,
+          outcome: "unprocessable",
+          message: "Selected model does not belong to its compare connection; pick the model again",
+          details: { modelId: side.modelId, connectionId: side.connectionId },
+        };
+      }
+      rawModelId = refRow.model_id;
+    } else {
+      // Raw model id: must exist on THIS side's connection.
+      const onConnection = ctx.db
+        .prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?")
+        .get(side.connectionId, side.modelId) as { id: string } | undefined;
+      if (!onConnection) {
+        return {
+          ok: false,
+          outcome: "unprocessable",
+          message: `Model "${side.modelId}" is not in the selected connection's catalog`,
+          details: { modelId: side.modelId, connectionId: side.connectionId },
+        };
+      }
+      rawModelId = side.modelId;
+    }
     // Compare honors the same preference chain as ordinary turns: an explicit
     // per-request effort wins, otherwise the chat-scoped, model-scoped (per
     // side — equal model names on different connections stay isolated) and
     // owner-default preferences apply before Auto/provider behavior. The
-    // model scope keys on the RAW model id, resolved from the catalog row
-    // exactly as submit-turn does.
-    const catalogRow = ctx.db.prepare("SELECT model_id FROM models WHERE id = ?").get(side.modelId) as { model_id: string } | undefined;
-    const rawModelId = catalogRow?.model_id ?? side.modelId;
+    // model scope keys on the RAW model id within the side's connection.
     const preference = body.effort == null ? lookupEffortPreference(ctx.db, { userId, chatId: branch.chat_id, connectionId: side.connectionId, modelId: rawModelId }) : null;
+    if (preference != null) effortInherited = true;
     const res = resolveModelEffort({
       db: ctx.db,
       connectionId: side.connectionId,
-      modelId: side.modelId,
+      modelId: rawModelId,
       connectionKind: (side.connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
       requestedEffort: body.effort ?? preference ?? undefined,
+      inherited: effortInherited,
       detail: body.detail ?? "adaptive",
       workScope: "chat",
       responseAllowance: null,
       evidenceInScope: frozenSourceIds.length > 0,
     });
     if (!res.ok) {
-      return { ok: false, outcome: "unprocessable", message: res.message, details: { code: res.code, modelId: side.modelId } };
+      return { ok: false, outcome: "unprocessable", message: res.message, details: { code: res.code, modelId: rawModelId } };
     }
     resolvedSides.push({
       connectionId: side.connectionId,
-      modelId: side.modelId,
+      modelId: rawModelId,
       effortSelection: res.selection,
       resolution: res.resolution,
     });

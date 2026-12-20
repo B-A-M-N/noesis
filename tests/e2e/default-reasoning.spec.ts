@@ -94,6 +94,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await textarea.fill("plain message one");
     await textarea.press("Enter");
     await expect(page.locator("main").getByText("JOURNEY-REPLY").first()).toBeVisible({ timeout: 20_000 });
+    let replies = 1; // replies observed so far
     const saved = captured.at(-1) ?? "";
     expect(saved).toContain(modelId);
     expect((JSON.parse(saved) as { reasoning_effort?: string }).reasoning_effort).toBe("high");
@@ -105,15 +106,37 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await page.keyboard.press("Escape");
     await textarea.fill("override message");
     await textarea.press("Enter");
-    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(1)).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     const overridden = (JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort;
     expect(overridden).toBe("low");
 
-    // Next plain message (back to Default) → High again.
+    // Next plain message (Default) → High again; the override was consumed.
     await textarea.fill("plain message two");
     await textarea.press("Enter");
-    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(2)).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     expect((JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort).toBe("high");
+
+    // A model change does not disturb the saved owner default: switching the
+    // picker still sends High for a Default send.
+    const picker2 = page.locator("select.model-picker");
+    if (await picker2.isVisible().catch(() => false)) {
+      const options = picker2.locator("option");
+      // Only exercise a model change when exactly one OTHER selectable model
+      // row exists (the fixture's own). A shared page may carry rows from
+      // other tests whose providers are already closed — sending to those
+      // would hang through no defect of this feature.
+      const count = await options.count();
+      if (count === 2) {
+        const otherLabel = (await options.nth(1).textContent())?.trim();
+        if (otherLabel) {
+          await picker2.selectOption({ label: otherLabel });
+          await textarea.fill("after model change");
+          await textarea.press("Enter");
+          await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
+          expect((JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string }).reasoning_effort).toBe("high");
+        }
+      }
+    }
 
     // Reset to Auto in Settings → wire sends nothing for Default sends.
     // The gear button (aria-label "Settings") lives in the sidebar; on narrow
@@ -130,7 +153,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await page.keyboard.press("Escape");
     await textarea.fill("after reset");
     await textarea.press("Enter");
-    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(3)).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator("main").getByText("JOURNEY-REPLY").nth(replies++)).toBeVisible({ timeout: 20_000 });
     const afterReset = JSON.parse(captured.at(-1) ?? "{}") as { reasoning_effort?: string };
     expect(afterReset.reasoning_effort).toBeUndefined();
   } finally {

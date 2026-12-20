@@ -27,7 +27,7 @@ export interface ConversationViewProps {
   /** Active/last run ID for actionable failure reporting (Copy details). */
   activeRunId: string | null;
   subagentActivity: SubagentActivityItem[];
-  error: string | null;
+  error: ConversationError | null;
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
   theme: "system" | "light" | "dark";
@@ -303,7 +303,7 @@ export function ConversationView({
 
       {error && (
         <div className="error-banner" role="alert">
-          {error}
+          {error.message}
           <CopyErrorDetails error={error} runId={activeRunId ?? undefined} />
         </div>
       )}

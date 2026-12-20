@@ -57,15 +57,16 @@ export function SetupScreen({ onDone, loginOnly }: SetupScreenProps) {
         </p>
       ) : (
         <p style={{ color: "var(--text-muted)", fontSize: 14 }}>
-          Create the owner account. The setup secret is generated on first run and printed to the server log;
-          it is only needed if you must re-run bootstrap.
+          Create the owner account. The one-time setup secret was written to{" "}
+          <code>setup-secret</code> in the server's data directory (NOESIS_DATA_DIR) on first run —
+          read it from that file; it is never printed to service logs.
         </p>
       )}
 
       <form onSubmit={submit}>
         {!loginOnly && (
           <div className="field">
-            <label htmlFor="setup-secret">Setup secret (from server log)</label>
+            <label htmlFor="setup-secret">Setup secret (from the setup-secret file in the data directory)</label>
             <input
               id="setup-secret"
               type="text"

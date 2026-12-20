@@ -39,30 +39,50 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     console.log(`[noesis] applied migrations: ${migrationResult.applied.join(", ")}`);
   }
 
-  // Fresh install: issue a one-time local setup secret. Its hash is stored;
-  // the plain value is printed once AND written next to the data directory
-  // (mode 0600) so headless operators and test harnesses can retrieve it
-  // without parsing logs. Bootstrap requires it — there is no
+  // First launch: deliver the one-time setup secret ONLY through the
+  // owner-only setup file `<NOESIS_DATA_DIR>/setup-secret` (mode 0600) —
+  // never through service logs. Bootstrap requires it; there is no
   // unauthenticated owner-creation path.
-  const issuedSecret = new Repository(db).owner.ensureSetupSecretIssued();
-  if (issuedSecret) {
-    // The plain secret is delivered ONLY through the owner-only setup file
-    // (mode 0600) — never through routine service logs. If the file cannot be
-    // written the install must not boot half-initialized: the operator gets a
-    // clear, actionable error and a clean retry (the unissued secret is
-    // discarded, so no unbootstrapped state with a dangling hash remains).
+  //
+  // Pending-install recovery: if a previous start issued a hash but the file
+  // was lost before bootstrap (deleted, tmpfs cleanup, failed copy), this
+  // start reissues a fresh secret under local startup control — the previous
+  // hash is invalidated first so the lost value can never complete setup,
+  // and an intact pending file is preserved (never reissued, so a value an
+  // operator already read stays valid). After bootstrap the file is consumed
+  // and reissue can never happen again.
+  if (!new Repository(db).owner.isBootstrapped()) {
+    const repoForSetup = new Repository(db);
     const secretPath = join(config.dataDir, "setup-secret");
-    try {
-      writeFileSync(secretPath, issuedSecret, { mode: 0o600 });
-    } catch (cause) {
-      new Repository(db).owner.clearUnissuedSetupSecret();
-      throw new Error(
-        `Cannot write the one-time setup secret to ${secretPath}: ${(cause as Error).message}. ` +
-          "Fix the data directory permissions (or point NOESIS_DATA_DIR at a writable location) and restart; a fresh secret will be issued.",
-      );
+    const hasPendingHash = repoForSetup.owner.getSetupSecretHash() != null;
+    const fileExists = existsSync(secretPath);
+    let issuedSecret: string | null = null;
+    if (!fileExists) {
+      // Recover (or issue fresh): invalidate any prior pending hash, then
+      // generate a new secret and hash atomically-ish — a write failure
+      // below discards the hash, keeping the failure actionable and the
+      // next restart a clean retry.
+      repoForSetup.owner.clearUnissuedSetupSecret();
+      issuedSecret = repoForSetup.owner.ensureSetupSecretIssued();
+    } else if (!hasPendingHash) {
+      // File present but no pending hash (e.g. restored data directory with
+      // a leftover file): reissue so the stale file content is not trusted.
+      repoForSetup.owner.clearUnissuedSetupSecret();
+      issuedSecret = repoForSetup.owner.ensureSetupSecretIssued();
     }
-    console.log(`[noesis] One-time setup secret written to ${secretPath} (mode 0600).`);
-    console.log("[noesis] Next: use its value to create the owner account at /setup — it is required once, then consumed.");
+    if (issuedSecret != null) {
+      try {
+        writeFileSync(secretPath, issuedSecret, { mode: 0o600 });
+      } catch (cause) {
+        repoForSetup.owner.clearUnissuedSetupSecret();
+        throw new Error(
+          `Cannot write the one-time setup secret to ${secretPath}: ${(cause as Error).message}. ` +
+            "Fix the data directory permissions (or point NOESIS_DATA_DIR at a writable location) and restart; a fresh secret will be issued.",
+        );
+      }
+      console.log(`[noesis] One-time setup secret written to ${secretPath} (mode 0600).`);
+      console.log("[noesis] Next: use its value to create the owner account at /setup — it is required once, then consumed.");
+    }
   }
 
   const masterKey = resolveMasterKey(config);

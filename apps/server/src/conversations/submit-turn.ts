@@ -545,9 +545,13 @@ export async function acceptTurn(
   // an explicit choice ("auto" or omitted). Most specific scope wins:
   // chat → model (when this chat's connection/model match) → user.
   let requestedEffort = body.effort as EffortRequest | undefined;
+  let effortInherited = false;
   if (requestedEffort === undefined || requestedEffort === "auto") {
     const pref = lookupEffortPreference(ctx.db, { userId, chatId, connectionId, modelId });
-    if (pref) requestedEffort = pref;
+    if (pref) {
+      requestedEffort = pref;
+      effortInherited = true;
+    }
   }
   const effortRes = resolveModelEffort({
     db: ctx.db,
@@ -555,6 +559,7 @@ export async function acceptTurn(
     modelId,
     connectionKind: parentKind,
     requestedEffort,
+    inherited: effortInherited,
     detail: body.detail ?? "adaptive",
     workScope: body.workScope,
     responseAllowance: body.maxOutputTokens ?? null,

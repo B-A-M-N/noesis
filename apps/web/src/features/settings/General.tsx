@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 
+// "Auto" here means "no owner default saved": nothing is transmitted for
+// plain Default sends and the provider's own behavior applies. Distinct from
+// the composer's "Default" (inherit what this control saves).
 const EFFORT_OPTIONS = [
-  { value: "", label: "Auto" },
+  { value: "", label: "Auto (no saved default)" },
   { value: "off", label: "Off" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },

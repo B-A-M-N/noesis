@@ -192,6 +192,84 @@ describe("persistent default reasoning", () => {
     expect((await sendTurn(chatId, a.connectionId, a.modelRefId, "order-key-6")).reasoningEffort).toBe("low");
   });
 
+  it("compare normalizes both model fields against each side's own connection and dispatches the raw ids", async () => {
+    const a = await makeConnection("cmp-wire-A");
+    const b = await makeConnection("cmp-wire-B");
+    const chatId = await newChat("compare wire");
+    const t = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "compare wire seed", workScope: "chat", connectionId: a.connectionId, modelRefId: a.modelRefId, idempotencyKey: "cmp-wire-seed" }),
+    });
+    expect(t.status).toBe(202);
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const run = handles.db.prepare("SELECT state FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { state: string };
+      if (run.state !== "queued" && run.state !== "running") break;
+    }
+    const msgs = handles.db.prepare("SELECT id, role FROM messages WHERE chat_id = ? ORDER BY created_at").all(chatId) as Array<{ id: string; role: string }>;
+    const userMsg = msgs.find((m) => m.role === "user")!;
+    const branchId = (handles.db.prepare("SELECT id FROM branches WHERE chat_id = ? LIMIT 1").get(chatId) as { id: string }).id;
+
+    // Opaque catalog references: the provider must see the RAW model id from
+    // each side's OWN catalog row — never the internal reference, and both
+    // sides of a shared model name are distinct rows.
+    wireBodies.length = 0;
+    const out = await waitCompare(userMsg.id, { branchId, text: "compare refs", connectionAId: a.connectionId, modelAId: a.modelRefId, connectionBId: b.connectionId, modelBId: b.modelRefId });
+    expect(out["runs"]).toBeTruthy();
+    const models = wireBodies.map((h) => (JSON.parse(h) as { model?: string }).model);
+    expect(models).toEqual(["shared-model", "shared-model"]);
+
+    // A reference from the WRONG connection is rejected before dispatch.
+    wireBodies.length = 0;
+    const wrong = await waitCompare(userMsg.id, { branchId, text: "compare wrong", connectionAId: a.connectionId, modelAId: a.modelRefId, connectionBId: b.connectionId, modelBId: a.modelRefId });
+    expect(wrong["runs"]).toBeUndefined();
+    expect(wireBodies.length).toBe(0);
+
+    // Duplicate model names across connections stay scoped: a model-scoped
+    // preference on connection B's row must not leak to connection A's.
+    await api("/api/v1/effort-preference", { method: "PUT", body: JSON.stringify({ scope: "model", connectionId: b.connectionId, modelId: "shared-model", effort: "low" }) });
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ defaultEffort: "high" }) });
+    wireBodies.length = 0;
+    await waitCompare(userMsg.id, { branchId, text: "compare dup", connectionAId: a.connectionId, modelAId: a.modelRefId, connectionBId: b.connectionId, modelBId: b.modelRefId });
+    const perSide = wireBodies.filter((x) => x.includes("reasoning_effort")).map((h) => (JSON.parse(h) as { reasoning_effort?: string }).reasoning_effort);
+    expect(perSide).toEqual(["high", "low"]);
+
+    // Raw model ids are also accepted as identity (UI path parity).
+    wireBodies.length = 0;
+    const raw = await waitCompare(userMsg.id, { branchId, text: "compare raw", connectionAId: a.connectionId, modelAId: "shared-model", connectionBId: b.connectionId, modelBId: "shared-model" });
+    expect(raw["runs"]).toBeTruthy();
+    const rawModels = wireBodies.map((h) => (JSON.parse(h) as { model?: string }).model);
+    expect(rawModels).toEqual(["shared-model", "shared-model"]);
+  });
+
+  it("inherited incompatible preference degrades to supported Auto behavior; explicit still 422s; preference preserved", async () => {
+    const a = await makeConnection("low-only");
+    // Restrict the model to low only.
+    handles.db.prepare("UPDATE models SET reasoning_json=? WHERE id=?").run(JSON.stringify({ kind: "enum", levels: ["low"] }), a.modelRefId);
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ defaultEffort: "high" }) });
+    const chatId = await newChat("incompatible default");
+    const send = (extra: Record<string, unknown>) =>
+      api(`/api/v1/chats/${chatId}/turns`, { method: "POST", body: JSON.stringify({ text: "hello", workScope: "chat", connectionId: a.connectionId, modelRefId: a.modelRefId, idempotencyKey: randomUUID(), ...extra }) });
+    // Explicit High still fails before dispatch.
+    const explicit = await send({ effort: "high" });
+    expect(explicit.status).toBe(422);
+    // Inherited High (owner default) proceeds with the model's supported Auto behavior.
+    wireBodies.length = 0;
+    const inherited = await send({});
+    expect(inherited.status).toBe(202);
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const run = handles.db.prepare("SELECT state FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { state: string };
+      if (run.state !== "queued" && run.state !== "running") break;
+    }
+    expect(wireBodies.length).toBe(1);
+    const wireEffort = (JSON.parse(wireBodies[0]!) as { reasoning_effort?: string }).reasoning_effort;
+    expect(wireEffort).not.toBe("high");
+    // The saved preference is untouched.
+    const get = (await json(await api("/api/v1/settings"))) as { settings: Record<string, unknown> };
+    expect(get.settings["defaultEffort"]).toBe("high");
+  });
+
   it("compare uses stored preferences per side when no explicit effort is sent", async () => {
     const a = await makeConnection("compare-A");
     const b = await makeConnection("compare-B");

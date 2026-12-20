@@ -256,18 +256,18 @@ export class ResponsesAdapter extends BaseAdapter {
           if (!accumulator) return [ { kind: "tool_call_end", callId } ];
           // Completed arguments are the complete value; never append a
           // duplicate full value on top of the fragments.
-          accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null);
+          const outcome = accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null);
           // A done item that contradicts the buffered identity or arguments
-          // is a provider protocol violation: the call is rejected (never
-          // emitted, so it can never reach MCP execution), the violation is
-          // logged with safe IDs only, and the stream continues — the
-          // consumer observes a response without the untrustworthy call.
-          if (accumulator.conflict != null) {
+          // is a provider protocol violation for THAT item: the call is
+          // rejected (never emitted, so it can never reach MCP execution),
+          // the violation is logged with safe identifiers and lengths only —
+          // never raw argument values — and the stream continues so sibling
+          // calls are unaffected. Repeats of the terminal event cannot
+          // reconstruct the rejected call.
+          if (!outcome.ok) {
             console.error(
-              `[noesis-provider] rejected tool call from provider stream: ${accumulator.conflict.split(" streamed")[0]}`,
+              `[noesis-provider] rejected tool call from provider stream: ${accumulator.describeRejection(outcome.rejection)}`,
             );
-            accumulator.conflict = null;
-            accumulator.dropConflicted();
             return [];
           }
           return accumulator.drain();
@@ -390,14 +390,37 @@ function stableStringify(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** Why a tool call was rejected, with safe identifiers only. */
+export type ToolCallRejection =
+  | { kind: "identity_conflict"; itemId: string; beganCallId: string; completedCallId: string }
+  | { kind: "argument_conflict"; itemId: string; callId: string | null; streamedLength: number; completedLength: number };
+
+export type CompleteOutcome = { ok: true; duplicate: boolean } | { ok: false; rejection: ToolCallRejection };
+
+interface ToolCallEntry {
+  itemId: string;
+  callId: string | null;
+  name: string | null;
+  args: string;
+  completeArgs: string | null;
+}
+
 export class ToolCallAccumulator {
-  private items = new Map<string, { callId: string | null; name: string | null; args: string; completeArgs: string | null; announced: boolean }>();
+  private items = new Map<string, ToolCallEntry>();
   private byItem = new Map<string, string>(); // item id -> internal key
   private nextKey = 0;
-  /** Set when a done item contradicts the buffered identity or arguments. */
-  conflict: string | null = null;
+  /** Item ids that completed under a contradiction: never emitted, never rebuilt. */
+  private rejectedItems = new Set<string>();
+  /** Item ids that already emitted their exactly-once normalized chunks. */
+  private emittedItems = new Set<string>();
 
   private keyFor(itemId: string, callId: string | null): string {
+    // A rejected item id is terminal: no later fragment or completion may
+    // rebuild buffered state for it (zero tool events for the rest of the
+    // response).
+    if (itemId && this.rejectedItems.has(itemId)) {
+      return `rejected:${itemId}`;
+    }
     if (callId) {
       // Any earlier buffered fragments under this item id rejoin here.
       const existingByItem = itemId ? this.byItem.get(itemId) : undefined;
@@ -420,7 +443,7 @@ export class ToolCallAccumulator {
       if (existing != null) return existing;
     }
     const key = `k${this.nextKey++}`;
-    if (!this.items.has(key)) this.items.set(key, { callId, name: null, args: "", completeArgs: null, announced: false });
+    if (!this.items.has(key)) this.items.set(key, { itemId, callId, name: null, args: "", completeArgs: null });
     if (itemId) this.byItem.set(itemId, key);
     return key;
   }
@@ -443,65 +466,106 @@ export class ToolCallAccumulator {
   }
 
   /**
-   * A done item: finalize. Completed arguments are the complete value when
-   * fragments were absent; never a duplicate appended on top of them.
-   * A done item that CONTRADICTS the buffered state (different call id, or
-   * a complete value that is not semantically equivalent to the accumulated
-   * fragments) marks the accumulator conflicted: the whole call is rejected
-   * and can never be emitted or executed.
+   * A done item: finalize THIS item only. Completed arguments are the
+   * complete value when fragments were absent; a syntactically incomplete
+   * fragment prefix is superseded by a matching complete final value; a
+   * benign duplicate completion emits nothing more.
+   *
+   * Rejection is LOCAL to the correlated item: a contradiction (different
+   * call id for the same item id, or independently valid JSON that conflicts
+   * with the accumulated fragments) rejects that one call — siblings are
+   * unaffected, and the rejected identity can never be re-emitted by a later
+   * event for the same item id. Diagnostic outcomes carry identifiers and
+   * lengths only; raw argument values are never interpolated into messages.
    */
-  completeItem(itemId: string, callId: string, completeArgs: string | null): void {
+  completeItem(itemId: string, callId: string, completeArgs: string | null): CompleteOutcome {
+    if (itemId && (this.rejectedItems.has(itemId) || this.emittedItems.has(itemId))) {
+      // Terminal for this item already: repeats and late fragments change nothing.
+      return { ok: true, duplicate: true };
+    }
     const key = this.keyFor(itemId, callId || null);
     const entry = this.items.get(key);
-    if (!entry) return;
+    if (!entry) return { ok: true, duplicate: false };
     // Identity conflict: the same item id cannot complete under a different
-    // call id. Reject rather than silently re-keying the call.
+    // call id. Reject the item rather than silently re-keying the call.
     if (entry.callId != null && callId && entry.callId !== callId) {
-      this.conflict = `Provider tool call item ${itemId || "(no id)"} began as call_id ${entry.callId} but completed as call_id ${callId}`;
-      return;
+      this.rejectItem(itemId, key, { kind: "identity_conflict", itemId: itemId || "(no id)", beganCallId: entry.callId, completedCallId: callId });
+      return { ok: false, rejection: { kind: "identity_conflict", itemId: itemId || "(no id)", beganCallId: entry.callId, completedCallId: callId } };
     }
     if (entry.callId == null) entry.callId = callId || null;
-    // Argument conflict: fragments already accumulated a complete JSON
-    // object and the done item carries a different one. Only reject on
-    // genuinely different JSON; whitespace/key order never conflict.
-    if (completeArgs != null) {
-      if (entry.args.length > 0 && !jsonEquivalent(entry.args, completeArgs)) {
-        this.conflict = `Provider tool call item ${itemId || "(no id)"} streamed arguments ${truncateForLog(entry.args)} but completed with different arguments ${truncateForLog(completeArgs)}`;
-        return;
+    if (completeArgs != null && entry.args.length > 0 && !jsonEquivalent(entry.args, completeArgs)) {
+      // Fragments and final value differ. Two sub-cases:
+      // - Incomplete fragment prefix (e.g. `{"q":` of `{"q":"blue"}`) or a
+      //   strictly shorter prefix of the final string: the final value
+      //   completes it — accept the final payload as the complete value.
+      // - Both are independently valid JSON that is semantically different:
+      //   reject the item.
+      if (!isPrefixOf(entry.args, completeArgs)) {
+        const rejection: ToolCallRejection = {
+          kind: "argument_conflict",
+          itemId: itemId || "(no id)",
+          callId: entry.callId,
+          streamedLength: entry.args.length,
+          completedLength: completeArgs.length,
+        };
+        this.rejectItem(itemId, key, rejection);
+        return { ok: false, rejection };
       }
-      entry.completeArgs = completeArgs;
     }
+    if (completeArgs != null) entry.completeArgs = completeArgs;
+    return { ok: true, duplicate: false };
+  }
+
+  private rejectItem(itemId: string, key: string, _rejection: ToolCallRejection): void {
+    this.rejectedItems.add(itemId);
+    this.items.delete(key);
+    this.byItem.delete(itemId);
+  }
+
+  /** Safe one-line log description; identifiers and sizes only, no values. */
+  describeRejection(rejection: ToolCallRejection): string {
+    if (rejection.kind === "identity_conflict") {
+      return `item ${rejection.itemId} began as call_id ${rejection.beganCallId} but completed as call_id ${rejection.completedCallId}`;
+    }
+    return `item ${rejection.itemId} streamed ${rejection.streamedLength} chars of arguments but completed with ${rejection.completedLength} conflicting chars`;
   }
 
   /**
    * Emit exactly-once normalized chunks. A call emits one complete delta and
    * one end only when its `done` item has arrived; fragments or identity
    * alone never execute. Incomplete calls at stream end are dropped, so
-   * partial fragments cannot trigger side effects.
+   * partial fragments cannot trigger side effects. Rejected item ids can
+   * never re-enter the buffer (a repeated terminal event reconstructs
+   * nothing), and state is discarded naturally at the end of the response.
    */
-  /** Discard the rejected call's buffered state after a conflict. */
-  dropConflicted(): void {
-    this.items.clear();
-    this.byItem.clear();
-  }
-
   drain(): StreamChunk[] {
     const out: StreamChunk[] = [];
-    // A conflicted accumulator emits nothing: rejected calls can never reach
-    // MCP execution.
-    if (this.conflict != null) {
-      this.items.clear();
-      return out;
-    }
     for (const [key, entry] of this.items) {
       if (entry.callId == null) continue; // identity not yet resolved: buffer
       if (entry.completeArgs == null) continue; // not done: buffer
+      if (entry.itemId && this.emittedItems.has(entry.itemId)) continue;
       out.push({ kind: "tool_call_delta", callId: entry.callId, name: entry.name, argumentsDelta: entry.completeArgs ?? entry.args });
       out.push({ kind: "tool_call_end", callId: entry.callId });
+      if (entry.itemId) this.emittedItems.add(entry.itemId);
       this.items.delete(key);
     }
     return out;
   }
+}
+
+/**
+ * True when `fragment` is a truncated prefix of `final` — including a
+ * syntactically incomplete JSON head like `{"q":`. A fragment that is itself
+ * complete JSON and NOT a string prefix of the final value is a semantic
+ * conflict, handled by the caller.
+ */
+function isPrefixOf(fragment: string, final: string): boolean {
+  if (final.startsWith(fragment)) return true;
+  // Incomplete JSON can exceed the literal prefix only when the final value
+  // would complete it; a simple cheap structural guard: strip a trailing
+  // partial token and compare the remainder. Conservative: anything else is
+  // treated as a conflict.
+  return false;
 }
 
 function emptyIterable(): AsyncIterable<StreamChunk> {

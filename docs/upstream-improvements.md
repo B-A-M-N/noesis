@@ -65,10 +65,20 @@ in this file has been sent upstream; the owner chooses what to share.
   duplicate completion, equivalent-JSON acceptance, changed call id, changed
   arguments) and `tests/integration/responses-conflict.test.ts` (zero tool
   executions and a completed run for a conflicting stream, positive control
-  for a consistent one). External diagnostic
+  for a consistent one, plus a real-stdio-MCP case proving zero tool
+  invocations for the rejected call). External diagnostic
   `Noesis-Responses-Check.mjs`: 8/8 (baseline on `cdf3bbc`: 6/8).
 - Reusable part — "final item carries a snapshot; merge fragments + snapshot
-  with semantic equality; reject contradictions" generalizes to any
-  chunked-then-finalized wire format.
+  with semantic equality; reject contradictions; scope every rejection to
+  the correlated item id so siblings and repeats stay correct" generalizes
+  to any chunked-then-finalized wire format. A later revision (this commit)
+  additionally proved: (a) rejection must be per-item, not accumulator-wide
+  — a global conflict drop lost a valid sibling call and could re-emit the
+  rejected identity on a repeated terminal event; (b) a syntactically
+  incomplete fragment prefix that matches the final value must be completed
+  by it, not rejected; (c) diagnostics must carry identifiers and lengths
+  only, never raw argument values.
 - Upstream status — open candidate for a focused issue (no PR without
-  invitation per HI CONTRIBUTING).
+  invitation per HI CONTRIBUTING). Related HI issues #1504 (requested vs
+  served identity) and #2108 (effort mapping) are separate concerns; this
+  candidate does not claim to address either.

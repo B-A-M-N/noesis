@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { writeUserDefaultEffort } from "../conversations/resolve-model-settings.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   BranchRequest,
@@ -426,15 +427,10 @@ export function registerConversationRoutes(
         }
         return true;
       }
-      // user scope
-      ctx.db.prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'user'").run(userId);
-      if (body.effort != null) {
-        ctx.db
-          .prepare(
-            "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'user', NULL, NULL, NULL, ?, ?)",
-          )
-          .run(newId("pref"), userId, body.effort, now);
-      }
+      // user scope: the ONE shared writer keeps the canonical preference and
+      // the legacy settings.default_effort mirror coherent — a clear here
+      // also clears the mirror, so Settings and resolution agree.
+      writeUserDefaultEffort(ctx.db, userId, body.effort, now);
       return true;
     });
     if (!txn()) return unprocessable(reply, "chat scope requires chatId; model scope requires both connectionId and modelId");

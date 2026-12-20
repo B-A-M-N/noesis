@@ -1,4 +1,5 @@
 import { RUN_EVENT_TYPES, type ProviderPreset, type Chat, type Message, type RunEvent, type RunView, type EffortSelection } from "@noesis/contracts";
+import type { ConversationError } from "./shared/types.js";
 
 const BASE = "/api/v1";
 
@@ -37,10 +38,39 @@ export class ApiError extends Error {
     readonly details?: unknown,
     /** Stable server-generated ID for quoting a failed action in support/logs. */
     readonly requestId?: string,
+    /** Server-provided error code, when the envelope carried one. */
+    readonly code?: string,
   ) {
     super(requestId ? `${message} (request ${requestId})` : message);
     this.name = "ApiError";
   }
+}
+
+/**
+ * Build the safe banner/copy record for a failed action. `message` is the
+ * display text only — it NEVER flows into the copy payload. Retryable is
+ * classified only when a disposition is actually known: 5xx and network-type
+ * failures are retryable, 4xx (except 409/429) are not; anything else stays
+ * unknown and is omitted from diagnostics.
+ */
+export function toConversationError(
+  err: unknown,
+  operation: string,
+): ConversationError {
+  if (err instanceof ApiError) {
+    const retryable = err.status >= 500 || err.status === 429 ? true : err.status === 409 || err.status === 408 ? true : err.status >= 400 && err.status < 500 ? false : undefined;
+    return {
+      message: err.message,
+      status: err.status,
+      code: err.code,
+      requestId: err.requestId,
+      ...(retryable === undefined ? {} : { retryable }),
+      operation,
+    };
+  }
+  // Non-HTTP failure (TypeError from fetch, abort, etc.): keep the display
+  // text; no status/code/ID exist and the retry disposition is unknown.
+  return { message: err instanceof Error ? err.message : String(err), operation };
 }
 
 export interface HealthResponse {

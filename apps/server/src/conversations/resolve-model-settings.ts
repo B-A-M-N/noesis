@@ -8,6 +8,7 @@ import {
   type WorkScope,
 } from "@noesis/contracts";
 import { resolveReasoning, toEffortSelection, type Resolution } from "@noesis/runtime";
+import { newId } from "@noesis/sources/util";
 
 export interface CatalogModelRow {
   id: string;
@@ -31,15 +32,31 @@ export interface ResolveModelEffortInput {
   workScope: WorkScope;
   responseAllowance?: number | null;
   evidenceInScope?: boolean;
+  /**
+   * True when `requestedEffort` came from a stored preference (inherited)
+   * rather than an explicit per-turn choice. An inherited level that the
+   * target model cannot apply degrades to supported Auto behavior for this
+   * turn — preference preserved, visible explanation — while an EXPLICIT
+   * incompatible level still fails before dispatch.
+   */
+  inherited?: boolean;
 }
 
 /**
  * One shared read for the stored reasoning-effort preference, used by turn
- * acceptance, continue and regenerate. Most specific scope wins:
- * chat → exact model (connection and model both match — no wildcard via a
- * missing ID) → user. Only non-null efforts are returned; a cleared
- * preference contributes nothing and resolution falls through to the adapter
- * default. Callers still apply frozen per-turn intent first.
+ * acceptance, continue, regenerate, compare and the Settings surface. Most
+ * specific scope wins: chat → exact model (connection and model both match —
+ * no wildcard via a missing ID) → user.
+ *
+ * Missing vs cleared vs set: only non-null canonical efforts are returned.
+ * The legacy `settings.default_effort` column participates ONLY at the user
+ * (owner-default) level and only when no canonical user-scope row exists at
+ * all — an upgrade path that upgrades in one shared place. A canonical user
+ * row (including the row written by the shared writer on every set/clear,
+ * with the mirror kept coherent) always wins, so a legacy-only value
+ * survives a restart through this same reader, and once any canonical write
+ * happens the legacy value is superseded for good. Model and chat scopes
+ * are independent of the legacy column.
  */
 export function lookupEffortPreference(
   db: Database.Database,
@@ -65,7 +82,49 @@ export function lookupEffortPreference(
     .get(input.userId, input.chatId, input.connectionId, input.modelId) as
     | { effort: string }
     | undefined;
-  return row ? (row.effort as EffortRequest) : null;
+  if (row) return row.effort as EffortRequest;
+  // No chat/model/user canonical row matched at all: the legacy owner
+  // default applies as the least-specific fallback (read at one shared
+  // boundary, not ad hoc per caller). Chat/model independence is preserved
+  // by the WHERE clause above — those scopes simply do not match for other
+  // chats/models; the user-level legacy default is exactly what a plain
+  // turn with no narrower preference should inherit. A canonical set or
+  // clear (through the shared writer, which keeps the mirror coherent)
+  // supersedes it permanently.
+  const legacy = db
+    .prepare("SELECT default_effort FROM settings WHERE user_id = ?")
+    .get(input.userId) as { default_effort: string | null } | undefined;
+  return (legacy?.default_effort as EffortRequest | null | undefined) ?? null;
+}
+
+/**
+ * THE one writer for the owner-wide Default reasoning (user scope of the
+ * canonical scoped preference store). Both API surfaces that can set or clear
+ * it (`PUT /settings` `defaultEffort` and `PUT /effort-preference`
+ * `{scope:"user"}`) call this so the canonical preference and the legacy
+ * `settings.default_effort` mirror stay coherent on set AND clear, in one
+ * transaction. `null` clears: the canonical row is removed and the mirror is
+ * explicitly cleared, so a stale legacy value can never resurface in
+ * Settings or in resolution.
+ */
+export function writeUserDefaultEffort(
+  db: Database.Database,
+  userId: string,
+  effort: EffortRequest | null,
+  now = new Date().toISOString(),
+): void {
+  const apply = db.transaction(() => {
+    db.prepare("DELETE FROM effort_preferences WHERE user_id = ? AND scope = 'user'").run(userId);
+    if (effort != null) {
+      db.prepare(
+        "INSERT INTO effort_preferences (id, user_id, scope, chat_id, connection_id, model_id, effort, updated_at) VALUES (?, ?, 'user', NULL, NULL, NULL, ?, ?)",
+      ).run(newId("pref"), userId, effort, now);
+    }
+    db.prepare(
+      "UPDATE settings SET default_effort = ?, updated_at = ? WHERE user_id = ?",
+    ).run(effort, now, userId);
+  });
+  apply();
 }
 
 export type ResolveModelEffortResult =
@@ -114,8 +173,13 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
   }
 
   const requested = input.requestedEffort ?? "auto";
+  // Inherited (preference-derived) selections degrade instead of failing;
+  // explicit per-turn choices stay strict.
+  const inheritedIncompatibleFallback = input.inherited === true;
 
-  // Declared capability: enforce strictly — never silently drop or raise an explicit level.
+  // Declared capability: enforce strictly for explicit levels — never
+  // silently drop or raise them. An inherited incompatible level falls back
+  // to the model's supported Auto behavior with a visible explanation.
   if (capability) {
     const resolution = resolveReasoning({
       capability,
@@ -133,10 +197,42 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
     });
 
     if (requested !== "auto" && resolution.incompatible != null) {
+      if (!inheritedIncompatibleFallback) {
+        return {
+          ok: false,
+          code: "incompatible_effort",
+          message: resolution.incompatible,
+        };
+      }
+      // Inherited incompatibility: rerun Auto against this capability so the
+      // turn proceeds with the model's supported behavior. The stored
+      // preference is untouched.
+      const autoResolution = resolveReasoning({
+        capability,
+        turnOverride: "auto",
+        workScope: input.workScope,
+        detail: input.detail,
+        task: {
+          extraction: false,
+          explanation: false,
+          complex: input.workScope !== "chat",
+          explicitDeep: false,
+          evidenceInScope: input.evidenceInScope ?? false,
+        },
+        responseAllowance: effectiveAllowance,
+      });
+      const autoSelection = toEffortSelection(autoResolution);
+      if (autoSelection.wire && input.connectionKind === "chat_completions" && autoSelection.wire.field === "reasoning.effort") {
+        autoSelection.wire = { field: "reasoning_effort", value: autoSelection.wire.value };
+      }
+      autoSelection.requested = requested;
+      autoSelection.explanation = `Default reasoning "${requested}" is not supported by this model; using the model's supported automatic behavior for this turn. The saved preference is unchanged.`;
       return {
-        ok: false,
-        code: "incompatible_effort",
-        message: resolution.incompatible,
+        ok: true,
+        selection: autoSelection,
+        resolution: autoResolution,
+        capabilityDeclared: true,
+        maxOutputTokens: effectiveAllowance,
       };
     }
 

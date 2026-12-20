@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
 import { newId } from "@noesis/sources/util";
 import { hashSetupSecret } from "../auth/password.js";
 
@@ -23,11 +24,17 @@ export class OwnerStore {
     ).run(setupSecretHash, now);
   }
 
-  ensureSetupSecretIssued(): string | null {
-    if (this.isBootstrapped()) return null;
-    const existing = this.getSetupSecretHash();
-    if (existing != null) return null;
-    const secret = `noesis-setup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 18)}${Math.random().toString(36).slice(2, 18)}`;
+  /**
+   * Issue a fresh one-time setup secret for an unbootstrapped install. Two
+   * paths reach here: a genuinely fresh install (no hash yet), or a pending
+   * install whose setup file was lost before bootstrap — in the second case
+   * the caller invalidates the previous hash first (`clearUnissuedSetupSecret`)
+   * so the old value can never complete setup. New secrets come from the
+   * Node crypto random source, not Math.random.
+   */
+  ensureSetupSecretIssued(): string {
+    if (this.isBootstrapped()) throw new Error("Setup secret requested for an already-bootstrapped instance");
+    const secret = `noesis-setup-${randomBytes(24).toString("base64url")}`;
     const hash = hashSetupSecret(secret);
     const now = new Date().toISOString();
     this.db.prepare(

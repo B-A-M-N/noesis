@@ -120,6 +120,60 @@ describe("startup safety", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("lost setup file before bootstrap: restart reissues a fresh secret, the old value is rejected, bootstrap consumes the file, and a later restart cannot re-bootstrap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "noesis-setup-recover-"));
+    const dataDir = join(dir, "data");
+    const masterKeyPath = join(dir, "master.key");
+    writeFileSync(masterKeyPath, "setup-recovery-master-key-32-chars!!");
+    const make = () => buildServer({ dataDir, masterKeyPath, host: "127.0.0.1", port: 0, logLevel: "silent" });
+    let server = await make();
+    try {
+      const secretPath = join(dataDir, "setup-secret");
+      const previous = readFileSync(secretPath, "utf8").trim();
+      await server.worker.stopAndDrain();
+      await server.app.close();
+      server.db.close();
+      // Simulate the lost-file scenario: only the disposable file is removed.
+      rmSync(secretPath);
+      server = await make();
+      // A fresh secret was issued (different value) and the file is back.
+      expect(existsSync(secretPath)).toBe(true);
+      const fresh = readFileSync(secretPath, "utf8").trim();
+      expect(fresh).not.toBe(previous);
+      // The OLD value can no longer bootstrap: the prior hash was invalidated.
+      const oldReject = await server.app.inject({ method: "POST", url: "/api/v1/bootstrap", payload: { setupSecret: previous, password: "x".repeat(12) } });
+      expect(oldReject.statusCode).toBe(403);
+      expect(server.db.prepare("SELECT count(*) AS n FROM users").get() as { n: number }).toEqual({ n: 0 });
+      // Bootstrap once with the fresh value; the file is consumed.
+      const boot = await server.app.inject({ method: "POST", url: "/api/v1/bootstrap", payload: { setupSecret: fresh, password: "recovered-pass-1" } });
+      expect(boot.statusCode).toBe(201);
+      expect(existsSync(secretPath)).toBe(false);
+      await server.worker.stopAndDrain();
+      await server.app.close();
+      server.db.close();
+      // A subsequent restart must not re-issue or allow re-bootstrap.
+      const after = await make();
+      try {
+        expect(existsSync(join(dataDir, "setup-secret"))).toBe(false);
+        const health = await after.app.inject({ method: "GET", url: "/api/v1/health" });
+        expect((health.json() as { bootstrapped: boolean }).bootstrapped).toBe(true);
+        const again = await after.app.inject({ method: "POST", url: "/api/v1/bootstrap", payload: { setupSecret: fresh, password: "another-pass-1" } });
+        expect(again.statusCode).toBe(409);
+      } finally {
+        await after.worker.stopAndDrain();
+        await after.app.close();
+        after.db.close();
+      }
+    } finally {
+      if (server.db.open) {
+        await server.worker.stopAndDrain().catch(() => {});
+        await server.app.close().catch(() => {});
+        server.db.close();
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("unwritable data directory: startup fails with an actionable error and no dangling hash; recovery issues a fresh secret", async () => {
     const { dir } = makeHandles("unwritable");
     const dataDir = join(dir, "data");

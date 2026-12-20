@@ -15,6 +15,23 @@ export interface PendingSelectionItem {
   delivery: "crop" | "crop_and_overview" | "full";
 }
 
+/**
+ * Typed failure surfaced in the conversation error banner. Display text
+ * (`message`) is shown to the user; the remaining fields are the safe,
+ * structured copy surface (see CopyErrorDetails) — never free-form provider
+ * text, prompts or URLs. `retryable` is a known tri-state: omitted when the
+ * disposition cannot be classified (e.g. a network failure with no status).
+ */
+export interface ConversationError {
+  message: string;
+  status?: number;
+  code?: string;
+  requestId?: string;
+  retryable?: boolean;
+  /** Known originating operation, e.g. "send_turn", "compare". Omit when unknown. */
+  operation?: string;
+}
+
 /** §6: composer submission contract shared with the conversations feature. */
 export interface ComposerSubmitPayload {
   text: string;

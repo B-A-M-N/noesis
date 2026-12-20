@@ -94,6 +94,7 @@ export function submitContinueTurn(
   // settings by the composer — falling back to the stored preference for auto.
   const originalEffort = settings["effort"] as EffortRequest | null | undefined;
   let requestedEffort = originalEffort ?? undefined;
+  let effortInherited = false;
   if (requestedEffort === undefined || requestedEffort === "auto") {
     const userMessage = assistant.parent_message_id
       ? repo.conversations.getMessage(assistant.parent_message_id)
@@ -103,13 +104,17 @@ export function submitContinueTurn(
     requestedEffort = userEffort ?? undefined;
     if (requestedEffort === undefined || requestedEffort === "auto") {
       const pref = lookupEffortPreference(ctx.db, { userId, chatId, connectionId, modelId });
-    if (pref) requestedEffort = pref;
+      if (pref) {
+        requestedEffort = pref;
+        effortInherited = true;
+      }
     }
   }
   const effortRes = resolveModelEffort({
     db: ctx.db,
     connectionId,
     modelId,
+    inherited: effortInherited,
     connectionKind: (connection["kind"] as ConnectionKind | undefined) ?? "chat_completions",
     requestedEffort,
     detail: (settings["detail"] as "adaptive") ?? "adaptive",

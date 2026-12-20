@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api.js";
 
+// One inherit option ("Default") plus explicit levels. A separate composer
+// "Auto" would have no independent semantics: the server treats omitted and
+// "auto" identically (inherit the saved preference chain), so it was removed.
+// The Settings surface keeps "Auto" (Reset to Auto = clear the saved default).
 const EFFORT_OPTIONS = [
-  { value: "auto", label: "Auto" },
   { value: "default", label: "Default" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
@@ -109,8 +112,8 @@ export function ComposerControls({
           </div>
           {effort === "default" && (
             <p style={{ fontSize: 12, margin: "8px 0 0" }}>
-              Inherits the Default reasoning from Settings{ownerDefaultEffort ? ` (currently ${ownerDefaultEffort})` : " (currently Auto)"}.
-              A chat or model preference, or a choice made here for one message, wins.
+              Inherits the Default reasoning from Settings{ownerDefaultEffort ? ` (owner default: ${ownerDefaultEffort} — a chat or model preference may override it)` : " (no owner default saved; the provider's own behavior applies unless a chat or model preference is set)"}.
+              A choice made here for one message still wins.
             </p>
           )}
           <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "8px 0 0" }}>

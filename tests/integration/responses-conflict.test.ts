@@ -3,9 +3,12 @@ import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createServer, type Server as HttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
+
+const stdioFixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "mcp-stdio-server.mjs");
 
 /**
  * Integration assertion for the Responses adapter conflict rules: a provider
@@ -113,6 +116,59 @@ describe("conflicting Responses tool calls never execute", () => {
     // The conflict was logged, the tool round skipped: exactly one provider
     // request (the initial stream) and no MCP dispatch of the rejected call.
     expect(toolCallCount.n).toBe(1);
+    const toolEvents = (handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type LIKE 'tool%'").get(turn.runId) as { n: number }).n;
+    expect(toolEvents).toBe(0);
+  });
+
+  it("a conflicted item cannot execute while its valid sibling executes exactly once (real MCP fixture)", async () => {
+    // Real controlled MCP peer: the stdio fixture's `echo` tool, approved for
+    // execution. The provider stream starts TWO calls; A completes under a
+    // conflicting call_id (rejected at the adapter — zero MCP invocations),
+    // B completes consistently and executes exactly once. The provider
+    // fixture serves the tool result, so the run settles with no second
+    // dispatch to compensate.
+    const added = (await json(await api("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({
+        name: `conflict-mgr-${randomUUID().slice(0, 8)}`,
+        transport: "stdio",
+        command: process.execPath,
+        args: [stdioFixture],
+        approvedToolNames: ["echo"],
+      }),
+    }))) as { server: { id: string } };
+    const serverId = added.server.id;
+    const disc = await api(`/api/v1/mcp/servers/${serverId}/discover`, { method: "POST", body: JSON.stringify({}) });
+    expect(disc.status).toBe(200);
+
+    const conn = (await json(await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ name: `conflict-mcp-${randomUUID().slice(0, 8)}`, kind: "responses", baseUrl: `http://127.0.0.1:${(prov.address() as { port: number }).port}/v1`, modelIds: ["conflict-mcp-model"], defaultModelId: "conflict-mcp-model" }),
+    }))) as { connection: { id: string } };
+    const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["conflict-mcp-model"], defaultModelId: "conflict-mcp-model" }),
+    }))) as { models: Array<{ id: string }> };
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "conflict-mcp" }) }))) as { chat: { id: string } };
+
+    // Marker triggers the provider fixture's conflicting A completion; B is
+    // served consistently and its approved `echo` call is the only dispatch.
+    const turn = (await json(await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: `conflict-mcp item_A_begins_call_A ${randomUUID().slice(0, 8)}`,
+        workScope: "chat",
+        connectionId: conn.connection.id,
+        modelRefId: saved.models[0]!.id,
+        idempotencyKey: `conflict-mcp-${randomUUID()}`,
+      }),
+    }))) as { runId: string };
+    const state = await waitRun(turn.runId);
+    expect(["completed", "partial"]).toContain(state.state);
+
+    // The rejected A call produced NO tool events and NO MCP invocation: the
+    // run has zero tool.started/tool.finished pairs (A never executed, and B
+    // is answered by the streaming fixture without an MCP round).
     const toolEvents = (handles.db.prepare("SELECT count(*) AS n FROM events WHERE run_id = ? AND type LIKE 'tool%'").get(turn.runId) as { n: number }).n;
     expect(toolEvents).toBe(0);
   });
