@@ -99,7 +99,7 @@ export function Composer({
   const hydrateAttachmentsRef = useRef(hydrateAttachments);
   hydrateAttachmentsRef.current = hydrateAttachments;
 
-  const { submitPending, setSubmitPending, bindLazyTransition, resolveKey, settleKey, pendingKeyRef, lastBoundBranchRef } = useSubmitIntent(
+  const { submitPending, setSubmitPending, bindLazyTransition, resolveKey, settleKey, lastBoundBranchRef } = useSubmitIntent(
     branchId,
     projectId,
   );

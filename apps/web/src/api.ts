@@ -158,8 +158,17 @@ export const api = {
     const res = await request<{ chats: unknown[] }>(`/chats${includeArchived ? "?includeArchived=1" : ""}`);
     return { chats: (res.chats ?? []).map(normalizeChat) };
   },
+  // attachmentIds === undefined (unresolved map) travels as an omitted
+  // field: the server keeps stored IDs instead of wiping them (check 12).
   saveDraft: (branchId: string, text: string, attachmentIds?: string[]) =>
-    request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text, attachmentIds }) }),
+    request<{ ok: boolean }>("/drafts", {
+      method: "PUT",
+      body: JSON.stringify({ branchId, text, ...(attachmentIds === undefined ? {} : { attachmentIds }) }),
+    }),
+  getAttachmentMeta: (id: string) =>
+    request<{ id: string; filename: string; mimeType: string | null; byteSize: number }>(
+      `/attachments/${encodeURIComponent(id)}`,
+    ),
   listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string; attachmentIds?: string[] }> }>("/drafts"),
   getChat: async (idOrPath: string): Promise<ChatDetailResponse> => {
     const res = await request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`);

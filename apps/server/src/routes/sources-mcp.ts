@@ -198,6 +198,24 @@ export function registerSourcesAndMcpRoutes(
     return reply.code(201).send({ source: record, extractionStatus: snapshot.extractionStatus, issues: snapshot.issues, attachmentId });
   });
 
+  // Scoped metadata for restored chips (check 11): real filename, type and
+  // size so a rehydrated attachment is distinguishable and never silently
+  // replaced by a fabricated empty File.
+  app.get("/api/v1/attachments/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const row = ctx.db
+      .prepare("SELECT id, filename, mime_type, byte_size FROM attachments WHERE id = ?")
+      .get(id) as { id: string; filename: string; mime_type: string | null; byte_size: number } | undefined;
+    if (!row) return notFound(reply, "Attachment not found");
+    const owned = ctx.db
+      .prepare("SELECT owner_user_id FROM attachments WHERE id = ?")
+      .get(id) as { owner_user_id: string | null } | undefined;
+    if (owned?.owner_user_id && owned.owner_user_id !== currentUser(request)) {
+      return notFound(reply, "Attachment not found");
+    }
+    return { id: row.id, filename: row.filename, mimeType: row.mime_type, byteSize: row.byte_size };
+  });
+
   app.get("/api/v1/attachments/:id/content", async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = ctx.db

@@ -134,6 +134,55 @@ describe("P0 drafts: expiry, deletion and backup sanitization", () => {
     expect(mine?.attachmentIds).toEqual([]);
   });
 
+  // Probe kit b6f5f1e checks 4/5/6: the snapshot discarded the temporary
+  // chat but kept its chat/branch PINS and its chat MEMORY, and deleted the
+  // usage LEDGER rows that live deletion deliberately retains.
+  it("sanitized backup drops temporary pins and memories but retains anonymous usage accounting", async () => {
+    const created = (await json(await api("/api/v1/chats", {
+      method: "POST",
+      body: JSON.stringify({ title: "temp-sanitize", temporary: true, temporaryTtlMinutes: 1 }),
+    }))) as { chat: { id: string } };
+    const detail = (await json(await api(`/api/v1/chats/${created.chat.id}`))) as { branches: Array<{ id: string }> };
+    const branchId = detail.branches[0]!.id;
+    await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "chat", scopeId: created.chat.id, text: "TEMP_PIN_CHAT" }) });
+    await api("/api/v1/pins", { method: "POST", body: JSON.stringify({ scope: "branch", scopeId: branchId, text: "TEMP_PIN_BRANCH" }) });
+    await api("/api/v1/memories", { method: "POST", body: JSON.stringify({ scope: "chat", scopeId: created.chat.id, content: "TEMP_MEMORY" }) });
+    const usageBefore = (handles.db.prepare("SELECT COUNT(*) AS n FROM usage_ledger").get() as { n: number }).n;
+
+    const backup = join(dir, "backup-sanitize");
+    const res = await createBackup(handles.db, join(dir, "data"), backup);
+    expect(res.ok).toBe(true);
+    const Database = (await import("better-sqlite3")).default;
+    const snap = new Database(join(backup, "noesis.db"), { readonly: true });
+    expect((snap.prepare("SELECT COUNT(*) AS n FROM pins WHERE text IN ('TEMP_PIN_CHAT','TEMP_PIN_BRANCH')").get() as { n: number }).n).toBe(0);
+    expect((snap.prepare("SELECT COUNT(*) AS n FROM memories WHERE content = 'TEMP_MEMORY'").get() as { n: number }).n).toBe(0);
+    // Aggregate accounting survives the temporary cleanup exactly as live
+    // deletion keeps it (live total unchanged; snapshot equals it).
+    expect((snap.prepare("SELECT COUNT(*) AS n FROM usage_ledger").get() as { n: number }).n).toBe(usageBefore);
+    expect((handles.db.prepare("SELECT COUNT(*) AS n FROM usage_ledger").get() as { n: number }).n).toBe(usageBefore);
+    snap.close();
+  });
+
+  it("draft PUT with omitted attachmentIds preserves stored IDs; explicit empty clears", async () => {
+    const created = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "draft-keep-ids" }) }))) as { chat: { id: string } };
+    const detail = (await json(await api(`/api/v1/chats/${created.chat.id}`))) as { branches: Array<{ id: string }> };
+    const branchId = detail.branches[0]!.id;
+    const a1 = randomUUID();
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify({ branchId, text: "with file", attachmentIds: [a1] }) });
+    // Text-only save from a client that never loaded the attachment map:
+    // the field is omitted, the stored ID must survive (check 12).
+    const body: Record<string, unknown> = { branchId, text: "typed more" };
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify(body) });
+    const drafts = (await json(await api("/api/v1/drafts"))).drafts as Array<{ branch_id: string; text: string; attachmentIds?: string[] }>;
+    const mine = drafts.find((d) => d.branch_id === branchId);
+    expect(mine?.text).toBe("typed more");
+    expect(mine?.attachmentIds).toEqual([a1]);
+    // Explicit empty array stays a deliberate remove-all.
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify({ branchId, text: "typed more", attachmentIds: [] }) });
+    const after = (await json(await api("/api/v1/drafts"))).drafts as Array<{ branch_id: string; attachmentIds?: string[] }>;
+    expect(after.find((d) => d.branch_id === branchId)?.attachmentIds).toEqual([]);
+  });
+
   it("explicit chat deletion cancels active runs through the worker and removes draft + pins", async () => {
     const created = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "delete-me" }) }))) as { chat: { id: string } };
     const detail = (await json(await api(`/api/v1/chats/${created.chat.id}`))) as { branches: Array<{ id: string }> };

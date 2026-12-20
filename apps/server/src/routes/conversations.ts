@@ -460,7 +460,13 @@ export function registerConversationRoutes(
     return {
       drafts: rows.map((r) => {
         const safe = redactSecrets({ ...r }) as Record<string, unknown>;
-        return { ...safe, attachmentIds: r["attachment_ids_json"] ? JSON.parse(r["attachment_ids_json"] as string) : [] };
+        // Preserve "missing attachment map entry" (check 12): a row whose
+        // stored list is NULL stays undefined so the client's unloaded state
+        // is distinguishable from a deliberately empty list.
+        return {
+          ...safe,
+          ...(r["attachment_ids_json"] != null ? { attachmentIds: JSON.parse(r["attachment_ids_json"] as string) } : {}),
+        };
       }),
     };
   });
@@ -469,6 +475,13 @@ export function registerConversationRoutes(
     const body = validate(DraftRequest, request.body, reply);
     if (!body) return;
     const userId = currentUser(request);
+    // Check 12: a text-only save from a client that has NOT loaded the
+    // attachment map (field absent) must not wipe stored IDs. Omitted field
+    // preserves the existing list; an explicit array (including empty, a
+    // deliberate removal) replaces it.
+    const existingRow = ctx.db
+      .prepare("SELECT attachment_ids_json FROM drafts WHERE user_id = ? AND branch_id = ?")
+      .get(userId, body.branchId) as { attachment_ids_json: string | null } | undefined;
     // A delayed save must never recreate a draft for a deleted or expired
     // scope: validate the branch's chat is still live in the same transaction
     // that writes the row.
@@ -484,11 +497,18 @@ export function registerConversationRoutes(
       // Re-check inside the transaction: a purge may race the write.
       const live = ctx.db.prepare("SELECT 1 FROM branches WHERE id = ?").get(body.branchId);
       if (!live) throw new Error("branch_deleted");
+      // Omitted attachmentIds = the client never resolved the map (held GET,
+      // another tab writing, offline hydration): keep the stored list.
+      // Explicit array (even empty = deliberate remove-all) replaces it.
+      const keepIds =
+        body.attachmentIds === undefined
+          ? existingRow?.attachment_ids_json ?? null
+          : JSON.stringify(body.attachmentIds);
       ctx.db
         .prepare(
           "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
         )
-        .run(newId("draft"), userId, body.branchId, body.text, JSON.stringify(body.attachmentIds ?? []), now);
+        .run(newId("draft"), userId, body.branchId, body.text, keepIds, now);
     });
     try {
       write();

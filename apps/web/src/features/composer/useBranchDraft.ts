@@ -18,11 +18,17 @@ function cancelDraftTimer(branchId: string | null | undefined): void {
   }
 }
 
-/** Latest ready attachment IDs per branch, persisted with every draft save (H). */
-const draftAttachmentIds = new Map<string, string[]>();
+/**
+ * Attachment state per branch is tracked SEPARATELY from text edits
+ * (check 12): `undefined` = not yet loaded from the server (do not infer an
+ * empty list from it), `[]` = loaded-empty, an array = loaded with IDs or
+ * deliberately cleared. A text-only edit never writes an empty attachment
+ * list over an unloaded one.
+ */
+const draftAttachmentIds = new Map<string, string[] | undefined>();
 
 function enqueueDraftSave(branchId: string, value: string): void {
-  const attachmentIds = draftAttachmentIds.get(branchId) ?? [];
+  const attachmentIds = draftAttachmentIds.get(branchId);
   const prev = draftQueues.get(branchId) ?? Promise.resolve();
   const next = prev
     .catch(() => {})
@@ -165,17 +171,26 @@ export function useBranchDraft({
       .then((res) => {
         if (cancelled) return;
         if (currentScopeRef.current.branchId !== nextBranch) return;
-        if (draftVersionRef.current !== loadVersion) return;
         const mine = res.drafts.find((d) => d.branch_id === nextBranch);
-        if (mine?.text) {
-          setTextState((curr) => (curr.length > 0 && isSameProjectBranchAdopt ? curr : mine.text));
-        } else if (shouldClearCurrent && draftVersionRef.current === transitionVersion) {
-          setTextState("");
+        // Text obeys the version guard: typing during the load discards the
+        // stale response so it can never clobber newer input (check 12).
+        if (draftVersionRef.current === loadVersion) {
+          if (mine?.text) {
+            setTextState((curr) => (curr.length > 0 && isSameProjectBranchAdopt ? curr : mine.text));
+          } else if (shouldClearCurrent && draftVersionRef.current === transitionVersion) {
+            setTextState("");
+          }
         }
-        // H: restore persisted chips without re-uploading.
-        if (mine?.attachmentIds?.length) {
-          draftAttachmentIds.set(nextBranch, mine.attachmentIds);
-          onHydrateAttachments?.(mine.attachmentIds);
+        // Attachments hydrate whenever the response belongs to THIS branch
+        // and the map is not yet resolved — a text edit during the held GET
+        // must not drop the persisted chip (check 12: `saved chip preserved
+        // true` also requires the chip on screen). Once resolved, composer
+        // state wins and later stale responses never re-add chips.
+        if (draftAttachmentIds.get(nextBranch) === undefined) {
+          draftAttachmentIds.set(nextBranch, mine?.attachmentIds ?? []);
+          if (mine?.attachmentIds?.length) {
+            onHydrateAttachments?.(mine.attachmentIds);
+          }
         }
       })
       .catch(() => {});
@@ -189,13 +204,23 @@ export function useBranchDraft({
     const targetBranch = currentScopeRef.current.branchId;
     if (!targetBranch) return;
     const previous = draftAttachmentIds.get(targetBranch);
+    // NEVER infer a removal from an initial render (check 12): before the
+    // draft GET resolves, the composer mounts with zero chips; writing []
+    // here would wipe stored IDs. Only a hydrated (loaded) state or a real
+    // user removal may replace it.
+    if (previous === undefined && attachmentIds.length === 0) return;
+    // Explicit composer state: ready chips, deliberate removal, or the
+    // loaded-empty list. This is the ONLY writer of resolved attachment
+    // state; text edits read it verbatim.
     draftAttachmentIds.set(targetBranch, attachmentIds);
     // H: attachment-only and remove-only edits must persist. Text edits have
     // a debounce timer that carries the snapshot; when only the chips
     // changed, schedule the save ourselves so a reload restores (or drops)
     // exactly what the composer shows — the probe saw `upload alone` leave
     // no row at all and a removal resurrect the chip after reload.
-    if (JSON.stringify(previous) === JSON.stringify(attachmentIds)) return;
+    // Unloaded (undefined) -> [] is a real transition: record it so a
+    // text-only save carries an explicit empty list rather than nothing.
+    if (previous !== undefined && JSON.stringify(previous) === JSON.stringify(attachmentIds)) return;
     const latest = draftTimers.get(targetBranch);
     const text = latest ? latest.value : textStateRef.current;
     if (latest) {

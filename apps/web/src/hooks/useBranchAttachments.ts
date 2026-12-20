@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../api.js";
 
 export interface AttachUploadResult {
   attachmentId?: string;
@@ -65,12 +66,39 @@ export function useBranchAttachments(
           .map<AttachedFile>((id) => ({
             clientId: `att-hydrated-${id}`,
             generation: attachGeneration.current,
-            file: new File([], "restored-attachment"),
+            // Placeholder name until the metadata request lands; never a
+            // fabricated empty File pretending to be the original.
+            file: new File([], id),
             phase: "ready",
             attachmentId: id,
           }));
         return additions.length > 0 ? [...list, ...additions] : list;
       });
+      // Check 11: real name, type and size must stay distinguishable. Fetch
+      // scoped metadata and swap it into the chip; unavailable files are
+      // surfaced as errors instead of silently becoming a different file.
+      for (const id of ids) {
+        api
+          .getAttachmentMeta(id)
+          .then((meta) => {
+            setAttachments((list) =>
+              list.map((a) =>
+                a.attachmentId === id
+                  ? { ...a, file: new File([], meta.filename || id, { type: meta.mimeType ?? "application/octet-stream" }) }
+                  : a,
+              ),
+            );
+          })
+          .catch(() => {
+            setAttachments((list) =>
+              list.map((a) =>
+                a.attachmentId === id
+                  ? { ...a, phase: "error" as const, attachmentId: null, error: "Stored attachment is unavailable" }
+                  : a,
+              ),
+            );
+          });
+      }
     },
     [],
   );
