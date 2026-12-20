@@ -129,6 +129,13 @@ export function registerSettingsRoutes(
   app.post("/api/v1/operator/restore", async (request, reply) => {
     const body = request.body as { path?: string };
     if (!body.path) return badRequest(reply, "path required");
-    return { restore: await ctx.restore(body.path) };
+    // Live database replacement while this process holds the file open is
+    // retired (P0): a restored file behind an open handle splits history.
+    const restore = await ctx.restore(body.path);
+    if (!restore.ok) {
+      reply.code(503);
+      reply.header("retry-after", 0);
+    }
+    return { restore };
   });
 }

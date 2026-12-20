@@ -29,6 +29,12 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import { SCHEMA_VERSION } from "./schema.js";
+
+/** Content digest of an in-memory buffer (blob verification). */
+function sha256Buffer(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
 
 export interface BackupResult {
   ok: boolean;
@@ -110,6 +116,29 @@ export async function sanitizeSnapshot(
       // Even without temporary chats, FTS and messages must be consistent.
       snap.prepare("DELETE FROM message_fts WHERE message_id NOT IN (SELECT id FROM messages)").run();
     }
+
+    // Orphaned drafts must not survive sanitization even when their branch
+    // was already gone at snapshot time (old-schema snapshots without the
+    // drafts FK): a purged conversation leaves no unsent prompt behind.
+    snap.prepare("DELETE FROM drafts WHERE branch_id NOT IN (SELECT id FROM branches)").run();
+
+    // Default sanitization (P0 A4): sessions and pending setup state never
+    // travel in a snapshot. Stored provider/MCP credentials are stripped and
+    // credential-dependent connections start disabled until reconfigured on
+    // restore. The owner account verifier is PRESERVED so local sign-in
+    // keeps working. The master key never enters a backup: it lives outside
+    // the data directory by contract.
+    const sanitized = snap.transaction(() => {
+      for (const t of ["sessions", "setup_state"]) {
+        const has = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+        if (has) snap.prepare(`DELETE FROM ${t}`).run();
+      }
+      snap.prepare("UPDATE connections SET secret_ref = NULL").run();
+      snap.prepare("UPDATE mcpservers SET secret_ref = NULL").run();
+      snap.prepare("UPDATE connections SET enabled = 0").run();
+    });
+    sanitized();
+
     messages = (snap.prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n;
     snap.pragma("foreign_keys = ON");
     snap.close();
@@ -130,69 +159,7 @@ export async function sanitizeSnapshot(
 
 /** Blobs referenced by surviving authorized records in the snapshot. */
 export function retainedBlobHashes(snapshotPath: string): Set<string> {
-  const snap = new Database(snapshotPath, { readonly: true });
-  try {
-    const hashes = new Set<string>();
-    const hasTable = (name: string): boolean =>
-      Boolean(snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
-    const hasColumn = (table: string, col: string): boolean =>
-      (snap.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
-
-    // 1. Source version JSON snapshots.
-    for (const row of snap
-      .prepare("SELECT blob_ref AS h FROM source_versions WHERE blob_ref IS NOT NULL")
-      .all() as Array<{ h: string }>) {
-      hashes.add(row.h);
-    }
-    // 2. Attachments backed by source versions.
-    for (const row of snap
-      .prepare(
-        `SELECT sv.blob_ref AS h FROM attachments a
-         JOIN source_versions sv ON sv.source_id = a.source_id
-         WHERE a.source_id IS NOT NULL AND sv.blob_ref IS NOT NULL`,
-      )
-      .all() as Array<{ h: string }>) {
-      hashes.add(row.h);
-    }
-    // 3. Standalone binary attachments (e.g. PNG/JPEG images with source_id IS NULL)
-    //    whose blob_ref (and optional normalized_blob_ref) are direct blob-store keys.
-    for (const row of snap
-      .prepare("SELECT blob_ref AS h FROM attachments WHERE source_id IS NULL AND blob_ref IS NOT NULL")
-      .all() as Array<{ h: string }>) {
-      hashes.add(row.h);
-    }
-    if (hasColumn("attachments", "normalized_blob_ref")) {
-      for (const row of snap
-        .prepare("SELECT normalized_blob_ref AS h FROM attachments WHERE normalized_blob_ref IS NOT NULL")
-        .all() as Array<{ h: string }>) {
-        hashes.add(row.h);
-      }
-    }
-    // 4. Image revisions (originals, generated outputs, edit candidates, masks).
-    if (hasTable("image_revisions")) {
-      for (const row of snap
-        .prepare("SELECT blob_ref AS h FROM image_revisions WHERE blob_ref IS NOT NULL")
-        .all() as Array<{ h: string }>) {
-        hashes.add(row.h);
-      }
-      for (const row of snap
-        .prepare("SELECT mask_blob_ref AS h FROM image_revisions WHERE mask_blob_ref IS NOT NULL")
-        .all() as Array<{ h: string }>) {
-        hashes.add(row.h);
-      }
-    }
-    // 5. Image selection masks.
-    if (hasTable("image_selections")) {
-      for (const row of snap
-        .prepare("SELECT mask_blob_ref AS h FROM image_selections WHERE mask_blob_ref IS NOT NULL")
-        .all() as Array<{ h: string }>) {
-        hashes.add(row.h);
-      }
-    }
-    return hashes;
-  } finally {
-    snap.close();
-  }
+  return retainedBlobHashesFromDbFile(snapshotPath);
 }
 
 /** Copy the retained blobs into the sharded layout restore consumes. */
@@ -263,9 +230,11 @@ export async function createBackup(
       join(staging, "manifest.json"),
       JSON.stringify(
         {
+          version: BACKUP_MANIFEST_VERSION,
           createdAt: new Date().toISOString(),
           database: "noesis.db",
           databaseSha256: dbHashBefore,
+          schemaVersion: SCHEMA_VERSION,
           blobs: hashes.size,
           excludedTemporaryChats: tempChatIds.length,
           messages,
@@ -301,6 +270,173 @@ export async function createBackup(
   }
 }
 
+/** Supported backup manifest version. */
+export const BACKUP_MANIFEST_VERSION = 1;
+
+export interface BackupManifest {
+  version: number;
+  createdAt: string;
+  database: string;
+  databaseSha256: string;
+  schemaVersion: number;
+  blobs: number;
+  excludedTemporaryChats: number;
+  messages: number;
+  note?: string;
+}
+
+export interface BackupVerification {
+  ok: boolean;
+  message: string;
+  manifest?: BackupManifest;
+  blobHashes?: Set<string>;
+}
+
+/**
+ * Single read-only verifier for backup and restore. Validates the versioned
+ * manifest (digest, supported schema, counts), SQLite integrity and foreign
+ * keys, required tables, migration range, and every retained blob shard
+ * against the manifest counts. Directory read errors are never swallowed:
+ * a missing or unreadable shard fails the backup explicitly.
+ */
+export function verifyBackupDir(sourceDir: string): BackupVerification {
+  const manifestPath = join(sourceDir, "manifest.json");
+  if (!existsSync(manifestPath)) {
+    return { ok: false, message: "Backup manifest missing (manifest.json)" };
+  }
+  let manifest: BackupManifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as BackupManifest;
+  } catch (err) {
+    return { ok: false, message: `Backup manifest unreadable: ${String(err)}` };
+  }
+  if (typeof manifest.version !== "number" || manifest.version > BACKUP_MANIFEST_VERSION) {
+    return { ok: false, message: `Unsupported backup manifest version: ${String(manifest.version)}` };
+  }
+  if (!manifest.databaseSha256 || typeof manifest.databaseSha256 !== "string") {
+    return { ok: false, message: "Backup manifest lacks databaseSha256" };
+  }
+  const sourceDb = join(sourceDir, manifest.database ?? "noesis.db");
+  if (!existsSync(sourceDb)) return { ok: false, message: `Backup database missing: ${sourceDb}` };
+  const actualHash = sha256File(sourceDb);
+  if (actualHash !== manifest.databaseSha256) {
+    return { ok: false, message: "Backup database hash does not match its manifest" };
+  }
+
+  const db = new Database(sourceDb, { readonly: true, fileMustExist: true });
+  try {
+    const integrity = db.pragma("integrity_check", { simple: true });
+    if (integrity !== "ok") return { ok: false, message: `Backup failed integrity check: ${String(integrity)}` };
+    const fk = db.pragma("foreign_key_check") as unknown[];
+    if (fk.length > 0) return { ok: false, message: `Backup failed foreign_key_check (${fk.length} violations)` };
+    const hasCore = db
+      .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('chats','messages','users','runs','schema_migrations')")
+      .get() as { n: number };
+    if (hasCore.n < 5) return { ok: false, message: "Backup schema is not a Noesis database (core tables missing)" };
+    const versionRow = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number | null };
+    const backupVersion = versionRow.v ?? 0;
+    if (backupVersion > SCHEMA_VERSION) {
+      return {
+        ok: false,
+        message: `Backup schema version ${backupVersion} is newer than this build (${SCHEMA_VERSION}). Refusing to restore.`,
+      };
+    }
+    manifest.schemaVersion = backupVersion;
+    // Every retained blob shard must exist and hash to its address; a shard
+    // count mismatch with the manifest also fails.
+    const hashes = retainedBlobHashesFromDb(db);
+    if (typeof manifest.blobs === "number" && hashes.size !== manifest.blobs) {
+      return {
+        ok: false,
+        message: `Manifest blob count ${manifest.blobs} does not match retained references (${hashes.size})`,
+      };
+    }
+    for (const hash of hashes) {
+      if (!/^[0-9a-f]{64}$/.test(hash)) {
+        return { ok: false, message: `Malformed blob address in backup: ${hash.slice(0, 12)}…` };
+      }
+      const p = join(sourceDir, "blobs", hash.slice(0, 2), hash);
+      let data: Buffer;
+      try {
+        data = readFileSync(p);
+      } catch (err) {
+        return { ok: false, message: `Backup blob missing or unreadable (${hash.slice(0, 12)}…): ${String(err)}` };
+      }
+      if (sha256Buffer(data) !== hash) {
+        return { ok: false, message: `Backup blob corrupt: ${hash.slice(0, 12)}…` };
+      }
+    }
+    return { ok: true, message: "ok", manifest, blobHashes: hashes };
+  } finally {
+    db.close();
+  }
+}
+
+/** Read retained blob hashes from the snapshot DB (must exist before staging). */
+function retainedBlobHashesFromDbFile(snapshotPath: string): Set<string> {
+  const snap = new Database(snapshotPath, { readonly: true, fileMustExist: true });
+  try {
+    return retainedBlobHashesFromDb(snap);
+  } finally {
+    snap.close();
+  }
+}
+
+function retainedBlobHashesFromDb(snap: Database.Database): Set<string> {
+  const hashes = new Set<string>();
+  const hasTable = (name: string): boolean =>
+    Boolean(snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  const hasColumn = (table: string, col: string): boolean =>
+    (snap.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
+
+  for (const row of snap
+    .prepare("SELECT blob_ref AS h FROM source_versions WHERE blob_ref IS NOT NULL")
+    .all() as Array<{ h: string }>) {
+    hashes.add(row.h);
+  }
+  for (const row of snap
+    .prepare(
+      `SELECT sv.blob_ref AS h FROM attachments a
+       JOIN source_versions sv ON sv.source_id = a.source_id
+       WHERE a.source_id IS NOT NULL AND sv.blob_ref IS NOT NULL`,
+    )
+    .all() as Array<{ h: string }>) {
+    hashes.add(row.h);
+  }
+  for (const row of snap
+    .prepare("SELECT blob_ref AS h FROM attachments WHERE source_id IS NULL AND blob_ref IS NOT NULL")
+    .all() as Array<{ h: string }>) {
+    hashes.add(row.h);
+  }
+  if (hasColumn("attachments", "normalized_blob_ref")) {
+    for (const row of snap
+      .prepare("SELECT normalized_blob_ref AS h FROM attachments WHERE normalized_blob_ref IS NOT NULL")
+      .all() as Array<{ h: string }>) {
+      hashes.add(row.h);
+    }
+  }
+  if (hasTable("image_revisions")) {
+    for (const row of snap
+      .prepare("SELECT blob_ref AS h FROM image_revisions WHERE blob_ref IS NOT NULL")
+      .all() as Array<{ h: string }>) {
+      hashes.add(row.h);
+    }
+    for (const row of snap
+      .prepare("SELECT mask_blob_ref AS h FROM image_revisions WHERE mask_blob_ref IS NOT NULL")
+      .all() as Array<{ h: string }>) {
+      hashes.add(row.h);
+    }
+  }
+  if (hasTable("image_selections")) {
+    for (const row of snap
+      .prepare("SELECT mask_blob_ref AS h FROM image_selections WHERE mask_blob_ref IS NOT NULL")
+      .all() as Array<{ h: string }>) {
+      hashes.add(row.h);
+    }
+  }
+  return hashes;
+}
+
 /** List every file under a directory tree, relative paths included. */
 export function listFiles(root: string): string[] {
   const out: string[] = [];
@@ -321,123 +457,80 @@ export interface RestoreResult {
 }
 
 /**
- * Restore a verified backup into the live database, transactionally on the
- * filesystem: the previous database is copied to a verified rollback path
- * first; if any step fails, the original stays in place. Blobs are staged
- * completely before activation. The caller (server) quiesces writers by
- * closing/reopening; the swap itself is the shortest possible window.
+ * Restore a verified backup into a TARGET that no live process is serving.
+ *
+ * The single restore implementation: verify the backup (manifest digest,
+ * schema range, integrity, foreign keys, every retained blob shard), stage
+ * the entire data tree in a private sibling of the target on the target
+ * filesystem, migrate the staged copy if needed, recheck, then publish into
+ * a NEW empty target directory. Existing occupied targets are refused — a
+ * restore never replaces data that another process may hold open.
+ *
+ * Returns the staged tree; the CLI reopens and rechecks before publishing.
+ * Every failure leaves the target and the backup untouched.
  */
-export async function restoreBackup(
-  live: Database.Database,
-  dbPath: string,
-  blobRoot: string,
+export async function stageRestore(
   sourceDir: string,
-): Promise<RestoreResult> {
+  targetDir: string,
+): Promise<{ ok: false; message: string } | { ok: true; staged: string; blobHashes: Set<string>; schemaVersion: number }> {
+  // Refuse occupied targets: restore publishes into a new empty directory.
+  if (existsSync(join(targetDir, "noesis.db"))) {
+    return { ok: false, message: `Target already contains a database: ${targetDir}. Choose an empty target directory.` };
+  }
+  // Refuse restoring a directory into itself or a parent/child overlap.
+  const resolvedSource = join(sourceDir, "noesis.db");
+  const resolvedTarget = join(targetDir, "noesis.db");
+  if (resolvedSource === resolvedTarget) {
+    return { ok: false, message: "Source and target refer to the same database" };
+  }
+
+  const verify = verifyBackupDir(sourceDir);
+  if (!verify.ok || !verify.manifest || !verify.blobHashes) {
+    return { ok: false, message: verify.message };
+  }
+
+  const staging = mkdtempSync(join(targetDir, "..", ".noesis-restore-"));
   try {
-    const sourceDb = join(sourceDir, "noesis.db");
-    if (!existsSync(sourceDb)) return { ok: false, message: "Backup file not found" };
+    // Stage the entire data tree: database + blobs, nothing else is trusted.
+    mkdirSync(join(staging, "storage"), { recursive: true });
+    copyFileSync(resolvedSource, join(staging, "noesis.db"));
 
-    // 1. Verify the backup offline BEFORE touching live data.
-    const verify = new Database(sourceDb, { readonly: true, fileMustExist: true });
+    const stagedBlobs = join(staging, "storage", "blobs");
+    for (const hash of verify.blobHashes) {
+      const dir = join(stagedBlobs, hash.slice(0, 2));
+      mkdirSync(dir, { recursive: true });
+      copyFileSync(join(sourceDir, "blobs", hash.slice(0, 2), hash), join(dir, hash));
+    }
+
+    // Recheck the staged copy: integrity + foreign keys on the staged file.
+    const stagedPath = join(staging, "noesis.db");
+    const stagedCheck = new Database(stagedPath, { readonly: true, fileMustExist: true });
     try {
-      const integrity = verify.pragma("integrity_check", { simple: true });
-      if (integrity !== "ok") return { ok: false, message: `Backup failed integrity check: ${String(integrity)}` };
-      const fk = verify.pragma("foreign_key_check") as unknown[];
-      if (fk.length > 0) return { ok: false, message: `Backup failed foreign_key_check (${fk.length} violations)` };
-      const hasCore = verify
-        .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('chats','messages','users','runs')")
-        .get() as { n: number };
-      if (hasCore.n < 4) return { ok: false, message: "Backup schema is not a Noesis database (core tables missing)" };
-      // Manifest digest, when present, proves the copied DB matches what was published.
-      const manifestPath = join(sourceDir, "manifest.json");
-      if (existsSync(manifestPath)) {
-        const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { databaseSha256?: string };
-        if (manifest.databaseSha256 && manifest.databaseSha256 !== sha256File(sourceDb)) {
-          return { ok: false, message: "Backup database hash does not match its manifest" };
-        }
+      if ((stagedCheck.pragma("integrity_check", { simple: true })) !== "ok") {
+        return { ok: false, message: "Staged copy failed integrity check" };
       }
+      const fk = stagedCheck.pragma("foreign_key_check") as unknown[];
+      if (fk.length > 0) return { ok: false, message: `Staged copy failed foreign_key_check (${fk.length} violations)` };
     } finally {
-      verify.close();
+      stagedCheck.close();
     }
 
-    // 2. Stage the replacement database and blobs completely.
-    const parent = join(dbPath, "..");
-    const stagedDb = join(parent, `.noesis-restore-${process.pid}-${Date.now()}.db`);
-    const stagedBlobs = mkdtempSync(join(parent, ".noesis-restore-blobs-"));
+    // Migrate the staged copy forward if the backup is older. A migration
+    // failure leaves the staging directory for inspection and the target
+    // untouched.
+    const { openDatabase, runMigrations } = await import("./schema.js");
+    const { db: stagedDb } = openDatabase(stagedPath);
     try {
-      copyFileSync(sourceDb, stagedDb);
-      const stagedCheck = new Database(stagedDb, { readonly: true });
-      try {
-        if ((stagedCheck.pragma("integrity_check", { simple: true })) !== "ok") {
-          return { ok: false, message: "Staged copy failed integrity check" };
-        }
-      } finally {
-        stagedCheck.close();
-      }
-
-      // Stage every blob the backup references; missing content aborts
-      // before the live store changes.
-      const hashes = retainedBlobHashes(sourceDb);
-      for (const hash of hashes) {
-        const src = join(sourceDir, "blobs", hash.slice(0, 2), hash);
-        if (!existsSync(src)) return { ok: false, message: `Backup blob missing: ${hash}` };
-        const dir = join(stagedBlobs, hash.slice(0, 2));
-        mkdirSync(dir, { recursive: true });
-        copyFileSync(src, join(dir, hash));
-        if (sha256File(join(dir, hash)) !== hash) return { ok: false, message: `Backup blob corrupt: ${hash}` };
-      }
-
-      // 3. Verified rollback copy of the live state. Never touch the live
-      // DB unless this succeeds.
-      const rollbackPath = `${dbPath}.pre-restore`;
-      rmSync(rollbackPath, { force: true });
-      live.pragma("wal_checkpoint(TRUNCATE)");
-      copyFileSync(dbPath, rollbackPath);
-      const rbCheck = new Database(rollbackPath, { readonly: true });
-      try {
-        if ((rbCheck.pragma("integrity_check", { simple: true })) !== "ok") {
-          return { ok: false, message: "Rollback copy failed verification; live database untouched" };
-        }
-      } finally {
-        rbCheck.close();
-      }
-
-      // 4. Quiesce, swap, activate. If the swap fails, the verified rollback
-      // copy goes back.
-      try {
-        live.pragma("wal_checkpoint(TRUNCATE)");
-        rmSync(dbPath, { force: true });
-        rmSync(`${dbPath}-wal`, { force: true });
-        rmSync(`${dbPath}-shm`, { force: true });
-        renameSync(stagedDb, dbPath);
-      } catch (swapErr) {
-        try {
-          copyFileSync(rollbackPath, dbPath);
-        } catch {
-          // rollback copy remains on disk for manual recovery
-        }
-        return { ok: false, message: `Restore failed during swap; original preserved: ${String(swapErr)}` };
-      }
-
-      // 5. Activate staged blobs: copy into the live store (content-addressed,
-      // idempotent).
-      const liveBlobs = join(blobRoot, "blobs");
-      mkdirSync(liveBlobs, { recursive: true });
-      for (const hash of hashes) {
-        const dest = join(liveBlobs, hash.slice(0, 2), hash);
-        mkdirSync(join(liveBlobs, hash.slice(0, 2)), { recursive: true });
-        copyFileSync(join(stagedBlobs, hash.slice(0, 2), hash), dest);
-      }
-
-      rmSync(stagedBlobs, { recursive: true, force: true });
-      rmSync(rollbackPath, { force: true });
-      return { ok: true, message: "Restore completed. Restart required." };
+      runMigrations(stagedDb);
     } catch (err) {
-      rmSync(stagedDb, { force: true });
-      rmSync(stagedBlobs, { recursive: true, force: true });
-      return { ok: false, message: `Restore failed; live data untouched: ${String(err)}` };
+      stagedDb.close();
+      return { ok: false, message: `Staged migration failed: ${String(err)}` };
     }
+    stagedDb.close();
+
+    return { ok: true, staged: staging, blobHashes: verify.blobHashes, schemaVersion: verify.manifest.schemaVersion ?? 0 };
   } catch (err) {
-    return { ok: false, message: String(err) };
+    rmSync(staging, { recursive: true, force: true });
+    return { ok: false, message: `Restore staging failed: ${String(err)}` };
   }
 }

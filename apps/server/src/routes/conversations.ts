@@ -52,7 +52,7 @@ const ContextExclusionSchema = z.object({ excluded: z.boolean() });
 
 export function registerConversationRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "sources" | "blobs" | "enqueueRun">,
+  ctx: Pick<ServerContext, "db" | "sources" | "blobs" | "enqueueRun" | "cancelRun">,
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
 ): void {
@@ -167,6 +167,9 @@ export function registerConversationRoutes(
     for (const run of runs) {
       if (["queued", "running", "pausing", "paused", "waiting_input"].includes(run.state)) {
         repo.runs.updateRunState(run.id, "cancelled", run.state_version, "chat deleted");
+        // Signal the worker: an in-flight stream must observe cancellation,
+        // not finish a chat that no longer exists.
+        ctx.cancelRun(run.id);
       }
     }
     repo.conversations.deleteChat(id);
@@ -466,12 +469,32 @@ export function registerConversationRoutes(
     const body = validate(DraftRequest, request.body, reply);
     if (!body) return;
     const userId = currentUser(request);
+    // A delayed save must never recreate a draft for a deleted or expired
+    // scope: validate the branch's chat is still live in the same transaction
+    // that writes the row.
+    const branch = ctx.db
+      .prepare("SELECT b.id, c.temporary, c.temporary_expires_at FROM branches b JOIN chats c ON c.id = b.chat_id WHERE b.id = ?")
+      .get(body.branchId) as { id: string; temporary: number; temporary_expires_at: string | null } | undefined;
+    if (!branch) return notFound(reply, "Branch not found");
+    if (branch.temporary && (!branch.temporary_expires_at || branch.temporary_expires_at <= new Date().toISOString())) {
+      return notFound(reply, "Branch belongs to an expired temporary chat");
+    }
     const now = new Date().toISOString();
-    ctx.db
-      .prepare(
-        "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
-      )
-      .run(newId("draft"), userId, body.branchId, body.text, JSON.stringify(body.attachmentIds ?? []), now);
+    const write = ctx.db.transaction(() => {
+      // Re-check inside the transaction: a purge may race the write.
+      const live = ctx.db.prepare("SELECT 1 FROM branches WHERE id = ?").get(body.branchId);
+      if (!live) throw new Error("branch_deleted");
+      ctx.db
+        .prepare(
+          "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
+        )
+        .run(newId("draft"), userId, body.branchId, body.text, JSON.stringify(body.attachmentIds ?? []), now);
+    });
+    try {
+      write();
+    } catch {
+      return notFound(reply, "Branch was deleted before the draft could be saved");
+    }
     return { ok: true };
   });
 }

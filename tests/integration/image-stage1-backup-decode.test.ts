@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildServer, type ServerHandles } from "../../apps/server/src/main.js";
-import { createBackup, restoreBackup } from "../../apps/server/src/db/backup-service.js";
+import { createBackup, stageRestore } from "../../apps/server/src/db/backup-service.js";
 import { decodeAndValidateImage, encodeRgbaPng } from "../../apps/server/src/storage/images.js";
 
 describe("Stage 1: Image backup/restore, sharp decoding, EXIF orientation, and vision enforcement", () => {
@@ -124,17 +124,13 @@ describe("Stage 1: Image backup/restore, sharp decoding, EXIF orientation, and v
 
     // Restore into a completely fresh data dir with NO access to original blobs
     const restoredDataDir = join(dir, "restored-data");
-    const preRestoreHandles = await buildServer({
-      dataDir: restoredDataDir,
-      masterKeyPath: join(dir, "master.key"),
-      host: "127.0.0.1",
-      port: 0,
-      logLevel: "silent",
-    });
-    const rRes = await restoreBackup(preRestoreHandles.db, join(restoredDataDir, "noesis.db"), join(restoredDataDir, "storage"), backupDir);
-    await preRestoreHandles.app.close();
-    preRestoreHandles.db.close();
-    expect(rRes.ok).toBe(true);
+    mkdirSync(restoredDataDir, { recursive: true });
+    const staged = await stageRestore(backupDir, restoredDataDir);
+    expect(staged.ok).toBe(true);
+    if (staged.ok) {
+      rmSync(restoredDataDir, { recursive: true, force: true });
+      renameSync(staged.staged, restoredDataDir);
+    }
 
     // Boot a fresh server on restoredDataDir and fetch the authorized image bytes
     const restoredHandles = await buildServer({

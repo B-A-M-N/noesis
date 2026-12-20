@@ -721,6 +721,35 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 11,
+    up: (db) => {
+      // P0 B: drafts gain a real branch foreign key so deleting a branch,
+      // chat, project cascade or expired temporary chat removes its drafts
+      // automatically. Existing orphaned drafts (their branch no longer
+      // exists) are dropped: a purged conversation must not leave its unsent
+      // prompt in the live database or in a sanitized backup.
+      db.exec(`
+        CREATE TABLE drafts_rebuilt (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+          text TEXT NOT NULL,
+          attachment_ids_json TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, branch_id)
+        );
+        INSERT INTO drafts_rebuilt (id, user_id, branch_id, text, attachment_ids_json, updated_at)
+          SELECT d.id, d.user_id, d.branch_id, d.text, d.attachment_ids_json, d.updated_at
+          FROM drafts d
+          WHERE EXISTS (SELECT 1 FROM branches b WHERE b.id = d.branch_id);
+        DROP TABLE drafts;
+        ALTER TABLE drafts_rebuilt RENAME TO drafts;
+        CREATE INDEX IF NOT EXISTS idx_drafts_branch ON drafts(branch_id);
+        DELETE FROM drafts WHERE branch_id NOT IN (SELECT id FROM branches);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

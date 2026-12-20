@@ -60,6 +60,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerSourcesAndMcpRoutes(app, ctx);
   registerMcpRoutes(app, ctx);
   registerDocumentRoutes(app, ctx);
-  registerProjectAndMemoryRoutes(app, ctx);
+  registerProjectAndMemoryRoutes(app, ctx, repo);
   registerImageRoutes(app, ctx, repo, currentUser);
 }

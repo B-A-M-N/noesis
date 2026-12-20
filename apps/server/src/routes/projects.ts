@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { CreateProjectRequest, MemoryRequest, PinRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
 import { validate, notFound, unprocessable } from "./http.js";
 
@@ -26,7 +27,8 @@ const UpdateMemoryRequest = z.object({
 /** Projects, Memories, and Pins routes (§3.4, §3.5, §5). */
 export function registerProjectAndMemoryRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db">,
+  ctx: Pick<ServerContext, "db" | "cancelRun">,
+  repo: Repository,
 ): void {
   // --- Projects ---
 
@@ -129,8 +131,17 @@ export function registerProjectAndMemoryRoutes(
       if (deleteChats) {
         const chats = ctx.db.prepare("SELECT id FROM chats WHERE project_id = ?").all(id) as Array<{ id: string }>;
         for (const c of chats) {
-          ctx.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(c.id);
-          ctx.db.prepare("DELETE FROM chats WHERE id = ?").run(c.id);
+          // Cancel active work through the worker, then the ONE deletion
+          // path (shared with explicit delete and TTL expiry).
+          for (const run of ctx.db
+            .prepare("SELECT id, state, state_version FROM runs WHERE chat_id = ?")
+            .all(c.id) as Array<{ id: string; state: string; state_version: number }>) {
+            if (["queued", "running", "pausing", "paused", "waiting_input"].includes(run.state)) {
+              ctx.db.prepare("UPDATE runs SET state = 'cancelled', state_version = state_version + 1, error = 'project deleted' WHERE id = ? AND state_version = ?").run(run.id, run.state_version);
+              ctx.cancelRun(run.id);
+            }
+          }
+          repo.conversations.deleteChat(c.id);
         }
       } else {
         // Detach chats safely so history survives project deletion.

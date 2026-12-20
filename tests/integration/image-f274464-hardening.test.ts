@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, renameSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { buildServer, type ServerHandles } from "../../apps/server/src/main.js";
-import { createBackup, restoreBackup } from "../../apps/server/src/db/backup-service.js";
+import { createBackup, stageRestore } from "../../apps/server/src/db/backup-service.js";
 import { Repository } from "../../apps/server/src/db/repository.js";
 import { waitForImageRun } from "../../apps/server/src/runs/execute-image.js";
 
@@ -509,28 +509,21 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
     const bRes = await createBackup(handles.db, join(tmp, "data"), backupDir);
     expect(bRes.ok).toBe(true);
     const Database = require("better-sqlite3") as typeof import("better-sqlite3");
-    const restoreHandles = await buildServer({
-      dataDir: restoreDir,
-      masterKeyPath: join(tmp, "master.key"),
-      logLevel: "silent",
-    });
+    mkdirSync(restoreDir, { recursive: true });
+    const staged = await stageRestore(backupDir, restoreDir);
+    expect(staged.ok).toBe(true);
+    if (staged.ok) {
+      rmSync(restoreDir, { recursive: true, force: true });
+      renameSync(staged.staged, restoreDir);
+    }
     try {
-      const rRes = await restoreBackup(
-        restoreHandles.db,
-        join(restoreDir, "noesis.db"),
-        join(restoreDir, "blobs"),
-        backupDir,
-      );
-      expect(rRes.ok).toBe(true);
       const rDb = new Database(join(restoreDir, "noesis.db"), { readonly: true });
       const restoredAssetIds = (rDb.prepare("SELECT id FROM image_assets").all() as Array<{ id: string }>).map((x) => x.id);
       rDb.close();
       expect(restoredAssetIds).toContain(permGen.json["assetId"]);
       expect(restoredAssetIds).not.toContain(tempGen.json["assetId"]);
     } finally {
-      await restoreHandles.worker.stopAndDrain();
-      await restoreHandles.app.close();
-      restoreHandles.db.close();
+      // no server process owns the restored directory
     }
 
     // Expiry purge deletes temporary chat + cascaded image asset; direct fetch returns 404

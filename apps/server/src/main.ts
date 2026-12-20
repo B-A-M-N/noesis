@@ -14,7 +14,7 @@ import { SourceService, McpClientManager } from "@noesis/sources";
 import { Repository } from "./db/repository.js";
 import { hydrateSources } from "./db/source-store.js";
 import { registerApiRoutes } from "./routes.js";
-import { createBackup, restoreBackup } from "./db/backup-service.js";
+import { createBackup } from "./db/backup-service.js";
 import { RunWorker } from "./worker.js";
 import type { ServerContext } from "./context.js";
 
@@ -173,8 +173,16 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     backup: async (path) => {
       return createBackup(db, config.dataDir, path);
     },
-    restore: async (path) => {
-      return restoreBackup(db, dbPath, join(config.dataDir, "storage"), path);
+    restore: async () => {
+      // Live replacement while this process serves the database is retired:
+      // a restored file behind an open handle splits history and lets the old
+      // process keep serving stale data. Restore is an offline operator
+      // action via the CLI into an empty target.
+      return {
+        ok: false,
+        message:
+          "Live restore is unavailable while the server is running. Stop the server, then run: pnpm restore --path <backup> --data-dir <empty target dir>",
+      };
     },
   };
 

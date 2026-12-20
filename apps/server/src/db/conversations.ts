@@ -105,9 +105,28 @@ export class ConversationStore {
     this.db.prepare(`UPDATE chats SET ${fields.join(", ")} WHERE id = ?`).run(...values);
   }
 
+  /**
+   * The ONE deletion path for explicit delete, project cascade and TTL
+   * expiry. Transactionally clears dependent rows the schema cannot cascade
+   * (pins scoped to the chat, chat-scope memories, usage ledger rows whose
+   * runs belong to the chat, FTS), then deletes the chat — the FK graph
+   * cascades branches, messages, runs/attempts/steps/events, attachments,
+   * documents, sources, questions, claims, decisions and now drafts.
+   * Callers cancel active runs through the worker BEFORE calling this.
+   */
   deleteChat(id: string): void {
-    this.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(id);
-    this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM message_fts WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(id);
+      this.db.prepare("DELETE FROM pins WHERE scope = 'chat' AND scope_id = ?").run(id);
+      this.db
+        .prepare("DELETE FROM memories WHERE scope = 'chat' AND scope_id = ?")
+        .run(id);
+      this.db
+        .prepare("DELETE FROM usage_ledger WHERE run_id IN (SELECT id FROM runs WHERE chat_id = ?)")
+        .run(id);
+      this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
+    });
+    tx();
   }
 
   appendMessageAtHead(input: {
