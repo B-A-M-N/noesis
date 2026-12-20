@@ -172,6 +172,10 @@ export default function App() {
           if (stateRef.current.activeChatId !== cid) return;
           const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
           if (bid && stateRef.current.activeBranchId !== bid) return;
+          // Keep the authoritative head current after each terminal (§search-send):
+          // the branch head advanced with the just-finished reply, and the next
+          // submission must expect THAT head, not the one before the run.
+          headRef.current = { branchId: resolvedBranch, headMessageId: res.headMessageId ?? null };
           setState((s) => ({
             ...s,
             branches: res.branches,
@@ -366,6 +370,9 @@ export default function App() {
       state.activeBranchId != null && headRef.current.branchId === state.activeBranchId
         ? headRef.current.headMessageId
         : null,
+    recordBranchHead: useCallback((branchId: string | null, headMessageId: string | null) => {
+      headRef.current = { branchId, headMessageId };
+    }, []),
     hasConnection,
     selectedModelRow,
     pickedSourceIds,

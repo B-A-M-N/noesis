@@ -23,6 +23,8 @@ export interface TurnActionsDeps {
    * chats where the server resolves the head itself.
    */
   branchHeadMessageId: string | null;
+  /** Record the branch's new head after an accepted turn (§search-send). */
+  recordBranchHead: (branchId: string | null, headMessageId: string | null) => void;
   hasConnection: boolean;
   selectedModelRow: ModelCatalogRow | null;
   pickedSourceIds: string[];
@@ -83,6 +85,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
     runStateVersion,
     messages,
     branchHeadMessageId,
+    recordBranchHead,
     hasConnection,
     selectedModelRow,
     pickedSourceIds,
@@ -183,6 +186,11 @@ export function useTurnActions(deps: TurnActionsDeps) {
           idempotencyKey: payload.idempotencyKey,
         });
         lazyChatRef.current = null;
+        // The accepted turn already appended the user message: the branch
+        // head is NOW res.headMessageId (§search-send). Recording it here
+        // keeps the next submission's expectation current without waiting
+        // for the terminal reconcile (which races a quick follow-up send).
+        recordBranchHead(res.branchId ?? targetBranchId, res.headMessageId ?? null);
         void refreshChats();
         if (!nav.isCurrent(submitToken)) {
           // §2.3: stale response is harmless — do not patch the current view,
