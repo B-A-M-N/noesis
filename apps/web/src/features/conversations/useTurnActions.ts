@@ -16,6 +16,13 @@ export interface TurnActionsDeps {
   activeRunId: string | null;
   runStateVersion: number;
   messages: Message[];
+  /**
+   * Authoritative branch head for submissions (§search-send): the branch's
+   * real head from the last chat read — NOT the last displayed message,
+   * which is the search hit while an anchor view is open. Null on fresh
+   * chats where the server resolves the head itself.
+   */
+  branchHeadMessageId: string | null;
   hasConnection: boolean;
   selectedModelRow: ModelCatalogRow | null;
   pickedSourceIds: string[];
@@ -75,6 +82,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
     activeRunId,
     runStateVersion,
     messages,
+    branchHeadMessageId,
     hasConnection,
     selectedModelRow,
     pickedSourceIds,
@@ -144,7 +152,11 @@ export function useTurnActions(deps: TurnActionsDeps) {
       }
 
       try {
-        const head = messages.length > 0 ? messages[messages.length - 1]!.id : null;
+        // §search-send: submit against the branch's authoritative head, not
+        // the last DISPLAYED message (the search hit while an anchor view is
+        // open). The server's stale-head check stays strict; this keeps the
+        // client's expectation honest about which head it is continuing.
+        const head = branchHeadMessageId ?? (messages.length > 0 ? messages[messages.length - 1]!.id : null);
         const hasCropSelections = pendingImageSelections.length > 0;
         const effectiveAttachmentIds = computeEffectiveAttachmentIds(payload.attachmentIds);
         const res = await api.submitTurn(targetChatId, {

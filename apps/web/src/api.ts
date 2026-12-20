@@ -133,6 +133,8 @@ export interface ChatDetailResponse {
   headMessageId?: string | null;
   branchModelRefId?: string | null;
   activeRun?: ActiveRunDescriptor | null;
+  /** Present when the read was anchored to a search hit rather than the head. */
+  anchorMessageId?: string | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
 export interface TurnResponse {

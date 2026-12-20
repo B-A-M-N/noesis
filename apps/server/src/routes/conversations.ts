@@ -87,20 +87,90 @@ export function registerConversationRoutes(
     // must open on ITS neighborhood, not the latest page. The hit must be a
     // member of the requested branch's ancestry — forks get their own read.
     const aroundMessageId = (request.query as { aroundMessageId?: string }).aroundMessageId;
+    // Shared branch metadata (§search-send): the REAL current head, recorded
+    // provider selection and active run belong to the branch, not the
+    // visible page. Both the latest-page read and the search-hit anchor
+    // view resolve them identically, so continuing from an old hit uses the
+    // authoritative head and model instead of the hit message.
+    const resolveBranchMeta = (branchId: string, visibleMessages: Array<{ id: string; role: string; settings_json: string | null }>) => {
+      const branch = repo.conversations.getBranch(branchId);
+      const headMessageId = branch?.head_message_id ?? null;
+      const liveRunRow = ctx.db.prepare(
+        `SELECT id, assistant_message_id, state, state_version
+         FROM runs
+         WHERE chat_id = ?
+           AND branch_id = ?
+           AND parent_run_id IS NULL
+           AND assistant_message_id IS NOT NULL
+           AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      ).get(id, branchId) as
+        | { id: string; assistant_message_id: string | null; state: string; state_version: number }
+        | undefined;
+      const visibleIds = new Set(visibleMessages.map((m) => m.id));
+      const activeRun =
+        liveRunRow && liveRunRow.assistant_message_id && visibleIds.has(liveRunRow.assistant_message_id)
+          ? {
+              runId: liveRunRow.id,
+              messageId: liveRunRow.assistant_message_id,
+              state: liveRunRow.state,
+              stateVersion: liveRunRow.state_version,
+            }
+          : null;
+      // Provider selection recorded on the branch's assistant messages,
+      // resolved from the branch's own rows — NOT the visible page: the
+      // recorded model belongs to the branch even when the anchor view
+      // shows an old neighborhood or a bounded latest page omitted it.
+      let branchModelRefId: string | null = null;
+      const settingsRows = ctx.db
+        .prepare(
+          `SELECT settings_json FROM messages
+           WHERE branch_id = ? AND role = 'assistant' AND settings_json IS NOT NULL
+           ORDER BY created_at DESC LIMIT 40`,
+        )
+        .all(branchId) as Array<{ settings_json: string }>;
+      for (const msg of settingsRows) {
+        try {
+          const parsed = JSON.parse(msg.settings_json) as { model?: unknown; connectionId?: unknown };
+          if (typeof parsed.model === "string" && typeof parsed.connectionId === "string") {
+            const row = ctx.db
+              .prepare(
+                `SELECT m.id FROM models m
+                 JOIN connections c ON c.id = m.connection_id
+                 WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0`,
+              )
+              .get(parsed.connectionId, parsed.model) as { id: string } | undefined;
+            if (row) {
+              branchModelRefId = row.id;
+              break;
+            }
+          }
+        } catch {
+          // ignore malformed settings_json
+        }
+      }
+      return { headMessageId, activeRun, branchModelRefId };
+    };
+
     if (aroundMessageId) {
       const hitBranch = repo.conversations.getMessage(aroundMessageId)?.branch_id;
       if (!hitBranch || hitBranch !== (query ?? chat.active_branch_id)) {
         return notFound(reply, "Search hit is not on this branch");
       }
       const page = repo.conversations.ancestorPage(hitBranch, 80, aroundMessageId);
+      const meta = resolveBranchMeta(
+        hitBranch,
+        page.messages.map((m) => ({ id: m.id, role: m.role, settings_json: m.settings_json ?? null })),
+      );
       return {
         chat,
         branches,
         messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
         activeBranchId: hitBranch,
-        headMessageId: repo.conversations.getBranch(hitBranch)?.head_message_id ?? null,
-        activeRun: null,
-        branchModelRefId: null,
+        headMessageId: meta.headMessageId,
+        activeRun: meta.activeRun,
+        branchModelRefId: meta.branchModelRefId,
         historyTruncated: page.truncated,
         oldestMessageId: page.messages[0]?.id ?? null,
         anchorMessageId: aroundMessageId,
@@ -116,60 +186,18 @@ export function registerConversationRoutes(
         // and can be fetched by walking parents from the oldest returned row.
         const page = repo.conversations.ancestorPage(resolvedBranchId, 80);
         const path = page.messages;
-        const pathMessageIds = new Set(path.map((m) => m.id));
-        const liveRunRow = ctx.db.prepare(
-          `SELECT id, assistant_message_id, state, state_version
-           FROM runs
-           WHERE chat_id = ?
-             AND branch_id = ?
-             AND parent_run_id IS NULL
-             AND assistant_message_id IS NOT NULL
-             AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
-           ORDER BY created_at DESC
-           LIMIT 1`,
-        ).get(id, resolvedBranchId) as
-          | { id: string; assistant_message_id: string | null; state: string; state_version: number }
-          | undefined;
-        const activeRun =
-          liveRunRow && liveRunRow.assistant_message_id && pathMessageIds.has(liveRunRow.assistant_message_id)
-            ? {
-                runId: liveRunRow.id,
-                messageId: liveRunRow.assistant_message_id,
-                state: liveRunRow.state,
-                stateVersion: liveRunRow.state_version,
-              }
-            : null;
-        let branchModelRefId: string | null = null;
-        for (let i = path.length - 1; i >= 0; i--) {
-          const msg = path[i]!;
-          if (msg.role !== "assistant" || !msg.settings_json) continue;
-          try {
-            const parsed = JSON.parse(msg.settings_json) as { model?: unknown; connectionId?: unknown };
-            if (typeof parsed.model === "string" && typeof parsed.connectionId === "string") {
-              const row = ctx.db
-                .prepare(
-                  `SELECT m.id FROM models m
-                   JOIN connections c ON c.id = m.connection_id
-                   WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0`,
-                )
-                .get(parsed.connectionId, parsed.model) as { id: string } | undefined;
-              if (row) {
-                branchModelRefId = row.id;
-                break;
-              }
-            }
-          } catch {
-            // ignore malformed settings_json
-          }
-        }
+        const meta = resolveBranchMeta(
+          resolvedBranchId,
+          path.map((m) => ({ id: m.id, role: m.role, settings_json: m.settings_json ?? null })),
+        );
         return {
           chat,
           branches,
           messages: path.map((m) => toMessageDTO(m, ctx.db)),
           activeBranchId: resolvedBranchId,
-          headMessageId: branch.head_message_id,
-          activeRun,
-          branchModelRefId,
+          headMessageId: meta.headMessageId,
+          activeRun: meta.activeRun,
+          branchModelRefId: meta.branchModelRefId,
           // Bounded-page contract: true means older ancestors exist beyond
           // this page and can be backfilled from the oldest returned row.
           historyTruncated: page.truncated,

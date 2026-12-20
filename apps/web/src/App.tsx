@@ -36,6 +36,8 @@ interface AppState {
   activeBranchModelRefId: string | null;
   branches: BranchRow[];
   messages: Message[];
+  /** Search-hit anchor: present while viewing an older neighborhood (§search-send). */
+  anchorMessageId: string | null;
   streamingMessageId: string | null;
   streamingText: string;
   activeRunId: string | null;
@@ -68,6 +70,7 @@ export default function App() {
     activeBranchModelRefId: null,
     branches: [],
     messages: [],
+    anchorMessageId: null,
     streamingMessageId: null,
     streamingText: "",
     activeRunId: null,
@@ -93,6 +96,11 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const lazyChatRef = useRef<{ chatId: string; branchId: string | null } | null>(null);
+  // §search-send: the branch's authoritative head from the most recent read
+  // (headMessageId + branch identity), kept in a ref so submissions use the
+  // REAL head even when the visible page is an older search-hit anchor.
+  // Cleared when the read's branch differs from the active one.
+  const headRef = useRef<{ branchId: string | null; headMessageId: string | null }>({ branchId: null, headMessageId: null });
 
   const { theme, cycleTheme } = useTheme();
 
@@ -213,6 +221,9 @@ export default function App() {
         // resolving late must not revert a selection made after page load).
         const hadPickAtLoadStart = pickAtStartRef.current;
         if (branchChanged && res.branchModelRefId && hadPickAtLoadStart) clearDeliberateModel();
+        // Track the authoritative head for submissions (§search-send): the
+        // branch's real head from THIS read, independent of the visible page.
+        headRef.current = { branchId: resolvedBranch, headMessageId: res.headMessageId ?? null };
         setState((s) => !nav.isCurrent(token) ? s : ({
           ...s,
           activeProjectId: resolvedProjectId,
@@ -221,6 +232,7 @@ export default function App() {
           activeBranchModelRefId: res.branchModelRefId ?? null,
           branches: res.branches,
           messages: res.messages,
+          anchorMessageId: res.anchorMessageId ?? null,
           streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
           activeRunId: res.activeRun?.runId ?? null,
@@ -350,6 +362,10 @@ export default function App() {
     activeRunId: state.activeRunId,
     runStateVersion: state.runStateVersion,
     messages: state.messages,
+    branchHeadMessageId:
+      state.activeBranchId != null && headRef.current.branchId === state.activeBranchId
+        ? headRef.current.headMessageId
+        : null,
     hasConnection,
     selectedModelRow,
     pickedSourceIds,
