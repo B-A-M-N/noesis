@@ -868,6 +868,27 @@ export const MIGRATIONS: Migration[] = [
       ).run();
     },
   },
+  {
+    // v16 (acceptance round 3 §append): section-level claim edges so an
+    // ordinary editorial edit carries each preserved section's evidence
+    // forward individually instead of dropping the whole document's
+    // provenance when any part changes. The publisher seeds the base
+    // revision's section→claim rows; the revision writer copies per section.
+    version: 16,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS section_claims (
+          version_id TEXT NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+          section_id TEXT NOT NULL,
+          claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          PRIMARY KEY (version_id, section_id, claim_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_section_claims_version ON section_claims(version_id);
+        CREATE INDEX IF NOT EXISTS idx_section_claims_claim ON section_claims(claim_id);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

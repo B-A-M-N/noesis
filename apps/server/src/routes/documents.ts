@@ -156,33 +156,80 @@ export function registerDocumentRoutes(
           body.changeSummary ?? null,
           now,
         );
-      // Provenance (§4): a user revision inherits the producing version's
-      // claim edges when the section content it covers is unchanged. The
-      // claim mapping is version-level (same granularity the save path
-      // writes), so edges carry over only when the section set is
-      // byte-identical; any changed section leaves the new revision without
-      // inherited evidence until revalidated — never silently claimed.
+      // Provenance (§append): per-section evidence carry-forward. Each
+      // UNCHANGED section keeps its own claims; a changed or newly added
+      // section inherits nothing until revalidated — never silently claimed.
+      // Stable section IDs come from the model publisher (or are matched by
+      // title when the client preserved them); legacy revisions without
+      // section rows fall back to the document-level dependency copy only
+      // when the ENTIRE document is unchanged.
       const priorVersionId = ctx.db
         .prepare("SELECT id FROM document_versions WHERE document_id = ? AND revision = ?")
         .get(id, body.baseRevision) as { id: string } | undefined;
       if (priorVersionId) {
         const priorSections = JSON.parse(
           (ctx.db.prepare("SELECT sections_json FROM document_versions WHERE id = ?").get(priorVersionId.id) as { sections_json: string }).sections_json,
-        ) as Array<{ title?: string; text?: string }>;
-        // Canonical compare (title+text), robust to key order or extra
-        // client-provided fields.
-        const canon = (s: Array<{ title?: string; text?: string }>) =>
-          JSON.stringify(s.map((x) => [x.title ?? null, x.text ?? null]));
-        const unchanged = canon(body.sections as Array<{ title?: string; text?: string }>) === canon(priorSections);
-        if (unchanged) {
-          for (const edge of ctx.db
-            .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
-            .all(priorVersionId.id) as Array<{ claim_id: string }>) {
+        ) as Array<{ id?: string; title?: string; text?: string }>;
+        const canonSection = (s: { title?: string; text?: string }) => JSON.stringify([s.title ?? null, s.text ?? null]);
+        const priorById = new Map(priorSections.filter((s) => s.id).map((s) => [s.id as string, s]));
+        const priorByCanon = new Map(priorSections.map((s) => [canonSection(s), s]));
+        // Build the section→claim map for the prior version: prefer seeded
+        // section rows (migration 16 publisher); fall back to deriving them
+        // from the version-level dependency edges by claim statement.
+        const seeded = ctx.db
+          .prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?")
+          .all(priorVersionId.id) as Array<{ section_id: string; claim_id: string; relation: string }>;
+        let sectionEdges = seeded;
+        if (seeded.length === 0) {
+          const versionClaims = ctx.db
+            .prepare(
+              `SELECT c.id AS claim_id, c.statement, ce.relation FROM dependencies d
+               JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
+               LEFT JOIN claim_evidence ce ON ce.claim_id = c.id
+               WHERE d.from_id = ?`,
+            )
+            .all(priorVersionId.id) as Array<{ claim_id: string; statement: string; relation: string | null }>;
+          sectionEdges = versionClaims.flatMap((c) => {
+            const sec = priorSections.find((s) => (s.text ?? "").includes(c.statement));
+            return sec?.id ? [{ section_id: sec.id, claim_id: c.claim_id, relation: c.relation ?? "supports" }] : [];
+          });
+        }
+        const copiedClaims = new Set<string>();
+        for (const sec of body.sections as Array<{ id?: string; title?: string; text?: string }>) {
+          const prior = (sec.id ? priorById.get(sec.id) : undefined) ?? priorByCanon.get(canonSection(sec));
+          if (!prior || canonSection(prior) !== canonSection(sec)) continue;
+          // Unchanged section: copy its own claims.
+          const secId = prior.id ?? sec.id;
+          for (const edge of sectionEdges.filter((e) => e.section_id === secId)) {
+            ctx.db
+              .prepare("INSERT OR IGNORE INTO section_claims (version_id, section_id, claim_id, relation) VALUES (?, ?, ?, ?)")
+              .run(newVersionId, secId!, edge.claim_id, edge.relation);
+            copiedClaims.add(edge.claim_id);
+          }
+        }
+        // Document-level dependency edges: carry forward the claims still
+        // referenced by any preserved section (export reads these). Legacy
+        // document-wide references remain when no finer attribution exists.
+        if (sectionEdges.length > 0) {
+          for (const claimId of copiedClaims) {
             ctx.db
               .prepare(
                 "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
               )
-              .run(newId("dep"), newVersionId, edge.claim_id, now);
+              .run(newId("dep"), newVersionId, claimId, now);
+          }
+        } else {
+          const wholeCanon = (s: Array<{ title?: string; text?: string }>) => JSON.stringify(s.map((x) => [x.title ?? null, x.text ?? null]));
+          if (wholeCanon(body.sections as Array<{ title?: string; text?: string }>) === wholeCanon(priorSections)) {
+            for (const edge of ctx.db
+              .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
+              .all(priorVersionId.id) as Array<{ claim_id: string }>) {
+              ctx.db
+                .prepare(
+                  "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
+                )
+                .run(newId("dep"), newVersionId, edge.claim_id, now);
+            }
           }
         }
       }
@@ -232,7 +279,15 @@ export function registerDocumentRoutes(
         );
       // Restored evidence (audit restore-links): the new revision carries the
       // TARGET revision's own dependency set — identical sections must keep
-      // the evidence that originally substantiated them.
+      // the evidence that originally substantiated them. Section-level rows
+      // copy too, so per-section attribution survives restore (§append).
+      for (const edge of ctx.db
+        .prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?")
+        .all(target.id) as Array<{ section_id: string; claim_id: string; relation: string }>) {
+        ctx.db
+          .prepare("INSERT OR IGNORE INTO section_claims (version_id, section_id, claim_id, relation) VALUES (?, ?, ?, ?)")
+          .run(newVersionId, edge.section_id, edge.claim_id, edge.relation);
+      }
       for (const edge of ctx.db
         .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
         .all(target.id) as Array<{ claim_id: string }>) {
