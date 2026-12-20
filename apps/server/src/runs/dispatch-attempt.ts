@@ -266,9 +266,12 @@ export function reserveModelAttempt(
         .get(ownerRow.id, dayStart.toISOString()) as { n: number };
       const inFlightAll = db
         .prepare(
-          `SELECT COALESCE(SUM(reserved_input_tokens + reserved_output_tokens), 0) AS n FROM attempts
-           WHERE state IN ('reserved','dispatched','uncertain')
-              OR (state = 'received' AND usage_json IS NULL)`,
+          `SELECT
+             (SELECT COALESCE(SUM(reserved_input_tokens + reserved_output_tokens), 0) FROM attempts
+              WHERE state IN ('reserved','dispatched','uncertain')
+                 OR (state = 'received' AND usage_json IS NULL))
+           + (SELECT COALESCE(SUM(reserved_total_tokens), 0) FROM usage_ledger
+              WHERE state = 'hold') AS n`,
         )
         .get() as { n: number };
       const projected = settled.n + inFlightAll.n + estIn + allowedOutput;
@@ -302,6 +305,17 @@ export function reserveModelAttempt(
          reserved_output_tokens, reserved_input_tokens
        ) VALUES (?, ?, ?, 'reserved', 'model_call', NULL, 0, ?, NULL, NULL, 'unknown', ?, ?)`,
     ).run(attemptId, params.executingRunId, rootRunId, nowIso, allowedOutput, estIn);
+
+    // Durable accounting (audit holds): every reservation opens an
+    // owner-scoped ledger hold that survives chat deletion (usage_ledger has
+    // no FK to runs). Closed at settlement (usage-reported) or reconciled as
+    // a lasting hold when usage never arrives.
+    if (ownerRow) {
+      db.prepare(
+        `INSERT INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at)
+         VALUES (?, ?, ?, ?, 'hold', ?)`,
+      ).run("ledger-" + attemptId, ownerRow.id, attemptId, estIn + allowedOutput, nowIso);
+    }
 
     consumed.modelCalls += 1;
     db.prepare("UPDATE runs SET consumed_json = ? WHERE id = ?").run(JSON.stringify(consumed), rootRunId);
@@ -343,6 +357,11 @@ export function cancelPreDispatchAttempt(db: Database.Database, attemptId: strin
       .get(attemptId) as { run_id: string; root_run_id: string | null; state: string } | undefined;
     if (!row || row.state !== "reserved") return false;
     db.prepare("UPDATE attempts SET state = 'cancelled' WHERE id = ?").run(attemptId);
+    // Refund: an unsent reservation releases its ledger hold too.
+    db.prepare("UPDATE usage_ledger SET state = 'cancelled', resolved_at = ?, reason = 'pre-dispatch-refund' WHERE attempt_id = ?").run(
+      new Date().toISOString(),
+      attemptId,
+    );
     const rootId = row.root_run_id ?? row.run_id;
     const root = db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(rootId) as { consumed_json: string } | undefined;
     if (root) {
@@ -396,6 +415,25 @@ export function settleAttemptReceipt(
       costStatus,
       params.attemptId,
     );
+
+    // Durable accounting (audit holds): reconcile this attempt's ledger
+    // hold. With reported usage, close the hold as a settled (zero-reserve)
+    // row — the real charge lands in recordUsage below. Without usage the
+    // hold stays OPEN with the reserved amounts; deleting the run/chat can
+    // never erase it (unique attempt_id keeps reconciliation single).
+    if (params.usage) {
+      db.prepare(
+        `UPDATE usage_ledger SET state = 'settled', resolved_at = ?, reason = 'usage-reported',
+           settled_total_tokens = 0, reserved_total_tokens = 0 WHERE attempt_id = ?`,
+      ).run(nowIso, params.attemptId);
+    } else {
+      db.prepare(
+        `UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = 'usage-missing-at-settlement',
+           reserved_total_tokens = MAX(COALESCE(reserved_total_tokens, 0),
+             (SELECT COALESCE(reserved_input_tokens + reserved_output_tokens, 0) FROM attempts WHERE id = ?))
+         WHERE attempt_id = ?`,
+      ).run(params.attemptId, params.attemptId);
+    }
 
     if (params.usage) {
       const inputTokens = params.usage.inputTokens ?? 0;

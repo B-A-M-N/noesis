@@ -765,6 +765,32 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 13,
+    up: (db) => {
+      // Durable accounting independent of chat retention (audit holds, P0 5):
+      // an unpriced hold (attempt received, usage never reported) currently
+      // cascades away when the run or chat is deleted, so the daily cap can
+      // be bypassed by deleting the conversation. The existing usage_ledger
+      // is already run-independent (run_id nullable); give it a UNIQUE
+      // attempt identity and migrate every OPEN attempt (usage unknown) into
+      // it exactly once. Attempt settlement reconciles the ledger row.
+      db.exec(`
+        ALTER TABLE usage_ledger ADD COLUMN attempt_id TEXT;
+        ALTER TABLE usage_ledger ADD COLUMN state TEXT;
+        ALTER TABLE usage_ledger ADD COLUMN reserved_total_tokens INTEGER;
+        ALTER TABLE usage_ledger ADD COLUMN settled_total_tokens INTEGER;
+        ALTER TABLE usage_ledger ADD COLUMN resolved_at TEXT;
+        ALTER TABLE usage_ledger ADD COLUMN reason TEXT;
+        CREATE UNIQUE INDEX idx_ledger_attempt ON usage_ledger(attempt_id);
+        INSERT OR IGNORE INTO usage_ledger (id, user_id, attempt_id, state, recorded_at)
+          SELECT 'ledger-' || a.id, (SELECT id FROM users ORDER BY created_at ASC LIMIT 1), a.id, 'hold', a.created_at
+          FROM attempts a
+          WHERE a.usage_json IS NULL
+            AND a.state IN ('reserved', 'dispatched', 'received', 'dispatch_uncertain');
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */
