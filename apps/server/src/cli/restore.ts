@@ -18,8 +18,8 @@
 
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { renameSync, rmSync } from "node:fs";
-import { stageRestore } from "../db/backup-service.js";
+import { rmSync } from "node:fs";
+import { publishRestore, stageRestore } from "../db/backup-service.js";
 
 function arg(name: string): string | null {
   const i = process.argv.indexOf(`--${name}`);
@@ -43,7 +43,7 @@ if (existsSync(dataDirArg)) {
   let entries: string[] = [];
   try {
     entries = readdirSync(dataDirArg);
-  } catch (err) {
+  } catch {
     console.error(`[noesis] REFUSING: restore target is not readable: ${dataDirArg}`);
     process.exit(1);
   }
@@ -64,15 +64,20 @@ if (!staged.ok) {
   process.exit(1);
 }
 
-// Publish: the staged, migrated, rechecked tree becomes the target. The
-// freshly created empty target holds no data, so the rename is safe; a
-// failure keeps the last good dataset and the backup untouched.
-try {
-  rmSync(dataDirArg, { recursive: true, force: true });
-  renameSync(staged.staged, dataDirArg);
-} catch (err) {
-  console.error(`[noesis] restore FAILED during publish; backup untouched: ${String(err)}`);
-  rmSync(staged.staged, { recursive: true, force: true });
+// Publish: the staged, migrated, rechecked tree becomes the target via the
+// shared publishRestore gate. NO recursive delete of the target exists — a
+// late occupancy (a file added while staging) refuses cleanly, preserves
+// that file and publishes no database (check 2: exit codes alone missed the
+// data loss).
+const published = publishRestore(staged.staged, dataDirArg);
+if (!published.ok) {
+  console.error(`[noesis] restore REFUSED: ${published.message}`);
+  // A refusal that leaves the staging tree (late occupancy detected before
+  // rename) must not leak scratch either: the target was NOT touched.
+  if (existsSync(staged.staged)) {
+    const unchanged = !existsSync(dataDirArg) || readdirSync(dataDirArg).length === 0;
+    if (unchanged) rmSync(staged.staged, { recursive: true, force: true });
+  }
   process.exit(1);
 }
 

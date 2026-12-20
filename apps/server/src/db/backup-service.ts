@@ -96,10 +96,22 @@ export async function sanitizeSnapshot(
     if (tempChatIds.length > 0) {
       const ph = tempChatIds.map(() => "?").join(",");
       const tx = snap.transaction(() => {
-        // usage_ledger.run_id is a plain reference (no FK), so its rows must
-        // be removed explicitly before the chats go. drafts.key is branch_id.
+        // ONE deletion policy for live and snapshot data: the snapshot must
+        // discard exactly what live deleteChat discards (checks 4/5/6).
+        // Branch pins resolve while the parent chat still exists.
         snap
-          .prepare(`DELETE FROM usage_ledger WHERE run_id IN (SELECT id FROM runs WHERE chat_id IN (${ph}))`)
+          .prepare(`DELETE FROM pins WHERE scope = 'branch' AND scope_id IN (SELECT id FROM branches WHERE chat_id IN (${ph}))`)
+          .run(...tempChatIds);
+        snap
+          .prepare(`DELETE FROM pins WHERE scope = 'chat' AND scope_id IN (${ph})`)
+          .run(...tempChatIds);
+        snap
+          .prepare(`DELETE FROM memories WHERE scope = 'chat' AND scope_id IN (${ph})`)
+          .run(...tempChatIds);
+        // Aggregate accounting is deliberately RETAINED (live parity): the
+        // ledger's run linkage detaches, rows and totals survive (check 6).
+        snap
+          .prepare(`UPDATE usage_ledger SET run_id = NULL WHERE run_id IN (SELECT id FROM runs WHERE chat_id IN (${ph}))`)
           .run(...tempChatIds);
         snap
           .prepare(`DELETE FROM drafts WHERE branch_id IN (SELECT id FROM branches WHERE chat_id IN (${ph}))`)
@@ -266,29 +278,40 @@ export async function createBackup(
     const finalDbHash = sha256File(snapshotPath);
     if (finalDbHash !== dbHashBefore) throw new Error("Snapshot changed during backup");
 
-    // Publish atomically. An occupied destination is a hard refusal — the
-    // probe showed a prior design renaming a directory holding unrelated
-    // synthetic files aside and deleting it. Only a previous backup of our
-    // own (manifest + database) may be replaced, and even that is retired
-    // under a sibling name first.
+    // Publish atomically. A mixed destination (valid backup + foreign
+    // entries like notes.txt) is REFUSED — a prior design silently replaced
+    // the directory and destroyed the note (check 1). Only a complete,
+    // verified prior generation may be replaced, it is retired first, and a
+    // failed publish rolls it back WITHOUT deleting it in the failure path
+    // (rollback failure preserves the retired generation and reports it).
     if (existsSync(destination)) {
-      const occupied = readdirSync(destination);
-      const looksLikeBackup =
-        occupied.includes("noesis.db") &&
-        occupied.includes("manifest.json");
-      if (!looksLikeBackup) {
-        return { ok: false, message: `Refusing backup: destination exists and is not a prior Noesis backup: ${destination}` };
+      const looksLikeUs = validatePriorGeneration(destination);
+      if (!looksLikeUs.ok) {
+        // A refusal must leave NO staging scratch behind (check 3): the
+        // throw path cleans up, but an early return would not.
+        rmSync(staging, { recursive: true, force: true });
+        return { ok: false, message: `Refusing backup: ${looksLikeUs.message}` };
       }
       const retired = `${destination}.retired-${process.pid}-${Date.now()}`;
       renameSync(destination, retired);
       try {
         renameSync(staging, destination);
       } catch (err) {
-        renameSync(retired, destination);
+        // Rollback failure must NOT delete the retired generation: report
+        // the recovery path instead of destroying the last good dataset.
+        try {
+          renameSync(retired, destination);
+        } catch (rollbackErr) {
+          return {
+            ok: false,
+            message: `Publish failed (${String(err)}) AND rollback failed (${String(rollbackErr)}); the previous generation is preserved at ${retired}. Restore it manually before retrying.`,
+          };
+        }
         throw err;
-      } finally {
-        rmSync(retired, { recursive: true, force: true });
       }
+      // Publish succeeded: the retired generation is now redundant. Removal
+      // happens ONLY here, never in a finally that a failure path shares.
+      rmSync(retired, { recursive: true, force: true });
     } else {
       renameSync(staging, destination);
     }
@@ -297,6 +320,51 @@ export async function createBackup(
     rmSync(staging, { recursive: true, force: true });
     return { ok: false, message: String(err) };
   }
+}
+
+/**
+ * A destination may only be replaced when it is EXACTLY a complete Noesis
+ * backup generation: managed entries only (noesis.db, manifest.json, blobs/
+ * with valid hex shards at depth 2), the verifier passing, and no unknown
+ * file at any depth. Unknown entries, links or unreadable paths refuse.
+ */
+function validatePriorGeneration(dir: string): { ok: true } | { ok: false; message: string } {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch (err) {
+    return { ok: false, message: `destination is not readable: ${String(err)}` };
+  }
+  const managed = new Set(["noesis.db", "manifest.json", "blobs"]);
+  for (const name of entries) {
+    if (!managed.has(name)) {
+      return { ok: false, message: `destination contains an unmanaged entry ("${name}"); a mixed directory is never replaced` };
+    }
+    const p = join(dir, name);
+    if (existsSync(p) && !statSync(p).isFile() && !statSync(p).isDirectory()) {
+      return { ok: false, message: `destination entry "${name}" is not a regular file or directory` };
+    }
+  }
+  if (!entries.includes("noesis.db") || !entries.includes("manifest.json")) {
+    return { ok: false, message: "destination lacks a complete prior backup (noesis.db + manifest.json)" };
+  }
+  const blobDir = join(dir, "blobs");
+  if (entries.includes("blobs")) {
+    if (!statSync(blobDir).isDirectory()) return { ok: false, message: "blobs is not a directory" };
+    for (const prefix of readdirSync(blobDir)) {
+      if (!/^[0-9a-f]{2}$/.test(prefix)) {
+        return { ok: false, message: `unexpected blob shard directory "${prefix}"` };
+      }
+      for (const shard of readdirSync(join(blobDir, prefix))) {
+        if (!/^[0-9a-f]{64}$/.test(shard)) {
+          return { ok: false, message: `unexpected blob shard entry "${prefix}/${shard}"` };
+        }
+      }
+    }
+  }
+  const verdict = verifyBackupDir(dir);
+  if (!verdict.ok) return { ok: false, message: `prior generation failed verification: ${verdict.message}` };
+  return { ok: true };
 }
 
 /** Supported backup manifest version. */
@@ -561,5 +629,36 @@ export async function stageRestore(
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
     return { ok: false, message: `Restore staging failed: ${String(err)}` };
+  }
+}
+
+/**
+ * Publish the staged, rechecked tree into the target. The target must be
+ * absent or empty; the rename happens DIRECTLY on the same filesystem and
+ * a late occupancy (a file added while staging, check 2) makes the rename
+ * fail on Linux where a nonempty directory cannot be replaced — the
+ * foreign file is preserved, no database is published, exit is nonzero.
+ * A pre-created EMPTY target still succeeds.
+ */
+export function publishRestore(stagedDir: string, targetDir: string): { ok: false; message: string } | { ok: true } {
+  if (existsSync(targetDir)) {
+    const entries = readdirSync(targetDir);
+    if (entries.length > 0) {
+      return {
+        ok: false,
+        message: `Refusing restore: target gained content during staging: ${targetDir}. Nothing was published; the target was not modified or deleted.`,
+      };
+    }
+  }
+  try {
+    // Direct rename onto the target: Linux refuses to replace a nonempty
+    // directory, so late occupancy fails here instead of destroying files.
+    renameSync(stagedDir, targetDir);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Refusing restore: publish failed without touching the target: ${String(err)}. If the target is occupied, remove the staged copy and retry into an empty target.`,
+    };
   }
 }

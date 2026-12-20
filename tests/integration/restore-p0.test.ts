@@ -64,18 +64,18 @@ beforeAll(async () => {
   cookie = boot.headers.get("set-cookie")?.split(";")[0] ?? "";
   const headers = { "content-type": "application/json", cookie };
   // Loopback provider + saved model so a real turn can complete.
-  const conn = (await (await fetch(`${baseUrl}/api/v1/connections`, {
+  const conn = (await fetch(`${baseUrl}/api/v1/connections`, {
     method: "POST",
     headers,
     body: JSON.stringify({ name: "restore-fixture", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["restore-model"], defaultModelId: "restore-model" }),
-  }).then((r) => r.json()))) as { connection: { id: string } };
-  const saved = (await (await fetch(`${baseUrl}/api/v1/connections/${conn.connection.id}/models`, {
+  }).then((r) => r.json())) as { connection: { id: string } };
+  const saved = (await fetch(`${baseUrl}/api/v1/connections/${conn.connection.id}/models`, {
     method: "POST",
     headers,
     body: JSON.stringify({ modelIds: ["restore-model"], defaultModelId: "restore-model" }),
-  }).then((r) => r.json()))) as { models: Array<{ id: string }> };
+  }).then((r) => r.json())) as { models: Array<{ id: string }> };
   // Populate: one permanent chat with a completed turn.
-  const chat = (await (await fetch(`${baseUrl}/api/v1/chats`, {
+  const chat = ((await fetch(`${baseUrl}/api/v1/chats`, {
     method: "POST",
     headers,
     body: JSON.stringify({ title: "restore-p0" }),
@@ -231,4 +231,106 @@ describe("P0 restore: offline CLI only, verified staging, retired live swap", ()
     const same = await stageRestore(backup, backup);
     expect(same.ok).toBe(false);
   });
+
+  // Probe kit b6f5f1e checks 1/2/3/7.
+  it("mixed prior backup (foreign note inside) is refused; note and generation preserved (check 1)", async () => {
+    const first = join(dir, "backup-gen1");
+    expect((await createBackup(handles.db, join(dir, "data"), first)).ok).toBe(true);
+    writeFileSync(join(first, "notes.txt"), "keep");
+    const second = await createBackup(handles.db, join(dir, "data"), first);
+    expect(second.ok).toBe(false);
+    expect(readFileSync(join(first, "notes.txt"), "utf8")).toBe("keep");
+    // The previous generation itself remains a valid backup.
+    expect(existsSync(join(first, "noesis.db"))).toBe(true);
+  });
+
+  it("refused backup leaves zero staging directories behind (check 3)", async () => {
+    const parent = join(dir, "refusal-parent");
+    mkdirSync(join(parent, "occupied"), { recursive: true });
+    writeFileSync(join(parent, "occupied", "marker"), "keep");
+    expect((await createBackup(handles.db, join(dir, "data"), join(parent, "occupied"))).ok).toBe(false);
+    const leftovers = readdirSyncSafe(parent).filter((n) => n.startsWith(".noesis-backup-"));
+    expect(leftovers).toEqual([]);
+    expect(readFileSync(join(parent, "occupied", "marker"), "utf8")).toBe("keep");
+  });
+
+  it("late occupancy during restore staging refuses with the file preserved and no database published (check 2)", async () => {
+    const backup = join(dir, "backup-late");
+    expect((await createBackup(handles.db, join(dir, "data"), backup)).ok).toBe(true);
+    const target = join(dir, "late-target");
+    mkdirSync(target);
+    // Deterministic before-publish barrier: stage first, then drop the file,
+    // then attempt publish through the shared gate.
+    const staged = await stageRestore(backup, target);
+    expect(staged.ok).toBe(true);
+    writeFileSync(join(target, "notes.txt"), "late addition");
+    const { publishRestore } = await import("../../apps/server/src/db/backup-service.js");
+    const published = publishRestore(staged.ok ? staged.staged : "", target);
+    expect(published.ok).toBe(false);
+    expect(readFileSync(join(target, "notes.txt"), "utf8")).toBe("late addition");
+    expect(existsSync(join(target, "noesis.db"))).toBe(false);
+    rmSync(staged.ok ? staged.staged : join(dir, "unused-staging"), { recursive: true, force: true });
+    // The end-to-end CLI path also refuses an occupied target.
+    const occupied = join(dir, "occupied-late");
+    mkdirSync(occupied);
+    writeFileSync(join(occupied, "notes.txt"), "keep");
+    const out = runCli(backup, occupied);
+    expect(out.status).not.toBe(0);
+    expect(readFileSync(join(occupied, "notes.txt"), "utf8")).toBe("keep");
+    expect(existsSync(join(occupied, "noesis.db"))).toBe(false);
+  });
+
+  it("legacy backup without completed setup state reconciles to bootstrapped, same owner, no new secret (check 7)", async () => {
+    const backup = join(dir, "backup-legacy");
+    expect((await createBackup(handles.db, join(dir, "data"), backup)).ok).toBe(true);
+    const restored = join(dir, "restored-legacy");
+    const out = runCli(backup, restored);
+    expect(out.status).toBe(0);
+    // Simulate the legacy writer: drop the completed setup_state row, as an
+    // older schema's snapshot would.
+    const Database = (await import("better-sqlite3")).default;
+    const legacy = new Database(join(backup, "noesis.db"));
+    legacy.prepare("DELETE FROM setup_state").run();
+    legacy.close();
+    // Re-create the backup dir from the mutated DB with a fresh manifest.
+    const { createHash } = await import("node:crypto");
+    const digest = createHash("sha256").update(readFileSync(join(backup, "noesis.db"))).digest("hex");
+    const manifest = JSON.parse(readFileSync(join(backup, "manifest.json"), "utf8")) as { databaseSha256?: string };
+    manifest.databaseSha256 = digest;
+    writeFileSync(join(backup, "manifest.json"), JSON.stringify(manifest));
+    const legacyRestored = join(dir, "restored-legacy2");
+    const out2 = runCli(backup, legacyRestored);
+    expect(out2.status).toBe(0);
+    // Startup against the restored dir must reconcile: one owner, setup
+    // complete, NO new setup-secret file, original login still 200.
+    const { buildServer } = await import("../../apps/server/src/main.js");
+    const boot2 = await buildServer({
+      dataDir: legacyRestored,
+      masterKeyPath: join(dir, "master.key"),
+      host: "127.0.0.1",
+      port: 0,
+      logLevel: "silent",
+    });
+    const url2 = await boot2.app.listen({ host: "127.0.0.1", port: 0 });
+    try {
+      const health = (await (await fetch(`${url2}/api/v1/health`)).json()) as { bootstrapped: boolean };
+      expect(health.bootstrapped).toBe(true);
+      expect(existsSync(join(legacyRestored, "setup-secret"))).toBe(false);
+      const owners = boot2.db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number };
+      expect(owners.n).toBe(1);
+      const login = await fetch(`${url2}/api/v1/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "correct horse battery staple" }) });
+      expect(login.status).toBe(200);
+    } finally {
+      await boot2.app.close();
+      boot2.db.close();
+    }
+  });
 });
+
+function readdirSyncSafe(p: string): string[] {
+  try {
+    return readdirSync(p);
+  } catch {
+    return [];
+  }
+}
