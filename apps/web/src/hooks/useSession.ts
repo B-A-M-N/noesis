@@ -16,6 +16,8 @@ export function useSession() {
   const [ownerSubagentsDefault, setOwnerSubagentsDefault] = useState(false);
   /** Canonical owner-wide Default reasoning ("" = Auto/inherit). */
   const [ownerDefaultEffort, setOwnerDefaultEffort] = useState<string>("");
+  const [ownerDefaultDetail, setOwnerDefaultDetail] = useState<string>("");
+  const [ownerSendOnEnter, setOwnerSendOnEnter] = useState<boolean>(false);
 
   const loadOwnerSettings = useCallback(async () => {
     try {
@@ -32,6 +34,11 @@ export function useSession() {
       }
       const rawEffort = res.settings?.["defaultEffort"];
       setOwnerDefaultEffort(typeof rawEffort === "string" ? rawEffort : "");
+      const rawDetail = res.settings?.["defaultDetail"];
+      setOwnerDefaultDetail(typeof rawDetail === "string" ? rawDetail : "");
+      // Boolean in the public contract (§6): the DB stores an integer, the
+      // settings route normalizes before responding.
+      setOwnerSendOnEnter(res.settings?.["sendOnEnter"] === true);
     } catch {
       // ignore if unauthenticated or malformed
     }
@@ -67,6 +74,8 @@ export function useSession() {
     reopenConnectScreen,
     ownerSubagentsDefault,
     ownerDefaultEffort,
+    ownerDefaultDetail,
+    ownerSendOnEnter,
     loadOwnerSettings,
   };
 }

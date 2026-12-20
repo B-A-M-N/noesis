@@ -14,6 +14,9 @@ const EFFORT_OPTIONS = [
 ];
 
 const DETAIL_OPTIONS = [
+  // value "" = untouched: inherits the saved default (§6). Picking Adaptive
+  // below is an explicit per-turn choice.
+  { value: "", label: "Default" },
   { value: "adaptive", label: "Adaptive" },
   { value: "brief", label: "Brief" },
   { value: "standard", label: "Standard" },
@@ -32,7 +35,10 @@ export interface ComposerControlsProps {
   onEffortChange: (v: string) => void;
   /** Owner-wide Default reasoning (canonical preference); shown on the "Default" trigger. */
   ownerDefaultEffort?: string | null;
-  detail: string;
+  /** Saved default detail shown in the inheritance hint (§6). */
+  ownerDefaultDetail?: string | null;
+  /** null/"" = inherits the saved default (§6). */
+  detail: string | null;
   onDetailChange: (v: string) => void;
   workScope: string;
   onWorkScopeChange: (v: string) => void;
@@ -54,6 +60,7 @@ export function ComposerControls({
   effort,
   onEffortChange,
   ownerDefaultEffort,
+  ownerDefaultDetail,
   detail,
   onDetailChange,
   workScope,
@@ -104,7 +111,7 @@ export function ComposerControls({
           </div>
           <div className="popover-row">
             <span className="popover-label">Response detail</span>
-            <select value={detail} onChange={(e) => onDetailChange(e.target.value)} aria-label="Response detail">
+            <select value={detail ?? ""} onChange={(e) => onDetailChange(e.target.value)} aria-label="Response detail">
               {DETAIL_OPTIONS.map((o) => (
                 <option key={o.value} value={o.value}>{o.label}</option>
               ))}
@@ -114,6 +121,11 @@ export function ComposerControls({
             <p style={{ fontSize: 12, margin: "8px 0 0" }}>
               Inherits the Default reasoning from Settings{ownerDefaultEffort ? ` (owner default: ${ownerDefaultEffort} — a chat or model preference may override it)` : " (no owner default saved; the provider's own behavior applies unless a chat or model preference is set)"}.
               A choice made here for one message still wins.
+            </p>
+          )}
+          {(detail ?? "") === "" && (
+            <p style={{ fontSize: 12, margin: "8px 0 0" }}>
+              Response detail inherits the saved owner default{ownerDefaultDetail ? ` (${ownerDefaultDetail})` : " (Adaptive when nothing is saved)"} until you pick one here.
             </p>
           )}
           <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "8px 0 0" }}>

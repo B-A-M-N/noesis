@@ -35,7 +35,7 @@ export function registerSettingsRoutes(
       ? {
           personalInstructions: row["personal_instructions"],
           defaultDetail: row["default_detail"],
-          sendOnEnter: row["send_on_enter"],
+          sendOnEnter: row["send_on_enter"] === 1 || row["send_on_enter"] === true,
           usageCapTokensPerDay: row["usage_cap_tokens_per_day"],
           // Owner subagent default drives the composer toggle; not a secret.
           subagents: row["subagents_json"] ? JSON.parse(String(row["subagents_json"])) : null,

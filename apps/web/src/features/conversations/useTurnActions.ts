@@ -155,7 +155,9 @@ export function useTurnActions(deps: TurnActionsDeps) {
           // both omit the field, so the server resolves the preference chain:
           // chat → model → owner default → provider behavior.
           effort: payload.effort === "auto" || payload.effort === "default" ? undefined : payload.effort,
-          detail: payload.detail,
+          // null (untouched) omits the key so the server resolves the saved
+          // defaultDetail; an explicit pick — even Adaptive — travels as-is.
+          detail: payload.detail || undefined,
           workScope: payload.workScope,
           attachmentIds: effectiveAttachmentIds,
           imageSelections: pendingImageSelections.map((s) => ({

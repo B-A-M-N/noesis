@@ -36,7 +36,8 @@ export interface ConversationError {
 export interface ComposerSubmitPayload {
   text: string;
   effort: string;
-  detail: string;
+  /** null = untouched: the server resolves the saved default (§6). */
+  detail: string | null;
   workScope: string;
   attachmentIds: string[];
   useSubagents: boolean;

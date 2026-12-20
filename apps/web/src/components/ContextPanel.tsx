@@ -12,7 +12,7 @@ interface ContextPanelProps {
   draftAttachmentIds: string[];
   imageSelections?: Array<{ selectionId: string; revisionId: string; delivery: "crop" | "crop_and_overview" | "full" }>;
   effort?: string;
-  detail?: string;
+  detail?: string | null;
   workScope?: string;
   onClose: () => void;
   onRefreshChat: () => void;

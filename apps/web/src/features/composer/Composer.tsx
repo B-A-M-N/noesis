@@ -11,7 +11,8 @@ export interface ComposerDraftSnapshot {
   text: string;
   attachmentIds: string[];
   effort: string;
-  detail: string;
+  /** null = untouched: inherits the saved default (§6). */
+  detail: string | null;
   workScope: string;
 }
 
@@ -24,6 +25,10 @@ export interface ComposerProps {
   subagentsDefaultEnabled?: boolean;
   /** Owner-wide Default reasoning shown on the Default trigger. */
   ownerDefaultEffort?: string | null;
+  /** Saved default detail; "adaptive" stays an explicit choice (§6). */
+  ownerDefaultDetail?: string | null;
+  /** Saved Enter-submits preference; Enter submits only when true (§6). */
+  ownerSendOnEnter?: boolean;
   onStop: () => void;
   isStreaming: boolean;
   disabled: boolean;
@@ -66,13 +71,18 @@ export function Composer({
   subagentsAvailable = false,
   subagentsDefaultEnabled = false,
   ownerDefaultEffort = null,
+  ownerDefaultDetail = null,
+  ownerSendOnEnter = false,
   draftSeed = null,
 }: ComposerProps) {
   // "default" = inherit the saved preference chain (chat → model → owner
   // default → provider behavior). An explicit Auto or a level is a real
   // one-turn choice, cleared after its accepted send.
   const [effort, setEffort] = useState("default");
-  const [detail, setDetail] = useState("adaptive");
+  // Untouched selection inherits the saved default (§6): the accepted turn
+  // OMITS the detail key so the server resolves the owner preference. A
+  // explicit pick (even back to Adaptive) stops inheriting.
+  const [detail, setDetail] = useState<string | null>(ownerDefaultDetail ?? null);
   const [workScope, setWorkScope] = useState("chat");
   const [subagentsOverride, setSubagentsOverride] = useState<boolean | null>(null);
   const subagents = subagentsOverride ?? subagentsDefaultEnabled;
@@ -235,6 +245,9 @@ export function Composer({
     (e: React.KeyboardEvent) => {
       if (composing.current) return;
       if (e.key === "Enter" && !e.shiftKey) {
+        // Saved preference gates Enter-submit (§6): when off, plain Enter
+        // keeps ordinary newline editing and only the Send button submits.
+        if (!ownerSendOnEnter) return;
         e.preventDefault();
         submit();
       }
@@ -242,7 +255,7 @@ export function Composer({
         setClosePopoversSeq((n) => n + 1);
       }
     },
-    [submit],
+    [submit, ownerSendOnEnter],
   );
 
   return (
@@ -350,6 +363,7 @@ export function Composer({
         effort={effort}
         onEffortChange={setEffort}
         ownerDefaultEffort={ownerDefaultEffort}
+        ownerDefaultDetail={ownerDefaultDetail}
         detail={detail}
         onDetailChange={setDetail}
         workScope={workScope}
