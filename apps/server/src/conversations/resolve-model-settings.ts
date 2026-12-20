@@ -254,7 +254,10 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
   // without transmitting a fabricated wire field on an unverified model).
   if (requested === "auto" || requested === "off") {
     const resolution = resolveReasoning({
-      capability: requested === "off" ? { kind: "none" } : { kind: "enum", levels: ["low", "medium", "high", "max"] },
+      capability:
+        requested === "off"
+          ? { kind: "none" }
+          : { kind: "enum", levels: ["low", "medium", "high", "max"], unverified: true },
       turnOverride: requested === "off" ? "auto" : "auto",
       workScope: input.workScope,
       detail: input.detail,

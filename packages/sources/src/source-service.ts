@@ -83,6 +83,19 @@ export class SourceService {
     return this.sources.get(id);
   }
 
+  /**
+   * Remove every in-memory trace of a deleted source (audit continuity):
+   * after the SQL row is gone the cache must not keep serving the record,
+   * its snapshot bytes or its evidence to the assembler or routes.
+   */
+  evictSource(id: string): void {
+    this.sources.delete(id);
+    this.snapshots.delete(id);
+    for (const [key, ev] of Array.from(this.evidence.entries())) {
+      if (ev.sourceId === id) this.evidence.delete(key);
+    }
+  }
+
   listSources(): SourceRecord[] {
     return Array.from(this.sources.values());
   }

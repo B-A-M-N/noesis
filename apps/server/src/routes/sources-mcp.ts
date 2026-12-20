@@ -289,6 +289,14 @@ export function registerSourcesAndMcpRoutes(
 
   app.get("/api/v1/sources/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
+    // SQL is authoritative (audit continuity): after DELETE removed the row,
+    // the in-memory SourceService snapshot could still serve the source and
+    // the assembler could fall back to cached bytes. Live scope check first.
+    const row = ctx.db.prepare("SELECT id FROM sources WHERE id = ?").get(id);
+    if (!row) {
+      sources.evictSource(id);
+      return notFound(reply, "Source not found");
+    }
     const record = sources.getSource(id);
     if (!record) return notFound(reply, "Source not found");
     const versions = ctx.db
@@ -299,8 +307,15 @@ export function registerSourcesAndMcpRoutes(
 
   app.delete("/api/v1/sources/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const res = ctx.db.prepare("DELETE FROM sources WHERE id = ?").run(id);
-    if (res.changes === 0) return notFound(reply, "Source not found");
+    const tx = ctx.db.transaction(() => {
+      const res = ctx.db.prepare("DELETE FROM sources WHERE id = ?").run(id);
+      if (res.changes === 0) return false;
+      // Cache eviction must happen with the deletion; on failed eviction the
+      // SQL check in the assembler still refuses (defense in depth).
+      sources.evictSource(id);
+      return true;
+    });
+    if (!tx()) return notFound(reply, "Source not found");
     return { ok: true };
   });
 
