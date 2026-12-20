@@ -47,7 +47,8 @@ export type ReserveAttemptResult =
         | "budget_exhausted"
         | "wall_clock_exceeded"
         | "token_limit_exceeded"
-        | "daily_cap_exceeded";
+        | "daily_cap_exceeded"
+        | "connection_unauthorized";
       message: string;
     };
 
@@ -100,12 +101,37 @@ export function reserveModelAttempt(
     providerMaxOutputTokens?: number | null;
     availableContextTokens?: number | null;
     nowMs?: number;
+    /** Connection accepted at turn acceptance; re-authorized per request. */
+    connectionId?: string | null;
+    /** Configuration revision captured at acceptance (legacy jobs: null). */
+    acceptedConnectionRevision?: number | null;
   },
 ): ReserveAttemptResult {
   const nowMs = params.nowMs ?? Date.now();
   const margin = Math.max(0, params.reserveMargin ?? 0);
 
   const tx = db.transaction((): ReserveAttemptResult => {
+    // Per-request authorization (check 8): the connection must still be
+    // enabled and unmodified at the moment THIS request is reserved —
+    // including investigation stages, tool-round follow-ups, validation
+    // retries and child calls that bypass the outer per-round recheck.
+    // Legacy jobs without an accepted revision only require enabled state.
+    if (params.connectionId) {
+      const conn = db
+        .prepare("SELECT enabled, config_revision FROM connections WHERE id = ?")
+        .get(params.connectionId) as { enabled: number; config_revision: number | null } | undefined;
+      if (!conn) return { ok: false, reason: "connection_unauthorized", message: "Connection removed after this turn was accepted" };
+      if (conn.enabled === 0) {
+        return { ok: false, reason: "connection_unauthorized", message: "Connection was disabled after this turn was accepted" };
+      }
+      if (params.acceptedConnectionRevision != null && conn.config_revision != null && conn.config_revision !== params.acceptedConnectionRevision) {
+        return {
+          ok: false,
+          reason: "connection_unauthorized",
+          message: "Connection was reconfigured after this turn was accepted; reload the composer and resend",
+        };
+      }
+    }
     const rootRunId = resolveRootRunId(db, params.executingRunId);
     if (!rootRunId) return { ok: false, reason: "not_found", message: "Run not found" };
 
@@ -499,6 +525,8 @@ export async function dispatchModelStream(params: {
   signal: AbortSignal;
   lease?: LeaseToken;
   reserveMargin?: number;
+  /** Revision captured at turn acceptance; null on legacy jobs (enabled-only check). */
+  acceptedConnectionRevision?: number | null;
   onDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
@@ -526,6 +554,8 @@ export async function dispatchModelStream(params: {
     requestedMaxOutputTokens: params.request.maxOutputTokens,
     estimatedInputTokens,
     providerMaxOutputTokens,
+    connectionId: params.connectionId,
+    acceptedConnectionRevision: params.acceptedConnectionRevision,
   });
 
   if (!reservation.ok) {
@@ -536,7 +566,7 @@ export async function dispatchModelStream(params: {
       usage: null,
       toolCalls: [],
       rejectedToolCalls: [],
-      aborted: reservation.reason === "inactive",
+      aborted: reservation.reason === "inactive" || reservation.reason === "connection_unauthorized",
       budgetExhausted:
         reservation.reason === "budget_exhausted" ||
         reservation.reason === "wall_clock_exceeded" ||

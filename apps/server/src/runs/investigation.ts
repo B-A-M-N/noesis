@@ -6,7 +6,7 @@ import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
-import { applicableInstructionParts, branchPinParts, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import { applicableInstructionParts, selectApplicablePins, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
@@ -89,6 +89,8 @@ export interface RunInvestigationParams {
   signal: AbortSignal;
   /** True when the composed signal includes the wall-clock deadline (E). */
   hasDeadline?: boolean;
+  /** Revision captured at acceptance; threaded to every per-request recheck. */
+  acceptedConnectionRevision?: number | null;
   lease?: LeaseToken;
 }
 
@@ -123,10 +125,14 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const projectId = chatRow?.project_id ?? null;
 
   // D: the ONE selection rule for standing instructions, shared with the
-  // chat path and the context preview. Computed once per run.
+  // chat path and the context preview. The investigation renders pins ONCE,
+  // in standingInstructions (its stages never see the chat path's
+  // pinnedItems) — same selectApplicablePins source, same `Pinned
+  // instruction:` prefix, each ID exactly once per stage request (check 9),
+  // no LIMIT truncation (check 10).
   const standingInstructions = [
     ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
-    ...branchPinParts(db, branchId),
+    ...selectApplicablePins(db, { projectId, chatId, branchId }).map((p) => `Pinned instruction: ${p.text}`),
   ];
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
@@ -284,6 +290,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       input,
       signal,
       lease,
+      acceptedConnectionRevision: acceptedRevision,
     });
 
     if (result.leaseLost) return;
@@ -707,6 +714,8 @@ async function runStage(params: {
   input: Record<string, unknown>;
   signal: AbortSignal;
   lease?: LeaseToken;
+  /** Revision captured at acceptance, for the per-request reservation recheck. */
+  acceptedConnectionRevision?: number | null;
 }): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean; rejectedToolCalls?: string[] }> {
   let feedback: string | null = null;
   let lastRaw = "";
@@ -761,6 +770,7 @@ async function runStage(params: {
         request,
         signal: params.signal,
         lease: params.lease,
+        acceptedConnectionRevision: params.acceptedConnectionRevision,
       });
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };

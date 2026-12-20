@@ -286,6 +286,16 @@ export async function executeImageRun(
     fail("Image provider connection is unavailable or disabled");
     return;
   }
+  // Per-request authorization (check 8 family): a disabled or reconfigured
+  // connection must not receive the image transport either.
+  const acceptedImageRevision = (frozen as { connectionConfigRevision?: number | null }).connectionConfigRevision;
+  if (acceptedImageRevision != null) {
+    const currentRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
+    if (currentRevision != null && currentRevision !== acceptedImageRevision) {
+      fail("Image connection was reconfigured after this run was accepted");
+      return;
+    }
+  }
   const secretRef = conn["secret_ref"] as string | null | undefined;
   const apiKey = secretRef ? deps.vault.decrypt(secretRef) : undefined;
   const baseUrl = String(conn["base_url"]);

@@ -208,6 +208,7 @@ export async function executeClaimedRun(
       frozen,
       signal: composedSignal,
       hasDeadline: deadlineTimer !== null,
+      acceptedConnectionRevision: acceptedRevision,
       lease,
     });
     return;
@@ -352,6 +353,7 @@ export async function executeClaimedRun(
     parentAdapter: adapter,
     chatId: run.chat_id,
     parentConnectionId: connectionId,
+    acceptedConnectionRevision: acceptedRevision,
     parentKind: kind,
     parentModelId: modelId,
     parentEffort: effortSelection,
@@ -432,6 +434,7 @@ export async function executeClaimedRun(
       request: roundReq,
       signal: composedSignal,
       lease,
+      acceptedConnectionRevision: acceptedRevision,
       onDelta: (delta) => {
         fullText += delta;
         repo.runs.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
@@ -678,6 +681,7 @@ function resolveSubagentConfig(params: {
   chatId: string;
   parentAdapter: ProviderAdapter;
   parentConnectionId: string | null;
+  acceptedConnectionRevision?: number | null;
   parentKind: ConnectionKind;
   parentModelId: string;
   parentEffort: EffortSelection;
@@ -751,6 +755,7 @@ function resolveSubagentConfig(params: {
     maxChildren: params.maxChildren,
     adapter,
     connectionId,
+    connectionConfigRevision: params.acceptedConnectionRevision,
     modelId,
     effortSelection: childEffortSelection,
     detail: params.detail,

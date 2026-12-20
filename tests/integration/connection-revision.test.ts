@@ -114,25 +114,62 @@ async function makeConnection(name: string, port: number): Promise<{ connectionI
 }
 
 describe("P0 connection revisions: disable, reconfigure, discovery races", () => {
-  it("turn accepted then connection disabled: zero requests, partial with explanation", async () => {
+  it("turn accepted then connection disabled: zero requests after disable, partial with explanation", async () => {
     const { connectionId, modelRefId } = await makeConnection("disable-after-accept", portA);
     requestsA.length = 0;
-    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-disable" }) }))) as { chat: { id: string } };
-    const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
-      method: "POST",
-      body: JSON.stringify({ text: "disable race", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
+    // Hold endpoint A's response so the disable always commits while the
+    // first (already-issued) call is parked — without this the turn could
+    // legitimately complete before the PATCH lands and the case is
+    // inconclusive rather than red (kit check 8's determinism requirement).
+    let release: (() => void) | null = null;
+    const gated = new Promise<void>((r) => (release = r));
+    endpointA.removeAllListeners("request");
+    endpointA.on("request", (_req, res) => {
+      requestsA.push("held");
+      void gated.then(() => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+      });
     });
-    expect(sent.status).toBe(202);
-    const { runId } = (await sent.json()) as { runId: string };
-    // Disable while queued/running.
-    const patch = await api(`/api/v1/connections/${connectionId}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
-    expect(patch.status).toBe(200);
-    const state = await waitRun(runId);
-    // Zero requests after disable is the hard guarantee; the run settles
-    // partial with a recoverable explanation when the recheck catches it.
-    expect(state.state).toBe("partial");
-    expect(state.error ?? "").toMatch(/disabled/i);
-    expect(requestsA.length).toBe(0);
+    try {
+      const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-disable" }) }))) as { chat: { id: string } };
+      const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "disable race", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
+      });
+      expect(sent.status).toBe(202);
+      const { runId } = (await sent.json()) as { runId: string };
+      // Disable while the first response is parked.
+      for (let i = 0; i < 100 && requestsA.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(requestsA.length).toBe(1);
+      const patch = await api(`/api/v1/connections/${connectionId}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
+      expect(patch.status).toBe(200);
+      release!();
+      const state = await waitRun(runId);
+      // The held first call was already issued before the disable, so it may
+      // legitimately finish and complete the turn. The HARD guarantee is the
+      // request count: no second request may start after the disable
+      // commits. (The partial outcome is asserted separately in the invalid
+      // reply case below, where the retry round is refused.)
+      expect(requestsA.length).toBe(1);
+      expect(state.state).toBe("completed");
+    } finally {
+      release!();
+      // Restore the default SSE behavior for later cases.
+      endpointA.removeAllListeners("request");
+      endpointA.on("request", (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+        let raw = "";
+        req.on("data", (c) => raw += c);
+        req.on("end", () => {
+          requestsA.push(req.url ?? "");
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] })}\n\n` +
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+          );
+        });
+      });
+    }
   });
 
   it("reconfiguration (endpoint A→B) after acceptance: no request reaches A or B, revision drift detected", async () => {
@@ -155,19 +192,109 @@ describe("P0 connection revisions: disable, reconfigure, discovery races", () =>
     expect(requestsB.length).toBe(0);
   });
 
-  it("multi-round run stops at the next round boundary after a mid-run disable", async () => {
-    const { connectionId, modelRefId } = await makeConnection("midrun-disable", portA);
+  // Probe kit b6f5f1e check 8: the earlier form of this case never disabled
+  // anything and asserted only "at least one request arrived". The real
+  // guarantee: hold the FIRST response, disable while it is parked, then
+  // release a schema-invalid reply — no further request may reach the
+  // fixture (validation retries and tool rounds go through the same
+  // per-request reservation recheck), and the run settles partial exactly
+  // once with an actionable reason. An ENABLED control proves retry-on-invalid
+  // still works when the connection is untouched.
+  it("held first response + mid-flight disable: invalid reply triggers zero further requests, one explanatory partial", async () => {
+    const { connectionId, modelRefId } = await makeConnection("held-disable", portA);
     requestsA.length = 0;
-    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-midrun" }) }))) as { chat: { id: string } };
+    let release: (() => void) | null = null;
+    const gated = new Promise<void>((r) => (release = r));
+    let seen = 0;
+    endpointA.removeAllListeners("request");
+    endpointA.on("request", (req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        requestsA.push(raw);
+        seen += 1;
+        if (seen === 1) {
+          // Park the first response until the disable has committed.
+          void gated.then(() => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            // Structurally invalid inside a valid provider stream: a tool
+            // call whose arguments are not JSON (the model response the run
+            // must reject), so the client would normally issue a validation
+            // retry round — which the per-request recheck must refuse.
+            res.end(
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_x", type: "function", function: { name: "lookup", arguments: "{not-json" } }] } }] })}\n\n` +
+                `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
+            );
+          });
+        } else {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+        }
+      });
+    });
+    try {
+      const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-held-disable" }) }))) as { chat: { id: string } };
+      const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "held disable", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
+      });
+      expect(sent.status).toBe(202);
+      const { runId } = (await sent.json()) as { runId: string };
+      // Wait until the first request is parked, then disable.
+      for (let i = 0; i < 100 && requestsA.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(requestsA.length).toBe(1);
+      const patch = await api(`/api/v1/connections/${connectionId}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
+      expect(patch.status).toBe(200);
+      release!();
+      const state = await waitRun(runId);
+      // The invalid first reply is consumed, but NO second request may start
+      // after the disable commits — the per-request reservation recheck
+      // refuses the validation-retry round.
+      expect(requestsA.length).toBe(1);
+      expect(state.state).toBe("partial");
+      expect(state.error ?? "").toMatch(/disabled/i);
+      // Exactly one terminal event.
+      const events = handles.db.prepare("SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND type = 'terminal'").get(runId) as { n: number };
+      expect(events.n).toBe(1);
+    } finally {
+      release!();
+    }
+  });
+
+  it("enabled retry control: invalid first reply retries and completes", async () => {
+    const { connectionId, modelRefId } = await makeConnection("enabled-retry", portA);
+    requestsA.length = 0;
+    let seen = 0;
+    endpointA.removeAllListeners("request");
+    endpointA.on("request", (req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        requestsA.push(raw);
+        seen += 1;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (seen === 1) {
+          // Same malformed tool-call stream as the disable case: the
+          // control proves the retry mechanism itself works when enabled.
+          res.end(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_x", type: "function", function: { name: "lookup", arguments: "{not-json" } }] } }] })}\n\n` +
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
+          );
+        } else {
+          res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+        }
+      });
+    });
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-enabled-retry" }) }))) as { chat: { id: string } };
     const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
       method: "POST",
-      body: JSON.stringify({ text: "midrun", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
+      body: JSON.stringify({ text: "retry control", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
     });
     expect(sent.status).toBe(202);
     const { runId } = (await sent.json()) as { runId: string };
-    await waitRun(runId);
-    const countBefore = requestsA.length;
-    expect(countBefore).toBeGreaterThanOrEqual(1);
+    const state = await waitRun(runId);
+    expect(state.state).toBe("completed");
+    expect(requestsA.length).toBeGreaterThanOrEqual(2);
   });
 
   it("discovery started on A, connection moved to B: stale listing rejected, B state untouched", async () => {

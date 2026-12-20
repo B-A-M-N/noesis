@@ -20,6 +20,8 @@ export interface SubagentConfig {
   maxChildren: number;
   adapter: ProviderAdapter;
   connectionId: string | null;
+  /** Revision captured at acceptance; children must not dispatch against a drifted connection. */
+  connectionConfigRevision?: number | null;
   modelId: string;
   effortSelection: EffortSelection;
   detail: "adaptive" | "brief" | "standard" | "comprehensive";
@@ -250,6 +252,7 @@ export async function executeSubagentCall(params: {
       signal: childController.signal,
       lease: params.lease,
       reserveMargin: 1,
+      acceptedConnectionRevision: params.config.connectionConfigRevision,
     });
 
     // If the child has permitted read tools and requested tool calls, execute them once and do a bounded follow-up.
@@ -298,6 +301,7 @@ export async function executeSubagentCall(params: {
         request: { ...dispatchReq, messages: childMessages, tools: [] },
         signal: childController.signal,
         lease: params.lease,
+        acceptedConnectionRevision: params.config.connectionConfigRevision,
         reserveMargin: 1,
       });
     }
