@@ -11,6 +11,34 @@ export class OwnerStore {
     return row != null && row.bootstrapped === 1;
   }
 
+  /**
+   * Legacy-snapshot reconciliation (check 7): older backups carry a valid
+   * owner but no completed setup_state row. With EXACTLY one owner, setup
+   * is complete: mark it transactionally so the restored instance reports
+   * bootstrapped=true, no new setup file is written and the original login
+   * keeps working. Ambiguous or absent ownership refuses reconciliation.
+   */
+  reconcileLegacyOwner(): boolean {
+    const users = this.db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number };
+    if (users.n === 0) return false;
+    if (users.n > 1) {
+      throw new Error(
+        `Refusing startup: ${users.n} owner accounts exist without completed setup state. ` +
+          "Inspect the data directory and keep exactly one owner before restarting.",
+      );
+    }
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO setup_state (id, setup_secret_hash, bootstrapped, created_at) VALUES (1, NULL, 1, ?)
+           ON CONFLICT(id) DO UPDATE SET bootstrapped = 1, setup_secret_hash = NULL`,
+        )
+        .run(new Date().toISOString());
+    });
+    tx();
+    return true;
+  }
+
   getSetupSecretHash(): string | null {
     const row = this.db.prepare("SELECT setup_secret_hash FROM setup_state WHERE id = 1").get() as { setup_secret_hash: string | null } | undefined;
     return row?.setup_secret_hash ?? null;

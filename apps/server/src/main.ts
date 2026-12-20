@@ -53,6 +53,19 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // and reissue can never happen again.
   if (!new Repository(db).owner.isBootstrapped()) {
     const repoForSetup = new Repository(db);
+    // Legacy-snapshot reconciliation BEFORE any setup-secret issuance
+    // (check 7): a restored older backup with exactly one valid owner is
+    // already set up — mark it complete so no new setup file is created and
+    // /setup can never offer a second owner on a populated instance.
+    try {
+      if (repoForSetup.owner.reconcileLegacyOwner()) {
+        console.log("[noesis] Existing owner account detected without setup state; setup marked complete.");
+      }
+    } catch (reconcileErr) {
+      console.error(`[noesis] ${String(reconcileErr)}`);
+      throw reconcileErr;
+    }
+    if (!repoForSetup.owner.isBootstrapped()) {
     const secretPath = join(config.dataDir, "setup-secret");
     const hasPendingHash = repoForSetup.owner.getSetupSecretHash() != null;
     const fileExists = existsSync(secretPath);
@@ -82,6 +95,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       }
       console.log(`[noesis] One-time setup secret written to ${secretPath} (mode 0600).`);
       console.log("[noesis] Next: use its value to create the owner account at /setup — it is required once, then consumed.");
+    }
     }
   }
 
