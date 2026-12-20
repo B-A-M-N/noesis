@@ -26,6 +26,8 @@ interface FrozenTurnInput {
   text?: string;
   /** Connection revision captured at acceptance (C2 pre-dispatch recheck). */
   connectionConfigRevision?: number | null;
+  /** Instructions + pins frozen at acceptance (audit flow). */
+  frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
   effortSelection?: unknown;
   detail?: string;
   workScope?: string;
@@ -219,7 +221,13 @@ export async function executeClaimedRun(
   const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "adaptive";
   const defaultDetailCap =
     effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
-  const effectiveMaxOutputTokens = frozen.maxOutputTokens ?? defaultDetailCap;
+  // ONE output policy (audit effort): when the user did not pin an explicit
+  // cap, the resolved selection's responseTokens is the resolved target and
+  // must be what the adapter serializes — not a parallel silent 4096
+  // fallback. Explicit user values stay authoritative.
+  const resolvedResponseTokens =
+    (frozen.effortSelection as { responseTokens?: number } | undefined)?.responseTokens ?? null;
+  const effectiveMaxOutputTokens = frozen.maxOutputTokens ?? resolvedResponseTokens ?? defaultDetailCap;
 
   // Assemble authoritative chat context (shared with preview).
   let initialMessages: PortableMessage[];
@@ -242,6 +250,9 @@ export async function executeClaimedRun(
         detail: effectiveDetail,
         maxOutputTokens: effectiveMaxOutputTokens,
         userId,
+        frozenInstructions: frozen.frozenInstructions as
+          | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
+          | undefined,
       },
     );
     // History-only assembly: strip the synthetic empty user draft appended by assembleRequest
@@ -281,6 +292,9 @@ export async function executeClaimedRun(
         detail: effectiveDetail,
         maxOutputTokens: effectiveMaxOutputTokens,
         userId,
+        frozenInstructions: frozen.frozenInstructions as
+          | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
+          | undefined,
       },
     );
     initialMessages = assembled.messages;

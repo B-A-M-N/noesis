@@ -7,6 +7,9 @@ export const ReasoningCapability = z.discriminatedUnion("kind", [
     kind: z.literal("enum"),
     levels: z.array(Effort).min(1),
     defaultLevel: Effort.optional(),
+    /** Synthetic fallback used for unverified models: Auto may not claim a
+     * native level when nothing was verified against the provider. */
+    unverified: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal("numeric_budget"),

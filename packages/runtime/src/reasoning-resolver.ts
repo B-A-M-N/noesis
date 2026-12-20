@@ -90,6 +90,13 @@ export function resolveReasoning(input: ResolverInput): Resolution {
         capability.kind === "fixed"
           ? "This model uses fixed reasoning effort; no level was selected."
           : "This model has no adjustable reasoning; answering directly.";
+    } else if (capability.kind === "enum" && capability.unverified === true) {
+      // Unverified capability (audit effort): Auto may NOT synthesize a
+      // level that looks like a confirmed native choice. With no wire field
+      // sent, the effective level must stay null so the stored message and
+      // UI say "provider default (unverified)" instead of "medium".
+      effective = null;
+      explanation = "Model reasoning capability is unverified; using provider default.";
     } else if (capability.kind === "enum") {
       const levels = capability.levels;
       if (task.extraction) {
