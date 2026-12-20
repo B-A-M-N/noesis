@@ -59,9 +59,14 @@ async function fixtureRun(state: string): Promise<string> {
   const chat = repo.conversations.createChat("replay-fixture", null);
   const branch = repo.conversations.listBranches(chat.id)[0]!.id;
   const runId = `run-${randomUUID()}`;
+  // A live worker claims synthetic queued runs between the GET and the
+  // cancel action, bumping the version and turning the exact-version cancel
+  // into a spurious 409 (flake seen twice in verify:offline). Park an
+  // UNEXPIRED lease on the fixture so no worker can claim it; the route
+  // under test only reads state and version.
   handles.db
-    .prepare("INSERT INTO runs (id, chat_id, branch_id, state, state_version, work_scope, budget_json, consumed_json, created_at) VALUES (?, ?, ?, ?, 2, 'chat', '{}', '{}', ?)")
-    .run(runId, chat.id, branch, state, new Date().toISOString());
+    .prepare("INSERT INTO runs (id, chat_id, branch_id, state, state_version, work_scope, budget_json, consumed_json, lease_owner, lease_expires_at, created_at) VALUES (?, ?, ?, ?, 2, 'chat', '{}', '{}', 'test-holder', ?, ?)")
+    .run(runId, chat.id, branch, state, new Date(Date.now() + 600_000).toISOString(), new Date().toISOString());
   return runId;
 }
 
