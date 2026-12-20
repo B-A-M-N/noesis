@@ -133,7 +133,7 @@ function resolveImageModel(
   repo: Repository,
   input: { modelRefId?: string; connectionId?: string; modelId?: string },
 ):
-  | { ok: true; connectionId: string; modelId: string; capabilities: z.infer<typeof ImageCapabilities> }
+  | { ok: true; connectionId: string; modelId: string; connectionConfigRevision: number | null; capabilities: z.infer<typeof ImageCapabilities> }
   | { ok: false; message: string } {
   let connectionId = input.connectionId ?? null;
   let modelId = input.modelId ?? null;
@@ -162,7 +162,7 @@ function resolveImageModel(
   if (!conn || conn["enabled"] === 0) {
     return { ok: false, message: "Image provider connection is unavailable or disabled" };
   }
-  return { ok: true, connectionId, modelId, capabilities: parseImageCaps(capJson) };
+  return { ok: true, connectionId, modelId, capabilities: parseImageCaps(capJson), connectionConfigRevision: (conn["config_revision"] as number | null) ?? null };
 }
 
 /**
@@ -367,7 +367,7 @@ export function registerImageRoutes(
       chatId: scopeValidated?.chatId ?? null,
       branchId: scopeValidated?.branchId ?? null,
       projectId: scopeValidated ? scopeValidated.projectId : (body.projectId ?? null),
-      model: { connectionId: resolved.connectionId, modelId: resolved.modelId },
+      model: { connectionId: resolved.connectionId, modelId: resolved.modelId, connectionConfigRevision: resolved.connectionConfigRevision },
     });
     if (claimed.kind === "conflict") return conflict(reply, claimed.message);
     if (claimed.kind === "scope_error") {
@@ -484,7 +484,7 @@ export function registerImageRoutes(
       prompt: body.prompt,
       size: body.size,
       expectedHeadRevisionId: body.expectedHeadRevisionId,
-      model: { connectionId: resolved.connectionId, modelId: resolved.modelId },
+      model: { connectionId: resolved.connectionId, modelId: resolved.modelId, connectionConfigRevision: resolved.connectionConfigRevision },
       sourceRevisionId: sourceRev.id,
       sourceBlobRef: sourceRev.blob_ref,
       sourceMimeType: sourceRev.mime_type,

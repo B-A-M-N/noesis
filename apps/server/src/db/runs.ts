@@ -49,6 +49,8 @@ export class RunStore {
     workScope: WorkScope;
     connectionId: string | null;
     modelId: string | null;
+    /** Revision accepted for THIS run's destination (null = legacy row). */
+    connectionConfigRevision?: number | null;
     budget: Budget;
     frozenInput: unknown;
   }): RunRow {

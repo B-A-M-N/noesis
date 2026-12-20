@@ -25,6 +25,8 @@ export type ImageRunClaim =
 export interface ImageRunModelRef {
   connectionId: string;
   modelId: string;
+  /** Revision captured at acceptance; execution rechecks against this. */
+  connectionConfigRevision: number | null;
 }
 
 interface GenerateClaimInput {
@@ -98,6 +100,7 @@ export function claimImageGenerateRun(
       workScope: "chat",
       connectionId: input.model.connectionId,
       modelId: input.model.modelId,
+      connectionConfigRevision: input.model.connectionConfigRevision,
       budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
       frozenInput: {
         operation: "image_generate",
@@ -106,6 +109,7 @@ export function claimImageGenerateRun(
         requestDigest: input.requestDigest,
         connectionId: input.model.connectionId,
         modelId: input.model.modelId,
+        connectionConfigRevision: input.model.connectionConfigRevision,
         prompt: input.prompt,
         size: input.size,
         title: input.title,
@@ -188,6 +192,7 @@ export function claimImageEditRun(
       workScope: "chat",
       connectionId: input.model.connectionId,
       modelId: input.model.modelId,
+      connectionConfigRevision: input.model.connectionConfigRevision,
       budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
       frozenInput: {
         operation: "image_edit",
@@ -196,6 +201,7 @@ export function claimImageEditRun(
         requestDigest: input.requestDigest,
         connectionId: input.model.connectionId,
         modelId: input.model.modelId,
+        connectionConfigRevision: input.model.connectionConfigRevision,
         prompt: input.prompt,
         size: input.size,
         chatId,

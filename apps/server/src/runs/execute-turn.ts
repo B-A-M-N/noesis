@@ -710,6 +710,10 @@ function resolveSubagentConfig(params: {
   let connectionId = params.parentConnectionId;
   let kind: ConnectionKind = params.parentKind;
   let modelId = params.parentModelId;
+  // The child dispatches against the revision accepted FOR THE CHILD. When a
+  // different child connection is resolved below, its own current revision is
+  // captured here; otherwise the parent's accepted revision applies (§1).
+  let acceptedChildRevision = params.acceptedConnectionRevision;
   let unavailableReason: string | undefined;
 
   const modelRefId = params.frozenSubagents?.modelRefId;
@@ -736,6 +740,7 @@ function resolveSubagentConfig(params: {
           adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey }, params.chatId);
           connectionId = row.connection_id;
           modelId = row.model_id;
+          acceptedChildRevision = (childConn["config_revision"] as number | null) ?? null;
         }
       }
     }
@@ -769,7 +774,7 @@ function resolveSubagentConfig(params: {
     maxChildren: params.maxChildren,
     adapter,
     connectionId,
-    connectionConfigRevision: params.acceptedConnectionRevision,
+    connectionConfigRevision: acceptedChildRevision,
     modelId,
     effortSelection: childEffortSelection,
     detail: params.detail,

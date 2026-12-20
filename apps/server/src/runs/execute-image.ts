@@ -300,7 +300,12 @@ export async function executeImageRun(
   const apiKey = secretRef ? deps.vault.decrypt(secretRef) : undefined;
   const baseUrl = String(conn["base_url"]);
 
-  const resv = reserveModelAttempt(deps.db, { executingRunId: runId, lease });
+  const resv = reserveModelAttempt(deps.db, {
+    executingRunId: runId,
+    lease,
+    connectionId: frozen.connectionId,
+    acceptedConnectionRevision: acceptedImageRevision,
+  });
   if (!resv.ok) {
     fail(resv.message);
     return;
