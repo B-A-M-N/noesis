@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { api } from "../../api.js";
 
 interface PendingTimer {
@@ -47,6 +47,21 @@ export interface UseBranchDraftOptions {
   isLazyFirstSendTransition?: (prevBranchId: string | null | undefined, nextBranchId: string | null | undefined) => boolean;
   /** Restores persisted attachment chips when a branch's draft hydrates. */
   onHydrateAttachments?: (attachmentIds: string[]) => void;
+  /**
+   * H: App sets this to true when it creates a NEW chat for this composer
+   * (+ New chat / temp chat). A null→branch transition into that chat is a
+   * composer-owned continuation — unsent text survives it. Opening an
+   * EXISTING chat leaves the flag false and the transition clears the
+   * fresh-screen draft, so text never leaks across conversations.
+   */
+  adoptNextBranchRef?: MutableRefObject<boolean>;
+  /**
+   * H: the submit-intent pending key. When the current transition's branch is
+   * the one an in-flight (or just-settled-uncertain) submit bound, the draft
+   * is adopted regardless of the structural guard — the retry must keep its
+   * text.
+   */
+  pendingSubmitBranchRef?: MutableRefObject<{ baseSnapshot: string; boundBranchId: string | null; key: string } | null>;
 }
 
 /**
@@ -58,6 +73,8 @@ export function useBranchDraft({
   branchId,
   isLazyFirstSendTransition,
   onHydrateAttachments,
+  adoptNextBranchRef,
+  pendingSubmitBranchRef,
 }: UseBranchDraftOptions) {
   const [text, setTextState] = useState("");
   const draftVersionRef = useRef<number>(0);
@@ -95,8 +112,15 @@ export function useBranchDraft({
       prev.projectId === nextProject;
 
     const isLazyAdopt =
-      isSameProjectBranchAdopt &&
-      (isLazyFirstSendTransition ? isLazyFirstSendTransition(prev.branchId, nextBranch) : false);
+      (isSameProjectBranchAdopt &&
+        (isLazyFirstSendTransition ? isLazyFirstSendTransition(prev.branchId, nextBranch) : false)) ||
+      // H: the pending submit bound THIS branch (created for it during the
+      // send). Even after an uncertain settle consumed the bind, the retry
+      // keeps its draft.
+      (prev.branchId === null &&
+        nextBranch !== null &&
+        pendingSubmitBranchRef?.current != null &&
+        pendingSubmitBranchRef.current.boundBranchId === nextBranch);
 
     if (prev.branchId && prev.branchId !== nextBranch) {
       flushPendingDraft(prev.branchId);
@@ -104,8 +128,23 @@ export function useBranchDraft({
 
     let cancelled = false;
 
+    // H: a fresh composer's unsent text belongs to NO conversation. A
+    // composer-owned NEW chat (+ New chat, temp chat, lazy first send)
+    // continues this composer's unsent text; opening an EXISTING chat never
+    // adopts it. The flag wins over the structural guard because the new-chat
+    // flow arrives as TWO transitions (chatId, then branchId) and the typed
+    // text must survive both.
+    const composerOwned = adoptNextBranchRef?.current === true;
+    if (nextBranch !== null && composerOwned && adoptNextBranchRef) {
+      adoptNextBranchRef.current = false;
+    }
+
     const shouldClearCurrent =
-      scopeChanged && !isLazyAdopt;
+      scopeChanged && !isLazyAdopt && !composerOwned;
+    // Version at transition start: any updateDraft after this (user typing)
+    // invalidates the pending load, so the late listDrafts response can never
+    // clobber or clear newer input.
+    const transitionVersion = draftVersionRef.current;
 
     if (shouldClearCurrent) {
       draftVersionRef.current += 1;
@@ -128,7 +167,7 @@ export function useBranchDraft({
         const mine = res.drafts.find((d) => d.branch_id === nextBranch);
         if (mine?.text) {
           setTextState((curr) => (curr.length > 0 && isSameProjectBranchAdopt ? curr : mine.text));
-        } else if (shouldClearCurrent) {
+        } else if (shouldClearCurrent && draftVersionRef.current === transitionVersion) {
           setTextState("");
         }
         // H: restore persisted chips without re-uploading.

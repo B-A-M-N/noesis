@@ -23,6 +23,8 @@ export interface TurnActionsDeps {
   computeEffectiveAttachmentIds: (rawIds: string[]) => string[];
   clearPendingImageSelections: () => void;
   lazyChatRef: React.MutableRefObject<{ chatId: string; branchId: string | null } | null>;
+  /** H: set when THIS composer creates a new chat (lazy first send). */
+  composerOwnedChatRef: React.MutableRefObject<boolean>;
   getActiveRunId: () => string | null;
   nav: ConversationNavigation;
   syncUrl: (chatId: string | null, branchId: string | null, projectId: string | null) => void;
@@ -80,6 +82,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
     computeEffectiveAttachmentIds,
     clearPendingImageSelections,
     lazyChatRef,
+    composerOwnedChatRef,
     getActiveRunId,
     nav,
     syncUrl,
@@ -115,6 +118,9 @@ export function useTurnActions(deps: TurnActionsDeps) {
           targetBranchId = lazyChatRef.current.branchId;
         } else {
           try {
+            // H: this composer is creating its own chat — the unsent draft
+            // continues into it (the draft hook's adopt decision).
+            composerOwnedChatRef.current = true;
             const created = await api.createChat("New chat", false, activeProjectId);
             targetChatId = created.chat.id;
             const detail = await api.getChat(targetChatId);

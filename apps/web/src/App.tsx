@@ -85,6 +85,10 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draftSeed, setDraftSeed] = useState<{ text: string; seq: number } | null>(null);
   const draftSeedSeq = useRef(0);
+  // H: set while App is creating a NEW chat for this composer (+ New chat,
+  // temp chat). The composer's unsent draft survives the transition into
+  // that chat; opening an EXISTING chat never adopts fresh-screen text.
+  const composerOwnedChatRef = useRef(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -176,6 +180,9 @@ export default function App() {
 
   const loadChat = useCallback(
     async (chatId: string, branchId?: string, pushUrl = true, token = nav.capture()) => {
+      // H: a load NOT preceded by composer-owned creation is a navigation to
+      // an EXISTING chat — the fresh-screen draft must not leak into it.
+      if (!composerOwnedChatRef.current) composerOwnedChatRef.current = false;
       // Whether the user had an explicit model pick when this load began: a
       // pick made DURING the load is newer intent than the branch default.
       pickAtStartRef.current = Boolean(getDeliberateModelId());
@@ -346,6 +353,7 @@ export default function App() {
     computeEffectiveAttachmentIds: images.computeEffectiveAttachmentIds,
     clearPendingImageSelections: images.clearPendingImageSelections,
     lazyChatRef,
+    composerOwnedChatRef,
     getActiveRunId: useCallback(() => stateRef.current.activeRunId, []),
     nav,
     syncUrl,
@@ -359,6 +367,7 @@ export default function App() {
     async (temporary = false, projectId: string | null = null) => {
       const token = nav.begin();
       try {
+        composerOwnedChatRef.current = true;
         const res = await api.createChat("New chat", temporary, temporary ? null : projectId);
         if (!nav.isCurrent(token)) return;
         await refreshChats();
@@ -536,6 +545,7 @@ export default function App() {
           // §2.4: do not take a fresh token after import resolves — reuse the
           // one captured at act time so a later selection keeps the view.
           const token = nav.begin();
+          composerOwnedChatRef.current = true;
           const res = await api.importChat(payload);
           if (!nav.isCurrent(token)) return;
           await refreshChats();
@@ -615,6 +625,7 @@ export default function App() {
         onAttach={handleAttach}
         onExampleSeed={(t) => setDraftSeed({ text: t, seq: ++draftSeedSeq.current })}
         onSubmit={actions.handleSubmit}
+        adoptNextBranchRef={composerOwnedChatRef}
         onStop={actions.handleStop}
         onCancelChild={(cid) => void actions.handleCancelChild(cid)}
         onCompare={actions.handleCompare}

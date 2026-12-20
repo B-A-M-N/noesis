@@ -138,7 +138,7 @@ pnpm backup --path /path/to/backup
 pnpm restore --path /path/to/backup --data-dir /path/to/new/data
 ```
 
-Backups capture a consistent database snapshot and the blob store. Restore verifies checksums and schema compatibility before replacing live data. Credentials are excluded by default. Local deletion cannot retract already transmitted data or rewrite existing backups.
+Backups capture a consistent, sanitized database snapshot and the retained blobs: sessions, pending setup state and stored provider/MCP credentials are excluded by default (restored connections start disabled until reconfigured; your owner sign-in survives), and the master key never enters a backup — keep it separate. Restore is an offline operator action: it verifies a versioned manifest, the database digest, schema compatibility and every retained blob, then stages the whole data tree and publishes into a NEW EMPTY target directory (never a directory a running server holds open — stop the server first). Local deletion cannot retract already transmitted data or rewrite existing backups.
 
 ## Upgrade
 

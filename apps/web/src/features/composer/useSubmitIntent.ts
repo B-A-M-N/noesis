@@ -52,10 +52,21 @@ export function useSubmitIntent(branchId: string | null | undefined, projectId: 
         boundBranchId: canReuse ? (pendingKeyRef.current!.boundBranchId ?? currentBranch) : currentBranch,
         key,
       };
+      // H: remember the bound branch for the draft hook's adopt decision;
+      // pendingKeyRef itself is cleared at settlement.
+      lastBoundBranchRef.current = pendingKeyRef.current.boundBranchId;
       return key;
     },
     [branchId],
   );
+
+  /**
+   * H: the branch the most recent submit bound (created for it). Survives
+   * settlement so the draft hook can adopt the transition into that branch —
+   * the composer's own unsent text continues into the conversation the send
+   * created, whether the submit was accepted or is being retried.
+   */
+  const lastBoundBranchRef = useRef<string | null>(null);
 
   const settleKey = useCallback((result: ComposerSubmitResult) => {
     if (result.outcome === "accepted" || result.outcome === "rejected") {
@@ -71,5 +82,8 @@ export function useSubmitIntent(branchId: string | null | undefined, projectId: 
     bindLazyTransition,
     resolveKey,
     settleKey,
+    /** H: read-only access for the draft hook's adopt decision. */
+    pendingKeyRef,
+    lastBoundBranchRef,
   };
 }

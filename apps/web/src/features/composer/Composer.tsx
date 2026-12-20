@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { FilePicker, type PickerFile } from "../../components/FilePicker.js";
 import { useBranchAttachments } from "../../hooks/useBranchAttachments.js";
 import { useBranchDraft } from "./useBranchDraft.js";
@@ -17,6 +17,8 @@ export interface ComposerDraftSnapshot {
 
 export interface ComposerProps {
   onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
+  /** H: set by App when it creates a NEW chat for this composer. */
+  adoptNextBranchRef?: MutableRefObject<boolean>;
   onDraftChange?: (draft: ComposerDraftSnapshot) => void;
   subagentsAvailable?: boolean;
   subagentsDefaultEnabled?: boolean;
@@ -43,6 +45,7 @@ export interface ComposerProps {
 
 export function Composer({
   onSubmit,
+  adoptNextBranchRef,
   onDraftChange,
   onStop,
   isStreaming,
@@ -96,7 +99,7 @@ export function Composer({
   const hydrateAttachmentsRef = useRef(hydrateAttachments);
   hydrateAttachmentsRef.current = hydrateAttachments;
 
-  const { submitPending, setSubmitPending, bindLazyTransition, resolveKey, settleKey } = useSubmitIntent(
+  const { submitPending, setSubmitPending, bindLazyTransition, resolveKey, settleKey, pendingKeyRef, lastBoundBranchRef } = useSubmitIntent(
     branchId,
     projectId,
   );
@@ -106,6 +109,9 @@ export function Composer({
     chatId,
     branchId,
     isLazyFirstSendTransition: bindLazyTransition,
+    adoptNextBranchRef,
+    /** H: a transition into the branch the submit bound adopts the draft. */
+    pendingSubmitBranchRef: lastBoundBranchRef,
     onHydrateAttachments: (ids) => {
       // Re-attach hydrated chips to their already-uploaded records (no
       // re-upload) via the branch-attachments hook.

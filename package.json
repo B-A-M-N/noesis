@@ -19,7 +19,7 @@
     "test:e2e": "node scripts/e2e-launch.mjs",
     "test:performance": "node --import tsx scripts/performance.ts",
     "test:restore": "node --import tsx scripts/restore-test.ts",
-    "verify:offline": "pnpm typecheck && pnpm lint && pnpm build && pnpm test && pnpm test:integration && pnpm test:e2e && pnpm test:performance && pnpm test:restore",
+    "verify:offline": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm test:integration && pnpm test:performance && pnpm test:restore && pnpm eval:reasoning && pnpm test:e2e",
     "test:live": "node --import tsx scripts/live.ts",
     "eval:reasoning": "node --import tsx scripts/eval-reasoning.ts",
     "db:migrate": "node --import tsx apps/server/src/cli/migrate.ts",

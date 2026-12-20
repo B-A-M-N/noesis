@@ -4,6 +4,62 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+### 2026-12-20 (Release-review P0/P1 remediation: restore, deletion, provider authority, context agreement, run controls)
+
+All six observational probes from the review kit reproduced their findings
+on `a6cdb133` in a disposable build before any edit. Fixes by commit:
+
+- **`f28ff8c6` — restore trustworthiness + draft deletion (A, B).**
+  Reproduced: missing-blob CLI restore exited 0; in-process service restore
+  left the old handle serving two chats while a fresh handle saw one;
+  purged temporary chat kept its draft in the live DB and the next backup.
+  Now: single read-only verifier (versioned manifest, DB digest, schema
+  range, integrity, FK, every retained shard); offline staged restore into
+  EMPTY targets only; HTTP live-swap retired with an explicit 503;
+  snapshots sanitize sessions/setup-state/credentials; migration 11 gives
+  drafts a branch FK; one transactional deletion path (delete, project
+  cascade, TTL) signals the worker; draft PUT rejects deleted/expired
+  scopes in-transaction. 17 permanent cases.
+- **`ac134e1b` — provider authority (C).** Reproduced: queued turn
+  dispatched after the connection was disabled; endpoint-A listing landed
+  on the B configuration. Now: connection `config_revision` (migration 12)
+  bumped on identity changes; acceptance captures the revision; execute-turn
+  rechecks enabled+revision before EVERY outbound round and settles partial
+  with a recoverable explanation (zero requests, no rerouting); discovery
+  discards stale or superseded listings via revision + per-connection
+  sequence. Scale probe now: `requests seen after disable []`.
+- **`830dac12` — context agreement (D, J writeFormat).** Reproduced: all
+  four modes dispatched zero personal/project markers while preview
+  contained both; requested `decision_record` stored as markdown. Now:
+  shared `applicableInstructionParts` builder used by preview, chat and
+  every investigation stage (all retries/follow-ons); preview names its
+  workScope; documents honor the frozen writeFormat. Scope probe:
+  markers present in every mode, `stored format decision_record`.
+- **`7f7672ff` — run controls (E, F, G, H).** Reproduced: 1-token daily cap
+  still dispatched; 500 ms budget left the run running at ~1.8 s and
+  accepted the late answer; empty stop and refusal-only settled
+  completed/complete/""; 3,000-event replay needed seven connections;
+  child-cancel payload 400; fresh-screen text leaked into an opened chat;
+  attachment chips lost on reload. Now: daily cap enforced at reservation
+  (settled + all unresolved holds; two-writers safe); root deadline aborts
+  the composed signal, distinguishes timeout from user cancellation,
+  preserves the prefix ("Wall-clock time limit reached (500 ms active)…");
+  blank terminal responses settle partial with a safe reason (EOF positive
+  control keeps partial + text); replay drains all pages on one connection;
+  run views go through one camelCase mapper (numeric stateVersion, parsed
+  budget/consumption, frozen prompt and lease fields withheld); composer
+  draft identity and attachment snapshots persist and rehydrate.
+
+Deferred (explicitly, per review J/K): stage-checkpoint pause/steer
+remains unimplemented — the pausing state transitions exist but no safe
+stage boundary pauses yet; operators should treat Pause/Steer as
+unavailable until then. Browser history rendering (I) and the operator
+stdio launch-profile boundary (J) remain open and stdio stays disabled by
+default. Live provider qualification (K.3) and the blinded reasoning
+protocol (K.4) need separate authorization. `verify:offline` now builds
+before typecheck and includes performance, restore and the reasoning
+dry-run.
+
 ### 2026-12-19 (Multi-turn rejection scope + peer-audited positive control)
 
 Independent review of the addendum commit reproduced a multi-turn false
