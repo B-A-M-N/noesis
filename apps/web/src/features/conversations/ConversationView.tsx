@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { CopyErrorDetails } from "../../components/CopyErrorDetails.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
@@ -63,6 +63,8 @@ export interface ConversationViewProps {
   onAttach: (file: File) => Promise<{ attachmentId?: string; assetId?: string; width?: number; height?: number } | void>;
   onExampleSeed: (text: string) => void;
   onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
+  /** H: composer-owned new-chat adoption flag (see Composer). */
+  adoptNextBranchRef?: MutableRefObject<boolean>;
   onStop: () => void;
   onCancelChild: (childRunId: string) => void;
   onCompare: (
@@ -150,6 +152,7 @@ export function ConversationView({
   onAttach,
   onExampleSeed,
   onSubmit,
+  adoptNextBranchRef,
   onStop,
   onCancelChild,
   onCompare,
@@ -419,6 +422,7 @@ export function ConversationView({
             <div className="composer-inner">
               <Composer
                 onSubmit={onSubmit}
+                adoptNextBranchRef={adoptNextBranchRef}
                 onDraftChange={setLiveDraft}
                 subagentsAvailable
                 subagentsDefaultEnabled={ownerSubagentsDefault}

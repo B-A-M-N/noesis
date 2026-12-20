@@ -61,7 +61,7 @@ export interface UseBranchDraftOptions {
    * is adopted regardless of the structural guard — the retry must keep its
    * text.
    */
-  pendingSubmitBranchRef?: MutableRefObject<{ baseSnapshot: string; boundBranchId: string | null; key: string } | null>;
+  pendingSubmitBranchRef?: MutableRefObject<string | null>;
 }
 
 /**
@@ -120,7 +120,7 @@ export function useBranchDraft({
       (prev.branchId === null &&
         nextBranch !== null &&
         pendingSubmitBranchRef?.current != null &&
-        pendingSubmitBranchRef.current.boundBranchId === nextBranch);
+        pendingSubmitBranchRef.current === nextBranch);
 
     if (prev.branchId && prev.branchId !== nextBranch) {
       flushPendingDraft(prev.branchId);
