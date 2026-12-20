@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CopyErrorDetails } from "../../components/CopyErrorDetails.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
-import type { ComposerSubmitPayload, ComposerSubmitResult } from "../../shared/types.js";
+import type { ComposerSubmitPayload, ComposerSubmitResult, ConversationError } from "../../shared/types.js";
 import { MessageView } from "../../components/MessageView.js";
 import { RidgeIllustration } from "../../components/RidgeIllustration.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
