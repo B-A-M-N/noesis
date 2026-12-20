@@ -42,6 +42,10 @@ export interface AssembleTurnInput {
   connectionId?: string | null;
   modelId?: string | null;
   detail?: "adaptive" | "brief" | "standard" | "comprehensive" | null;
+  /** Instruction + pin snapshot captured at acceptance; execution NEVER
+   * re-reads live tables for these (audit flow: a later pin or edited
+   * personal instruction must not enter already-accepted queued work). */
+  frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
   maxOutputTokens?: number | null;
   userId?: string | null;
 }
@@ -211,8 +215,11 @@ export function assembleTurnContext(
 
   // Applicable standing instructions: the ONE selection rule, shared with
   // the investigation stage builder (D) so preview and every execution mode
-  // agree on what reaches the provider.
-  systemParts.push(...applicableInstructionParts(db, userId, input.chatId, chatRow?.project_id ?? null, Boolean(chatRow?.temporary)));
+  // agree on what reaches the provider. A frozen snapshot (accepted turn)
+  // takes precedence — acceptance records what the user chose; execution
+  // can narrow it when access changes, never widen it.
+  const frozenInstr = input.frozenInstructions?.filter((i) => i.kind === "instruction").map((i) => i.text) ?? null;
+  systemParts.push(...(frozenInstr ?? applicableInstructionParts(db, userId, input.chatId, chatRow?.project_id ?? null, Boolean(chatRow?.temporary))));
 
   if (input.detail === "brief") {
     systemParts.push("Response detail: Brief. Give a concise, direct answer focusing on the conclusion and key facts without filler.");
@@ -273,11 +280,14 @@ export function assembleTurnContext(
   // runtime renders pinnedItems after the system frame; systemParts no
   // longer duplicates project/chat pin text, so the wire carries each pin
   // exactly once and distinct pins with equal text stay distinct.
-  const pinnedItems = selectApplicablePins(db, {
-    projectId: chatRow?.project_id ?? null,
-    chatId: input.chatId,
-    branchId: input.branchId,
-  }).map((p) => ({ id: p.id, text: p.text }));
+  const frozenPins = input.frozenInstructions?.filter((i) => i.kind === "pin");
+  const pinnedItems = frozenPins
+    ? frozenPins.map((p) => ({ id: p.id ?? "", text: p.text }))
+    : selectApplicablePins(db, {
+        projectId: chatRow?.project_id ?? null,
+        chatId: input.chatId,
+        branchId: input.branchId,
+      }).map((p) => ({ id: p.id, text: p.text }));
 
   // Frozen source snapshots — strictly by explicit (sourceId, versionId) pair.
   const sourceBlocks: string[] = [];
@@ -291,6 +301,14 @@ export function assembleTurnContext(
       .get(ref.versionId) as { source_id: string } | undefined;
     if (verRow && verRow.source_id !== ref.sourceId) {
       throw new Error(`Frozen version ${ref.versionId} does not belong to source ${ref.sourceId}`);
+    }
+    // Live scope check in SQL BEFORE any cached byte is read (audit
+    // continuity): deletion must be authoritative even while the in-memory
+    // snapshot survives — queued work must refuse the deleted material
+    // instead of silently dispatching it.
+    const liveRow = db.prepare("SELECT id FROM sources WHERE id = ?").get(ref.sourceId);
+    if (!liveRow) {
+      throw new Error(`Source ${ref.sourceId} was deleted after this turn was accepted; remove it from the composer and resend`);
     }
     const snap = sources.getSnapshot(ref.versionId);
     if (!snap) {

@@ -280,7 +280,7 @@ export class ConversationStore {
       resolution?: unknown;
       deriveTitle: boolean;
     },
-  ): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict" | "idempotency_conflict"; actualHead: string | null } | { ok: false; reason: "replayed"; response: unknown } {
+  ): { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict" | "idempotency_conflict" | "predecessor_unsettled"; actualHead: string | null; activeRunId?: string } | { ok: false; reason: "replayed"; response: unknown } {
     const tx = this.db.transaction(() => {
       const existing = deps.owner.findByIdempotency(input.userId, input.idempotencyKey);
       if (existing) {
@@ -305,6 +305,26 @@ export class ConversationStore {
         });
         this.updateChat(input.chatId, { activeBranchId: targetBranchId });
       } else {
+        // Causal serialization (audit continuity): a branch head can be a
+        // STREAMING placeholder — head equality alone does not mean the
+        // predecessor settled. A new turn appended after an unsettled head
+        // would silently compose without the predecessor's answer. Block
+        // with the active run so the client can show a Queue-next choice.
+        const headRow = input.expectedHeadMessageId
+          ? this.db.prepare("SELECT id, parent_message_id FROM messages WHERE id = ?").get(input.expectedHeadMessageId) as
+              | { id: string; parent_message_id: string | null }
+              | undefined
+          : undefined;
+        if (headRow) {
+          const activeRun = this.db
+            .prepare(
+              "SELECT id, state FROM runs WHERE assistant_message_id = ? AND state IN ('queued','running','paused','pausing')",
+            )
+            .get(headRow.id) as { id: string; state: string } | undefined;
+          if (activeRun) {
+            return { ok: false as const, reason: "predecessor_unsettled" as const, actualHead: headRow.id, activeRunId: activeRun.id };
+          }
+        }
         const appended = this.appendMessageAtHead({
           chatId: input.chatId,
           branchId: input.branchId,
@@ -363,6 +383,6 @@ export class ConversationStore {
     if ("replayed" in result && result.replayed) {
       return { ok: false, reason: "replayed", response: (result as { response: unknown }).response };
     }
-    return result as { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict"; actualHead: string | null };
+    return result as { ok: true; userMessage: MessageRow; assistantMessage: MessageRow; run: RunRow; branchId: string } | { ok: false; reason: "conflict" | "predecessor_unsettled"; actualHead: string | null; activeRunId?: string };
   }
 }

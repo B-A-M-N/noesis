@@ -4,6 +4,7 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contracts";
 import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { applicableInstructionParts, selectApplicablePins } from "../context/assemble-turn.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -301,7 +302,7 @@ export async function acceptTurn(
   // version before any mutation. Deduplicate preserving selection order and
   // freeze explicit (sourceId, versionId) pairs — never a parallel list that
   // can shift when a snapshot is missing (§1 F, §4).
-  const chatRow = ctx.db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+  const chatRow = ctx.db.prepare("SELECT project_id, temporary FROM chats WHERE id = ?").get(chatId) as { project_id: string | null; temporary: number } | undefined;
   const sourceRes = resolveFrozenSources(ctx, {
     chatId,
     projectId: chatRow?.project_id ?? null,
@@ -553,6 +554,14 @@ export async function acceptTurn(
       effortInherited = true;
     }
   }
+  // Saved default detail applies when the turn omits an explicit choice
+  // (audit flow): the stored "brief" must reach the wire, not silently
+  // degrade to the built-in adaptive default.
+  const effectiveDetail =
+    body.detail ??
+    ((ctx.db.prepare("SELECT default_detail FROM settings WHERE user_id = ?").get(userId) as
+      | { default_detail?: "adaptive" | "brief" | "standard" | "comprehensive" | null }
+      | undefined)?.default_detail ?? "adaptive");
   const effortRes = resolveModelEffort({
     db: ctx.db,
     connectionId,
@@ -560,7 +569,7 @@ export async function acceptTurn(
     connectionKind: parentKind,
     requestedEffort,
     inherited: effortInherited,
-    detail: body.detail ?? "adaptive",
+    detail: effectiveDetail,
     workScope: body.workScope,
     responseAllowance: body.maxOutputTokens ?? null,
     evidenceInScope: dedupedSourceIds.length > 0,
@@ -592,7 +601,7 @@ export async function acceptTurn(
     expectedHeadMessageId: expectedHead,
     editFrom,
     text: body.text,
-    settings: { effort: body.effort ?? null, detail: body.detail ?? null, workScope: body.workScope },
+    settings: { effort: body.effort ?? null, detail: effectiveDetail, workScope: body.workScope },
     run: {
       workScope: body.workScope,
       connectionId,
@@ -605,6 +614,19 @@ export async function acceptTurn(
         imageSelections: frozenImageSelections,
         sourceScopeIds: dedupedSourceIds,
         connectionConfigRevision: connectionId ? repo.catalog.getConnectionRevision(connectionId) : null,
+        // Freeze applicable instructions and pins at acceptance (audit flow):
+        // queued work keeps the accepted snapshot; a pin added later or an
+        // edited personal instruction cannot silently rewrite an accepted
+        // prompt. Preview + execution render this exact list.
+        frozenInstructions: [
+          ...applicableInstructionParts(ctx.db, userId, chatId, chatRow?.project_id ?? null, Boolean(chatRow?.temporary))
+            .map((text) => ({ id: null as string | null, kind: "instruction" as const, text })),
+          ...selectApplicablePins(ctx.db, {
+            projectId: chatRow?.project_id ?? null,
+            chatId,
+            branchId,
+          }).map((p) => ({ id: p.id as string | null, kind: "pin" as const, text: p.text })),
+        ],
         // Explicit (sourceId, versionId) pairs + backward-compatible parallel array.
         sourceRefs: frozenSourceRefs,
         sourceVersionIds: frozenSourceRefs.map((r) => r.versionId),
@@ -624,6 +646,16 @@ export async function acceptTurn(
     if (appended.reason === "replayed") return { outcome: "replayed", response: appended.response as unknown as Record<string, unknown> };
     if (appended.reason === "idempotency_conflict") {
       return { outcome: "conflict", message: "Idempotency key reused with a different payload" };
+    }
+    // Unsettled predecessor (audit continuity): the branch head is still
+    // streaming/queued. The client must decide to wait, not silently send
+    // a follow-up that cannot include the predecessor's answer.
+    if (appended.reason === "predecessor_unsettled") {
+      return {
+        outcome: "conflict",
+        message: "The previous turn on this branch has not finished; wait for it, stop it, or queue this request explicitly",
+        details: { activeRunId: appended.activeRunId, actualHead: appended.actualHead },
+      };
     }
     return {
       outcome: "conflict",

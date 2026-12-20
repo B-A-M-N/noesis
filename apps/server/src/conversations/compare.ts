@@ -6,7 +6,7 @@ import { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { resolveFrozenSources } from "./submit-turn.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
-import type { FrozenAttachmentRef, FrozenSourceRef } from "../context/assemble-turn.js";
+import { applicableInstructionParts, selectApplicablePins, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -145,6 +145,7 @@ export function submitCompareTurn(
   type EffortOk = Extract<ReturnType<typeof resolveModelEffort>, { ok: true }>;
   const resolvedSides: Array<{
     connectionId: string;
+    connectionConfigRevision: number | null;
     modelId: string;
     effortSelection: EffortOk["selection"];
     resolution: EffortOk["resolution"];
@@ -212,6 +213,7 @@ export function submitCompareTurn(
     }
     resolvedSides.push({
       connectionId: side.connectionId,
+      connectionConfigRevision: repo.catalog.getConnectionRevision(side.connectionId),
       modelId: rawModelId,
       effortSelection: res.selection,
       resolution: res.resolution,
@@ -248,6 +250,17 @@ export function submitCompareTurn(
           sourceRefs: frozenSourceRefs,
           sourceVersionIds: frozenSourceVersionIds,
           ...(inheritedImageSelections ? { imageSelections: inheritedImageSelections } : {}),
+          // Same per-request authorization as ordinary turns (audit flow):
+          // a comparison side must not dispatch to a reconfigured endpoint.
+          connectionConfigRevision: side.connectionConfigRevision,
+          // Origin branch constraints carry into BOTH sibling branches
+          // (audit flow): the unaffected side keeps the parent branch pin.
+          frozenInstructions: [
+            ...applicableInstructionParts(ctx.db, userId, branch.chat_id, chat.project_id ?? null, Boolean(chat.temporary))
+              .map((text) => ({ id: null as string | null, kind: "instruction" as const, text })),
+            ...selectApplicablePins(ctx.db, { projectId: chat.project_id ?? null, chatId: branch.chat_id, branchId: branch.id })
+              .map((p) => ({ id: p.id as string | null, kind: "pin" as const, text: p.text })),
+          ],
           effortSelection: side.effortSelection,
           detail: side.resolution.effectiveDetail,
           workScope: "chat",
