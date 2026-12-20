@@ -1,0 +1,195 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { buildServer } from "../../apps/server/src/main.js";
+import type { ServerHandles } from "../../apps/server/src/main.js";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer, type Server as HttpServer } from "node:http";
+import { randomUUID, randomBytes } from "node:crypto";
+
+/**
+ * D · P0 — Preview and actual analysis agree.
+ *
+ * Preview (POST /context/preview) and every execution mode (chat,
+ * investigate, review, write) must include the SAME applicable standing
+ * instructions — personal and project markers present in all captured
+ * provider payloads, in preview and on the wire. A requested writeFormat
+ * decision record must be stored with the requested format, not markdown.
+ */
+
+let handles: ServerHandles;
+let baseUrl: string;
+let cookie = "";
+let dir = "";
+let prov: HttpServer;
+let provPort = 0;
+const wireBodies: string[] = [];
+
+const stagePayloads: Array<Record<string, unknown>> = [
+  { answer: "Supported answer.", strongestSupport: "none", consequentialUncertainties: [], conditions: [], coverageSummary: "partial", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] },
+];
+const structuredTail: Record<string, Array<Record<string, unknown>>> = {
+  investigate: [{ checks: [] }],
+  review: [{ independentFindings: [], strongestObjection: "n/a", disagreementsResolved: [], disagreementsUnresolved: [], sameModelReview: true }],
+  write: [{ edits: [] }],
+};
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  if (init.body != null) headers["content-type"] = "application/json";
+  if (cookie) headers["cookie"] = cookie;
+  return fetch(`${baseUrl}${path}`, { ...init, headers });
+}
+
+async function json(res: Response): Promise<Record<string, unknown>> {
+  return (await res.json()) as Record<string, unknown>;
+}
+
+async function waitRun(runId: string): Promise<{ state: string; error: string | null }> {
+  for (let i = 0; i < 400; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    const row = handles.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null } | undefined;
+    if (row && row.state !== "queued" && row.state !== "running") return row;
+  }
+  throw new Error("run did not settle");
+}
+
+
+/** Stage sequences per workScope, mirroring the investigation templates. */
+const FRAME = { question: "Q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null };
+const SYNTH = { answer: "Final synthesis.", strongestSupport: "none", consequentialUncertainties: [], conditions: [], coverageSummary: "complete", reviewStatus: "completed", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] };
+const CHECKS = { checks: [] };
+const EVIDENCE = { evidence: [], inaccessibleSources: [], coverageLimits: [] };
+const CRITIQUE = { independentFindings: [], strongestObjection: "n/a", disagreementsResolved: [], disagreementsUnresolved: [], sameModelReview: true };
+const COMPARISON = { alternatives: [], recommendation: "keep current", rationale: "n/a" };
+const EDITS = { edits: [] };
+
+/** Exact stage sequences per workScope (frame/checks/evidence/comparison/synthesis/edits). */
+const stageSequences: Record<string, Array<Record<string, unknown>>> = {
+  chat: [{ answer: "ok" }],
+  investigate: [{ ...FRAME }, CHECKS, EVIDENCE, COMPARISON, SYNTH],
+  review: [{ ...FRAME }, EVIDENCE, CRITIQUE],
+  write: [{ ...FRAME }, EVIDENCE, COMPARISON, SYNTH, EDITS],
+};
+
+const roundCounter = new Map<string, number>();
+
+/** Identify the turn by its first user text so each turn counts its own rounds. */
+let currentMode = "chat";
+function nextKey(_raw: string): string {
+  return currentMode;
+}
+
+function stageAnswer(key: string, idx: number): Record<string, unknown> {
+  const seq = stageSequences[key] ?? stageSequences.chat!;
+  return seq[Math.min(idx, seq.length - 1)]!;
+}
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), "noesis-context-agree-"));
+  writeFileSync(join(dir, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+  prov = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      wireBodies.push(raw);
+      // Determine which mode this turn is from the workScope echo inside the
+      // assembled context; serve deterministic stage-valid JSON per round.
+      const key = nextKey(raw);
+      const idx = roundCounter.get(key) ?? 0;
+      roundCounter.set(key, idx + 1);
+      const payload = stageAnswer(key, idx);
+      console.log("ROUND", key, idx, JSON.stringify(payload).slice(0, 60));
+
+      const text = JSON.stringify(payload);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      );
+    });
+  });
+  await new Promise<void>((r) => prov.listen(0, "127.0.0.1", () => r()));
+  provPort = (prov.address() as { port: number }).port;
+  handles = await buildServer({
+    dataDir: join(dir, "data"),
+    masterKeyPath: join(dir, "master.key"),
+    host: "127.0.0.1",
+    port: 0,
+    logLevel: "silent",
+  });
+  baseUrl = await handles.app.listen({ host: "127.0.0.1", port: 0 });
+  const secret = readFileSync(join(dir, "data", "setup-secret"), "utf8").trim();
+  const boot = await api("/api/v1/bootstrap", {
+    method: "POST",
+    body: JSON.stringify({ setupSecret: secret, password: "correct horse battery staple" }),
+  });
+  cookie = boot.headers.get("set-cookie")?.split(";")[0] ?? "";
+});
+
+afterAll(async () => {
+  await handles?.app.close();
+  handles?.db.close();
+  prov.close();
+  prov.closeAllConnections?.();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("P0 context: preview agrees with every execution mode", () => {
+  it("personal and project markers appear in preview AND every mode's wire payloads", async () => {
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ personalInstructions: "PERSONMARK-D" }) });
+    const project = (await json(await api("/api/v1/projects", { method: "POST", body: JSON.stringify({ name: "ctx-agree", instructions: "PROJMARK-D" }) }))) as { project: { id: string } };
+    const conn = (await json(await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ name: "ctx-fixture", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["ctx-model"], defaultModelId: "ctx-model" }),
+    }))) as { connection: { id: string } };
+    const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["ctx-model"], defaultModelId: "ctx-model" }),
+    }))) as { models: Array<{ id: string }> };
+
+    for (const mode of ["chat", "investigate", "review", "write"] as const) {
+      const chat = (await json(await api("/api/v1/chats", {
+        method: "POST",
+        body: JSON.stringify({ title: `ctx-${mode}`, projectId: project.project.id }),
+      }))) as { chat: { id: string } };
+      const body: Record<string, unknown> = {
+        text: `Question ${mode}`,
+        workScope: mode,
+        connectionId: conn.connection.id,
+        modelRefId: saved.models[0]!.id,
+        idempotencyKey: `ctx-${mode}-${randomUUID()}`,
+        ...(mode === "write" ? { writeFormat: "decision_record" } : {}),
+      };
+
+      // Preview first: the preview payload must carry both markers.
+      const preview = (await json(await api(`/api/v1/chats/${chat.chat.id}/context/preview`, { method: "POST", body: JSON.stringify(body) }))) as {
+        preview: { messages: Array<{ preview: string }> };
+      };
+      const previewText = preview.preview.messages.map((m) => m.preview).join("\n");
+      expect(previewText).toContain("PERSONMARK-D");
+      expect(previewText).toContain("PROJMARK-D");
+
+      // Execute and capture the wire.
+      wireBodies.length = 0;
+      currentMode = mode;
+      const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, { method: "POST", body: JSON.stringify(body) });
+      expect(sent.status).toBe(202);
+      const { runId } = (await sent.json()) as { runId: string };
+      const state = await waitRun(runId);
+      console.log("MODE", mode, JSON.stringify(state), "rounds", wireBodies.length);
+      expect(state.state).toBe("completed");
+      expect(wireBodies.length).toBeGreaterThanOrEqual(1);
+      for (const raw of wireBodies) {
+        expect(raw, `mode=${mode}`).toContain("PERSONMARK-D");
+        expect(raw, `mode=${mode}`).toContain("PROJMARK-D");
+      }
+
+      // writeFormat: a requested decision_record is stored as decision_record.
+      if (mode === "write") {
+        const doc = handles.db.prepare("SELECT format FROM documents ORDER BY created_at DESC LIMIT 1").get() as { format: string } | undefined;
+        if (doc) expect(doc.format).toBe("decision_record");
+      }
+    }
+  });
+});

@@ -107,6 +107,58 @@ export function resolveFrozenSourceRefs(
  * Takes explicitly resolved dependencies (db, sources, optional blobs) — no
  * worker instance, no preview singleton, zero side effects.
  */
+/**
+ * The one selection rule for standing instructions (D): personal
+ * instructions, project instructions, and — for non-temporary chats —
+ * global/project/chat memories. Shared by preview, chat dispatch and every
+ * investigation stage so the preview and the actual outbound payloads agree.
+ */
+export function applicableInstructionParts(
+  db: Database.Database,
+  userId: string | null,
+  chatId: string,
+  projectId: string | null,
+  temporary: boolean,
+): string[] {
+  const parts: string[] = [];
+  if (userId) {
+    const settingsRow = db
+      .prepare("SELECT personal_instructions FROM settings WHERE user_id = ?")
+      .get(userId) as { personal_instructions: string | null } | undefined;
+    if (settingsRow?.personal_instructions) {
+      parts.push(`User instructions: ${settingsRow.personal_instructions}`);
+    }
+    if (projectId) {
+      const proj = db
+        .prepare("SELECT instructions FROM projects WHERE id = ?")
+        .get(projectId) as { instructions: string | null } | undefined;
+      if (proj?.instructions) {
+        parts.push(`Project instructions: ${proj.instructions}`);
+      }
+    }
+    // Temporary chats never inject unrelated global/project/chat memories.
+    if (!temporary) {
+      const memories = db
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC, id ASC LIMIT 20")
+        .all(userId) as Array<{ content: string }>;
+      for (const m of memories) parts.push(`Remembered preference: ${m.content}`);
+
+      if (projectId) {
+        const projMemories = db
+          .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
+          .all(userId, projectId) as Array<{ content: string }>;
+        for (const m of projMemories) parts.push(`Project memory: ${m.content}`);
+      }
+
+      const chatMemories = db
+        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'chat' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
+        .all(userId, chatId) as Array<{ content: string }>;
+      for (const m of chatMemories) parts.push(`Chat memory: ${m.content}`);
+    }
+  }
+  return parts;
+}
+
 export function assembleTurnContext(
   deps: { db: Database.Database; sources: SourceService; blobs?: BlobStore },
   input: AssembleTurnInput,
@@ -123,42 +175,10 @@ export function assembleTurnContext(
     .prepare("SELECT project_id, temporary FROM chats WHERE id = ?")
     .get(input.chatId) as { project_id: string | null; temporary: number } | undefined;
 
-  if (userId) {
-    const settingsRow = db
-      .prepare("SELECT personal_instructions FROM settings WHERE user_id = ?")
-      .get(userId) as { personal_instructions: string | null } | undefined;
-    if (settingsRow?.personal_instructions) {
-      systemParts.push(`User instructions: ${settingsRow.personal_instructions}`);
-    }
-    // Project instructions if chat belongs to a project
-    if (chatRow?.project_id) {
-      const proj = db
-        .prepare("SELECT instructions FROM projects WHERE id = ?")
-        .get(chatRow.project_id) as { instructions: string | null } | undefined;
-      if (proj?.instructions) {
-        systemParts.push(`Project instructions: ${proj.instructions}`);
-      }
-    }
-    // Temporary chats never inject unrelated global/project/chat memories
-    if (!chatRow?.temporary) {
-      const memories = db
-        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'global' ORDER BY updated_at DESC, id ASC LIMIT 20")
-        .all(userId) as Array<{ content: string }>;
-      for (const m of memories) systemParts.push(`Remembered preference: ${m.content}`);
-
-      if (chatRow?.project_id) {
-        const projMemories = db
-          .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'project' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
-          .all(userId, chatRow.project_id) as Array<{ content: string }>;
-        for (const m of projMemories) systemParts.push(`Project memory: ${m.content}`);
-      }
-
-      const chatMemories = db
-        .prepare("SELECT content FROM memories WHERE user_id = ? AND scope = 'chat' AND scope_id = ? ORDER BY updated_at DESC, id ASC LIMIT 10")
-        .all(userId, input.chatId) as Array<{ content: string }>;
-      for (const m of chatMemories) systemParts.push(`Chat memory: ${m.content}`);
-    }
-  }
+  // Applicable standing instructions: the ONE selection rule, shared with
+  // the investigation stage builder (D) so preview and every execution mode
+  // agree on what reaches the provider.
+  systemParts.push(...applicableInstructionParts(db, userId, input.chatId, chatRow?.project_id ?? null, Boolean(chatRow?.temporary)));
 
   if (input.detail === "brief") {
     systemParts.push("Response detail: Brief. Give a concise, direct answer focusing on the conclusion and key facts without filler.");

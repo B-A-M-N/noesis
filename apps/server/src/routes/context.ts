@@ -117,6 +117,9 @@ export function registerContextRoutes(
       return {
         preview: {
           branchId,
+          // D2: the preview names the mode it describes so the user can see
+          // the scope the dispatch will actually use.
+          workScope: body.workScope ?? "chat",
           imageSelectionsCount: selRes.selections.length,
           imageSelections: selRes.selections.map((s) => ({
             selectionId: s.selectionId,

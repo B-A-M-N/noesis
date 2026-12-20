@@ -6,7 +6,7 @@ import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
-import { resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import { applicableInstructionParts, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
@@ -56,6 +56,8 @@ export type { MaterialFile, ValidatedEvidencePacket } from "./evidence-store.js"
 export interface InvestigationFrozenInput {
   text?: string;
   detail?: string;
+  /** Explicitly requested document format (Write mode), frozen at acceptance. */
+  writeFormat?: string | null;
   maxOutputTokens?: number | null;
   liveTools?: boolean;
   sourceRefs?: FrozenSourceRef[];
@@ -112,8 +114,12 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   ).run(new Date().toISOString(), runId);
   repo.runs.appendEventAuto(runId, "status", { state: "running", stateVersion: repo.runs.getRun(runId)?.state_version ?? 1 });
 
-  const chatRow = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+  const chatRow = db.prepare("SELECT project_id, temporary FROM chats WHERE id = ?").get(chatId) as { project_id: string | null; temporary: number } | undefined;
   const projectId = chatRow?.project_id ?? null;
+
+  // D: the ONE selection rule for standing instructions, shared with the
+  // chat path and the context preview. Computed once per run.
+  const standingInstructions = applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary));
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);
@@ -230,6 +236,8 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       mcp,
       runId,
       userId,
+      chatId,
+      standingInstructions,
       connectionId,
       modelId,
       adapter,
@@ -519,6 +527,13 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
 
   let documentId: string | null = null;
   let pendingDoc: { docId: string; sections: Array<{ title: string; text: string }>; editRecords: unknown[] } | null = null;
+  // D: honor the explicitly requested write format (frozen at acceptance)
+  // instead of always creating markdown. Unknown values fall back
+  // conservatively to markdown.
+  const requestedWriteFormat = (frozen.writeFormat as string | null) ?? null;
+  const documentFormat = ["design", "decision_record", "implementation_brief", "exact_edits", "custom"].includes(requestedWriteFormat ?? "")
+    ? (requestedWriteFormat as string)
+    : "markdown";
   if (workScope === "write" && (synthesisRaw || editsRaw)) {
     try {
       const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string }) : null;
@@ -608,8 +623,8 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       ? () => {
           const now = new Date().toISOString();
           db.prepare(
-            "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'markdown', 1, ?, ?)",
-          ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, now, now);
+            "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+          ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, documentFormat, now, now);
           db.prepare(
             "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
           ).run(
@@ -630,6 +645,9 @@ async function runStage(params: {
   mcp?: McpClientManager;
   runId: string;
   userId: string;
+  chatId: string;
+  /** Applicable standing instructions, resolved once per run (D shared builder). */
+  standingInstructions: string[];
   connectionId: string | null;
   modelId: string | null;
   adapter: ProviderAdapter;
@@ -661,7 +679,18 @@ async function runStage(params: {
       ? `${baseUserPrompt}\n\nPrevious output failed schema validation: ${feedback.slice(0, 600)}. Return ONLY valid JSON matching the required schema.`
       : baseUserPrompt;
     const messages: PortableMessage[] = [
-      { role: "system", parts: [{ kind: "text", text: `${params.template.system}${detailGuidance}` }] },
+      {
+        role: "system",
+        parts: [
+          {
+            kind: "text",
+            // D: the same standing instructions the chat path and preview use
+            // (personal, project, memories) accompany EVERY stage, validation
+            // retry and follow-on request.
+            text: `${params.template.system}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
+          },
+        ],
+      },
       { role: "user", parts: [{ kind: "text", text: userPrompt }] },
     ];
 
