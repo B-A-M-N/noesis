@@ -7,11 +7,49 @@ import type { ServerContext } from "../context.js";
 
 /** Run routes: authoritative state, SSE event replay and run actions. */
 export function registerRunRoutes(app: FastifyInstance, ctx: ServerContext, repo: Repository): void {
+/**
+ * The ONE RunView mapper (F): camelCase fields matching the shared schema,
+ * parsed budget/consumption, numeric stateVersion, allowlisted public fields
+ * only — frozen prompt data and internal lease fields never leave the server.
+ */
+function toRunView(runIn: unknown): Record<string, unknown> {
+  const run = runIn as Record<string, unknown>;
+  const parseJson = (v: unknown, fallback: unknown): unknown => {
+    try {
+      return typeof v === "string" ? JSON.parse(v) : (v ?? fallback);
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    id: run.id,
+    chatId: run.chat_id,
+    branchId: run.branch_id,
+    parentMessageId: run.parent_message_id,
+    state: run.state,
+    stateVersion: run.state_version,
+    workScope: run.work_scope,
+    connectionId: run.connection_id,
+    modelId: run.model_id,
+    budget: parseJson(run.budget_json, {}),
+    consumed: parseJson(run.consumed_json, {}),
+    error: run.error ?? null,
+    createdAt: run.created_at,
+    startedAt: run.started_at,
+    finishedAt: run.finished_at,
+    assistantMessageId: run.assistant_message_id,
+    parentRunId: run.parent_run_id,
+    rootRunId: run.root_run_id,
+    objective: run.objective ?? null,
+    resultExcerpt: run.result_excerpt ?? null,
+  };
+}
+
 app.get("/api/v1/runs/:id", async (request, reply) => {
   const { id } = request.params as { id: string };
   const run = repo.runs.getRun(id);
   if (!run) return notFound(reply, "Run not found");
-  return { run: redactSecrets(run) };
+  return { run: toRunView(redactSecrets(run)) };
 });
 
 app.get("/api/v1/runs/:id/events", async (request, reply) => {
@@ -45,14 +83,27 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   };
 
   // Replay stored events from the cursor before streaming live updates.
-  const flush = (): number => {
-    const events = repo.runs.listEvents(id, cursor);
-    for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
-    if (events.length > 0) cursor = events[events.length - 1]!.seq;
-    return events.length;
+  // A terminal run can hold thousands of events; one bounded page per poll
+  // made a 3,000-event replay need seven separate connections. Drain ALL
+  // pending pages in sequence before closing, respecting write backpressure
+  // and disconnects, so one connection delivers the complete replay.
+  const flush = async (): Promise<number> => {
+    let count = 0;
+    for (;;) {
+      if (closed) break;
+      const events = repo.runs.listEvents(id, cursor);
+      if (events.length === 0) break;
+      for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
+      cursor = events[events.length - 1]!.seq;
+      count += events.length;
+      // Yield between pages so the socket can flush and a disconnect is
+      // observed rather than drowning the stream.
+      if (events.length >= 500) await new Promise((r) => setImmediate(r));
+    }
+    return count;
   };
 
-  flush();
+  await flush();
 
   const runRow = () => repo.runs.getRun(id);
   // Stream live until terminal; already-terminal runs return after replay.
@@ -65,24 +116,26 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
 
   let polls = 0;
   const timer = setInterval(() => {
-    try {
-      if (closed) { clearInterval(timer); return; }
-      flush();
-      current = runRow();
-      if (!current || TERMINAL_STATES.has(current.state)) {
-        // Final flush catches events appended after the last poll.
-        flush();
+    void (async () => {
+      try {
+        if (closed) { clearInterval(timer); return; }
+        await flush();
+        current = runRow();
+        if (!current || TERMINAL_STATES.has(current.state)) {
+          // Final flush catches events appended after the last poll.
+          await flush();
+          clearInterval(timer);
+          reply.raw.end();
+          return;
+        }
+        polls += 1;
+        if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
+        if (polls > 7200) { clearInterval(timer); reply.raw.end(); }
+      } catch {
         clearInterval(timer);
         reply.raw.end();
-        return;
       }
-      polls += 1;
-      if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
-      if (polls > 7200) { clearInterval(timer); reply.raw.end(); }
-    } catch {
-      clearInterval(timer);
-      reply.raw.end();
-    }
+    })();
   }, 250);
 
   request.raw.on("close", () => clearInterval(timer));
@@ -146,7 +199,8 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
       repo.conversations.updateChat(run.chat_id, { activeBranchId: run.branch_id });
       break;
   }
-  return { run: redactSecrets(repo.runs.getRun(id)) };
+  const updated = repo.runs.getRun(id);
+  return updated ? { run: toRunView(redactSecrets(updated)) } : { run: null };
 });
 
 }

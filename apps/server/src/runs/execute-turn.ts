@@ -310,6 +310,27 @@ export async function executeClaimedRun(
   const projectId = chatRow?.project_id ?? null;
   const budget = JSON.parse(run.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
 
+  // E: arm the root wall-clock deadline. The pre-dispatch check alone cannot
+  // interrupt a waiting stream, so a timer aborts the same signal the owner's
+  // cancellation uses. Any usable prefix is preserved by the finalization
+  // below; the reason travels via runError.
+  const deadlineController = new AbortController();
+  const deadlineTimer =
+    budget.maxWallClockMs > 0
+      ? setTimeout(() => deadlineController.abort(), Math.max(1, budget.maxWallClockMs))
+      : null;
+  deadlineTimer?.unref?.();
+  // Compose the worker's cancellation signal with the deadline: either aborts
+  // the dispatch. Cancellation reason stays distinct in the run state.
+  const composedSignal = signal.addEventListener
+    ? (() => {
+        const composed = new AbortController();
+        signal.addEventListener("abort", () => composed.abort(), { once: true });
+        deadlineController.signal.addEventListener("abort", () => composed.abort(), { once: true });
+        return composed.signal;
+      })()
+    : signal;
+
   // Delegation policy: off by default; never advertise when maxModelCalls <= 1 (unaffordable).
   const delegationRequested = frozen.subagents?.enabled === true;
   const delegationAffordable = budget.maxModelCalls >= 2;
@@ -409,7 +430,7 @@ export async function executeClaimedRun(
       modelId,
       adapter,
       request: roundReq,
-      signal,
+      signal: composedSignal,
       lease,
       onDelta: (delta) => {
         fullText += delta;
@@ -464,6 +485,19 @@ export async function executeClaimedRun(
       if (rejectionCount > 0 && !fullText.trim()) {
         finalStatus = "partial";
         runError = `Provider tool call rejected by protocol validation (${rejectionCount} call${rejectionCount === 1 ? "" : "s"} rejected; no usable output).`;
+        break;
+      }
+      // G: a terminal response with NO usable output from this run is not a
+      // successful answer. Empty stop, refusal-only deltas and content
+      // filtering all land here: settle partial with a safe explanation
+      // instead of a blank complete row. Legitimate continuations (tool
+      // rounds already produced output) are unaffected.
+      if (!fullText.trim() && rejectionCount === 0) {
+        finalStatus = "partial";
+        runError =
+          round.finishReason === "content_filter"
+            ? "Provider content filter blocked the response; no usable output from this turn"
+            : `Provider returned no usable output (finish: ${round.finishReason ?? "unknown"})`;
         break;
       }
       finalStatus = round.finishReason === "stop" ? "complete" : "partial";
@@ -556,7 +590,7 @@ export async function executeClaimedRun(
         rawName: ec.name,
         rawArgs: ec.args,
         aliasMap: turnTools.aliasMap,
-        signal,
+        signal: composedSignal,
         lease,
       });
       if (tr.malformedArgs) hadMalformed = true;
@@ -594,6 +628,19 @@ export async function executeClaimedRun(
         break;
       }
     }
+  }
+
+  // Clear the armed deadline; the run is settling.
+  if (deadlineTimer) clearTimeout(deadlineTimer);
+
+  // The deadline aborts the same composed signal as user cancellation;
+  // distinguish them honestly: user cancellation keeps "cancelled", a wall
+  // clock timeout settles partial (usable prefix preserved) with a precise
+  // reason.
+  const deadlineHit = deadlineController.signal.aborted && !signal.aborted;
+  if (deadlineHit && finalStatus !== "complete") {
+    finalStatus = "partial";
+    runError = runError ?? `Wall-clock time limit reached (${budget.maxWallClockMs} ms active); usable output preserved`;
   }
 
   const terminalState: "completed" | "partial" | "failed" | "cancelled" =

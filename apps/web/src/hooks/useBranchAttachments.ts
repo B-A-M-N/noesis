@@ -50,6 +50,31 @@ export function useBranchAttachments(
     }
   }, [branchId]);
 
+  /**
+   * H: restore persisted chips after a reload without re-uploading. Each
+   * hydrated item is already "ready" — its attachment record exists
+   * server-side; only the client-side chip state was missing.
+   */
+  const hydrateAttachments = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      setAttachments((list) => {
+        const existing = new Set(list.filter((a) => a.attachmentId).map((a) => a.attachmentId!));
+        const additions = ids
+          .filter((id) => !existing.has(id))
+          .map<AttachedFile>((id) => ({
+            clientId: `att-hydrated-${id}`,
+            generation: attachGeneration.current,
+            file: new File([], "restored-attachment"),
+            phase: "ready",
+            attachmentId: id,
+          }));
+        return additions.length > 0 ? [...list, ...additions] : list;
+      });
+    },
+    [],
+  );
+
   const intakeFiles = useCallback(
     async (files: File[]) => {
       if (!onAttach || files.length === 0) return;
@@ -141,6 +166,7 @@ export function useBranchAttachments(
     attachments,
     attachError,
     intakeFiles: onAttach ? intakeFiles : undefined,
+    hydrateAttachments,
     removeAttachment,
     retryAttachment,
     snapshotGeneration,

@@ -18,11 +18,15 @@ function cancelDraftTimer(branchId: string | null | undefined): void {
   }
 }
 
+/** Latest ready attachment IDs per branch, persisted with every draft save (H). */
+const draftAttachmentIds = new Map<string, string[]>();
+
 function enqueueDraftSave(branchId: string, value: string): void {
+  const attachmentIds = draftAttachmentIds.get(branchId) ?? [];
   const prev = draftQueues.get(branchId) ?? Promise.resolve();
   const next = prev
     .catch(() => {})
-    .then(() => api.saveDraft(branchId, value).then(() => undefined, () => undefined));
+    .then(() => api.saveDraft(branchId, value, attachmentIds).then(() => undefined, () => undefined));
   draftQueues.set(branchId, next);
 }
 
@@ -41,6 +45,8 @@ export interface UseBranchDraftOptions {
   chatId: string | null | undefined;
   branchId: string | null | undefined;
   isLazyFirstSendTransition?: (prevBranchId: string | null | undefined, nextBranchId: string | null | undefined) => boolean;
+  /** Restores persisted attachment chips when a branch's draft hydrates. */
+  onHydrateAttachments?: (attachmentIds: string[]) => void;
 }
 
 /**
@@ -51,6 +57,7 @@ export function useBranchDraft({
   chatId,
   branchId,
   isLazyFirstSendTransition,
+  onHydrateAttachments,
 }: UseBranchDraftOptions) {
   const [text, setTextState] = useState("");
   const draftVersionRef = useRef<number>(0);
@@ -78,6 +85,10 @@ export function useBranchDraft({
 
     if (!scopeChanged && !nextBranch) return;
 
+    // H: a fresh composer's unsent text belongs to NO conversation. It may
+    // only be adopted into a new branch when the lazy first-send transition
+    // created that branch FROM this composer — never when the user
+    // explicitly opens an existing chat.
     const isSameProjectBranchAdopt =
       prev.branchId === null &&
       nextBranch !== null &&
@@ -94,9 +105,7 @@ export function useBranchDraft({
     let cancelled = false;
 
     const shouldClearCurrent =
-      scopeChanged &&
-      !isLazyAdopt &&
-      (prev.branchId !== null || prev.projectId !== nextProject);
+      scopeChanged && !isLazyAdopt;
 
     if (shouldClearCurrent) {
       draftVersionRef.current += 1;
@@ -122,6 +131,11 @@ export function useBranchDraft({
         } else if (shouldClearCurrent) {
           setTextState("");
         }
+        // H: restore persisted chips without re-uploading.
+        if (mine?.attachmentIds?.length) {
+          draftAttachmentIds.set(nextBranch, mine.attachmentIds);
+          onHydrateAttachments?.(mine.attachmentIds);
+        }
       })
       .catch(() => {});
 
@@ -129,6 +143,11 @@ export function useBranchDraft({
       cancelled = true;
     };
   }, [projectId, chatId, branchId, isLazyFirstSendTransition]);
+
+  const setDraftAttachments = useCallback((attachmentIds: string[]) => {
+    const targetBranch = currentScopeRef.current.branchId;
+    if (targetBranch) draftAttachmentIds.set(targetBranch, attachmentIds);
+  }, []);
 
   const updateDraft = useCallback(
     (nextValue: string | ((prev: string) => string)) => {
@@ -197,6 +216,7 @@ export function useBranchDraft({
   return {
     text,
     updateDraft,
+    setDraftAttachments,
     captureForSubmit,
     clearAfterSubmit,
     getDraftVersion: () => draftVersionRef.current,

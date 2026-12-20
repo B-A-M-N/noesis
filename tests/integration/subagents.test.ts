@@ -314,8 +314,9 @@ describe("optional subagents (§7)", () => {
     await waitRun(body.runId);
     // Parent consumed: 1 dispatch + 1 child + 1 synthesis = 3 model calls,
     // all charged to the same run's consumed_json.
-    const consumed = JSON.parse((await json(await api(`/api/v1/runs/${body.runId}`))).run.consumed_json) as { modelCalls: number };
-    expect(consumed.modelCalls).toBe(3);
+    // The RunView mapper exposes parsed consumption (F).
+    const runRow = (await json(await api(`/api/v1/runs/${body.runId}`))).run as { consumed?: { modelCalls: number } | undefined };
+    expect(runRow.consumed?.modelCalls).toBe(3);
     script = null;
   });
 

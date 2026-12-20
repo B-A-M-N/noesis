@@ -85,22 +85,32 @@ export function Composer({
     attachments,
     attachError,
     intakeFiles: intake,
+    hydrateAttachments,
     removeAttachment,
     retryAttachment,
     snapshotGeneration,
     clearIfUnchanged,
   } = useBranchAttachments(branchId, onAttach);
+  // Stable across renders so the draft hook's hydration effect can re-attach
+  // persisted chips without re-uploading (H).
+  const hydrateAttachmentsRef = useRef(hydrateAttachments);
+  hydrateAttachmentsRef.current = hydrateAttachments;
 
   const { submitPending, setSubmitPending, bindLazyTransition, resolveKey, settleKey } = useSubmitIntent(
     branchId,
     projectId,
   );
 
-  const { text, updateDraft, captureForSubmit, clearAfterSubmit } = useBranchDraft({
+  const { text, updateDraft, setDraftAttachments, captureForSubmit, clearAfterSubmit } = useBranchDraft({
     projectId,
     chatId,
     branchId,
     isLazyFirstSendTransition: bindLazyTransition,
+    onHydrateAttachments: (ids) => {
+      // Re-attach hydrated chips to their already-uploaded records (no
+      // re-upload) via the branch-attachments hook.
+      hydrateAttachmentsRef.current(ids);
+    },
   });
 
   const prevScopeBranchRef = useRef<string | null | undefined>(branchId);
@@ -113,12 +123,15 @@ export function Composer({
   }, [branchId, projectId]);
 
   useEffect(() => {
-    if (!onDraftChange) return;
     const readyIds = attachments
       .filter((a) => a.phase === "ready" && a.attachmentId)
       .map((a) => a.attachmentId!);
+    // H: attachment-only edits persist too — the snapshot travels with the
+    // draft save, so a reload restores chips without re-uploading.
+    setDraftAttachments(readyIds);
+    if (!onDraftChange) return;
     onDraftChange({ text, attachmentIds: readyIds, effort, detail, workScope });
-  }, [onDraftChange, text, attachments, effort, detail, workScope]);
+  }, [onDraftChange, text, attachments, effort, detail, workScope, setDraftAttachments]);
 
   useEffect(() => {
     if (!draftSeed) return;

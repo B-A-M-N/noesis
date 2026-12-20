@@ -101,8 +101,8 @@ describe("A: provider presets and model catalog", () => {
     expect(turn.status).toBe(202);
     const runId = (await json(turn)).runId;
     const run = (await json(await api(`/api/v1/runs/${runId}`))).run;
-    expect(run.connection_id).toBe(id);
-    expect(run.model_id).toBe("model-a");
+    expect((run.connection_id ?? run.connectionId)).toBe(id);
+    expect((run.model_id ?? run.modelId)).toBe("model-a");
   });
 
   it("rejects a default model outside the catalog", async () => {

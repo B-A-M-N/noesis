@@ -284,7 +284,8 @@ describe("budget boundary and attempt journaling", () => {
     const runId = bodyOf<{ runId: string }>(resBody).runId;
     const run = await waitRun(runId);
     expect(providerCalls.length - before).toBe(1);
-    const consumed = JSON.parse(run.consumed_json) as { modelCalls: number };
+    // The RunView mapper exposes parsed consumption (F).
+    const consumed = (typeof run.consumed_json === "string" ? JSON.parse(run.consumed_json) : run.consumed) as { modelCalls: number };
     expect(consumed.modelCalls).toBe(1);
     const attempts = handles.db.prepare("SELECT state, outcome_unknown FROM attempts WHERE run_id = ?").all(runId) as Array<{ state: string; outcome_unknown: number }>;
     expect(attempts.length).toBe(1);
@@ -328,7 +329,7 @@ describe("Write output persistence", () => {
     const runId = bodyOf<{ runId: string }>(resBody).runId;
     const run = await waitRun(runId, 12_000);
     expect(run.state).toBe("completed");
-    const msg = handles.db.prepare("SELECT content FROM messages WHERE id = ?").get(run.assistant_message_id) as { content: string };
+    const msg = handles.db.prepare("SELECT content FROM messages WHERE id = ?").get(run.assistant_message_id ?? run.assistantMessageId) as { content: string };
     expect(msg.content).toContain("EDITMARK");
     expect(msg.content).toContain("SYNTHMARK");
     expect(msg.content).not.toContain("COMPAREMARK");

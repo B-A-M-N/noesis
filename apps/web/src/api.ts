@@ -160,7 +160,7 @@ export const api = {
   },
   saveDraft: (branchId: string, text: string, attachmentIds?: string[]) =>
     request<{ ok: boolean }>("/drafts", { method: "PUT", body: JSON.stringify({ branchId, text, attachmentIds }) }),
-  listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string }> }>("/drafts"),
+  listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string; attachmentIds?: string[] }> }>("/drafts"),
   getChat: async (idOrPath: string): Promise<ChatDetailResponse> => {
     const res = await request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`);
     return { ...res, chat: normalizeChat(res.chat) };

@@ -112,6 +112,28 @@ describe("P0 drafts: expiry, deletion and backup sanitization", () => {
     snap.close();
   });
 
+  it("draft attachment snapshot persists with text, including attachment-only edits", async () => {
+    const created = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "draft-attach" }) }))) as { chat: { id: string } };
+    const detail = (await json(await api(`/api/v1/chats/${created.chat.id}`))) as { branches: Array<{ id: string }> };
+    const branchId = detail.branches[0]!.id;
+    const a1 = randomUUID(), a2 = randomUUID();
+    // Text + attachments save.
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify({ branchId, text: "with files", attachmentIds: [a1, a2] }) });
+    let drafts = (await json(await api("/api/v1/drafts"))).drafts as Array<{ branch_id: string; text: string; attachmentIds?: string[] }>;
+    let mine = drafts.find((d) => d.branch_id === branchId);
+    expect(mine?.attachmentIds).toEqual([a1, a2]);
+    // Attachment-ONLY edit: text unchanged, ids replaced — not clobbered to [].
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify({ branchId, text: "with files", attachmentIds: [a2] }) });
+    drafts = (await json(await api("/api/v1/drafts"))).drafts as Array<{ branch_id: string; text: string; attachmentIds?: string[] }>;
+    mine = drafts.find((d) => d.branch_id === branchId);
+    expect(mine?.attachmentIds).toEqual([a2]);
+    // Remove-only edit: explicit empty array is respected.
+    await api("/api/v1/drafts", { method: "PUT", body: JSON.stringify({ branchId, text: "with files", attachmentIds: [] }) });
+    drafts = (await json(await api("/api/v1/drafts"))).drafts as Array<{ branch_id: string; text: string; attachmentIds?: string[] }>;
+    mine = drafts.find((d) => d.branch_id === branchId);
+    expect(mine?.attachmentIds).toEqual([]);
+  });
+
   it("explicit chat deletion cancels active runs through the worker and removes draft + pins", async () => {
     const created = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "delete-me" }) }))) as { chat: { id: string } };
     const detail = (await json(await api(`/api/v1/chats/${created.chat.id}`))) as { branches: Array<{ id: string }> };

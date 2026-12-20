@@ -145,7 +145,8 @@ describe("B: branch, fork, regenerate, continue", () => {
     expect(body.runId).toMatch(/^run_/);
     expect(body.branchId).not.toBe(detail.branches[0].id);
     // The regenerated run's frozen text must equal the original prompt — no duplicated prompt message.
-    const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
+    // Frozen prompt data is not exposed through the RunView mapper (F).
+    const run = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(body.runId) as { frozen_input_json: string };
     const frozen = JSON.parse(run.frozen_input_json);
     expect(frozen.text).toBe(userMsg.content);
     expect(frozen.regeneratedFrom).toBe(userMsg.id);
@@ -227,7 +228,8 @@ describe("B: branch, fork, regenerate, continue", () => {
       expect(res.status).toBe(202);
       const body = await json(res);
       expect(body.continues).toBe(assistant.id);
-      const run = (await json(await api(`/api/v1/runs/${body.runId}`))).run;
+      // Frozen prompt data is not exposed through the RunView mapper (F).
+      const run = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(body.runId) as { frozen_input_json: string };
       const frozen = JSON.parse(run.frozen_input_json);
       expect(frozen.continueOf).toBe(assistant.id);
       expect(frozen.prefix).toBe("PARTIAL_PREFIX_123");

@@ -40,7 +40,14 @@ export type ReserveAttemptResult =
     }
   | {
       ok: false;
-      reason: "not_found" | "inactive" | "lease_lost" | "budget_exhausted" | "wall_clock_exceeded" | "token_limit_exceeded";
+      reason:
+        | "not_found"
+        | "inactive"
+        | "lease_lost"
+        | "budget_exhausted"
+        | "wall_clock_exceeded"
+        | "token_limit_exceeded"
+        | "daily_cap_exceeded";
       message: string;
     };
 
@@ -208,6 +215,44 @@ export function reserveModelAttempt(
         return { ok: false, reason: "token_limit_exceeded", message: "Output token budget exhausted" };
       }
       allowedOutput = Math.min(allowedOutput, remainingOut);
+    }
+
+    // Owner daily cap (E): the reservation is the enforcement point across
+    // concurrent roots, child calls and retries. The cap counts settled
+    // usage across ALL of the owner's runs for the calendar day plus every
+    // unresolved reservation under this root; a request that cannot fit is
+    // rejected BEFORE dispatch with a recoverable explanation.
+    // Noesis is single-owner: the primary account owns the cap.
+    const ownerRow = db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+    const capRow = ownerRow
+      ? (db.prepare(`SELECT usage_cap_tokens_per_day AS cap FROM settings WHERE user_id = ?`).get(ownerRow.id) as
+          | { cap: number | null }
+          | undefined)
+      : undefined;
+    if (ownerRow && capRow?.cap != null && capRow.cap > 0) {
+      const dayStart = new Date(nowMs);
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const settled = db
+        .prepare(
+          `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS n FROM usage_ledger
+           WHERE user_id = ? AND recorded_at >= ?`,
+        )
+        .get(ownerRow.id, dayStart.toISOString()) as { n: number };
+      const inFlightAll = db
+        .prepare(
+          `SELECT COALESCE(SUM(reserved_input_tokens + reserved_output_tokens), 0) AS n FROM attempts
+           WHERE state IN ('reserved','dispatched','uncertain')
+              OR (state = 'received' AND usage_json IS NULL)`,
+        )
+        .get() as { n: number };
+      const projected = settled.n + inFlightAll.n + estIn + allowedOutput;
+      if (projected > capRow.cap) {
+        return {
+          ok: false,
+          reason: "daily_cap_exceeded",
+          message: `Owner daily token cap reached (${settled.n} settled + ${inFlightAll.n} reserved; cap ${capRow.cap})`,
+        };
+      }
     }
 
     // Model-call allowance check (including synthesis reserve margin).
@@ -495,7 +540,8 @@ export async function dispatchModelStream(params: {
       budgetExhausted:
         reservation.reason === "budget_exhausted" ||
         reservation.reason === "wall_clock_exceeded" ||
-        reservation.reason === "token_limit_exceeded",
+        reservation.reason === "token_limit_exceeded" ||
+        reservation.reason === "daily_cap_exceeded",
       leaseLost: reservation.reason === "lease_lost",
       error: reservation.message,
     };
