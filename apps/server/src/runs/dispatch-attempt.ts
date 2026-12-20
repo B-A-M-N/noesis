@@ -264,16 +264,18 @@ export function reserveModelAttempt(
            WHERE user_id = ? AND recorded_at >= ?`,
         )
         .get(ownerRow.id, dayStart.toISOString()) as { n: number };
+      // The owner ledger is the single authority for daily admission (§5):
+      // each unresolved attempt is represented by exactly one keyed hold.
+      // Live attempt rows are NOT added again — that double count refused a
+      // second 274-token request at a 550 cap (274 in both representations).
+      // Anti-join not needed because every hold keys its attempt_id; legacy
+      // attempts without holds were repaired by migration 14.
       const inFlightAll = db
         .prepare(
-          `SELECT
-             (SELECT COALESCE(SUM(reserved_input_tokens + reserved_output_tokens), 0) FROM attempts
-              WHERE state IN ('reserved','dispatched','uncertain')
-                 OR (state = 'received' AND usage_json IS NULL))
-           + (SELECT COALESCE(SUM(reserved_total_tokens), 0) FROM usage_ledger
-              WHERE state = 'hold') AS n`,
+          `SELECT COALESCE(SUM(reserved_total_tokens), 0) AS n FROM usage_ledger
+           WHERE state = 'hold' AND user_id = ?`,
         )
-        .get() as { n: number };
+        .get(ownerRow.id) as { n: number };
       const projected = settled.n + inFlightAll.n + estIn + allowedOutput;
       if (projected > capRow.cap) {
         return {

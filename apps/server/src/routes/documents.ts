@@ -140,12 +140,13 @@ export function registerDocumentRoutes(
       }
       const newRevision = (doc["current_revision"] as number) + 1;
       const now = new Date().toISOString();
+      const newVersionId = newId("dv");
       ctx.db
         .prepare(
           "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
-          newId("dv"),
+          newVersionId,
           id,
           newRevision,
           body.author,
@@ -155,6 +156,36 @@ export function registerDocumentRoutes(
           body.changeSummary ?? null,
           now,
         );
+      // Provenance (§4): a user revision inherits the producing version's
+      // claim edges when the section content it covers is unchanged. The
+      // claim mapping is version-level (same granularity the save path
+      // writes), so edges carry over only when the section set is
+      // byte-identical; any changed section leaves the new revision without
+      // inherited evidence until revalidated — never silently claimed.
+      const priorVersionId = ctx.db
+        .prepare("SELECT id FROM document_versions WHERE document_id = ? AND revision = ?")
+        .get(id, body.baseRevision) as { id: string } | undefined;
+      if (priorVersionId) {
+        const priorSections = JSON.parse(
+          (ctx.db.prepare("SELECT sections_json FROM document_versions WHERE id = ?").get(priorVersionId.id) as { sections_json: string }).sections_json,
+        ) as Array<{ title?: string; text?: string }>;
+        // Canonical compare (title+text), robust to key order or extra
+        // client-provided fields.
+        const canon = (s: Array<{ title?: string; text?: string }>) =>
+          JSON.stringify(s.map((x) => [x.title ?? null, x.text ?? null]));
+        const unchanged = canon(body.sections as Array<{ title?: string; text?: string }>) === canon(priorSections);
+        if (unchanged) {
+          for (const edge of ctx.db
+            .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
+            .all(priorVersionId.id) as Array<{ claim_id: string }>) {
+            ctx.db
+              .prepare(
+                "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
+              )
+              .run(newId("dep"), newVersionId, edge.claim_id, now);
+          }
+        }
+      }
       ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
       return { status: "ok" as const, currentRevision: newRevision };
     });

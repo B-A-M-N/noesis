@@ -34,7 +34,7 @@ export function toMessageDTO(row: RawMessageRow, db?: CitationDb): Record<string
     settings: row.settings_json ? JSON.parse(row.settings_json) : null,
     usage: row.usage_json ? JSON.parse(row.usage_json) : null,
     createdAt: row.created_at,
-    citations: db ? messageCitations(db, row.id, row.branch_id) : [],
+    citations: db ? messageCitations(db, row.id) : [],
   };
 }
 
@@ -44,15 +44,18 @@ export function toMessageDTO(row: RawMessageRow, db?: CitationDb): Record<string
  * produced this message. The reopened message can therefore resolve its own
  * citations without the original browser session.
  */
-export function messageCitations(db: CitationDb, messageId: string, branchId: string): Array<Record<string, unknown>> {
+export function messageCitations(db: CitationDb, messageId: string): Array<Record<string, unknown>> {
   try {
-    // The run owning this assistant message anchors the claims written for
-    // it (document save writes claim rows during the same settlement).
-    const runRow = db.prepare("SELECT id FROM runs WHERE assistant_message_id = ?").get(messageId) as { id: string } | undefined | null;
+    // Citations belong to the answer that produced them (§4): resolve the
+    // producing run by message ID, then the document version THAT RUN
+    // generated. Never fall back to "any document on the branch" — an
+    // unrelated earlier answer must not acquire a later document's evidence.
+    const runRow = db
+      .prepare("SELECT id, generated_document_version_id FROM runs WHERE assistant_message_id = ?")
+      .get(messageId) as { id: string; generated_document_version_id: string | null } | undefined | null;
     if (!runRow) return [];
-    const docRow = db.prepare("SELECT id FROM documents WHERE branch_id = ?").get(branchId) as { id: string } | undefined | null;
-    const versionRow = docRow
-      ? (db.prepare("SELECT id FROM document_versions WHERE document_id = ? ORDER BY revision ASC LIMIT 1").get(docRow.id) as { id: string } | undefined | null)
+    const versionRow = runRow.generated_document_version_id
+      ? (db.prepare("SELECT id FROM document_versions WHERE id = ?").get(runRow.generated_document_version_id) as { id: string } | undefined | null)
       : undefined;
     const rows = versionRow
       ? (db.prepare(
@@ -68,7 +71,7 @@ export function messageCitations(db: CitationDb, messageId: string, branchId: st
       evidenceId: r.evidence_id,
       statement: r.statement,
       locator: r.locator,
-      excerptDigest: (r.excerpt as string ?? "").slice(0, 120),
+      excerptPreview: (r.excerpt as string ?? "").slice(0, 120),
       sourceVersionId: r.source_version_id,
       sourceId: r.source_id,
       relation: r.relation,

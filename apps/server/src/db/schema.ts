@@ -787,8 +787,35 @@ export const MIGRATIONS: Migration[] = [
           SELECT 'ledger-' || a.id, (SELECT id FROM users ORDER BY created_at ASC LIMIT 1), a.id, 'hold', a.created_at
           FROM attempts a
           WHERE a.usage_json IS NULL
-            AND a.state IN ('reserved', 'dispatched', 'received', 'dispatch_uncertain');
+            AND a.state IN ('reserved', 'dispatched', 'received', 'uncertain', 'dispatch_uncertain');
       `);
+    },
+  },
+  {
+    // v14 (acceptance review §4/§5/§7): citation anchor, lookup index, and
+    // repair of the legacy holds that migration 13 left unpriced.
+    version: 14,
+    up: (db) => {
+      // Provenance: the producing run records the document version it
+      // generated so citations resolve through the right revision.
+      db.prepare("ALTER TABLE runs ADD COLUMN generated_document_version_id TEXT REFERENCES document_versions(id)").run();
+      // History: the chat-detail run lookup by assistant message (§7).
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_runs_assistant_message ON runs(assistant_message_id)").run();
+      // Ledger repair: migration 13 keyed holds by attempt but wrote
+      // reserved_total_tokens = 0. Rebuild unpriced open holds from the
+      // attempt's recorded reservation, and set its state to the current
+      // vocabulary. Never touch settled or refunded records.
+      db.prepare(
+        `UPDATE usage_ledger SET state = 'uncertain'
+          WHERE state = 'dispatch_uncertain'`,
+      ).run();
+      db.prepare(
+        `UPDATE usage_ledger SET reserved_total_tokens = (
+            SELECT COALESCE(a.reserved_input_tokens, 0) + COALESCE(a.reserved_output_tokens, 0)
+            FROM attempts a WHERE a.id = usage_ledger.attempt_id
+          )
+          WHERE state IN ('hold', 'uncertain') AND (reserved_total_tokens IS NULL OR reserved_total_tokens = 0)`,
+      ).run();
     },
   },
 ];
