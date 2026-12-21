@@ -4,7 +4,17 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
-### 2026-12-20 (Architectural refactor: one accepted-input contract, mandatory prepared-request dispatch, operator MCP boundary)
+### 2026-12-20 (Architectural refactor, round 1 — partial; corrected 2026-12-21)
+
+**Status after independent acceptance review of `c042462`: INCOMPLETE.** The six probe
+scripts cited below cover the d72a79f findings only; the five delegation/grant defects
+from the 3e03fec review still reproduce (child dispatch after consent withdrawal or
+attachment deletion, dispatch to a replaced child endpoint, duplicate tool call after
+in-call revocation, queued-call dispatch after revocation). Additional accepted gaps:
+operator profile snapshots trusted after profile removal, cached HTTP clients not
+retired on credential change, evidence fallback still infers by substring, and history
+backfill accumulates unboundedly. Retained, verified work is marked below; the
+remaining items are being implemented in the follow-up round.
 
 Starting HEAD `3e03fecc12`, final HEAD `902046d45a` (two scoped commits). Owner probes
 untouched (md5 `ac3143f…`); no live inference, external calls, or pushes.
