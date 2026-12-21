@@ -26,6 +26,12 @@ type ScriptHandler = (index: number, body: Record<string, unknown>) => {
 
 const bodies: Array<Record<string, unknown>> = [];
 let script: ScriptHandler | null = null;
+/** When set, the provider holds request 0 until released (deterministic barriers). */
+let holdFirst: (() => void) | null = null;
+let firstHeld: Promise<void> | null = null;
+function armFirstHold(): void {
+  firstHeld = new Promise<void>((r) => { holdFirst = r; });
+}
 let requestIndex = 0;
 let provider: HttpServer | null = null;
 let providerPort = 0;
@@ -42,10 +48,11 @@ beforeAll(async () => {
   provider = createServer((q, s) => {
     let raw = "";
     q.on("data", (c: Buffer) => { raw += c.toString(); });
-    q.on("end", () => {
+    q.on("end", async () => {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       bodies.push(parsed);
       const idx = requestIndex++;
+      if (idx === 0 && firstHeld) await firstHeld;
       const scripted = script?.(idx, parsed);
       s.writeHead(200, { "content-type": "text/event-stream" });
       if (scripted?.toolCalls && scripted.toolCalls.length > 0) {
@@ -224,6 +231,83 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
     const allAttempts = handles.db.prepare("SELECT id, state FROM attempts WHERE root_run_id = ?").all(runId) as Array<{ id: string; state: string }>;
     expect(allAttempts.length).toBe(4);
     expect(allAttempts.every((a) => a.state === "received")).toBe(true);
+  });
+
+  it("child dispatch uses ONLY the accepted destination binding: consent withdrawal after acceptance stops children (§A)", async () => {
+    // Second connection hosting the child model, on the SAME scripted
+    // provider (so no extra fixture is needed).
+    const conn2 = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: `mx-child-${Date.now()}`,
+        kind: "chat_completions",
+        baseUrl: `http://127.0.0.1:${providerPort}`,
+        defaultModelId: "model-M",
+        modelIds: ["model-M"],
+      }),
+    });
+    const childConnId = ((await conn2.json()) as { connection: { id: string } }).connection.id;
+    const modelsRes = await api(`/api/v1/connections/${childConnId}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["model-M"], defaultModelId: "model-M" }),
+    });
+    const childModelRefId = ((await modelsRes.json()) as { models: Array<{ id: string }> }).models[0]!.id;
+
+    // Grant cross-provider consent, accept the turn, then withdraw consent.
+    expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: true } }) })).status, "consent grant PUT").toBe(200);
+    const { chatId, connectionId } = await createChatAndConn();
+    bodies.length = 0;
+    requestIndex = 0;
+    script = (idx, body) => {
+      if (idx === 0) {
+        return { toolCalls: [{ id: "call_x", name: "noesis_spawn_investigation", args: { task: "Child job" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      }
+      // ONLY a real child dispatch carries the child system prompt; the
+      // parent's round-2 request merely echoes the tool-call arguments.
+      const sys = JSON.stringify((body["messages"] as Array<{ role?: string }>)?.filter((m) => m.role === "system") ?? []);
+      if (sys.includes("bounded subagent")) return { text: "CHILD_RESULT", usage: { prompt_tokens: 12, completion_tokens: 6 } };
+      return { text: "PARENT_DONE", usage: { prompt_tokens: 20, completion_tokens: 10 } };
+    };
+
+    const turn = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "Delegate a child",
+        workScope: "chat",
+        connectionId,
+        modelId: "model-M",
+        subagents: { enabled: true, modelRefId: childModelRefId, maxChildren: 1 },
+        budget: { maxModelCalls: 4, maxToolReads: 0, maxWallClockMs: 60_000 },
+        idempotencyKey: `mx-bind-${Date.now()}`,
+      }),
+    });
+    expect(turn.status).toBe(202);
+    const { runId } = (await turn.json()) as { runId: string };
+    // Deterministic barrier: the parent's FIRST response is held until the
+    // consent withdrawal is durable, so the child dispatch decision happens
+    // strictly after the withdrawal.
+    armFirstHold();
+    for (let i = 0; i < 200 && bodies.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(bodies.length, "parent request reached the fixture").toBe(1);
+    expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: false } }) })).status, "consent withdrawal PUT").toBe(200);
+    holdFirst!();
+    const run = await waitRun(runId);
+    // Child declined: the parent must finish without a CHILD_RESULT body and
+    // with zero child dispatches (the accepted binding cannot be redirected
+    // or re-consented by live config).
+    // A child dispatch carries the child system prompt; the parent's tool-call
+    // echo also contains the task string, so match ONLY on the child prompt.
+    const childBodies = bodies.filter((b) => JSON.stringify((b["messages"] as Array<{ role?: string }>)?.filter((m) => m.role === "system") ?? []).includes("bounded subagent"));
+    expect(childBodies, "no child dispatch after consent withdrawal").toHaveLength(0);
+    // The decline happens BEFORE the child run row is created: zero child
+    // runs, zero child dispatches, and the tool result carries the reason.
+    const children = handles.db.prepare("SELECT id, state, error FROM runs WHERE parent_run_id = ?").all(runId) as Array<{ id: string; state: string; error: string | null }>;
+    expect(children, "no child run rows after decline").toHaveLength(0);
+    // The decline reaches the model as a tool_result part (durable) and the
+    // parent settles without any child dispatch.
+    const parts = handles.db.prepare("SELECT parts_json FROM messages WHERE chat_id = ?").all(chatId) as Array<{ parts_json: string | null }>;
+    expect(JSON.stringify(parts.map((p) => p.parts_json))).toContain("consent");
+    void connectionId;
   });
 
   it("registerConfig retires the warm client on a credential change: the next connection carries the new token (§F)", async () => {
