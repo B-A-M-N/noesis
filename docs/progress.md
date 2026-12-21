@@ -47,6 +47,12 @@ calls, or pushes.
   exit 0. history10k p95 open 337ms (1440 fresh 413/701, 390 fresh 311/337),
   search p95 ≤204ms, jump p95 ≤167ms; traverse rendered 880 rows over 10 backfills
   with every returned oldest message verified.
+  **Correction (2026-12-21 review):** the kit passing did not establish completion.
+  Six later behavioral checks failed twice on `73ba573` — child consent re-check
+  during the child's own read, grant widening after acceptance, re-grant veto,
+  image dispatch recorded before preparation, in-flight MCP connection surviving an
+  authorization change, and unbounded mounted rows (880 by the tenth backfill).
+  Those remain open below until corrected.
 
 ### 2026-12-20 (Architectural refactor, round 1 — partial; corrected 2026-12-21)
 
