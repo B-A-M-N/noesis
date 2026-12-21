@@ -649,6 +649,28 @@ export async function executeClaimedRun(
           });
           continue;
         }
+        // Per-spawn consent re-check (§A): authority may only shrink between
+        // acceptance and each child dispatch. The accepted binding plus a
+        // FRESH live owner-consent read decide — the pre-loop snapshot
+        // predates this round's async wait, and live config can never
+        // re-consent a cross-provider child whose consent was withdrawn
+        // after acceptance.
+        const spawnBinding = frozen.subagents?.childBindings?.find((b) => b.modelRefId === frozen.subagents?.modelRefId);
+        if (spawnBinding?.crossProvider) {
+          const liveConsentNow = (
+            deps.db.prepare("SELECT subagents_json FROM settings WHERE user_id = ?").get(userId) as { subagents_json: string | null } | undefined
+          )?.subagents_json;
+          const liveConsent = liveConsentNow
+            ? (JSON.parse(liveConsentNow) as { crossProviderConsent?: boolean }).crossProviderConsent === true
+            : false;
+          if (!(spawnBinding.consentAtAcceptance && liveConsent)) {
+            resultByCallId.set(sc.callId, {
+              content: "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.",
+              isError: true,
+            });
+            continue;
+          }
+        }
         childCount += 1;
         toRun.push(sc);
       }
