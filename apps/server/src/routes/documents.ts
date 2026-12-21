@@ -212,8 +212,20 @@ export function registerDocumentRoutes(
               .run(newId("dep"), newVersionId, claimId, now);
           }
         } else {
-          const wholeCanon = (s: Array<{ title?: string; text?: string }>) => JSON.stringify(s.map((x) => [x.title ?? null, x.text ?? null]));
-          if (wholeCanon(body.sections as Array<{ title?: string; text?: string }>) === wholeCanon(priorSections)) {
+          // §F honest scope: when only document-level attribution exists
+          // (legacy rows or an omitted citation mapping), the edges stay at
+          // their document-level scope as long as ANY prior section is
+          // preserved unchanged. A new editorial note inherits nothing —
+          // but it also cannot erase document-level provenance. Never
+          // re-attributed to individual sections; whole-document equality
+          // is not required (an appended note does not void prior support).
+          const preservedAny = (body.sections as Array<{ id?: string; title?: string; text?: string }>).some(
+            (sec) => {
+              const prior = (sec.id ? priorById.get(sec.id) : undefined) ?? priorByCanon.get(canonSection(sec));
+              return prior != null && canonSection(prior) === canonSection(sec);
+            },
+          );
+          if (preservedAny) {
             for (const edge of ctx.db
               .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
               .all(priorVersionId.id) as Array<{ claim_id: string }>) {

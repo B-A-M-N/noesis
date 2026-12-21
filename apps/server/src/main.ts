@@ -110,14 +110,28 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // for this exact call, checked immediately before the SDK effect — after
   // queue wait and connection setup. Manually invoked operators pass their
   // explicit scope via `invocation`; the model path passes the run context.
-  mcp.authorizeCall = ({ serverId }) => {
+  mcp.authorizeCall = ({ serverId, runId }) => {
+    // Scope-aware grant check (§D): a positive CURRENT grant for this exact
+    // server within the RUN's scope — global, the run's chat, or the run's
+    // project. A chat-scoped revocation must not be masked by another
+    // chat's still-active grant.
+    const run = runId
+      ? db.prepare("SELECT chat_id FROM runs WHERE id = ?").get(runId) as { chat_id: string } | undefined
+      : undefined;
+    const chatId = run?.chat_id ?? null;
+    const projectId = chatId
+      ? (db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined)?.project_id ?? null
+      : null;
     const row = db
       .prepare(
         `SELECT 1 FROM grants
          WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
+           AND (scope = 'global'
+                OR (scope = 'chat' AND scope_id = ?)
+                OR (scope = 'project' AND scope_id = ?))
          LIMIT 1`,
       )
-      .get(serverId);
+      .get(serverId, chatId ?? "", projectId ?? "");
     return row != null;
   };
   // Hydrate persisted MCP server configs and discovery snapshots across restarts.
