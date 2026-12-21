@@ -874,7 +874,7 @@ export const MIGRATIONS: Migration[] = [
     // forward individually instead of dropping the whole document's
     // provenance when any part changes. The publisher seeds the base
     // revision's section→claim rows; the revision writer copies per section.
-    version: 16,
+    version: 17,
     up: (db) => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS section_claims (
@@ -886,6 +886,21 @@ export const MIGRATIONS: Migration[] = [
         );
         CREATE INDEX IF NOT EXISTS idx_section_claims_version ON section_claims(version_id);
         CREATE INDEX IF NOT EXISTS idx_section_claims_claim ON section_claims(claim_id);
+      `);
+    },
+  },
+  {
+    // Operator MCP launch-profile binding (§F): the persisted stdio config
+    // keeps the OPERATOR PROFILE ID and the approved definition identity it
+    // was registered under. A snapshot's command/args are provenance only:
+    // startup and registration must re-resolve the CURRENT operator file,
+    // and a missing or changed profile disables the server pending explicit
+    // re-approval (never trusts the stored snapshot after restore).
+    version: 18,
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE mcpservers ADD COLUMN launch_profile_id TEXT;
+        ALTER TABLE mcpservers ADD COLUMN launch_profile_hash TEXT;
       `);
     },
   },

@@ -4,6 +4,7 @@ type DatabaseType = DatabaseDefault.Database;
 import cookie from "@fastify/cookie";
 import multipart from "@fastify/multipart";
 import staticPlugin from "@fastify/static";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runMigrations, openDatabase } from "./db/schema.js";
@@ -105,11 +106,25 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const sources = new SourceService();
   hydrateSources(db, blobs, sources);
   const mcp = new McpClientManager();
+  // Compulsory per-invocation authorization (§D): one positive CURRENT grant
+  // for this exact call, checked immediately before the SDK effect — after
+  // queue wait and connection setup. Manually invoked operators pass their
+  // explicit scope via `invocation`; the model path passes the run context.
+  mcp.authorizeCall = ({ serverId }) => {
+    const row = db
+      .prepare(
+        `SELECT 1 FROM grants
+         WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
+         LIMIT 1`,
+      )
+      .get(serverId);
+    return row != null;
+  };
   // Hydrate persisted MCP server configs and discovery snapshots across restarts.
   try {
     const mcpRows = db
       .prepare(
-        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_secret_ref FROM mcpservers",
+        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_secret_ref, launch_profile_id, launch_profile_hash FROM mcpservers",
       )
       .all() as Array<{
       id: string;
@@ -124,6 +139,8 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       disabled: number;
       discovery_json: string | null;
       oauth_secret_ref: string | null;
+      launch_profile_id: string | null;
+      launch_profile_hash: string | null;
     }>;
     for (const row of mcpRows) {
       // One credential resolution path: the OAuth access token (stored
@@ -147,18 +164,44 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
           // leave undefined if vault key mismatch
         }
       }
+      // Operator launch-profile re-resolution (§F): the stored command
+      // snapshot is PROVENANCE, never authority. At startup a stdio server
+      // must re-resolve its current operator profile; a missing, changed or
+      // legacy-unbound profile disables the server pending explicit
+      // re-approval (restore must not resurrect executable definitions).
+      let profileMismatch = false;
+      let launch: { command?: string; args?: string[]; cwd?: string } | undefined;
+      if (row.transport === "stdio") {
+        if (row.launch_profile_id) {
+          const profile = loadMcpLaunchProfiles(config.dataDir).find((p) => p.id === row.launch_profile_id);
+          if (!profile) {
+            profileMismatch = true; // profile removed by the operator
+          } else {
+            const currentHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
+            if (row.launch_profile_hash && currentHash !== row.launch_profile_hash) {
+              profileMismatch = true; // definition changed since approval
+            }
+            launch = { command: profile.command, args: profile.args, cwd: profile.cwd ?? undefined };
+          }
+        } else {
+          profileMismatch = true; // legacy row: command snapshot without an approved profile
+        }
+      }
       mcp.registerConfig({
         id: row.id,
         name: row.name,
         transport: row.transport,
         endpoint: row.endpoint ?? undefined,
-        command: row.command ?? undefined,
-        args: row.args_json ? (JSON.parse(row.args_json) as string[]) : [],
-        cwd: row.cwd ?? undefined,
+        // Never pass the stored snapshot as launch authority: only the
+        // re-resolved profile (which equals it when unchanged).
+        ...launch,
         bearerToken,
         approvedToolNames: row.approved_tools_json ? (JSON.parse(row.approved_tools_json) as string[]) : [],
-        disabled: row.disabled === 1,
+        disabled: row.disabled === 1 || profileMismatch,
       });
+      if (profileMismatch) {
+        db.prepare("UPDATE mcpservers SET disabled = 1 WHERE id = ?").run(row.id);
+      }
       if (row.discovery_json) {
         try {
           mcp.hydrateDiscovery(JSON.parse(row.discovery_json) as Parameters<typeof mcp.hydrateDiscovery>[0]);

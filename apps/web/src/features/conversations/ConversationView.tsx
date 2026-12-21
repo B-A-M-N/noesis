@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
+
+// Bounded variable-height viewport (§G): at most this many rows mount at
+// once; older/newer material loads through backfill/forward-fill controls.
+const MAX_MOUNTED_ROWS = 240;
 import { CopyErrorDetails } from "../../components/CopyErrorDetails.js";
 import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
@@ -176,6 +180,22 @@ export function ConversationView({
   onLoadOlder,
   loadingOlder,
 }: ConversationViewProps) {
+  // Windowed viewport (§G): how many trailing rows are mounted. Stored in a
+  // ref + version counter (a render-time clamp into state caused a render
+  // loop); resets when the chat changes.
+  const mountedCountRef = useRef(MAX_MOUNTED_ROWS);
+  const [, bumpWindowVersion] = useState(0);
+  const windowChatKeyRef = useRef<string | null>(null);
+  if (activeChat?.id !== windowChatKeyRef.current) {
+    windowChatKeyRef.current = activeChat?.id ?? null;
+    mountedCountRef.current = MAX_MOUNTED_ROWS;
+  }
+  const mountedCount = Math.min(mountedCountRef.current, messages.length);
+  const hiddenRowCount = Math.max(0, messages.length - mountedCount);
+  const expandWindow = (rows: number) => {
+    mountedCountRef.current = Math.min(mountedCountRef.current + rows, messages.length);
+    bumpWindowVersion((v) => v + 1);
+  };
   const [liveDraft, setLiveDraft] = useState<ComposerDraftSnapshot>({
     text: "",
     attachmentIds: [],
@@ -358,13 +378,30 @@ export function ConversationView({
             }}
           >
             <div className="reading-column">
+              {hiddenRowCount > 0 && !historyTruncated && messages.length > 0 && (
+                <div style={{ display: "flex", justifyContent: "center", padding: "2px 0" }}>
+                  <button
+                    className="btn ghost"
+                    style={{ fontSize: 12 }}
+                    onClick={() => expandWindow(80)}
+                    aria-label="Show older messages"
+                  >
+                    Show {hiddenRowCount} earlier message{hiddenRowCount === 1 ? "" : "s"}
+                  </button>
+                </div>
+              )}
               {historyTruncated && messages.length > 0 && (
                 <div style={{ display: "flex", justifyContent: "center", padding: "4px 0" }}>
                   <button
                     className="btn ghost"
                     style={{ fontSize: 12 }}
                     disabled={loadingOlder}
-                    onClick={() => void onLoadOlder()}
+                    onClick={() => {
+                      // Rows already in memory expand first (no request);
+                      // fetching only happens when the window covers the list.
+                      expandWindow(80);
+                      void onLoadOlder();
+                    }}
                     aria-label="Load older messages"
                   >
                     {loadingOlder ? "Loading…" : "Load older messages"}
@@ -408,23 +445,30 @@ export function ConversationView({
               {messages.length === 0 && !streamingMessageId ? (
                 <EmptyState projectName={activeProject?.name ?? null} onExample={onExampleSeed} />
               ) : (
-                messages.map((message, messageIdx) => (
-                  <MessageView
-                    key={message.id}
-                    message={message}
-                    isStreaming={message.id === streamingMessageId}
-                    isTip={messageIdx === messages.length - 1}
-                    streamingText={streamingText}
-                    compareModels={models}
-                    onCompare={onCompare}
-                    onBranch={onBranch}
-                    onFork={onFork}
-                    onRegenerate={onRegenerate}
-                    onContinue={onContinue}
-                    onSaveAsDocument={onSaveAsDocument}
-                    onEditResend={onEditResend}
-                  />
-                ))
+                (() => {
+                  // Bounded mounting (§G): the newest `mountedCount` rows
+                  // render; evicted older rows reload through "Load older
+                  // messages" or scroll-triggered expansion.
+                  const hiddenCount = Math.max(0, messages.length - mountedCount);
+                  const visible = messages.slice(hiddenCount);
+                  return visible.map((message, visibleIdx) => (
+                    <MessageView
+                      key={message.id}
+                      message={message}
+                      isStreaming={message.id === streamingMessageId}
+                      isTip={hiddenCount + visibleIdx === messages.length - 1}
+                      streamingText={streamingText}
+                      compareModels={models}
+                      onCompare={onCompare}
+                      onBranch={onBranch}
+                      onFork={onFork}
+                      onRegenerate={onRegenerate}
+                      onContinue={onContinue}
+                      onSaveAsDocument={onSaveAsDocument}
+                      onEditResend={onEditResend}
+                    />
+                  ));
+                })()
               )}
             </div>
             {showJumpLatest && (
