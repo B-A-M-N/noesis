@@ -4,6 +4,53 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+### 2026-12-20 (Architectural refactor: one accepted-input contract, mandatory prepared-request dispatch, operator MCP boundary)
+
+Starting HEAD `3e03fecc12`, final HEAD `902046d45a` (two scoped commits). Owner probes
+untouched (md5 `ac3143f…`); no live inference, external calls, or pushes.
+
+- **`3e34223` — single accepted-input contract + mandatory prepared-request dispatch.**
+  `AcceptedInputV2` (`apps/server/src/runs/accepted-input.ts`) is the one versioned,
+  runtime-validated discriminated union (turn / image_generate / image_edit). Producers
+  build only through `buildAcceptedInput` (refuses to build an unbound executable job);
+  consumers decode only through `decodeAcceptedInput` (fails closed: `legacy_unbound`
+  rows stay read-only with a resubmit action; unknown shapes refuse). All six producers
+  migrated; the worker routes via `readAcceptedOperation` (routing only, no authority);
+  `execute-turn`/`execute-image` no longer re-parse `frozen_input_json`. The prepared-
+  request builder (`prepared-request.ts`) constructs content and its resource
+  dependencies together for every real model dispatch (chat rounds, structured stages,
+  children, image); `resourceDeps` is a REQUIRED typed field in
+  `reserveModelAttempt`/`dispatchModelStream` — an empty set must be claimed explicitly,
+  so "no protected content" stays verifiable. Boundary tests added to
+  `tests/unit/arch-boundaries.test.ts`: single decode path (4 provenance-read
+  exceptions documented in-test) and dispatch-boundary exclusivity.
+- **`902046d` — operator MCP stdio profiles, OAuth transport wiring, explicit citation
+  mappings, bounded history.** stdio launch authority moved to operator profiles in
+  `<NOESIS_DATA_DIR>/mcp-launch-profiles.json`; the browser may only reference
+  `profileId` (contract no longer accepts command/args/cwd; Settings UI is a profile
+  picker). Profiles re-read at registration; transport merges only the profile's bounded
+  env over a clean baseline. OAuth access tokens now reach the actual HTTP transport
+  (startup hydration prefers `oauth_secret_ref`; authorization re-registers the config;
+  revocation drops the warm client). `SynthesisOutput.supportedByEvidence` makes the
+  synthesis name the accepted packet IDs that substantiate it; the publisher validates
+  IDs against this run's packets and binds section claims ONLY through that explicit
+  mapping (substring inference removed). `GET /chats/:id` gained `beforeMessageId`
+  backfill; `activeRun` resolves from branch state, not visible-page membership; the web
+  client gained `Load older messages` with branch-checked serialized backfill.
+- **Proof.** New permanent coverage: contract tests (6), arch-boundary enforcement (+2),
+  MCP post-wait authorization + slot release, per-section evidence carry-forward through
+  an editorial append (review2). Mutation harness on a disposable copy: raw
+  `dispatchModelStream` bypass, optional-`resourceDeps` rogue caller (compile-fails),
+  decoder fail-open, substring citation inference, activeRun suppression, and post-wait
+  recheck removal each fail the named test for the intended reason; the untouched
+  candidate passes.
+- **Verification.** `git diff --check 3e03fecc..902046d` exit 0. Full
+  `pnpm verify:offline` on the exact candidate: exit 0 (build, typecheck, lint, 163
+  unit, 274 integration, 2 performance, restore, reasoning dry-run, 80 e2e). Fresh
+  `git archive` of `902046d45a`: cold build exit 0; all six probe scripts
+  (rounds/derived/legacy-chat/capacity/search-send/append) exit 0; Responses check
+  8/8; 274 integration + 163 unit green on the archive; 80 e2e green on the archive.
+
 ### 2026-12-20 (Release-review P0/P1 remediation: restore, deletion, provider authority, context agreement, run controls)
 
 All six observational probes from the review kit reproduced their findings
