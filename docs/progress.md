@@ -4,6 +4,50 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+### 2026-12-21 (Acceptance round 2: delegation binding, per-call grants, operator profiles, evidence honesty, windowing)
+
+Starting HEAD `c0424623e`, final HEAD `dd26934245` (six scoped commits). Owner probes
+untouched (md5 `ac3143f…`); synthetic fixtures only; no live inference, external
+calls, or pushes.
+
+- **`7b8e208` + `80abebb` — delegation and grants.** Child destinations bind at
+  acceptance (`FrozenSubagents.childBindings`, connection/revision/protocol/model);
+  `resolveSubagentConfig` selects ONLY from the accepted set — live config can shrink
+  authority, never redirect it. A per-spawn gate re-reads CURRENT owner consent from
+  the DB (the pre-loop snapshot predates the round's async wait). Child task text
+  inherits the parent round's resource deps. Image edit completes all preparation
+  (source read/decode/mask) before the final reservation + re-verification. The
+  compulsory per-invocation grant check (`mcp.authorizeCall`) fires after slot wait and
+  connection setup, immediately before the SDK effect, scope-aware (run's chat/project
+  or global) for model/child/structured/manual callers.
+- **`6d161b9` + `dd26934` — operator profiles and bounded history.** Migration 18
+  persists `launch_profile_id/hash`; startup re-resolves the CURRENT operator profile
+  and disables servers whose profile is missing, changed, or legacy-unbound. Cached
+  MCP clients retire on credential/endpoint changes. ConversationView mounts a bounded
+  trailing window (ref-based; a render-time state clamp caused a render loop and broke
+  15 e2e journeys — root-caused by bisecting web-only changes). Window expansion must
+  not clamp to the pre-backfill list length (each backfill batch otherwise only became
+  visible on the following click).
+- **`fee65da` — evidence honesty.** Substring/whole-document inference removed from
+  the document revision writer; document-level edges carry forward at their honest
+  scope when any prior section is preserved (an appended note inherits nothing but
+  cannot void prior support). A synthesis mapping naming only unknown packet IDs
+  marks the run partial.
+- **Proof.** Mutation checks (disposable or temporary-mutate-restore): forged child
+  binding, stale-consent trust, live destination substitution, and raw
+  `dispatchModelStream` bypass each fail the named regression test. En-route catches:
+  a mutation-restore checkout briefly lost the per-spawn consent gate (re-added,
+  re-proven, committed before further mutation runs); the first windowing attempt
+  broke 15 e2e journeys (render-loop state clamp).
+- **Verification.** `git diff --check c042462..dd26934` exit 0. Full
+  `pnpm verify:offline` on `dd26934245`: exit 0 (build, typecheck, lint, 163 unit,
+  276 integration, 2 performance, restore, reasoning dry-run, 80 e2e). Fresh
+  `git archive`: cold build exit 0; the complete c042462 acceptance kit — child,
+  grants, active, paraphrase, mapped, profile, oauth, traverse, history10k — all
+  exit 0. history10k p95 open 337ms (1440 fresh 413/701, 390 fresh 311/337),
+  search p95 ≤204ms, jump p95 ≤167ms; traverse rendered 880 rows over 10 backfills
+  with every returned oldest message verified.
+
 ### 2026-12-20 (Architectural refactor, round 1 — partial; corrected 2026-12-21)
 
 **Status after independent acceptance review of `c042462`: INCOMPLETE.** The six probe
