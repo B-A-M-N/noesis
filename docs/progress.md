@@ -4,6 +4,64 @@ Concise record of completed work, pending items, decisions, commands, and reprod
 
 ## Completed
 
+### 2026-12-21 (Acceptance round 3: permission re-checked at every use)
+
+Starting HEAD `4668d3c` (round-2 doc correction), final HEAD `2d929618a7`.
+Owner probes untouched; synthetic fixtures only; no live inference, external
+calls, or pushes.
+
+- **Delegation (§1).** The accepted child binding AND the parent's authority are
+  persisted on the child run record at creation. A per-transport gate
+  (`assertChildAuthority`) re-reads CURRENT owner consent and delegation
+  allowance immediately before EVERY child transport — initial request,
+  tool-result follow-up, retries and resumed work. A withdrawal during the
+  child's authorized read stops the follow-up while preserving the first
+  request's accounting (outcome `blocked`, reason persisted as `subagent.note`).
+  `parentResourceDeps` and the `none()` fallbacks are gone; the same-provider
+  default binding (modelRefId "") is captured at acceptance.
+- **Grants (§2).** Enumeration is POSITIVE-grant based — a historic revocation
+  is never a permanent veto; revoke-then-re-grant re-enumerates for newly
+  accepted jobs. The accepted `acceptedTools` ceiling is frozen at acceptance
+  (empty = explicit no-tools; null = legacy, fails closed); a later grant can
+  never widen a pending job. The historic pre-loop/`revokedServerIds` vetoes
+  are removed; the per-call gate (now with a REQUIRED invocation context on
+  the production `callTool` path) checks the current positive grant
+  scope-aware, immediately before each SDK effect.
+- **Image (§3).** Edit preparation (source read, decode, mask conversion)
+  completes BEFORE the reservation; `markAttemptDispatched` runs immediately
+  before the transport; confirmed pre-I/O failures refund idempotently —
+  zero dispatched rows, zero holds (probe: `image-prep` 422 path).
+- **MCP (§4).** A per-server configuration generation is captured by every
+  in-flight connect and validated after each await; a generation change
+  during the handshake closes the stale transport and never caches it.
+  Profile env additions reach the transport at registration and startup.
+- **Windowing (§5).** The mounted slice is a moving range anchored to stable
+  message IDs: older navigation slides BOTH edges back and evicts the far
+  edge; `Show newer` is the inverse; return-to-latest re-anchors. The
+  declared 240-row cap holds across ten backfills (`bound` probe: peak 240
+  rows, DOM bounded ~4.5k elements vs 16,226 before).
+- **Migration identity (§review).** Migration 16 remains `section_claims`
+  exactly as first released (the 16→17 renumber was reverted); 17 = launch
+  profiles. A populated version-16 database (real rows: chat, messages,
+  grant, ledger) upgrades in place and retains everything across TWO
+  restarts (direct upgrade test, not a fixture mock).
+- **Proof.** New `tests/integration/acceptance-round3.test.ts` covers all six
+  behaviors on production paths. Mutation checks (disposable archive):
+  permanent-veto enumeration, ceiling removal, spawn-gate removal, and
+  dispatch-mark-before-preparation each fail their named test for the
+  intended reason; the untouched candidate passes.
+- **Verification.** `git diff --check 4668d3c..2d92961` exit 0. Full
+  `pnpm verify:offline` on `2d929618a7`: exit 0 (build, typecheck, lint, 163
+  unit, 280 integration, 2 performance, restore, reasoning dry-run, 80 e2e).
+  Fresh `git archive`: cold build exit 0; all seven acceptance probes —
+  child-follow, late-grant, regrant, image-prep, oauth-pending, bound,
+  root-queued — exit 0 (root-queued 3 consecutive passes); archive suites
+  163 unit + 280 integration green. En-route catches: the moving window's
+  first design gated the fetch button behind hidden-row count (button never
+  rendered — found with an instrumented headless repro) and the armed slide
+  consumed before the merge (rows invisible until the next click — fixed
+  with an armed-at-length effect).
+
 ### 2026-12-21 (Acceptance round 2: delegation binding, per-call grants, operator profiles, evidence honesty, windowing)
 
 Starting HEAD `c0424623e`, final HEAD `dd26934245` (six scoped commits). Owner probes
