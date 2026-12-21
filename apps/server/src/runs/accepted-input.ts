@@ -68,7 +68,10 @@ export const FrozenImageSelection = z.object({
 
 /** Immutable child destination binding resolved inside the acceptance transaction (§A). */
 export const FrozenChildBinding = z.object({
-  modelRefId: id,
+  /** Catalog model row for an explicitly configured child model; null for
+   * the same-provider default binding that reuses the parent's accepted
+   * destination (the common delegation flow). */
+  modelRefId: z.string().max(200),
   connectionId: id,
   /** Revision of the child connection captured at acceptance. */
   connectionConfigRevision: positiveInt,
@@ -136,6 +139,14 @@ const TurnJob = z.object({
   topP: z.number().nullable().optional(),
   maxOutputTokens: positiveInt.nullable().optional(),
   liveTools: z.boolean().default(true),
+  /**
+   * Accepted tool selection (§review round 3 item 2): the exact MCP tool
+   * names advertised at acceptance. An empty array is the explicit "no
+   * external tools accepted" ceiling. A later grant can NEVER widen an
+   * accepted job; each newly accepted job recomputes from current grants.
+   * `null` = legacy row: resolution fails closed per-call (no widening).
+   */
+  acceptedTools: z.array(z.string()).nullable().default(null),
   frozenInstructions: z.array(FrozenInstructionItem).default([]),
   sourceRefs: z.array(FrozenSourceRef).default([]),
   sourceScopeIds: z.array(id).default([]),
@@ -173,6 +184,7 @@ const ImageEditJob = z.object({
 });
 
 export const AcceptedInputV2 = z.discriminatedUnion("operation", [TurnJob, ImageGenerateJob, ImageEditJob]);
+export type FrozenChildBinding = z.infer<typeof FrozenChildBinding>;
 export type AcceptedInputV2 = z.infer<typeof AcceptedInputV2>;
 export type AcceptedTurn = z.infer<typeof TurnJob>;
 export type AcceptedImageGenerate = z.infer<typeof ImageGenerateJob>;

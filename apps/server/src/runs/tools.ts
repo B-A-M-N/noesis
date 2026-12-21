@@ -26,6 +26,9 @@ export interface ResolveTurnToolsScope {
   projectId?: string | null;
   /** Optional explicit allowlist of namespaced tool names (e.g. for child subagents). */
   allowedToolNames?: string[];
+  /** Accepted tool ceiling (§review round 3 item 2): intersect the offered
+   * set with the names accepted for THIS job. Empty array → offer nothing. */
+  acceptedToolNames?: string[];
   /** Whether to expose the internal delegation tool (parent only, never children). */
   includeDelegation?: boolean;
   /** Whether external MCP tools are allowed for this run (defaults to true; Compare with liveTools=false sets false). */
@@ -47,24 +50,32 @@ export function resolveTurnTools(
   const aliasMap = new Map<string, ResolvedToolEntry>();
   const rejectedTools: Array<{ name: string; reason: string }> = [];
   const allowSet = scope.allowedToolNames ? new Set(scope.allowedToolNames) : null;
+  const ceilingSet = scope.acceptedToolNames ? new Set(scope.acceptedToolNames) : null;
 
   if (scope.includeExternalTools !== false) {
     try {
       const configs = deps.mcp.listConfigs();
-      // Check for explicitly revoked server grants in this chat/project/global scope.
-      const revokedRows = deps.db
-        .prepare(
-          `SELECT subject_id FROM grants
-           WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
-             AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
-        )
-        .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>;
-      const revokedServers = new Set(revokedRows.map((r) => r.subject_id));
+      // ONE resolver rule (§review round 3 item 2): enumeration is
+      // POSITIVE-grant based. A server is offered only when an ACTIVE
+      // grant covers this scope. A historic revocation is never a
+      // permanent veto: revoke-then-re-grant enumerates again for newly
+      // accepted jobs. (Later-use checks handle mid-run revocations.)
+      const grantedServers = new Set(
+        (
+          deps.db
+            .prepare(
+              `SELECT DISTINCT subject_id FROM grants
+               WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL
+                 AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
+            )
+            .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>
+        ).map((r) => r.subject_id),
+      );
 
       for (const config of configs) {
         if (config.disabled) continue;
-        if (revokedServers.has(config.id)) {
-          rejectedTools.push({ name: config.name, reason: "MCP server grant revoked" });
+        if (!grantedServers.has(config.id)) {
+          rejectedTools.push({ name: config.name, reason: "No active MCP grant for this scope" });
           continue;
         }
         for (const tool of deps.mcp.approvedTools(config.id)) {
@@ -74,6 +85,12 @@ export function resolveTurnTools(
             continue;
           }
           if (allowSet && !allowSet.has(tool.namespacedName) && !allowSet.has(tool.name)) {
+            continue;
+          }
+          // Accepted ceiling (§review round 3 item 2): a tool not in the
+          // accepted selection can never be advertised for this job, even
+          // if a grant issued after acceptance would now cover it.
+          if (ceilingSet && !ceilingSet.has(tool.namespacedName) && !ceilingSet.has(tool.name)) {
             continue;
           }
 
@@ -390,11 +407,11 @@ export async function executeExternalToolCall(params: {
     argumentsDigest: sha256(params.rawArgs).slice(0, 16),
   });
 
-  const result = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, params.signal, {
+  const result = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, {
     origin: params.origin ?? "model",
     runId: params.runId ?? null,
     userId: params.userId ?? null,
-  });
+  }, params.signal);
   repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
     callId: params.callId,
     ok: result.ok,

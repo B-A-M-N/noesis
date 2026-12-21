@@ -11,7 +11,7 @@ import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } f
 import { cropRegionPng } from "../storage/images.js";
 import type { LeaseToken, AttemptUsage } from "./dispatch-attempt.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
-import { decodeAcceptedInput } from "./accepted-input.js";
+import { decodeAcceptedInput, type FrozenChildBinding } from "./accepted-input.js";
 import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
 import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
 import { runInvestigation } from "./investigation.js";
@@ -40,6 +40,10 @@ interface FrozenTurnInput {
   sourceScopeIds?: string[];
   sourceVersionIds?: string[];
   liveTools?: boolean;
+  /** Accepted MCP tool ceiling (§review round 3 item 2). null = legacy row
+   * (fails closed); [] = explicit empty selection; otherwise the exact
+   * accepted names. */
+  acceptedTools?: string[] | null;
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
   imageSelections?: Array<{
@@ -409,13 +413,23 @@ export async function executeClaimedRun(
 
   // Single authorized tool enumeration for this turn.
   // When liveTools === false (e.g. Compare), omit external MCP tools completely.
+  // One resolver, two directions of time (§review round 3 item 2): the
+  // accepted selection is the immutable ceiling for THIS job; live grants
+  // inside it decide what is actually offered now.
+  // - acceptedTools === [] → no external tools (explicit empty selection).
+  // - acceptedTools === null → legacy row: resolution fails closed per-call
+  //   (enumeration denies everything; no widening is possible).
+  // - otherwise → intersect live enumeration with the accepted names.
+  const acceptedToolCeiling: string[] | null = frozen.acceptedTools ?? null;
+  const toolsDeniedByCeiling = acceptedToolCeiling !== null && acceptedToolCeiling.length === 0;
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },
     {
       chatId: run.chat_id,
       projectId,
       includeDelegation: delegationEnabled,
-      includeExternalTools: frozen.liveTools !== false,
+      includeExternalTools: frozen.liveTools !== false && !toolsDeniedByCeiling,
+      acceptedToolNames: acceptedToolCeiling ?? [],
     },
   );
 
@@ -452,21 +466,6 @@ export async function executeClaimedRun(
       .get(connectionId, modelId) as { context_tokens: number | null } | undefined;
     chatWindowTokens = mRow?.context_tokens ?? null;
   }
-  // Chat-scoped MCP grant recheck (§rounds revoke-grant): tools were
-  // enumerated at turn start; a grant revoked while the first call is in
-  // flight must stop the model from invoking the tool afterwards.
-  const chatGrantRevoked = (): boolean => {
-    const rows = deps.db
-      .prepare(
-        `SELECT subject_id FROM grants
-         WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
-           AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
-      )
-      .all(run.chat_id, projectId ?? "") as Array<{ subject_id: string }>;
-    const revoked = new Set(rows.map((r) => r.subject_id));
-    return [...turnTools.aliasMap.values()].some((e) => revoked.has(e.serverId));
-  };
-
   const convo: PortableMessage[] = [...initialMessages];
   let fullText = "";
   let totalUsage: AttemptUsage | null = null;
@@ -506,11 +505,12 @@ export async function executeClaimedRun(
       topP: frozen.topP ?? undefined,
     };
 
-    if (turnTools.aliasMap.size > 0 && chatGrantRevoked()) {
-      finalStatus = "partial";
-      runError = "MCP server grant was revoked after this turn started; tool use stopped. Reapprove and resend if intended.";
-      break;
-    }
+    // NO pre-loop historic-revocation veto (§review round 3 item 2): the
+    // accepted ceiling decides what THIS job may use; the per-call gate
+    // (mcp.authorizeCall) checks the CURRENT positive grant immediately
+    // before each SDK effect. A historic revoked row never blacklists a
+    // fresh, separately authorized call — revoke-then-re-grant works both
+    // within a job and across jobs.
 
     const round = await dispatchPrepared(deps.db, prepareRequest({
       request: roundReq,
@@ -634,6 +634,17 @@ export async function executeClaimedRun(
     // Execute subagent calls (up to 2 concurrently when independent calls arrive in one round).
     if (subagentCalls.length > 0) {
       const toRun: typeof subagentCalls = [];
+      // The accepted child destination binding is the ONLY set this job may
+      // dispatch against (§A); it is resolved once per round from the frozen
+      // accepted input and re-checked against live authority per transport.
+      const spawnBinding = frozen.subagents?.childBindings?.find(
+        (b) =>
+          // Explicit child model: bind to ITS accepted row.
+          (frozen.subagents?.modelRefId && b.modelRefId === frozen.subagents.modelRefId) ||
+          // No explicit child model: the same-provider default binding
+          // (modelRefId "" captured at acceptance) applies.
+          (!frozen.subagents?.modelRefId && b.modelRefId === ""),
+      );
       for (const sc of subagentCalls) {
         if (!delegationEnabled) {
           resultByCallId.set(sc.callId, {
@@ -649,14 +660,17 @@ export async function executeClaimedRun(
           });
           continue;
         }
-        // Per-spawn consent re-check (§A): authority may only shrink between
-        // acceptance and each child dispatch. The accepted binding plus a
-        // FRESH live owner-consent read decide — the pre-loop snapshot
-        // predates this round's async wait, and live config can never
-        // re-consent a cross-provider child whose consent was withdrawn
-        // after acceptance.
-        const spawnBinding = frozen.subagents?.childBindings?.find((b) => b.modelRefId === frozen.subagents?.modelRefId);
-        if (spawnBinding?.crossProvider) {
+        if (!spawnBinding) {
+          // The acceptance factory guarantees a binding for every executable
+          // delegation job (§A); a missing binding means a legacy shape the
+          // decoder would already have failed. Decline rather than guess.
+          resultByCallId.set(sc.callId, {
+            content: "Subagent unavailable: no accepted child destination binding for this job.",
+            isError: true,
+          });
+          continue;
+        }
+        if (spawnBinding.crossProvider) {
           const liveConsentNow = (
             deps.db.prepare("SELECT subagents_json FROM settings WHERE user_id = ?").get(userId) as { subagents_json: string | null } | undefined
           )?.subagents_json;
@@ -676,6 +690,8 @@ export async function executeClaimedRun(
       }
 
       if (toRun.length > 0) {
+        // Every queued iteration passed the !spawnBinding guard above.
+        const binding = spawnBinding as FrozenChildBinding;
         const settled = await Promise.all(
           toRun.map((sc) =>
             executeSubagentCall({
@@ -697,6 +713,10 @@ export async function executeClaimedRun(
               // round's resource dependencies (§B) — the child must not
               // dispatch when a parent-authorized input was withdrawn.
               parentResourceDeps: chatResourceDeps,
+              // The accepted binding re-checked before EVERY child transport.
+              childBinding: binding,
+              // Child tools are bounded by the parent's accepted ceiling.
+              parentAcceptedTools: acceptedToolCeiling ?? [],
             }),
           ),
         );
@@ -708,36 +728,11 @@ export async function executeClaimedRun(
 
     // Execute external MCP tool calls sequentially with atomic `reserveToolRead`.
     let hadMalformed = false;
-    // Chat-scoped grant liveness is re-checked per call (§rounds): a grant
-    // revoked while the provider call was in flight must not reach the SDK.
-    const revokedServerIds = new Set(
-      (
-        deps.db
-          .prepare(
-            `SELECT subject_id FROM grants
-             WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL
-               AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
-          )
-          .all(run.chat_id, projectId ?? "") as Array<{ subject_id: string }>
-      ).map((r) => r.subject_id),
-    );
+    // NO historic-revocation veto here either (§review round 3 item 2):
+    // each call re-checks the CURRENT positive grant inside the manager's
+    // per-call gate, immediately before the SDK effect.
     for (const ec of externalCalls) {
       if (signal.aborted) break;
-      const grantEntry = turnTools.aliasMap.get(ec.name);
-      if (grantEntry && revokedServerIds.has(grantEntry.serverId)) {
-        resultByCallId.set(ec.callId, {
-          content: "MCP server grant was revoked after this turn started; the tool call was not executed.",
-          isError: true,
-        });
-        repo.runs.appendEventAuto(runId, "tool.finished", {
-          callId: ec.callId,
-          ok: false,
-          durationMs: 0,
-          resultDigest: null,
-          error: "MCP server grant revoked after turn start",
-        });
-        continue;
-      }
       const tr = await executeExternalToolCall({
         db: deps.db,
         mcp: deps.mcp,

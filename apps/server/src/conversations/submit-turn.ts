@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 import { applicableInstructionParts, selectApplicablePins } from "../context/assemble-turn.js";
 import { buildAcceptedInput } from "../runs/accepted-input.js";
+import { resolveTurnTools } from "../runs/tools.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -244,7 +245,7 @@ export function resolveFrozenSources(
 
 export async function acceptTurn(
   repo: Repository,
-  ctx: Pick<ServerContext, "db" | "sources">,
+  ctx: Pick<ServerContext, "db" | "sources" | "mcp">,
   chatId: string,
   body: TurnRequest,
   userId: string,
@@ -581,6 +582,24 @@ export async function acceptTurn(
       if (!childBindings) childBindings = [];
     }
   }
+  // Default child binding (§A): a delegation job with NO explicit child model
+  // reuses the parent's own accepted destination — the child IS a same-provider
+  // child of the accepted connection. This is the binding for the common
+  // "spawn a same-provider child" flow and keeps every child transport bound.
+  if (subagentsEnabled && (!childBindings || childBindings.length === 0) && connectionId && parentConn && parentKind) {
+    const parentRev = repo.catalog.getConnectionRevision(connectionId);
+    if (parentRev != null) {
+      childBindings = [{
+        modelRefId: "",
+        connectionId,
+        connectionConfigRevision: parentRev,
+        protocol: parentKind,
+        modelId: (body.modelId as string) ?? (parentConn["default_model_id"] as string) ?? "",
+        crossProvider: false,
+        consentAtAcceptance: true,
+      }];
+    }
+  }
   // A stored effort preference applies only when the turn itself does not make
   // an explicit choice ("auto" or omitted). Most specific scope wins:
   // chat → model (when this chat's connection/model match) → user.
@@ -675,6 +694,20 @@ export async function acceptTurn(
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
         subagents: { ...effectiveSubagents, childBindings },
+        // Accepted tool ceiling (§review round 3 item 2): the exact MCP
+        // tool names this job may use. Empty = explicitly no external
+        // tools. Computed from CURRENT grants here; a later grant can
+        // never widen this accepted selection. When liveTools is false
+        // (compare/structured entry points), the list is empty by rule.
+        acceptedTools: (() => {
+          const rawLive = (body as { liveTools?: boolean }).liveTools;
+          if (rawLive === false) return [];
+          const resolved = resolveTurnTools(
+            { db: ctx.db, mcp: ctx.mcp },
+            { chatId, projectId: chatRow?.project_id ?? null, includeExternalTools: true },
+          );
+          return [...resolved.aliasMap.keys()];
+        })(),
       } }),
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },

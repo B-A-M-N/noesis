@@ -5,11 +5,13 @@ import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import type { LeaseToken } from "./dispatch-attempt.js";
 import { prepareRequest, dispatchPrepared, none } from "./prepared-request.js";
+import type { FrozenChildBinding } from "./accepted-input.js";
 import { parseToolArguments, resolveTurnTools, executeExternalToolCall } from "./tools.js";
 
 export type SubagentOutcome =
   | "completed"
   | "declined"
+  | "blocked"
   | "interrupted"
   | "timed_out"
   | "truncated"
@@ -83,8 +85,14 @@ export async function executeSubagentCall(params: {
   registerChildAbort?: (childRunId: string, controller: AbortController) => () => void;
   /** Derived-content rule (§B): the child task inherits the parent round's
    * resource dependencies; the child must not dispatch if a parent-authorized
-   * input was withdrawn between rounds. */
-  parentResourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
+   * input was withdrawn between rounds. Required — an executor may never
+   * substitute its own empty set (§review round 3). */
+  parentResourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
+  /** The accepted child destination binding frozen at parent acceptance.
+   * Required for per-transport authority re-checks (§review round 3). */
+  childBinding: FrozenChildBinding;
+  /** Parent job's accepted tool ceiling; the child can never exceed it. */
+  parentAcceptedTools: string[];
 }): Promise<SubagentCallResult> {
   const repo = new Repository(params.db);
 
@@ -173,7 +181,23 @@ export async function executeSubagentCall(params: {
       params.config.connectionId,
       params.config.modelId,
       JSON.stringify({ maxModelCalls: childMaxCalls, maxToolReads: params.config.allowedReadTools.length > 0 ? 2 : 0, maxWallClockMs: 120_000 }),
-      JSON.stringify({ text: task, subagents: { enabled: false, maxChildren: 0 } }),
+      JSON.stringify({
+        text: task,
+        // Persist the accepted child binding + parent authority with the
+        // child record (§review round 3 item 1): every later transport by
+        // THIS child re-checks consent/allowance against the frozen
+        // binding, never against live configuration.
+        subagents: {
+          enabled: false,
+          maxChildren: 0,
+          childBindings: [params.childBinding],
+          // Parent's accepted cross-provider consent: the immutable maximum
+          // scope this child may exercise. Live reads may only shrink it.
+          parentCrossProviderConsent: params.childBinding.crossProvider
+            ? params.childBinding.consentAtAcceptance
+            : undefined,
+        },
+      }),
       JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }),
       parentRow?.lease_owner ?? null,
       parentRow?.lease_expires_at ?? null,
@@ -197,6 +221,41 @@ export async function executeSubagentCall(params: {
   const unregisterAbort = params.registerChildAbort?.(childId, childController);
 
   const startedMs = Date.now();
+
+  // Per-transport authority check (§review round 3 item 1): the accepted
+  // binding is the immutable MAXIMUM scope; each transport must confirm the
+  // current live consent and delegation allowance within it. Live state can
+  // only shrink authority — never expand or redirect it.
+  const assertChildAuthority = (): { ok: true } | { ok: false; reason: string } => {
+    const row = params.db
+      .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+      .get(params.userId) as { subagents_json: string | null } | undefined;
+    const live = row?.subagents_json
+      ? (JSON.parse(row.subagents_json) as { crossProviderConsent?: boolean; maxChildren?: number })
+      : {};
+    if (params.childBinding.crossProvider && !live.crossProviderConsent) {
+      return {
+        ok: false,
+        reason: "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.",
+      };
+    }
+    if ((live.maxChildren ?? 2) < 1) {
+      return { ok: false, reason: "Subagent delegation is disabled for this owner." };
+    }
+    return { ok: true };
+  };
+
+  const authorityAtStart = assertChildAuthority();
+  if (!authorityAtStart.ok) {
+    return {
+      callId: params.callId,
+      ok: false,
+      outcome: "declined",
+      content: `Subagent unavailable: ${authorityAtStart.reason}`,
+      isError: true,
+    };
+  }
+
   repo.runs.appendEventAuto(params.rootRunId, "subagent.started", {
     callId: params.callId,
     objective: task.slice(0, 500),
@@ -218,6 +277,9 @@ export async function executeSubagentCall(params: {
             chatId: params.chatId,
             projectId: params.projectId,
             allowedToolNames: params.config.allowedReadTools,
+            // The child inherits the PARENT job's accepted tool ceiling:
+            // a later grant cannot widen the child's authority either.
+            acceptedToolNames: params.parentAcceptedTools ?? [],
             includeDelegation: false,
           },
         )
@@ -247,10 +309,22 @@ export async function executeSubagentCall(params: {
       maxOutputTokens: params.config.maxOutputTokens,
     };
 
+    // Per-transport authority re-check (§review round 3): consent may be
+    // withdrawn while the child's earlier transport was in flight. The
+    // follow-up MUST NOT transmit tool output to the (other) provider once
+    // authority shrank. This runs immediately before every child transport.
+    const authorityBeforeInitial = assertChildAuthority();
+    if (!authorityBeforeInitial.ok) {
+      return {
+        callId: params.callId,
+        ok: false,
+        outcome: "declined",
+        content: `Subagent unavailable: ${authorityBeforeInitial.reason}`,
+        isError: true,
+      };
+    }
+
     // Reserve with reserveMargin = 1 so the parent's final synthesis call is ALWAYS preserved.
-    // Child context carries only the task text: no protected resources are
-    // embedded, so the explicit `none()` keeps the "no protected content"
-    // claim verifiable at the reservation (§B).
     let res = await dispatchPrepared(params.db, prepareRequest({
       request: dispatchReq,
       executingRunId: childId,
@@ -259,7 +333,7 @@ export async function executeSubagentCall(params: {
       acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
       // Derived content (task text) inherits parent deps; an empty claim is
       // only valid when the parent round carried no protected content.
-      resourceDeps: params.parentResourceDeps ?? none(),
+      resourceDeps: params.parentResourceDeps,
       windowTokens: params.config.windowTokens ?? null,
     }), {
       userId: params.userId,
@@ -308,15 +382,40 @@ export async function executeSubagentCall(params: {
         ],
       });
       childMessages.push(...toolResults);
+      // Per-transport authority re-check before the follow-up (§review
+      // round 3 item 1): the tool result is derived content and must not
+      // leave for the other provider once live consent shrank. The
+      // already-started request's accounting is preserved (§uncertainty) —
+      // the tool result stays recorded, but no further transport occurs.
+      const authorityBeforeFollowUp = assertChildAuthority();
+      if (!authorityBeforeFollowUp.ok) {
+        repo.runs.appendEventAuto(params.rootRunId, "subagent.note", {
+          callId: params.callId,
+          reason: `Child follow-up omitted: ${authorityBeforeFollowUp.reason}`,
+        });
+        return {
+          callId: params.callId,
+          ok: true,
+          outcome: "blocked",
+          content: [
+            res.text,
+            ...toolResults.map((t) => t.parts.map((p) => (p.kind === "tool_result" ? p.content : "")).join("")),
+          ]
+            .filter((s): s is string => typeof s === "string" && s.length > 0)
+            .join("\n") ||
+            `Subagent follow-up omitted: ${authorityBeforeFollowUp.reason}`,
+          isError: false,
+        };
+      }
       // Tool results grow the follow-up round: the window fit rule must
-      // see the final messages (§rounds grow). Same explicit empty dep set.
+      // see the final messages (§rounds grow).
       res = await dispatchPrepared(params.db, prepareRequest({
         request: { ...dispatchReq, messages: childMessages, tools: [] },
         executingRunId: childId,
         connectionId: params.config.connectionId,
         modelId: params.config.modelId,
         acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
-        resourceDeps: params.parentResourceDeps ?? none(),
+        resourceDeps: params.parentResourceDeps,
         windowTokens: params.config.windowTokens ?? null,
       }), {
         userId: params.userId,

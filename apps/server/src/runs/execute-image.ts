@@ -9,8 +9,10 @@ import {
   compositeAndVerifyMaskedEdit,
   decodeAndValidateImage,
   toOpenAiAlphaMaskPng,
+  type DecodedImage,
 } from "../storage/images.js";
 import {
+  cancelPreDispatchAttempt,
   markAttemptDispatched,
   markAttemptUncertain,
   reserveModelAttempt,
@@ -300,7 +302,13 @@ export async function executeImageRun(
   }
   const frozen = decoded.job as unknown as FrozenImageJob;
 
-  const fail = (message: string, statusCode = 422): void => {
+  const fail = (message: string, statusCode = 422, attemptToRefund?: string): void => {
+    // Confirmed pre-I/O failure: the reserved attempt never reached the
+    // transport, so its hold is refunded idempotently (§review round 3
+    // item 3). Uncertain outcomes keep the hold (markAttemptUncertain).
+    if (attemptToRefund) {
+      cancelPreDispatchAttempt(deps.db, attemptToRefund);
+    }
     const fin = repo.runs.finalizeRunFenced({
       runId,
       state: signal.aborted ? "cancelled" : "failed",
@@ -338,6 +346,28 @@ export async function executeImageRun(
   const apiKey = secretRef ? deps.vault.decrypt(secretRef) : undefined;
   const baseUrl = String(conn["base_url"]);
 
+  // Edit preparation completes BEFORE the final reservation + dispatch
+  // transition (§review round 3 item 3): missing bytes, decode failure or
+  // mask conversion failure must produce ZERO dispatched attempt rows and
+  // ZERO holds. The post-preparation liveness re-check below still runs
+  // after the async wait so drift during preparation stops dispatch.
+  let editPrep: { decodedSource: DecodedImage; providerMaskPng: Buffer | null } | null = null;
+  if (frozen.operation === "image_edit") {
+    const sourceBytes = frozen.sourceBlobRef ? deps.blobs.get(frozen.sourceBlobRef) : null;
+    if (!sourceBytes || !frozen.assetId || !frozen.sourceRevisionId) {
+      fail("Source revision bytes are missing");
+      return;
+    }
+    const decodedSource = await decodeAndValidateImage(sourceBytes, frozen.sourceMimeType ?? "image/png", "source.png");
+    if (decodedSource.kind !== "valid_image") {
+      fail("Source image revision could not be decoded");
+      return;
+    }
+    const internalMaskPng = frozen.maskBlobRef ? deps.blobs.get(frozen.maskBlobRef) : null;
+    const providerMaskPng = internalMaskPng ? await toOpenAiAlphaMaskPng(internalMaskPng) : null;
+    editPrep = { decodedSource, providerMaskPng };
+  }
+
   const resv = reserveModelAttempt(deps.db, {
     executingRunId: runId,
     lease,
@@ -353,13 +383,15 @@ export async function executeImageRun(
     return;
   }
   const attemptId = resv.attemptId;
-  markAttemptDispatched(deps.db, attemptId);
 
   const adapter = new OpenAiImagesAdapter({ baseUrl, apiKey });
 
   if (frozen.operation === "image_generate") {
     let providerOut;
     try {
+      // Final attempt transition immediately before the transport (§C3):
+      // no async work between the fence check and the outbound request.
+      markAttemptDispatched(deps.db, attemptId);
       providerOut = await adapter.generate(
         { model: frozen.modelId, prompt: frozen.prompt, size: frozen.size },
         signal,
@@ -521,38 +553,31 @@ export async function executeImageRun(
   }
 
   // --- image_edit ---
-  // ALL preparation (source read, decode, mask conversion) completes BEFORE
-  // the final authorization + accounting transition (§C1/C2): a preparation
-  // failure must produce zero request and zero dispatched charge, and an
-  // authorization change during preparation must still stop dispatch.
-  const sourceBytes = frozen.sourceBlobRef ? deps.blobs.get(frozen.sourceBlobRef) : null;
-  if (!sourceBytes || !frozen.assetId || !frozen.sourceRevisionId) {
-    fail("Source revision bytes are missing");
-    return;
-  }
-  const decodedSource = await decodeAndValidateImage(sourceBytes, frozen.sourceMimeType ?? "image/png", "source.png");
-  if (decodedSource.kind !== "valid_image") {
-    fail("Source image revision could not be decoded");
-    return;
-  }
+  // Preparation already completed before the reservation (§review round 3
+  // item 3). Re-verify destination liveness after the async wait (§C3): a
+  // disable, rotation or revision drift during preparation stops before
+  // dispatch — the reserved attempt is refunded as provably unused.
+  const decodedSource = editPrep!.decodedSource;
   const internalMaskPng = frozen.maskBlobRef ? deps.blobs.get(frozen.maskBlobRef) : null;
-  const providerMaskPng = internalMaskPng ? await toOpenAiAlphaMaskPng(internalMaskPng) : null;
-
-  // Re-verify destination liveness after the async wait (§C3): a disable,
-  // rotation or revision drift during preparation stops before dispatch.
+  const providerMaskPng = editPrep!.providerMaskPng;
   const postPrepRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
   const postPrepConn = repo.catalog.getConnection(frozen.connectionId) as Record<string, unknown> | null;
   if (!postPrepConn || postPrepConn["enabled"] === 0) {
-    fail("Image provider connection is unavailable or disabled");
+    // Confirmed pre-I/O failure: refund the reserved attempt (zero hold).
+    fail("Image provider connection is unavailable or disabled", 422, attemptId);
     return;
   }
   if (postPrepRevision != null && postPrepRevision !== acceptedImageRevision) {
-    fail("Image connection was reconfigured after this run was accepted");
+    fail("Image connection was reconfigured after this run was accepted", 422, attemptId);
     return;
   }
 
   let providerOut;
   try {
+    // Final attempt transition immediately before the transport (§C3):
+    // preparation and liveness re-verification are complete; no async
+    // work remains between the transition and the outbound request.
+    markAttemptDispatched(deps.db, attemptId);
     providerOut = await adapter.edit(
       {
         model: frozen.modelId,

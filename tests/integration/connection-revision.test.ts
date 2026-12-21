@@ -177,14 +177,25 @@ describe("P0 connection revisions: disable, reconfigure, discovery races", () =>
     requestsA.length = 0;
     requestsB.length = 0;
     const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "c-reconfig" }) }))) as { chat: { id: string } };
-    const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
-      method: "POST",
-      body: JSON.stringify({ text: "reconfig race", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
-    });
-    expect(sent.status).toBe(202);
-    const { runId } = (await sent.json()) as { runId: string };
-    const patch = await api(`/api/v1/connections/${connectionId}`, { method: "PATCH", body: JSON.stringify({ baseUrl: `http://127.0.0.1:${portB}/v1` }) });
-    expect(patch.status).toBe(200);
+    // Acceptance and PATCH are separate HTTP requests. Keep the worker
+    // stopped until the changed destination is committed.
+    await handles.worker.stopAndDrain();
+    let runId: string;
+    try {
+      const sent = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "reconfig race", workScope: "chat", connectionId, modelRefId, idempotencyKey: randomUUID() }),
+      });
+      expect(sent.status).toBe(202);
+      ({ runId } = (await sent.json()) as { runId: string });
+      expect(handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId)).toMatchObject({ state: "queued" });
+      const patch = await api(`/api/v1/connections/${connectionId}`, { method: "PATCH", body: JSON.stringify({ baseUrl: `http://127.0.0.1:${portB}/v1` }) });
+      expect(patch.status).toBe(200);
+      expect(requestsA).toHaveLength(0);
+      expect(requestsB).toHaveLength(0);
+    } finally {
+      handles.worker.start();
+    }
     const state = await waitRun(runId);
     expect(state.state).toBe("partial");
     expect(state.error ?? "").toMatch(/reconfigured/i);

@@ -52,7 +52,7 @@ const ContextExclusionSchema = z.object({ excluded: z.boolean() });
 
 export function registerConversationRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "sources" | "blobs" | "enqueueRun" | "cancelRun">,
+  ctx: Pick<ServerContext, "db" | "mcp" | "sources" | "blobs" | "enqueueRun" | "cancelRun">,
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
 ): void {

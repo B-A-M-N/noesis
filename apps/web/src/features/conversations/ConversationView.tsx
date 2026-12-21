@@ -180,24 +180,70 @@ export function ConversationView({
   onLoadOlder,
   loadingOlder,
 }: ConversationViewProps) {
-  // Windowed viewport (§G): how many trailing rows are mounted. Stored in a
-  // ref + version counter (a render-time clamp into state caused a render
-  // loop); resets when the chat changes.
-  const mountedCountRef = useRef(MAX_MOUNTED_ROWS);
+  // Moving window viewport (§review round 3 item 5): the mounted slice is a
+  // range anchored to stable message IDs, NOT a growing trailing count. On
+  // older navigation BOTH edges move backward and the far (newer) edge is
+  // evicted; on return-to-latest the range re-anchors to the newest rows.
+  // The authoritative head, streaming row and draft live outside this range.
+  const windowRef = useRef<{ startId: string | null; size: number }>({ startId: null, size: MAX_MOUNTED_ROWS });
   const [, bumpWindowVersion] = useState(0);
   const windowChatKeyRef = useRef<string | null>(null);
   if (activeChat?.id !== windowChatKeyRef.current) {
     windowChatKeyRef.current = activeChat?.id ?? null;
-    mountedCountRef.current = MAX_MOUNTED_ROWS;
+    windowRef.current = { startId: null, size: MAX_MOUNTED_ROWS };
   }
-  const mountedCount = Math.min(mountedCountRef.current, messages.length);
-  const hiddenRowCount = Math.max(0, messages.length - mountedCount);
+  // Derive the mounted slice from the anchored start: rows from startId
+  // forward, but at most size rows. A null start anchors to the newest
+  // MAX_MOUNTED_ROWS (the common latest-view case).
+  const startIndex = windowRef.current.startId
+    ? messages.findIndex((m) => m.id === windowRef.current.startId)
+    : Math.max(0, messages.length - windowRef.current.size);
+  const windowStart = startIndex >= 0 ? startIndex : Math.max(0, messages.length - windowRef.current.size);
+  const windowEnd = Math.min(messages.length, windowStart + windowRef.current.size);
+  const visibleMessages = messages.slice(windowStart, windowEnd);
+  const hiddenRowCount = Math.max(0, windowStart);
+  // Rows beyond the window (when returning from an anchored view with newer
+  // rows loaded) show a "Show newer messages" control.
+  const hiddenNewerCount = Math.max(0, messages.length - windowEnd);
   const expandWindow = (rows: number) => {
     // Grow WITHOUT clamping to the current list length: a backfill in flight
     // will add rows after this call, and clamping to the pre-merge length
-    // would cap the window below the incoming batch (the next batch would
-    // only become visible on the following click).
-    mountedCountRef.current = mountedCountRef.current + rows;
+    // would cap the window below the incoming batch.
+    windowRef.current = { ...windowRef.current, size: windowRef.current.size + rows };
+    bumpWindowVersion((v) => v + 1);
+  };
+  // Slide BOTH edges backward on older navigation: the incoming batch length
+  // is applied AFTER the backfill merge (the pre-merge list cannot anchor a
+  // window into rows that do not exist yet). The effect below consumes it.
+  const pendingSlideRef = useRef<{ rows: number; armedAtLen: number } | null>(null);
+  const slideWindowOlder = (incomingRows: number) => {
+    // Arm the slide: it applies only AFTER the backfill merge grows the
+    // list (the pre-merge list cannot anchor into rows that don't exist).
+    pendingSlideRef.current = { rows: incomingRows, armedAtLen: messages.length };
+    bumpWindowVersion((v) => v + 1);
+  };
+  useEffect(() => {
+    const pending = pendingSlideRef.current;
+    if (!pending) return;
+    if (messages.length <= pending.armedAtLen) return; // merge not landed yet
+    pendingSlideRef.current = null;
+    // Anchor the window so the NEWEST incoming batch is fully visible while
+    // the size stays constant: start slides back by the batch length and the
+    // far (newer) edge is evicted by the fixed size. Anchor by stable ID.
+    const newStart = Math.max(0, windowStart - pending.rows);
+    windowRef.current = { startId: messages[newStart]?.id ?? null, size: windowRef.current.size };
+    bumpWindowVersion((v) => v + 1);
+  });
+  // Slide BOTH edges forward (inverse operation): from an old anchor, move
+  // the window toward newer rows by the given count.
+  const slideWindowNewer = (rows: number) => {
+    const newStart = Math.min(messages.length - 1, windowStart + rows);
+    windowRef.current = { startId: messages[newStart]?.id ?? null, size: windowRef.current.size };
+    bumpWindowVersion((v) => v + 1);
+  };
+  // Re-anchor to the newest rows (return to latest).
+  const resetWindow = () => {
+    windowRef.current = { startId: null, size: MAX_MOUNTED_ROWS };
     bumpWindowVersion((v) => v + 1);
   };
   const [liveDraft, setLiveDraft] = useState<ComposerDraftSnapshot>({
@@ -382,33 +428,46 @@ export function ConversationView({
             }}
           >
             <div className="reading-column">
-              {hiddenRowCount > 0 && !historyTruncated && messages.length > 0 && (
+              {(hiddenRowCount > 0 || historyTruncated) && messages.length > 0 && (
+                <div style={{ display: "flex", justifyContent: "center", gap: 8, padding: "2px 0" }}>
+                  {historyTruncated && (
+                    <button
+                      className="btn ghost"
+                      style={{ fontSize: 12 }}
+                      disabled={loadingOlder}
+                      onClick={() => {
+                        // Slide the range backward first (rows already in
+                        // memory render immediately); fetching only happens
+                        // when the anchored range reaches the page boundary.
+                        slideWindowOlder(80);
+                        void onLoadOlder();
+                      }}
+                      aria-label="Load older messages"
+                    >
+                      {loadingOlder ? "Loading…" : "Load older messages"}
+                    </button>
+                  )}
+                  {!historyTruncated && (
+                    <button
+                      className="btn ghost"
+                      style={{ fontSize: 12 }}
+                      onClick={() => expandWindow(80)}
+                      aria-label="Show older messages"
+                    >
+                      Show {hiddenRowCount} earlier message{hiddenRowCount === 1 ? "" : "s"}
+                    </button>
+                  )}
+                </div>
+              )}
+              {hiddenNewerCount > 0 && messages.length > 0 && (
                 <div style={{ display: "flex", justifyContent: "center", padding: "2px 0" }}>
                   <button
                     className="btn ghost"
                     style={{ fontSize: 12 }}
-                    onClick={() => expandWindow(80)}
-                    aria-label="Show older messages"
+                    onClick={() => slideWindowNewer(80)}
+                    aria-label="Show newer messages"
                   >
-                    Show {hiddenRowCount} earlier message{hiddenRowCount === 1 ? "" : "s"}
-                  </button>
-                </div>
-              )}
-              {historyTruncated && messages.length > 0 && (
-                <div style={{ display: "flex", justifyContent: "center", padding: "4px 0" }}>
-                  <button
-                    className="btn ghost"
-                    style={{ fontSize: 12 }}
-                    disabled={loadingOlder}
-                    onClick={() => {
-                      // Rows already in memory expand first (no request);
-                      // fetching only happens when the window covers the list.
-                      expandWindow(80);
-                      void onLoadOlder();
-                    }}
-                    aria-label="Load older messages"
-                  >
-                    {loadingOlder ? "Loading…" : "Load older messages"}
+                    Show {hiddenNewerCount} newer message{hiddenNewerCount === 1 ? "" : "s"}
                   </button>
                 </div>
               )}
@@ -450,12 +509,11 @@ export function ConversationView({
                 <EmptyState projectName={activeProject?.name ?? null} onExample={onExampleSeed} />
               ) : (
                 (() => {
-                  // Bounded mounting (§G): the newest `mountedCount` rows
-                  // render; evicted older rows reload through "Load older
-                  // messages" or scroll-triggered expansion.
-                  const hiddenCount = Math.max(0, messages.length - mountedCount);
-                  const visible = messages.slice(hiddenCount);
-                  return visible.map((message, visibleIdx) => (
+                  // Bounded mounting (§review round 3 item 5): the moving
+                  // range renders at most size rows; evicted rows reload
+                  // through Load older / Show newer controls.
+                  const hiddenCount = windowStart;
+                  return visibleMessages.map((message, visibleIdx) => (
                     <MessageView
                       key={message.id}
                       message={message}

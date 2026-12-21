@@ -71,9 +71,10 @@ export function registerMcpRoutes(
     // Launch authority (§F): stdio command/args/cwd/env resolve ONLY from an
     // operator-installed profile. Browser-provided launch details are not a
     // schema field anymore, so anything arriving here is a contract violation.
-    let launch: { command: string; args: string[]; cwd: string | null } | null = null;
+    let launch: { command: string; args: string[]; cwd: string | null; env?: Record<string, string> } | null = null;
     let launchProfileId: string | null = null;
     let launchProfileHash: string | null = null;
+    let launchProfileEnv: Record<string, string> | null = null;
     if (body.transport === "stdio") {
       if (!body.profileId) return unprocessable(reply, "stdio servers require an operator-installed launch profile ID");
       // Profiles re-read from the operator file at registration so edits
@@ -84,7 +85,8 @@ export function registerMcpRoutes(
       if (!profile) {
         return unprocessable(reply, `Launch profile "${body.profileId}" is not installed on this server; ask the operator to add it to <NOESIS_DATA_DIR>/mcp-launch-profiles.json`);
       }
-      launch = { command: profile.command, args: profile.args, cwd: profile.cwd };
+      launch = { command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? undefined };
+      launchProfileEnv = profile.env ?? null;
       launchProfileId = body.profileId;
       launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
     }
@@ -95,7 +97,17 @@ export function registerMcpRoutes(
       name: body.name,
       transport: body.transport,
       endpoint: body.endpoint,
-      ...(launch ? { command: launch.command, args: launch.args, cwd: launch.cwd ?? undefined } : {}),
+      ...(launch
+        ? {
+            command: launch.command,
+            args: launch.args,
+            cwd: launch.cwd ?? undefined,
+            // Operator-profile environment additions reach the transport (§review
+            // round 3 item 4): the stored fingerprint includes them; so must the
+            // constructed manager configuration.
+            env: launchProfileEnv ?? undefined,
+          }
+        : {}),
       bearerToken: body.bearerToken,
       approvedToolNames: body.approvedToolNames,
     });
@@ -174,7 +186,7 @@ export function registerMcpRoutes(
     // approval. The route adds the explicit operator-context requirement so
     // a manual invocation must name the server it acts on (already implied
     // by body.serverId) and cannot bypass the same gate the model path uses.
-    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>, undefined, {
+    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>, {
       origin: "manual",
       userId: currentUser(request),
     });

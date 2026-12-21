@@ -63,6 +63,12 @@ export interface McpDiscovery {
  */
 export class McpClientManager {
   private clients = new Map<string, Client>();
+  /** Monotonic per-server configuration generation (§review round 3 item 4):
+   * bumped on any identity change (endpoint, credential, profile, approval,
+   * disablement). Every async connect captures the generation and validates
+   * it after each await; a stale generation's result is discarded and its
+   * transport closed so the old credential never populates the cache. */
+  private configGenerations = new Map<string, number>();
   private transports = new Map<string, Transport>();
   private configs = new Map<string, McpServerConfig>();
   private discoveryCache = new Map<string, McpDiscovery>();
@@ -95,6 +101,9 @@ export class McpClientManager {
       ((previous.bearerToken ?? "") !== (config.bearerToken ?? "") ||
         (previous.endpoint ?? "") !== (config.endpoint ?? ""));
     this.configs.set(config.id, config);
+    // Any registration change bumps the generation so in-flight connects
+    // and discovery results from the previous identity retire on completion.
+    this.configGenerations.set(config.id, (this.configGenerations.get(config.id) ?? 0) + 1);
     const cached = this.discoveryCache.get(config.id);
     if (cached) {
       const approved = new Set(config.approvedToolNames);
@@ -167,6 +176,13 @@ export class McpClientManager {
     if (!config) throw new Error(`MCP server ${id} is not registered`);
     if (config.disabled) throw new Error(`MCP server ${config.name} is disabled`);
 
+    // Capture the generation for THIS connect attempt: after each await the
+    // generation is re-compared; a changed generation means the config
+    // (endpoint/credential/profile/approval/disabled) moved during the
+    // handshake and this connection must never be cached or used.
+    const gen = this.configGenerations.get(id) ?? 0;
+    const stale = (): boolean => (this.configGenerations.get(id) ?? 0) !== gen;
+
     const client = new Client({ name: "noesis", version: "0.1.0" }, { capabilities: {} });
     let transport: Transport;
     if (config.transport === "stdio") {
@@ -192,6 +208,24 @@ export class McpClientManager {
     }
 
     await client.connect(transport);
+    // Post-handshake generation check (§review round 3 item 4): the config
+    // changed while the connection was initializing. Close this transport
+    // and never cache it — the next authorized call connects with the
+    // CURRENT credential/endpoint. The caller's await surfaces a clear
+    // stale-connection error rather than silently using old authority.
+    if (stale()) {
+      void transport.close().catch(() => {});
+      void client.close().catch(() => {});
+      throw new Error(`MCP server ${config.name} configuration changed while connecting; retry with current configuration`);
+    }
+    // Never let a stale cleanup remove a NEWER cached client: only set when
+    // this generation is still current (checked above), and never overwrite
+    // a client cached by a later generation's connect.
+    const cachedNow = this.clients.get(id);
+    if (cachedNow && cachedNow !== client && !stale()) {
+      void client.close().catch(() => {});
+      return cachedNow;
+    }
     this.clients.set(id, client);
     this.transports.set(id, transport);
     return client;
@@ -423,12 +457,16 @@ export class McpClientManager {
     id: string,
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal,
-    invocation?: {
+    /** REQUIRED (§review round 3 item 2): the production path cannot omit
+     * the authorization context — TypeScript enforces that every caller
+     * declares its origin/scope. Manager-only test primitives live in the
+     * test suites, not on the production API. */
+    invocation: {
       origin: "model" | "manual" | "child" | "structured";
       runId?: string | null;
       userId?: string | null;
     },
+    signal?: AbortSignal,
   ): Promise<McpToolResult> {
     const config = this.configs.get(id);
     if (!config) return { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `MCP server ${id} not registered` };
@@ -478,18 +516,16 @@ export class McpClientManager {
       // SDK effect (§D). A grant revoked while queued, while waiting, or while
       // the connection was being established stops here — and a grant revoked
       // on an EARLIER call never blacklists this fresh, separately authorized
-      // invocation. Every production caller (model, child, structured, manual
-      // route) passes an invocation context, so the check is compulsory on
-      // all of them; a bare manager-level call (operator tooling, test
-      // primitives) bypasses only the run-scope grant check while still
-      // passing the manager's own disabled/approval checks above.
-      if (invocation && (!this.authorizeCall || !this.authorizeCall({
+      // invocation. The invocation context is REQUIRED (§review round 3):
+      // every caller declares its origin/scope, so the check cannot be
+      // bypassed by omission.
+      if (!this.authorizeCall || !this.authorizeCall({
         serverId: id,
         toolName,
         origin: invocation.origin,
         runId: invocation.runId ?? null,
         userId: invocation.userId ?? null,
-      }))) {
+      })) {
         throw new Error(`MCP tool ${toolName} on ${liveConfig.name} is not authorized for this invocation`);
       }
       const result = await client.callTool(

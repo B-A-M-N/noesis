@@ -184,7 +184,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       // legacy-unbound profile disables the server pending explicit
       // re-approval (restore must not resurrect executable definitions).
       let profileMismatch = false;
-      let launch: { command?: string; args?: string[]; cwd?: string } | undefined;
+      let launch: { command?: string; args?: string[]; cwd?: string; env?: Record<string, string> } | undefined;
       if (row.transport === "stdio") {
         if (row.launch_profile_id) {
           const profile = loadMcpLaunchProfiles(config.dataDir).find((p) => p.id === row.launch_profile_id);
@@ -195,7 +195,14 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
             if (row.launch_profile_hash && currentHash !== row.launch_profile_hash) {
               profileMismatch = true; // definition changed since approval
             }
-            launch = { command: profile.command, args: profile.args, cwd: profile.cwd ?? undefined };
+            launch = {
+              command: profile.command,
+              args: profile.args,
+              cwd: profile.cwd ?? undefined,
+              // Profile environment additions reach the transport (§review
+              // round 3 item 4): the approved fingerprint includes them.
+              env: profile.env ?? undefined,
+            };
           }
         } else {
           profileMismatch = true; // legacy row: command snapshot without an approved profile

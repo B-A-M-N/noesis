@@ -874,7 +874,9 @@ export const MIGRATIONS: Migration[] = [
     // forward individually instead of dropping the whole document's
     // provenance when any part changes. The publisher seeds the base
     // revision's section→claim rows; the revision writer copies per section.
-    version: 17,
+    // HISTORICAL IDENTITY (§review round 3): migration 16 was FIRST RELEASED
+    // as the section_claims table (commit b7ebe91) and keeps that identity.
+    version: 16,
     up: (db) => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS section_claims (
@@ -896,7 +898,10 @@ export const MIGRATIONS: Migration[] = [
     // startup and registration must re-resolve the CURRENT operator file,
     // and a missing or changed profile disables the server pending explicit
     // re-approval (never trusts the stored snapshot after restore).
-    version: 18,
+    // HISTORICAL IDENTITY (§review round 3): this is migration 17. Migration
+    // 16 remains the section_claims table exactly as first released — a
+    // populated version-16 database must upgrade in place without renumbering.
+    version: 17,
     up: (db) => {
       db.exec(`
         ALTER TABLE mcpservers ADD COLUMN launch_profile_id TEXT;

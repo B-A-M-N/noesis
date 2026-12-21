@@ -292,6 +292,11 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
     expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: false } }) })).status, "consent withdrawal PUT").toBe(200);
     holdFirst!();
     const run = await waitRun(runId);
+    // Terminal assertion: the declined child is an informative tool result —
+    // the parent may complete, but NO child dispatch may have happened and
+    // the run record must show the delegation never transmitted (asserted
+    // by the zero childBodies check below).
+    expect(run["state"], "parent settles after consent withdrawal").toBe("completed");
     // Child declined: the parent must finish without a CHILD_RESULT body and
     // with zero child dispatches (the accepted binding cannot be redirected
     // or re-consented by live config).
@@ -346,6 +351,15 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
             ]
           : [{ namespacedName: "dup:read_file", name: "read_file", description: "s2", inputSchema: { type: "object" } }],
     };
+
+    // Enumeration is positive-grant based (§review round 3 item 2): seed an
+    // active grant for BOTH fixture servers in this chat scope.
+    handles.db
+      .prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at) VALUES (?, 'mcp_server', ?, 'chat', 'chat_x', ?)")
+      .run(`grant_${Math.random().toString(36).slice(2)}`, "srv_1", new Date().toISOString());
+    handles.db
+      .prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at) VALUES (?, 'mcp_server', ?, 'chat', 'chat_x', ?)")
+      .run(`grant_${Math.random().toString(36).slice(2)}`, "srv_2", new Date().toISOString());
 
     const resolved = resolveTurnTools(
       { db: handles.db, mcp: fakeMcp as never },
