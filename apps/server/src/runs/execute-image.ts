@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { OpenAiImagesAdapter } from "@noesis/providers";
 import { newId } from "@noesis/sources";
 import { FencedRollbackError, Repository } from "../db/repository.js";
+import { decodeAcceptedInput } from "./accepted-input.js";
 import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import {
@@ -25,6 +26,29 @@ export interface ImageRunOutcome {
 
 const waiters = new Map<string, Set<(outcome: ImageRunOutcome) => void>>();
 
+/**
+ * Fenced early failure used before `fail`/`deps` exist (decoder rejection):
+ * settles the run partial/failed under the current lease without notifying
+ * HTTP waiters of a run that never reached the claim path.
+ */
+function finalizeFail(
+  repo: Repository,
+  runId: string,
+  lease: LeaseToken,
+  nowMs: number,
+  signal: AbortSignal,
+  message: string,
+): void {
+  repo.runs.finalizeRunFenced({
+    runId,
+    state: signal.aborted ? "cancelled" : "failed",
+    error: message,
+    leaseOwner: lease.owner,
+    fencingGeneration: lease.fencingGeneration,
+    nowMs,
+  });
+}
+
 function notifyWaiters(runId: string, outcome: ImageRunOutcome): void {
   const set = waiters.get(runId);
   if (!set) return;
@@ -45,9 +69,12 @@ export function readDurableImageOutcome(runId: string, db: Database.Database): I
     };
   }
   if (row.state === "completed") {
-    const frozen = row.frozen_input_json ? (JSON.parse(row.frozen_input_json) as Record<string, unknown>) : {};
-    const idemKey = typeof frozen["idempotencyKey"] === "string" ? frozen["idempotencyKey"] : null;
-    const userId = typeof frozen["userId"] === "string" ? frozen["userId"] : null;
+    // Replay provenance (idempotency identity of a settled run) via the one
+    // decode path; a legacy shape without a decodable record just has no
+    // replayable idempotency identity.
+    const decodedReplay = decodeAcceptedInput(row.frozen_input_json);
+    const idemKey = decodedReplay.executable ? decodedReplay.job.idempotencyKey : null;
+    const userId = decodedReplay.executable ? decodedReplay.job.userId : null;
     if (idemKey && userId) {
       const idem = db
         .prepare("SELECT response_json FROM idempotency WHERE user_id = ? AND key = ?")
@@ -208,6 +235,8 @@ interface FrozenImageJob {
   requestDigest: string;
   connectionId: string;
   modelId: string;
+  /** Mandatory accepted destination revision (decoder invariant, §A). */
+  connectionConfigRevision: number;
   prompt: string;
   size?: string;
   title?: string;
@@ -259,7 +288,17 @@ export async function executeImageRun(
   const nowFn = deps.now ?? (() => Date.now());
   const run = repo.runs.getRun(runId);
   if (!run) return;
-  const frozen = (run.frozen_input_json ? JSON.parse(run.frozen_input_json) : {}) as FrozenImageJob;
+  // ONE decode path (§A): the accepted-input decoder classifies the job and
+  // fails closed for legacy/unbound shapes before any connection lookup.
+  const decoded = decodeAcceptedInput(run.frozen_input_json);
+  if (!decoded.executable || (decoded.job.operation !== "image_generate" && decoded.job.operation !== "image_edit")) {
+    const message = decoded.executable
+      ? "This run is not an image operation"
+      : decoded.message;
+    finalizeFail(repo, runId, lease, nowFn(), signal, message);
+    return;
+  }
+  const frozen = decoded.job as unknown as FrozenImageJob;
 
   const fail = (message: string, statusCode = 422): void => {
     const fin = repo.runs.finalizeRunFenced({
@@ -286,18 +325,10 @@ export async function executeImageRun(
     fail("Image provider connection is unavailable or disabled");
     return;
   }
-  // Per-request authorization (check 8 family): a disabled or reconfigured
-  // connection must not receive the image transport either.
-  const acceptedImageRevision = (frozen as { connectionConfigRevision?: number | null }).connectionConfigRevision;
-  // Fail closed for legacy persisted shapes (audit legacy-destination): a
-  // queued image job without an accepted revision has no provable
-  // destination. Dispatching it against TODAY'S configuration could send
-  // the queued content to a replacement endpoint. Stop safely and require
-  // deliberate resubmission; never infer a historical revision.
-  if (acceptedImageRevision == null) {
-    fail("This queued image job predates destination binding; open the composer and resend it to a specific provider");
-    return;
-  }
+  // Destination binding is guaranteed by the decoder (§A): a job without an
+  // accepted revision never reaches here, so this cast is a narrowing of a
+  // decoded-invariant, not a bypass.
+  const acceptedImageRevision = frozen.connectionConfigRevision;
   const currentRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
   if (currentRevision != null && currentRevision !== acceptedImageRevision) {
     fail("Image connection was reconfigured after this run was accepted");
@@ -312,6 +343,10 @@ export async function executeImageRun(
     lease,
     connectionId: frozen.connectionId,
     acceptedConnectionRevision: acceptedImageRevision,
+    // Image payloads carry no protected source/attachment bytes: the prompt
+    // is user text and the edit asset was validated at acceptance. The
+    // explicit empty set keeps the "no protected resources" claim verifiable.
+    resourceDeps: [],
   });
   if (!resv.ok) {
     fail(resv.message);

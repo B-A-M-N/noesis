@@ -5,6 +5,7 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -159,7 +160,7 @@ export function submitContinueTurn(
       connectionId,
       modelId,
       budget: inheritedBudget,
-      frozenInput: {
+      frozenInput: buildAcceptedInput({ operation: "turn", payload: {
         ...originalFrozen,
         text: "",
         continueOf: assistant.id,
@@ -167,7 +168,7 @@ export function submitContinueTurn(
         effortSelection,
         detail: resolution.effectiveDetail,
         workScope: "chat",
-      },
+      } }),
     });
     const continueMessage = repo.conversations.appendMessage({
       chatId,

@@ -3,7 +3,8 @@ import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter
 import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
-import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
+import type { LeaseToken } from "./dispatch-attempt.js";
+import { prepareRequest, dispatchPrepared, none } from "./prepared-request.js";
 import { parseToolArguments, resolveTurnTools, executeExternalToolCall } from "./tools.js";
 
 export type SubagentOutcome =
@@ -243,23 +244,23 @@ export async function executeSubagentCall(params: {
     };
 
     // Reserve with reserveMargin = 1 so the parent's final synthesis call is ALWAYS preserved.
-    let res = await dispatchModelStream({
-      db: params.db,
+    // Child context carries only the task text: no protected resources are
+    // embedded, so the explicit `none()` keeps the "no protected content"
+    // claim verifiable at the reservation (§B).
+    let res = await dispatchPrepared(params.db, prepareRequest({
+      request: dispatchReq,
       executingRunId: childId,
-      userId: params.userId,
       connectionId: params.config.connectionId,
       modelId: params.config.modelId,
+      acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
+      resourceDeps: none(),
+      windowTokens: params.config.windowTokens ?? null,
+    }), {
+      userId: params.userId,
       adapter: params.config.adapter,
-      request: dispatchReq,
       signal: childController.signal,
       lease: params.lease,
       reserveMargin: 1,
-      acceptedConnectionRevision: params.config.connectionConfigRevision,
-      // Child context carries only the task text: no protected resources are
-      // embedded, so the shared per-request authorization checks state/lease/
-      // allowance/destination without a resource list (§2).
-      resourceDeps: [],
-      windowTokens: params.config.windowTokens ?? null,
     });
 
     // If the child has permitted read tools and requested tool calls, execute them once and do a bounded follow-up.
@@ -298,22 +299,22 @@ export async function executeSubagentCall(params: {
         ],
       });
       childMessages.push(...toolResults);
-      res = await dispatchModelStream({
-        db: params.db,
+      // Tool results grow the follow-up round: the window fit rule must
+      // see the final messages (§rounds grow). Same explicit empty dep set.
+      res = await dispatchPrepared(params.db, prepareRequest({
+        request: { ...dispatchReq, messages: childMessages, tools: [] },
         executingRunId: childId,
-        userId: params.userId,
         connectionId: params.config.connectionId,
         modelId: params.config.modelId,
+        acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
+        resourceDeps: none(),
+        windowTokens: params.config.windowTokens ?? null,
+      }), {
+        userId: params.userId,
         adapter: params.config.adapter,
-        request: { ...dispatchReq, messages: childMessages, tools: [] },
         signal: childController.signal,
         lease: params.lease,
-        acceptedConnectionRevision: params.config.connectionConfigRevision,
         reserveMargin: 1,
-        // Tool results grow the follow-up round: the window fit rule must
-        // see the final messages (§rounds grow).
-        resourceDeps: [],
-        windowTokens: params.config.windowTokens ?? null,
       });
     }
 

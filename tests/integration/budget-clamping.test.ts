@@ -141,23 +141,23 @@ describe("§2 request output/input budget clamping", () => {
     });
 
     // Explicit 4 under 9 stays 4; reserves 4 in-flight -> remaining is 5
-    const r1 = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 4 });
+    const r1 = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: run.id, requestedMaxOutputTokens: 4 });
     expect(r1.ok).toBe(true);
     if (r1.ok) expect(r1.allowedMaxOutputTokens).toBe(4);
 
     // Concurrent second request with requested 10 gets clamped to remaining 5!
-    const r2 = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 10 });
+    const r2 = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: run.id, requestedMaxOutputTokens: 10 });
     expect(r2.ok).toBe(true);
     if (r2.ok) expect(r2.allowedMaxOutputTokens).toBe(5);
 
     // Third concurrent request sees 0 remaining -> blocked before transport!
-    const r3 = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 1 });
+    const r3 = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: run.id, requestedMaxOutputTokens: 1 });
     expect(r3.ok).toBe(false);
     if (!r3.ok) expect(r3.reason).toBe("token_limit_exceeded");
 
     // Simulate received attempt WITHOUT usage_json -> unresolved hold stays at 9, blocking further dispatch!
     handles.db.prepare("UPDATE attempts SET state = 'received' WHERE root_run_id = ?").run(run.id);
-    const rNoUsage = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 1 });
+    const rNoUsage = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: run.id, requestedMaxOutputTokens: 1 });
     expect(rNoUsage.ok).toBe(false);
     if (!rNoUsage.ok) expect(rNoUsage.reason).toBe("token_limit_exceeded");
 
@@ -169,7 +169,7 @@ describe("§2 request output/input budget clamping", () => {
       JSON.stringify({ modelCalls: 2, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 7 }),
       run.id,
     );
-    const r4 = reserveModelAttempt(handles.db, { executingRunId: run.id, requestedMaxOutputTokens: 50 });
+    const r4 = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: run.id, requestedMaxOutputTokens: 50 });
     expect(r4.ok).toBe(true);
     if (r4.ok) expect(r4.allowedMaxOutputTokens).toBe(2);
   });

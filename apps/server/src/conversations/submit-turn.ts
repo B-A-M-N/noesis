@@ -5,6 +5,7 @@ import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contrac
 import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 import { applicableInstructionParts, selectApplicablePins } from "../context/assemble-turn.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -607,7 +608,7 @@ export async function acceptTurn(
       connectionId,
       modelId,
       budget,
-      frozenInput: {
+      frozenInput: buildAcceptedInput({ operation: "turn", payload: {
         text: body.text,
         attachmentIds: effectiveAttachmentIds,
         attachmentRefs: effectiveAttachmentRefs,
@@ -636,7 +637,7 @@ export async function acceptTurn(
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
         subagents: effectiveSubagents,
-      },
+      } }),
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
     resolution: effortSelection,

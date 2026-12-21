@@ -696,4 +696,39 @@ export async function rogue(db, conn) {
       }
     }
   });
+
+  it("routes every accepted-input decode through the single decoder (no side re-parses)", () => {
+    // §A: production code must not JSON.parse frozen_input_json with a cast.
+    // The one decode path is runs/accepted-input.ts decodeAcceptedInput; the
+    // listed exceptions read the PRIOR run's record as provenance when a new
+    // factory call spreads accepted content — never as dispatch authority.
+    const ALLOWED = new Set([
+      join(ROOT, "apps/server/src/runs/accepted-input.ts"),
+      join(ROOT, "apps/server/src/conversations/compare.ts"),
+      join(ROOT, "apps/server/src/conversations/continue.ts"),
+      join(ROOT, "apps/server/src/conversations/regenerate.ts"),
+    ]);
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src"))) {
+      if (ALLOWED.has(file)) continue;
+      const src = stripComments(readFileSync(file, "utf8"));
+      const violations = src.match(/frozen_input_json\s*\?[^;]*JSON\.parse|JSON\.parse\([^)]*frozen_input_json/g) ?? [];
+      expect(violations, `${relative(ROOT, file)} re-parses frozen_input_json instead of decodeAcceptedInput`).toEqual([]);
+    }
+  });
+
+  it("keeps real model dispatch inside the prepared-request boundary", () => {
+    // §C: dispatchModelStream is the final authorization + accounting
+    // transition. Only the prepared-request module may import it; every
+    // production caller goes through dispatchPrepared, which cannot omit
+    // resource dependencies (mandatory typed field, no optional guard).
+    for (const file of collectSourceFiles(join(ROOT, "apps/server/src"))) {
+      if (file.endsWith(join("runs", "dispatch-attempt.ts"))) continue;
+      if (file.endsWith(join("runs", "prepared-request.ts"))) continue;
+      const src = stripComments(readFileSync(file, "utf8"));
+      expect(
+        src.includes("dispatchModelStream"),
+        `${relative(ROOT, file)} references dispatchModelStream outside the prepared-request boundary`,
+      ).toBe(false);
+    }
+  });
 });

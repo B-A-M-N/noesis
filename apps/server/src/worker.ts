@@ -2,6 +2,7 @@ import type { ServerContext } from "./context.js";
 import { Repository } from "./db/repository.js";
 import { executeClaimedRun } from "./runs/execute-turn.js";
 import { executeImageRun } from "./runs/execute-image.js";
+import { readAcceptedOperation } from "./runs/accepted-input.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
 
 const DEFAULT_LEASE_MS = 30_000;
@@ -211,9 +212,11 @@ export class RunWorker {
 
     try {
       const runRow = repo.runs.getRun(runId);
-      const frozenOp = runRow?.frozen_input_json
-        ? ((JSON.parse(runRow.frozen_input_json) as { operation?: string }).operation ?? null)
-        : null;
+      // ONE decode path for persisted accepted input (§A):
+      // Routing-only classification (§A): which executor owns the run. This
+      // grants NO execution authority — each executor decodes through
+      // decodeAcceptedInput and fails closed on unbound/unknown shapes.
+      const frozenOp = readAcceptedOperation(runRow?.frozen_input_json);
       if (frozenOp === "image_generate" || frozenOp === "image_edit") {
         await executeImageRun(
           { db: this.ctx.db, vault: this.ctx.vault, blobs: this.ctx.blobs, now: this.now },

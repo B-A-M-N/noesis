@@ -6,6 +6,7 @@ import { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { resolveFrozenSources } from "./submit-turn.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
 import { applicableInstructionParts, selectApplicablePins, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 
 function digest(obj: unknown): string {
@@ -242,7 +243,7 @@ export function submitCompareTurn(
         connectionId: side.connectionId,
         modelId: side.modelId,
         budget,
-        frozenInput: {
+        frozenInput: buildAcceptedInput({ operation: "turn", payload: {
           text: body.text,
           attachmentIds: inheritedAttachmentIds,
           attachmentRefs: inheritedAttachmentRefs,
@@ -265,7 +266,7 @@ export function submitCompareTurn(
           detail: side.resolution.effectiveDetail,
           workScope: "chat",
           liveTools: body.liveTools,
-        },
+        } }),
       });
       const assistantMessage = repo.conversations.appendMessage({
         chatId: branch.chat_id,

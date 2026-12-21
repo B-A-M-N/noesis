@@ -5,6 +5,7 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -167,14 +168,14 @@ export function submitRegenerateTurn(
       connectionId,
       modelId,
       budget: inheritedBudget,
-      frozenInput: {
+      frozenInput: buildAcceptedInput({ operation: "turn", payload: {
         ...originalFrozen,
         text: userMessage.content,
         effortSelection,
         detail: resolution.effectiveDetail,
         workScope,
         regeneratedFrom: userMessage.id,
-      },
+      } }),
     });
     const assistantMessage = repo.conversations.appendMessage({
       chatId,

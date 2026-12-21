@@ -8,7 +8,8 @@ import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { applicableInstructionParts, selectApplicablePins, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
-import { dispatchModelStream, type LeaseToken } from "./dispatch-attempt.js";
+import type { LeaseToken } from "./dispatch-attempt.js";
+import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
   gatherFrozenMaterial,
@@ -744,8 +745,9 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   let pendingDoc: {
     docId: string;
     sections: Array<{ id: string; title: string; text: string }>;
-    /** Section ID ← claim (evidence packet) that substantiates it, when the section's text came from that packet. */
-    sectionClaims: Array<{ sectionId: string; claimId: string; relation: string }>;
+    /** Section ID ← claim (evidence packet) that substantiates it, from the
+     * synthesis's EXPLICIT supportedByEvidence mapping — never inferred. */
+    sectionClaims: Array<{ sectionId: string; claimId: string; relation: string; packetId?: string }>;
     editRecords: unknown[];
   } | null = null;
   // D: honor the explicitly requested write format (frozen at acceptance)
@@ -757,9 +759,19 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     : "markdown";
   if (workScope === "write" && (synthesisRaw || editsRaw)) {
     try {
-      const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string }) : null;
+      const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string; supportedByEvidence?: string[] }) : null;
       const editsObj = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
       const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
+      // Explicit citation mapping (§F): the synthesis names the evidence IDs
+      // that substantiate the answer. Unknown IDs (not among THIS run's
+      // accepted packets) are rejected — the mapping cannot invent support.
+      // This mapping — not substring matching — decides which sections bind
+      // which claims.
+      const citedEvidenceIds = new Set(
+        (Array.isArray(synth?.supportedByEvidence) ? synth!.supportedByEvidence : []).filter((eid) =>
+          evidencePackets.some((p) => p.id === eid),
+        ),
+      );
       const sections: Array<{ id: string; title: string; text: string }> = [];
       if (synth?.answer) sections.push({ id: newId("sec"), title: "Synthesis", text: synth.answer });
       // §5: an empty edits array carries no content — skip the section instead
@@ -794,7 +806,21 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
         pendingDoc = null;
         documentId = null;
       } else if (sections.length > 0 && (hasSupportedContent || !partial)) {
-        pendingDoc = { docId: newId("doc"), sections, sectionClaims: [], editRecords };
+        // Section→claim edges come ONLY from the explicit citation mapping
+        // (§F): a cited packet's claim binds the Synthesis section that the
+        // answer substantiates. No substring inference — an unrelated
+        // editorial insertion can never fabricate attribution, and a
+        // paraphrased restatement still binds through the explicit ID.
+        pendingDoc = {
+          docId: newId("doc"),
+          sections,
+          sectionClaims: [...citedEvidenceIds].map((eid) => {
+            const packet = evidencePackets.find((p) => p.id === eid)!;
+            const synthesisSection = sections.find((s) => s.title === "Synthesis");
+            return { sectionId: synthesisSection?.id ?? "", claimId: "", relation: packet.supportsOrConflicts, packetId: eid };
+          }).filter((sc) => sc.sectionId !== ""),
+          editRecords,
+        };
         documentId = pendingDoc.docId;
       } else if (!hasSupportedContent) {
         // Withhold: nothing useful supported content — do not fabricate a document.
@@ -881,13 +907,14 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           // needs the original session to verify what the answer relied on.
           for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
             const claimId = newId("claim");
-            // Section-level attribution (§append): a claim whose statement
-            // appears in a section's text binds THAT section, so a later
-            // edit can carry per-section evidence forward individually.
-            for (const sec of pendingDoc!.sections) {
-              if (sec.text.includes(packet.claim)) {
-                pendingDoc!.sectionClaims.push({ sectionId: sec.id, claimId, relation: packet.supportsOrConflicts });
-              }
+            // Section-level attribution (§F): ONLY the synthesis's explicit
+            // supportedByEvidence mapping binds claims to sections — never
+            // substring inference. An unrelated editorial insertion cannot
+            // fabricate attribution; a paraphrased answer still binds through
+            // the named evidence ID.
+            const cited = pendingDoc!.sectionClaims.find((sc) => (sc as { packetId?: string }).packetId === packet.id);
+            if (cited) {
+              cited.claimId = claimId;
             }
             db.prepare(
               "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
@@ -1047,19 +1074,19 @@ async function runStage(params: {
         maxOutputTokens: params.maxOutputTokens,
       };
 
-      const res = await dispatchModelStream({
-        db: params.db,
+      const res = await dispatchPrepared(params.db, prepareRequest({
+        request,
         executingRunId: params.runId,
-        userId: params.userId,
         connectionId: params.connectionId,
         modelId: params.modelId,
+        acceptedConnectionRevision: params.acceptedConnectionRevision ?? null,
+        resourceDeps: params.resourceDeps,
+        windowTokens: params.stageWindowTokens ?? null,
+      }), {
+        userId: params.userId,
         adapter: params.adapter,
-        request,
         signal: params.signal,
         lease: params.lease,
-        acceptedConnectionRevision: params.acceptedConnectionRevision,
-        resourceDeps: params.resourceDeps,
-        windowTokens: params.stageWindowTokens,
       });
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };

@@ -118,7 +118,7 @@ export function reserveModelAttempt(
      * and authorized at the reservation-to-dispatch transition (audit
      * "between": deletion after preparation must stop later requests).
      */
-    resourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
+    resourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
   },
 ): ReserveAttemptResult {
   const nowMs = params.nowMs ?? Date.now();
@@ -129,7 +129,7 @@ export function reserveModelAttempt(
     // source whose content is bound to THIS request must still exist in
     // authoritative SQL. A cached snapshot or prepared payload cannot
     // confer access; deletion between rounds must block the next request.
-    if (params.resourceDeps) {
+    {
       for (const dep of params.resourceDeps) {
         if (dep.kind === "attachment") {
           const live = db.prepare("SELECT id FROM attachments WHERE id = ?").get(dep.id);
@@ -647,7 +647,7 @@ export async function dispatchModelStream(params: {
   /** Revision captured at turn acceptance; null on legacy jobs (enabled-only check). */
   acceptedConnectionRevision?: number | null;
   /** Resource identities whose bytes ride THIS request; re-validated in the reservation transaction. */
-  resourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
+  resourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
   /** Model context window; when known, input + reserved output must fit (§window). */
   windowTokens?: number | null;
   onDelta?: (text: string) => void;

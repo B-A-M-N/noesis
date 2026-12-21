@@ -9,7 +9,9 @@ import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } from "../context/assemble-turn.js";
 import { cropRegionPng } from "../storage/images.js";
-import { dispatchModelStream, type LeaseToken, type AttemptUsage } from "./dispatch-attempt.js";
+import type { LeaseToken, AttemptUsage } from "./dispatch-attempt.js";
+import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
+import { decodeAcceptedInput } from "./accepted-input.js";
 import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
 import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
 import { runInvestigation } from "./investigation.js";
@@ -103,7 +105,23 @@ export async function executeClaimedRun(
     return;
   }
 
-  const frozen = JSON.parse(run.frozen_input_json ?? "{}") as FrozenTurnInput;
+  // ONE decode path (§A): the accepted-input decoder fails closed for
+  // legacy/unbound/malformed shapes before any connection or adapter work.
+  const decoded = decodeAcceptedInput(run.frozen_input_json);
+  if (!decoded.executable || decoded.job.operation !== "turn") {
+    const message = decoded.executable ? "This run is not a provider turn" : decoded.message;
+    repo.runs.finalizeRunFenced({
+      runId,
+      state: signal.aborted ? "cancelled" : "failed",
+      error: message,
+      leaseOwner: lease.owner,
+      fencingGeneration: lease.fencingGeneration,
+      assistantMessageId,
+    });
+    return;
+  }
+  const job = decoded.job;
+  const frozen = job as unknown as FrozenTurnInput;
 
   // C2: the connection must still be enabled and unmodified since the turn
   // was accepted. A disabled or reconfigured connection never receives I/O:
@@ -485,19 +503,19 @@ export async function executeClaimedRun(
       break;
     }
 
-    const round = await dispatchModelStream({
-      db: deps.db,
+    const round = await dispatchPrepared(deps.db, prepareRequest({
+      request: roundReq,
       executingRunId: runId,
-      userId,
       connectionId,
       modelId,
+      acceptedConnectionRevision: acceptedRevision ?? null,
+      resourceDeps: chatResourceDeps,
+      windowTokens: chatWindowTokens ?? null,
+    }), {
+      userId,
       adapter,
-      request: roundReq,
       signal: composedSignal,
       lease,
-      acceptedConnectionRevision: acceptedRevision,
-      resourceDeps: chatResourceDeps,
-      windowTokens: chatWindowTokens,
       onDelta: (delta) => {
         fullText += delta;
         repo.runs.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });

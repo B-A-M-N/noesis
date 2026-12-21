@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { Repository } from "../db/repository.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
 
 /**
  * Domain owner for image run claims: idempotent claim transactions that
@@ -102,8 +103,7 @@ export function claimImageGenerateRun(
       modelId: input.model.modelId,
       connectionConfigRevision: input.model.connectionConfigRevision,
       budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
-      frozenInput: {
-        operation: "image_generate",
+      frozenInput: buildAcceptedInput({ operation: "image_generate", payload: {
         userId: input.userId,
         idempotencyKey: input.idempotencyKey,
         requestDigest: input.requestDigest,
@@ -116,7 +116,7 @@ export function claimImageGenerateRun(
         chatId,
         branchId,
         projectId,
-      },
+      } }),
     });
     repo.owner.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
     return { kind: "accepted", runId: run.id };
@@ -194,8 +194,7 @@ export function claimImageEditRun(
       modelId: input.model.modelId,
       connectionConfigRevision: input.model.connectionConfigRevision,
       budget: { ...defaultBudgetFor("chat"), maxModelCalls: 1 },
-      frozenInput: {
-        operation: "image_edit",
+      frozenInput: buildAcceptedInput({ operation: "image_edit", payload: {
         userId: input.userId,
         idempotencyKey: input.idempotencyKey,
         requestDigest: input.requestDigest,
@@ -214,7 +213,7 @@ export function claimImageEditRun(
         sourcePixelHash: input.sourcePixelHash,
         isMasked: input.isMasked,
         maskBlobRef: input.maskBlobRef,
-      },
+      } }),
     });
     repo.owner.saveIdempotency(input.userId, input.idempotencyKey, input.requestDigest, { pending: true, runId: run.id });
     return { kind: "accepted", runId: run.id };
