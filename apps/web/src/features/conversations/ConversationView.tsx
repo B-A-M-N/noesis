@@ -193,7 +193,11 @@ export function ConversationView({
   const mountedCount = Math.min(mountedCountRef.current, messages.length);
   const hiddenRowCount = Math.max(0, messages.length - mountedCount);
   const expandWindow = (rows: number) => {
-    mountedCountRef.current = Math.min(mountedCountRef.current + rows, messages.length);
+    // Grow WITHOUT clamping to the current list length: a backfill in flight
+    // will add rows after this call, and clamping to the pre-merge length
+    // would cap the window below the incoming batch (the next batch would
+    // only become visible on the following click).
+    mountedCountRef.current = mountedCountRef.current + rows;
     bumpWindowVersion((v) => v + 1);
   };
   const [liveDraft, setLiveDraft] = useState<ComposerDraftSnapshot>({
