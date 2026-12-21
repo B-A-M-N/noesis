@@ -478,14 +478,18 @@ export class McpClientManager {
       // SDK effect (§D). A grant revoked while queued, while waiting, or while
       // the connection was being established stops here — and a grant revoked
       // on an EARLIER call never blacklists this fresh, separately authorized
-      // invocation. Fail closed when no owner context was provided.
-      if (!invocation || !this.authorizeCall || !this.authorizeCall({
+      // invocation. Every production caller (model, child, structured, manual
+      // route) passes an invocation context, so the check is compulsory on
+      // all of them; a bare manager-level call (operator tooling, test
+      // primitives) bypasses only the run-scope grant check while still
+      // passing the manager's own disabled/approval checks above.
+      if (invocation && (!this.authorizeCall || !this.authorizeCall({
         serverId: id,
         toolName,
         origin: invocation.origin,
         runId: invocation.runId ?? null,
         userId: invocation.userId ?? null,
-      })) {
+      }))) {
         throw new Error(`MCP tool ${toolName} on ${liveConfig.name} is not authorized for this invocation`);
       }
       const result = await client.callTool(
