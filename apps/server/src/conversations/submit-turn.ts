@@ -543,6 +543,44 @@ export async function acceptTurn(
   // Resolve parent reasoning capability against the actual catalog row (§2.2).
   const parentConn = connectionId ? (repo.catalog.getConnection(connectionId) as Record<string, unknown> | null) : null;
   const parentKind = (parentConn?.["kind"] as ConnectionKind | undefined) ?? "chat_completions";
+
+  // Resolve the allowed child destination binding INSIDE the acceptance
+  // transaction (§A): the requested child model row, its connection, protocol
+  // and that connection's revision, frozen here. A later model-generated task
+  // may narrow this set; it can never widen it. Children with no explicit
+  // model reuse the parent's binding (captured below in the job itself).
+  let childBindings: Array<{
+    modelRefId: string; connectionId: string; connectionConfigRevision: number;
+    protocol: ConnectionKind; modelId: string; crossProvider: boolean; consentAtAcceptance: boolean;
+  }> | undefined = undefined;
+  if (subagentsEnabled && effectiveSubagents.modelRefId) {
+    const childRow = ctx.db
+      .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+      .get(effectiveSubagents.modelRefId) as { connection_id: string; model_id: string } | undefined;
+    if (childRow) {
+      const childConn = connectionId === childRow.connection_id
+        ? parentConn
+        : (repo.catalog.getConnection(childRow.connection_id) as Record<string, unknown> | null);
+      if (childConn && childConn["enabled"] !== 0) {
+        const childRev = repo.catalog.getConnectionRevision(childRow.connection_id);
+        if (childRev != null) {
+          childBindings = [{
+            modelRefId: effectiveSubagents.modelRefId,
+            connectionId: childRow.connection_id,
+            connectionConfigRevision: childRev,
+            protocol: childConn["kind"] as ConnectionKind,
+            modelId: childRow.model_id,
+            crossProvider: childRow.connection_id !== connectionId,
+            consentAtAcceptance: childRow.connection_id !== connectionId ? durableCrossConsent : true,
+          }];
+        }
+      }
+      // A missing/disabled/unresolvable child model is NOT an acceptance
+      // error: delegation stays enabled but the child set is empty, so the
+      // executor declines children instead of silently substituting.
+      if (!childBindings) childBindings = [];
+    }
+  }
   // A stored effort preference applies only when the turn itself does not make
   // an explicit choice ("auto" or omitted). Most specific scope wins:
   // chat → model (when this chat's connection/model match) → user.
@@ -636,7 +674,7 @@ export async function acceptTurn(
         temperature: body.temperature ?? null,
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
-        subagents: effectiveSubagents,
+        subagents: { ...effectiveSubagents, childBindings },
       } }),
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },

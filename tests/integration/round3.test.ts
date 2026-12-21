@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from "node:fs";
+import { newId } from "@noesis/sources/util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server as HttpServer } from "node:http";
@@ -289,6 +290,12 @@ describe("MCP tool loop", () => {
       });
       const discovery = await mcp.discover("loop_http", true);
       expect(discovery.tools.map((t) => t.name)).toContain("echo");
+
+      // Per-call authorization (§D): the model path requires a positive
+      // CURRENT grant row for this server.
+      handles.db
+        .prepare("INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at) VALUES (?, 'mcp_server', 'loop_http', 'global', 'loop_http', ?)")
+        .run(newId("grant"), new Date().toISOString());
 
       // Round one emits a tool_call; round two answers from the tool result.
       for (const row of handles.db.prepare("SELECT id FROM runs WHERE state IN ('queued','running')").all() as Array<{ id: string }>) {

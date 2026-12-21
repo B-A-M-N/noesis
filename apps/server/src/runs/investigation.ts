@@ -767,10 +767,16 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       // accepted packets) are rejected — the mapping cannot invent support.
       // This mapping — not substring matching — decides which sections bind
       // which claims.
+      // §F: a MAPPING with only invalid IDs is not an empty claim — the
+      // synthesis asserted ownership it cannot hold. That output is not
+      // silently re-scoped: the run settles partial so the gap is explicit.
+      const requestedEvidenceIds = Array.isArray(synth?.supportedByEvidence) ? synth!.supportedByEvidence : [];
+      const unknownEvidenceIds = requestedEvidenceIds.filter((eid) => !evidencePackets.some((p) => p.id === eid));
+      if (requestedEvidenceIds.length > 0 && unknownEvidenceIds.length === requestedEvidenceIds.length && evidencePackets.length > 0) {
+        partial = true;
+      }
       const citedEvidenceIds = new Set(
-        (Array.isArray(synth?.supportedByEvidence) ? synth!.supportedByEvidence : []).filter((eid) =>
-          evidencePackets.some((p) => p.id === eid),
-        ),
+        requestedEvidenceIds.filter((eid) => evidencePackets.some((p) => p.id === eid)),
       );
       const sections: Array<{ id: string; title: string; text: string }> = [];
       if (synth?.answer) sections.push({ id: newId("sec"), title: "Synthesis", text: synth.answer });
@@ -1122,9 +1128,12 @@ async function runStage(params: {
 
         for (const tc of res.toolCalls) {
           const toolRes = await executeExternalToolCall({
+            origin: "structured",
             db: params.db,
             mcp: params.mcp,
             rootRunId: params.runId,
+            runId: params.runId,
+            userId: params.userId,
             callId: tc.callId,
             rawName: tc.name,
             rawArgs: tc.args,

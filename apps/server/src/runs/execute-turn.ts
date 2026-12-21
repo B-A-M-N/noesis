@@ -66,6 +66,15 @@ interface FrozenTurnInput {
     effort?: string | null;
     allowedReadTools?: string[];
     crossProviderConsent?: boolean;
+    childBindings?: Array<{
+      modelRefId: string;
+      connectionId: string;
+      connectionConfigRevision: number;
+      protocol: "chat_completions" | "responses" | "anthropic_messages";
+      modelId: string;
+      crossProvider: boolean;
+      consentAtAcceptance: boolean;
+    }>;
   };
 }
 
@@ -662,6 +671,10 @@ export async function executeClaimedRun(
               parentSignal: signal,
               lease,
               registerChildAbort: deps.registerChildAbort,
+              // The task text is derived content: it inherits the parent
+              // round's resource dependencies (§B) — the child must not
+              // dispatch when a parent-authorized input was withdrawn.
+              parentResourceDeps: chatResourceDeps,
             }),
           ),
         );
@@ -707,6 +720,9 @@ export async function executeClaimedRun(
         db: deps.db,
         mcp: deps.mcp,
         rootRunId: run.root_run_id ?? runId,
+        origin: "model",
+        runId,
+        userId,
         callId: ec.callId,
         rawName: ec.name,
         rawArgs: ec.args,
@@ -839,31 +855,33 @@ function resolveSubagentConfig(params: {
   let acceptedChildRevision = params.acceptedConnectionRevision;
   let unavailableReason: string | undefined;
 
-  const modelRefId = params.frozenSubagents?.modelRefId;
-  if (params.delegationEnabled && modelRefId) {
-    // Explicit child model requested: NEVER silently substitute the parent model
-    // if missing, disabled, or lacking durable cross-provider consent (§2.2).
-    const row = params.deps.db
-      .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
-      .get(modelRefId) as { connection_id: string; model_id: string } | undefined;
-    if (!row) {
-      unavailableReason = `Configured subagent model reference "${modelRefId}" no longer exists in the catalog.`;
+  // Child destination comes ONLY from the binding frozen at acceptance (§A).
+  // Live configuration may SHRINK authority (disabled/rotated/consent
+  // withdrawn); it can never expand or redirect it. No live revision
+  // substitution: the accepted revision must still be current at dispatch
+  // (the reservation re-verifies it) — a drifted revision is a decline, not
+  // a redirect to today's config.
+  const acceptedBinding = params.frozenSubagents?.childBindings?.find((b) => b.modelRefId === params.frozenSubagents?.modelRefId);
+  if (params.delegationEnabled && params.frozenSubagents?.modelRefId) {
+    if (!acceptedBinding) {
+      unavailableReason = `Configured subagent model reference "${params.frozenSubagents.modelRefId}" was not resolvable at acceptance; no child destination was bound.`;
     } else {
-      const sameConnection = row.connection_id === params.parentConnectionId;
-      const consented = sameConnection || (params.liveCrossProviderConsent && params.frozenSubagents?.crossProviderConsent === true);
-      if (!consented) {
+      // Consent may only shrink: cross-provider requires consent at acceptance AND now.
+      const consentedNow = !acceptedBinding.crossProvider
+        || (acceptedBinding.consentAtAcceptance && params.liveCrossProviderConsent);
+      if (!consentedNow) {
         unavailableReason = "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.";
       } else {
-        const childConn = params.repo.catalog.getConnection(row.connection_id) as Record<string, unknown> | null;
+        const childConn = params.repo.catalog.getConnection(acceptedBinding.connectionId) as Record<string, unknown> | null;
         if (!childConn || childConn["enabled"] === 0) {
           unavailableReason = "Configured subagent connection is disabled or unavailable.";
         } else {
-          kind = childConn["kind"] as ConnectionKind;
+          kind = acceptedBinding.protocol as ConnectionKind;
           const childKey = childConn["secret_ref"] ? params.deps.vault.decrypt(String(childConn["secret_ref"])) : undefined;
           adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey }, params.chatId);
-          connectionId = row.connection_id;
-          modelId = row.model_id;
-          acceptedChildRevision = (childConn["config_revision"] as number | null) ?? null;
+          connectionId = acceptedBinding.connectionId;
+          modelId = acceptedBinding.modelId;
+          acceptedChildRevision = acceptedBinding.connectionConfigRevision;
         }
       }
     }

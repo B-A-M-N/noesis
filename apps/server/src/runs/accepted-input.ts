@@ -66,6 +66,20 @@ export const FrozenImageSelection = z.object({
   delivery: z.enum(["crop", "crop_and_overview", "full"]),
 });
 
+/** Immutable child destination binding resolved inside the acceptance transaction (§A). */
+export const FrozenChildBinding = z.object({
+  modelRefId: id,
+  connectionId: id,
+  /** Revision of the child connection captured at acceptance. */
+  connectionConfigRevision: positiveInt,
+  protocol: z.enum(["chat_completions", "responses", "anthropic_messages"]),
+  modelId: z.string(),
+  /** Same-provider children need no cross-provider consent; cross ones do. */
+  crossProvider: z.boolean(),
+  /** Owner consent flag captured at acceptance (may only shrink at use). */
+  consentAtAcceptance: z.boolean(),
+});
+
 /** Frozen subagent/delegation ceiling. */
 export const FrozenSubagents = z.object({
   enabled: z.boolean().default(false),
@@ -74,6 +88,12 @@ export const FrozenSubagents = z.object({
   effort: z.string().nullable().optional(),
   allowedReadTools: z.array(z.string()).default([]),
   crossProviderConsent: z.boolean().default(false),
+  /**
+   * Exact allowed child destinations resolved at acceptance. When present it
+   * is the ONLY set a child may dispatch against; live configuration can
+   * shrink it (disable/revocation), never expand it.
+   */
+  childBindings: z.array(FrozenChildBinding).max(4).optional(),
 });
 
 /**

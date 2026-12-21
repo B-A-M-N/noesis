@@ -5,6 +5,12 @@ import { McpAddServerRequest, McpToolCallRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { loadMcpLaunchProfiles } from "../config.js";
+import type { FastifyRequest } from "fastify";
+
+/** Authenticated user ID for this request (same convention as routes.ts). */
+function currentUser(request: FastifyRequest): string {
+  return (request as FastifyRequest & { user: { id: string } }).user.id;
+}
 import { redactSecrets } from "../storage/vault.js";
 import { validate, notFound, unprocessable, conflict } from "./http.js";
 
@@ -66,6 +72,8 @@ export function registerMcpRoutes(
     // operator-installed profile. Browser-provided launch details are not a
     // schema field anymore, so anything arriving here is a contract violation.
     let launch: { command: string; args: string[]; cwd: string | null } | null = null;
+    let launchProfileId: string | null = null;
+    let launchProfileHash: string | null = null;
     if (body.transport === "stdio") {
       if (!body.profileId) return unprocessable(reply, "stdio servers require an operator-installed launch profile ID");
       // Profiles re-read from the operator file at registration so edits
@@ -77,6 +85,8 @@ export function registerMcpRoutes(
         return unprocessable(reply, `Launch profile "${body.profileId}" is not installed on this server; ask the operator to add it to <NOESIS_DATA_DIR>/mcp-launch-profiles.json`);
       }
       launch = { command: profile.command, args: profile.args, cwd: profile.cwd };
+      launchProfileId = body.profileId;
+      launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
     }
     let secretRef: string | null = null;
     if (body.bearerToken) secretRef = ctx.vault.encrypt(body.bearerToken);
@@ -92,9 +102,9 @@ export function registerMcpRoutes(
     const now = new Date().toISOString();
     ctx.db
       .prepare(
-        "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+        "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at, launch_profile_id, launch_profile_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)",
       )
-      .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now);
+      .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now, launchProfileId, launchProfileHash);
     return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport }) });
   });
 
@@ -164,7 +174,10 @@ export function registerMcpRoutes(
     // approval. The route adds the explicit operator-context requirement so
     // a manual invocation must name the server it acts on (already implied
     // by body.serverId) and cannot bypass the same gate the model path uses.
-    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>);
+    const result = await mcp.callTool(body.serverId, body.toolName, body.arguments as Record<string, unknown>, undefined, {
+      origin: "manual",
+      userId: currentUser(request),
+    });
     return { result };
   });
 

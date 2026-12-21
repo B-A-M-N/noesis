@@ -85,6 +85,16 @@ describe("Native MCP discover, approve, revoke, disable, and restart hydration",
     const approved = await req("PATCH", `mcp/servers/${serverId}`, { approvedToolNames: ["echo"] });
     expect(approved.status).toBe(200);
 
+    // The per-call authorization boundary (§D) requires a positive CURRENT
+    // grant on top of operator approval; seed one before any tool call.
+    const grantRes = await req("POST", "grants", {
+      subjectKind: "mcp_server",
+      subjectId: serverId,
+      scope: "global",
+      scopeId: serverId,
+    });
+    expect(grantRes.status).toBe(201);
+
     // Calling approved "echo" succeeds; unapproved tool is denied
     const callOk = await req("POST", "mcp/tools/call", {
       serverId,

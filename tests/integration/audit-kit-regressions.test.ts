@@ -418,6 +418,8 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     expect(first.tools.map((t: { name: string }) => t.name)).toEqual(["read", "grep"]);
 
     await api(`mcp/servers/${server.id}`, { approvedToolNames: ["read"] }, "PATCH");
+    // Per-call authorization (§D): positive CURRENT grant for this server.
+    await api("grants", { subjectKind: "mcp_server", subjectId: server.id, scope: "global", scopeId: server.id }, "POST");
     const { result } = await api("mcp/tools/call", { serverId: server.id, toolName: "read", arguments: { path: "receipt.ts" } });
     expect(result.ok).toBe(true);
     expect(result.truncated).toBe(true);
@@ -531,6 +533,8 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     const pagedId = servers.servers!.find((s) => s.name === "Paged")!.id;
     const pagedDisc = (await api(`mcp/servers/${pagedId}/discover`, {})).discovery;
     expect(pagedDisc.tools.map((t: { name: string }) => t.name)).toEqual(["read", "grep"]);
+    // Per-call authorization (§D): positive CURRENT grant for the paged server.
+    await api("grants", { subjectKind: "mcp_server", subjectId: pagedId, scope: "global", scopeId: pagedId }, "POST");
     // Alias "read" now exists on two servers; disable the earlier one so the
     // run's aliasMap resolves read → Paged.
     for (const s of servers.servers ?? []) {

@@ -181,18 +181,11 @@ export function registerDocumentRoutes(
           .all(priorVersionId.id) as Array<{ section_id: string; claim_id: string; relation: string }>;
         let sectionEdges = seeded;
         if (seeded.length === 0) {
-          const versionClaims = ctx.db
-            .prepare(
-              `SELECT c.id AS claim_id, c.statement, ce.relation FROM dependencies d
-               JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
-               LEFT JOIN claim_evidence ce ON ce.claim_id = c.id
-               WHERE d.from_id = ?`,
-            )
-            .all(priorVersionId.id) as Array<{ claim_id: string; statement: string; relation: string | null }>;
-          sectionEdges = versionClaims.flatMap((c) => {
-            const sec = priorSections.find((s) => (s.text ?? "").includes(c.statement));
-            return sec?.id ? [{ section_id: sec.id, claim_id: c.claim_id, relation: c.relation ?? "supports" }] : [];
-          });
+          // §F: never infer support by phrase matching. Legacy versions with
+          // only document-level edges keep that honest scope — the edges are
+          // carried forward at the document level (below), not re-attributed
+          // to whichever section happens to contain the claim text.
+          sectionEdges = [];
         }
         const copiedClaims = new Set<string>();
         for (const sec of body.sections as Array<{ id?: string; title?: string; text?: string }>) {

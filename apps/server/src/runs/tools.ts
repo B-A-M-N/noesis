@@ -293,6 +293,10 @@ export async function executeExternalToolCall(params: {
   rootRunId: string;
   callId: string;
   rawName: string;
+  /** Invocation scope for the compulsory per-call grant check (§D). */
+  origin?: "model" | "manual" | "child" | "structured";
+  runId?: string | null;
+  userId?: string | null;
   rawArgs: string;
   aliasMap: Map<string, ResolvedToolEntry>;
   signal: AbortSignal;
@@ -386,7 +390,11 @@ export async function executeExternalToolCall(params: {
     argumentsDigest: sha256(params.rawArgs).slice(0, 16),
   });
 
-  const result = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, params.signal);
+  const result = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, params.signal, {
+    origin: params.origin ?? "model",
+    runId: params.runId ?? null,
+    userId: params.userId ?? null,
+  });
   repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
     callId: params.callId,
     ok: result.ok,

@@ -81,6 +81,10 @@ export async function executeSubagentCall(params: {
   parentSignal: AbortSignal;
   lease?: LeaseToken;
   registerChildAbort?: (childRunId: string, controller: AbortController) => () => void;
+  /** Derived-content rule (§B): the child task inherits the parent round's
+   * resource dependencies; the child must not dispatch if a parent-authorized
+   * input was withdrawn between rounds. */
+  parentResourceDeps?: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
 }): Promise<SubagentCallResult> {
   const repo = new Repository(params.db);
 
@@ -253,7 +257,9 @@ export async function executeSubagentCall(params: {
       connectionId: params.config.connectionId,
       modelId: params.config.modelId,
       acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
-      resourceDeps: none(),
+      // Derived content (task text) inherits parent deps; an empty claim is
+      // only valid when the parent round carried no protected content.
+      resourceDeps: params.parentResourceDeps ?? none(),
       windowTokens: params.config.windowTokens ?? null,
     }), {
       userId: params.userId,
@@ -271,6 +277,9 @@ export async function executeSubagentCall(params: {
           db: params.db,
           mcp: params.mcp,
           rootRunId: params.rootRunId,
+          origin: "child",
+          runId: childId,
+          userId: params.userId,
           callId: tc.callId,
           rawName: tc.name,
           rawArgs: tc.args,
@@ -307,7 +316,7 @@ export async function executeSubagentCall(params: {
         connectionId: params.config.connectionId,
         modelId: params.config.modelId,
         acceptedConnectionRevision: params.config.connectionConfigRevision ?? null,
-        resourceDeps: none(),
+        resourceDeps: params.parentResourceDeps ?? none(),
         windowTokens: params.config.windowTokens ?? null,
       }), {
         userId: params.userId,

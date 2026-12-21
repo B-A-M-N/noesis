@@ -69,18 +69,47 @@ export class McpClientManager {
   private activeCalls = 0;
   private callQueue: Array<() => void> = [];
 
+  /**
+   * Server-owned, COMPULSORY per-invocation authorization (§D): evaluated
+   * AFTER slot acquisition / connection setup, immediately before the SDK
+   * call. The owner injects a live database grant check so a changed grant
+   * stops the exact call; when unset, every model/child/manual invocation
+   * through `callTool` is denied (fail closed). Operators calling with an
+   * explicit owner scope set it at construction or per call.
+   */
+  authorizeCall: ((ctx: {
+    serverId: string;
+    toolName: string;
+    origin: "model" | "manual" | "child" | "structured";
+    runId?: string | null;
+    userId?: string | null;
+  }) => boolean) | null = null;
+
   registerConfig(config: McpServerConfig): void {
     const previous = this.configs.get(config.id);
+    // Credential/endpoint changes must also retire the warm client (§F):
+    // the old transport carries the OLD credential, so a changed bearer
+    // token or endpoint would silently keep authenticating as before.
+    const credentialChanged =
+      previous != null &&
+      ((previous.bearerToken ?? "") !== (config.bearerToken ?? "") ||
+        (previous.endpoint ?? "") !== (config.endpoint ?? ""));
     this.configs.set(config.id, config);
     const cached = this.discoveryCache.get(config.id);
     if (cached) {
       const approved = new Set(config.approvedToolNames);
       cached.tools = cached.tools.map((t) => ({ ...t, approved: approved.has(t.name) }));
     }
-    // A disablement or approval removal must not leave a warm client that
-    // callTool-after-wait would happily reuse (audit queue): revoke the
-    // cached transport so the next connection re-reads current state.
-    if (previous && (previous.disabled !== config.disabled || previous.approvedToolNames.join("\u0000") !== config.approvedToolNames.join("\u0000"))) {
+    // A disablement, approval removal, credential or endpoint change must
+    // not leave a warm client that callTool-after-wait would happily reuse
+    // (audit queue + §F reconciliation): revoke the cached transport so the
+    // next connection re-reads current state and re-authenticates.
+    if (
+      previous &&
+      (previous.disabled !== config.disabled ||
+        previous.approvedToolNames.join("\u0000") !== config.approvedToolNames.join("\u0000") ||
+        credentialChanged)
+    ) {
       const client = this.clients.get(config.id);
       if (client && typeof (client as { close?: unknown }).close === "function") {
         void client.close().catch(() => {});
@@ -395,6 +424,11 @@ export class McpClientManager {
     toolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    invocation?: {
+      origin: "model" | "manual" | "child" | "structured";
+      runId?: string | null;
+      userId?: string | null;
+    },
   ): Promise<McpToolResult> {
     const config = this.configs.get(id);
     if (!config) return { ok: false, content: "", truncated: false, isError: true, durationMs: 0, error: `MCP server ${id} not registered` };
@@ -439,6 +473,21 @@ export class McpClientManager {
       signal?.addEventListener("abort", onExternalAbort, { once: true });
 
       const client = await this.connect(id);
+      // Final per-call authorization: a positive CURRENT grant for THIS exact
+      // invocation, checked after connection setup and immediately before the
+      // SDK effect (§D). A grant revoked while queued, while waiting, or while
+      // the connection was being established stops here — and a grant revoked
+      // on an EARLIER call never blacklists this fresh, separately authorized
+      // invocation. Fail closed when no owner context was provided.
+      if (!invocation || !this.authorizeCall || !this.authorizeCall({
+        serverId: id,
+        toolName,
+        origin: invocation.origin,
+        runId: invocation.runId ?? null,
+        userId: invocation.userId ?? null,
+      })) {
+        throw new Error(`MCP tool ${toolName} on ${liveConfig.name} is not authorized for this invocation`);
+      }
       const result = await client.callTool(
         { name: toolName, arguments: args },
         undefined,

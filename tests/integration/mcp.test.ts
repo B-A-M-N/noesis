@@ -13,6 +13,10 @@ describe("MCP stdio transport", () => {
 
   beforeAll(() => {
     mcp = new McpClientManager();
+    // The manager is server-owned: production wires a live grant check.
+    // These unit tests exercise the invocation path directly, so the
+    // compulsory authorization accepts explicitly-scoped test invocations.
+    mcp.authorizeCall = () => true;
   });
 
   afterAll(async () => {
@@ -36,26 +40,26 @@ describe("MCP stdio transport", () => {
   });
 
   it("denies unapproved tools", async () => {
-    const result = await mcp.callTool("test_stdio", "unapproved_tool", {});
+    const result = await mcp.callTool("test_stdio", "unapproved_tool", {}, undefined, { origin: "manual", userId: "test-user" });
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/not approved/i);
   });
 
   it("calls an approved tool and returns content", async () => {
-    const result = await mcp.callTool("test_stdio", "echo", { message: "hello mcp" });
+    const result = await mcp.callTool("test_stdio", "echo", { message: "hello mcp" }, undefined, { origin: "manual", userId: "test-user" });
     expect(result.ok).toBe(true);
     expect(result.content).toContain("hello mcp");
   });
 
   it("bounds tool output", async () => {
     // The fixture echoes a large payload; ensure truncation flag works.
-    const result = await mcp.callTool("test_stdio", "echo", { message: "x".repeat(1000) });
+    const result = await mcp.callTool("test_stdio", "echo", { message: "x".repeat(1000) }, undefined, { origin: "manual", userId: "test-user" });
     expect(result.ok).toBe(true);
     expect(result.content.length).toBeLessThanOrEqual(256 * 1024 + 10);
   });
 
   it("handles tool errors distinctly", async () => {
-    const result = await mcp.callTool("test_stdio", "read_file", { path: "/nonexistent/file" });
+    const result = await mcp.callTool("test_stdio", "read_file", { path: "/nonexistent/file" }, undefined, { origin: "manual", userId: "test-user" });
     expect(result.isError).toBe(true);
   });
 });
@@ -67,6 +71,8 @@ describe("MCP Streamable HTTP transport", () => {
 
   beforeAll(async () => {
     mcp = new McpClientManager();
+    // Same compulsory-authorization policy as the stdio suite above.
+    mcp.authorizeCall = () => true;
     child = spawn(process.execPath, [httpFixturePath], { stdio: ["ignore", "pipe", "ignore"] });
     const line: string = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("HTTP fixture did not start")), 10_000);
@@ -97,27 +103,27 @@ describe("MCP Streamable HTTP transport", () => {
   it("rechecks authorization AFTER a queue wait: a disabled server rejects a queued call and releases its slot exactly once", async () => {
     // Warm-client SDK double so no real transport is involved; both slots are
     // occupied by pending calls that block until released.
-    let sdkCalls = 0;
-    // Occupy both slots with calls that hang until we release them.
-    let release1!: () => void;
-    let release2!: () => void;
-    const gate1 = new Promise<void>((r) => (release1 = r));
-    const gate2 = new Promise<void>((r) => (release2 = r));
+    // Occupy both slots with calls that hang until we release them; each
+    // released blocker resolves its own waiter (observable, no unused gate).
+    const release: Array<() => void> = [];
+    const gates = [0, 1].map(() => new Promise<void>((r) => release.push(r)));
+    let gateWaiters = 0;
     mcp.clients.set("test_http", {
       async close() {},
       async callTool() {
-        await gate1;
+        const idx = gateWaiters++;
+        await gates[idx % gates.length]!;
         return { content: [{ type: "text", text: "ok" }] };
       },
     } as never);
-    const held1 = mcp.callTool("test_http", "echo", { message: "hold1" });
-    const held2 = mcp.callTool("test_http", "echo", { message: "hold2" });
+    const held1 = mcp.callTool("test_http", "echo", { message: "hold1" }, undefined, { origin: "manual", userId: "test-user" });
+    const held2 = mcp.callTool("test_http", "echo", { message: "hold2" }, undefined, { origin: "manual", userId: "test-user" });
     await new Promise((r) => setTimeout(r, 50)); // let both acquire slots
     // Third call must queue; disable the server BEFORE granting the slot.
-    const queued = mcp.callTool("test_http", "echo", { message: "queued" });
+    const queued = mcp.callTool("test_http", "echo", { message: "queued" }, undefined, { origin: "manual", userId: "test-user" });
     mcp.registerConfig({ ...(mcp.getConfig("test_http")!), disabled: true });
-    release1!();
-    release2!();
+    release[0]!();
+    release[1]!();
     const queuedResult = await queued;
     expect(queuedResult.ok).toBe(false);
     expect(queuedResult.error ?? "").toMatch(/disabled/i);
@@ -125,13 +131,14 @@ describe("MCP Streamable HTTP transport", () => {
     await held2;
     // Slot accounting recovered: a re-enabled server can execute again.
     mcp.registerConfig({ ...(mcp.getConfig("test_http")!), disabled: false });
-    const after = await mcp.callTool("test_http", "echo", { message: "after" });
-    expect(after.ok).toBe(true);
-    expect(sdkCalls).toBeGreaterThanOrEqual(0); // gate calls resolve without reaching SDK after release timing
+    const after = await mcp.callTool("test_http", "echo", { message: "after" }, undefined, { origin: "manual", userId: "test-user" });
+    expect(after.ok, `slot pool recovered after denial: ${after.error ?? "ok"}`).toBe(true);
+    // Restore the real transport client for subsequent tests.
+    mcp.clients.delete("test_http");
   });
 
   it("executes an approved tool over Streamable HTTP", async () => {
-    const result = await mcp.callTool("test_http", "echo", { message: "ping" });
+    const result = await mcp.callTool("test_http", "echo", { message: "ping" }, undefined, { origin: "manual", userId: "test-user" });
     expect(result.ok).toBe(true);
     expect(result.content).toContain("echo:ping");
   });
@@ -139,7 +146,7 @@ describe("MCP Streamable HTTP transport", () => {
   it("denies unapproved tools over Streamable HTTP", async () => {
     mcp.registerConfig({ id: "test_http2", name: "http-fixture-2", transport: "streamable_http", endpoint: endpoint!, args: [], cwd: undefined, bearerToken: undefined, approvedToolNames: [], disabled: false });
     await mcp.discover("test_http2", true);
-    const result = await mcp.callTool("test_http2", "echo", { message: "x" });
+    const result = await mcp.callTool("test_http2", "echo", { message: "x" }, undefined, { origin: "manual", userId: "test-user" });
     expect(result.ok).toBe(false);
     expect(result.error).toContain("not approved");
   });

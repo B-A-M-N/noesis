@@ -286,6 +286,14 @@ describe("conflicting Responses tool calls never execute", () => {
     const disc = await api(`/api/v1/mcp/servers/${serverId}/discover`, { method: "POST", body: JSON.stringify({}) });
     expect(disc.status).toBe(200);
 
+    // Per-call authorization (§D): the model path requires a positive CURRENT
+    // grant for this server on top of operator approval.
+    const grantRes = await api("/api/v1/grants", {
+      method: "POST",
+      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: serverId }),
+    });
+    expect(grantRes.status).toBe(201);
+
     providerRequests = 0;
     captures.length = 0;
     const conn = (await json(await api("/api/v1/connections", {
@@ -359,6 +367,14 @@ describe("conflicting Responses tool calls never execute", () => {
     }))) as { server: { id: string } };
     const disc = await api(`/api/v1/mcp/servers/${added.server.id}/discover`, { method: "POST", body: JSON.stringify({}) });
     expect(disc.status).toBe(200);
+
+    // Per-call authorization (§D): the model path requires a positive CURRENT
+    // grant for this server on top of operator approval.
+    const grantRes = await api("/api/v1/grants", {
+      method: "POST",
+      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: added.server.id, scope: "global", scopeId: added.server.id }),
+    });
+    expect(grantRes.status).toBe(201);
 
     // The advertised alias is the namespaced tool name "<serverId>:echo"
     // (runs/tools.ts), so the fixture must call it back under that exact

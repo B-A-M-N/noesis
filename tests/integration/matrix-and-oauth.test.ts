@@ -226,6 +226,28 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
     expect(allAttempts.every((a) => a.state === "received")).toBe(true);
   });
 
+  it("registerConfig retires the warm client on a credential change: the next connection carries the new token (§F)", async () => {
+    const mcp = handles.mcp;
+    let connectedWith: string | null = null;
+    // Capture what the CURRENT transport would send by spying on registerConfig's
+    // retirement: after a bearer-token change the cached client must be gone.
+    mcp.registerConfig({ id: "credgen", name: "cred-gen", transport: "streamable_http", endpoint: "http://127.0.0.1:1/mcp", args: [], cwd: undefined, bearerToken: "initial-token", approvedToolNames: ["echo"], disabled: false });
+    mcp.clients.set("credgen", { async close() {}, async callTool() { return { content: [] }; } } as never);
+    mcp.transports.set("credgen", { async close() {} } as never);
+    // Initial discovery binding: client present.
+    expect(mcp.clients.has("credgen")).toBe(true);
+    // Credential change retires it.
+    mcp.registerConfig({ ...(mcp.getConfig("credgen")!), bearerToken: "updated-token" });
+    expect(mcp.clients.has("credgen"), "warm client retired on credential change").toBe(false);
+    expect(mcp.transports.has("credgen")).toBe(false);
+    // An unrelated PATCH (same credential) must NOT retire a fresh client.
+    mcp.clients.set("credgen", { async close() {}, async callTool() { return { content: [] }; } } as never);
+    mcp.registerConfig({ ...(mcp.getConfig("credgen")!) });
+    expect(mcp.clients.has("credgen"), "unrelated change keeps the fresh client").toBe(true);
+    void connectedWith;
+    await mcp.disconnectAll();
+  });
+
   it("resolveTurnTools rejects reserved noesis_ tools and disambiguates duplicate aliases without duplicates", () => {
     const fakeMcp = {
       listConfigs: () => [

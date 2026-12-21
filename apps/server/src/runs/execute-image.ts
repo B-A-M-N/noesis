@@ -521,6 +521,10 @@ export async function executeImageRun(
   }
 
   // --- image_edit ---
+  // ALL preparation (source read, decode, mask conversion) completes BEFORE
+  // the final authorization + accounting transition (§C1/C2): a preparation
+  // failure must produce zero request and zero dispatched charge, and an
+  // authorization change during preparation must still stop dispatch.
   const sourceBytes = frozen.sourceBlobRef ? deps.blobs.get(frozen.sourceBlobRef) : null;
   if (!sourceBytes || !frozen.assetId || !frozen.sourceRevisionId) {
     fail("Source revision bytes are missing");
@@ -533,6 +537,19 @@ export async function executeImageRun(
   }
   const internalMaskPng = frozen.maskBlobRef ? deps.blobs.get(frozen.maskBlobRef) : null;
   const providerMaskPng = internalMaskPng ? await toOpenAiAlphaMaskPng(internalMaskPng) : null;
+
+  // Re-verify destination liveness after the async wait (§C3): a disable,
+  // rotation or revision drift during preparation stops before dispatch.
+  const postPrepRevision = repo.catalog.getConnectionRevision(frozen.connectionId);
+  const postPrepConn = repo.catalog.getConnection(frozen.connectionId) as Record<string, unknown> | null;
+  if (!postPrepConn || postPrepConn["enabled"] === 0) {
+    fail("Image provider connection is unavailable or disabled");
+    return;
+  }
+  if (postPrepRevision != null && postPrepRevision !== acceptedImageRevision) {
+    fail("Image connection was reconfigured after this run was accepted");
+    return;
+  }
 
   let providerOut;
   try {
