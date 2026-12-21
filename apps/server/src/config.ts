@@ -11,6 +11,50 @@ export interface ServerConfig {
   trustProxy: boolean;
 }
 
+/**
+ * Operator-defined MCP stdio launch profile (§F): the operator — never the
+ * browser — owns the executable, arguments, working directory and bounded
+ * environment for local stdio servers. The browser may only reference a
+ * profile ID; the server resolves the launch details from this registry.
+ */
+export interface McpLaunchProfile {
+  id: string;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+}
+
+/** Load operator launch profiles from the data dir; empty when the file is absent. */
+export function loadMcpLaunchProfiles(dataDir: string): McpLaunchProfile[] {
+  const path = join(dataDir, "mcp-launch-profiles.json");
+  if (!existsSync(path)) return [];
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!Array.isArray(raw)) return [];
+    const out: McpLaunchProfile[] = [];
+    for (const item of raw) {
+      if (item == null || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec["id"] === "string" ? rec["id"] : null;
+      const command = typeof rec["command"] === "string" ? rec["command"] : null;
+      if (!id || !command) continue;
+      const args = Array.isArray(rec["args"]) ? rec["args"].filter((a): a is string => typeof a === "string") : [];
+      const cwd = typeof rec["cwd"] === "string" ? rec["cwd"] : null;
+      const env: Record<string, string> = {};
+      if (rec["env"] != null && typeof rec["env"] === "object" && !Array.isArray(rec["env"])) {
+        for (const [k, v] of Object.entries(rec["env"] as Record<string, unknown>)) {
+          if (typeof v === "string") env[k] = v;
+        }
+      }
+      out.push({ id, command, args, cwd, env });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   const env = process.env;
   const dataDir = overrides.dataDir ?? env["NOESIS_DATA_DIR"] ?? join(process.cwd(), ".noesis");

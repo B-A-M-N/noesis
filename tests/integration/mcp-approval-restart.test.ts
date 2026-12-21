@@ -58,12 +58,16 @@ describe("Native MCP discover, approve, revoke, disable, and restart hydration",
     const setupSecret = readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
     expect((await req("POST", "bootstrap", { setupSecret, password })).status).toBe(201);
 
-    // Register stdio MCP server with empty approved tool list (deny-by-default)
+    // stdio launch authority is operator-owned (§F): install a launch profile
+    // the way an operator would, then reference its ID from the browser request.
+    writeFileSync(
+      join(dataDir, "mcp-launch-profiles.json"),
+      JSON.stringify([{ id: "test-fixture", command: process.execPath, args: [stdioFixture], cwd: null, env: {} }]),
+    );
     const added = await req("POST", "mcp/servers", {
       name: "Local Stdio Fixture",
       transport: "stdio",
-      command: process.execPath,
-      args: [stdioFixture],
+      profileId: "test-fixture",
       approvedToolNames: [],
     });
     expect(added.status).toBe(201);

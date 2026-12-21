@@ -16,6 +16,8 @@ export interface McpServerConfig {
   command?: string;
   args?: string[];
   cwd?: string;
+  /** Operator-profile bounded environment additions (never browser-supplied). */
+  env?: Record<string, string>;
   bearerToken?: string;
   approvedToolNames: string[];
   disabled?: boolean;
@@ -144,7 +146,9 @@ export class McpClientManager {
         command: config.command,
         args: config.args ?? [],
         cwd: config.cwd,
-        env: cleanEnvironment(),
+        // Clean baseline plus ONLY the operator profile's bounded additions —
+        // never ambient secrets, never model/browser influence.
+        env: { ...cleanEnvironment(), ...config.env },
         stderr: "ignore",
         maxBufferSize: 10 * 1024 * 1024,
       });
@@ -531,8 +535,8 @@ function extractContentText(content: unknown): string {
   return "";
 }
 
-/** Clean environment for stdio launch: no inherited secrets. */
-function cleanEnvironment(): Record<string, string> {
+/** Clean environment for stdio launch: no inherited secrets (operator profile may add bounded entries). */
+export function cleanEnvironment(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
     const value = process.env[key];

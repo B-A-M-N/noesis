@@ -7,7 +7,7 @@ import staticPlugin from "@fastify/static";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runMigrations, openDatabase } from "./db/schema.js";
-import { loadConfig, resolveMasterKey, resolveWebRoot, type ServerConfig } from "./config.js";
+import { loadConfig, resolveMasterKey, resolveWebRoot, loadMcpLaunchProfiles, type ServerConfig } from "./config.js";
 import { BlobStore } from "./storage/blobs.js";
 import { SecretVault } from "./storage/vault.js";
 import { SourceService, McpClientManager } from "@noesis/sources";
@@ -109,7 +109,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   try {
     const mcpRows = db
       .prepare(
-        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json FROM mcpservers",
+        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_secret_ref FROM mcpservers",
       )
       .all() as Array<{
       id: string;
@@ -123,10 +123,24 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       approved_tools_json: string | null;
       disabled: number;
       discovery_json: string | null;
+      oauth_secret_ref: string | null;
     }>;
     for (const row of mcpRows) {
+      // One credential resolution path: the OAuth access token (stored
+      // encrypted at authorization) takes precedence; a static bearer token
+      // is the explicit fallback. Either way the HTTP transport carries the
+      // issued credential — OAuth-authorized servers no longer connect
+      // unauthenticated after restart (§F).
       let bearerToken: string | undefined;
-      if (row.secret_ref) {
+      if (row.oauth_secret_ref) {
+        try {
+          const oauth = JSON.parse(vault.decrypt(row.oauth_secret_ref)) as { accessToken?: string };
+          if (typeof oauth.accessToken === "string" && oauth.accessToken.length > 0) bearerToken = oauth.accessToken;
+        } catch {
+          // leave undefined if vault key mismatch
+        }
+      }
+      if (!bearerToken && row.secret_ref) {
         try {
           bearerToken = vault.decrypt(row.secret_ref);
         } catch {
@@ -176,6 +190,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const ctx: ServerContext = {
     db,
     dataDir: config.dataDir,
+    launchProfiles: loadMcpLaunchProfiles(config.dataDir),
     sources,
     mcp,
     vault,

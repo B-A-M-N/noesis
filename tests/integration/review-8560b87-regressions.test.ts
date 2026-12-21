@@ -110,11 +110,15 @@ describe("8560b87 review regressions: compare freezing, liveTools=false, sourceM
       title: "Versioned evidence",
       text: "EVIDENCE_V1_MARKER",
     });
+    // Operator-owned stdio launch (§F): install the profile, reference its ID.
+    writeFileSync(
+      join(tmpDir, "data", "mcp-launch-profiles.json"),
+      JSON.stringify([{ id: "echo-fixture", command: process.execPath, args: [join(process.cwd(), "tests/integration/fixtures/mcp-stdio-server.mjs")], cwd: null, env: {} }]),
+    );
     const { server } = await req("mcp/servers", {
       name: "EchoCompare",
       transport: "stdio",
-      command: process.execPath,
-      args: [join(process.cwd(), "tests/integration/fixtures/mcp-stdio-server.mjs")],
+      profileId: "echo-fixture",
       approvedToolNames: ["echo"],
     });
     const discovered = await req(`mcp/servers/${server.id}/discover`, {});

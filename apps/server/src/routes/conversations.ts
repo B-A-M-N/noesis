@@ -92,7 +92,7 @@ export function registerConversationRoutes(
     // visible page. Both the latest-page read and the search-hit anchor
     // view resolve them identically, so continuing from an old hit uses the
     // authoritative head and model instead of the hit message.
-    const resolveBranchMeta = (branchId: string, visibleMessages: Array<{ id: string; role: string; settings_json: string | null }>) => {
+    const resolveBranchMeta = (branchId: string) => {
       const branch = repo.conversations.getBranch(branchId);
       const headMessageId = branch?.head_message_id ?? null;
       const liveRunRow = ctx.db.prepare(
@@ -108,16 +108,18 @@ export function registerConversationRoutes(
       ).get(id, branchId) as
         | { id: string; assistant_message_id: string | null; state: string; state_version: number }
         | undefined;
-      const visibleIds = new Set(visibleMessages.map((m) => m.id));
-      const activeRun =
-        liveRunRow && liveRunRow.assistant_message_id && visibleIds.has(liveRunRow.assistant_message_id)
-          ? {
-              runId: liveRunRow.id,
-              messageId: liveRunRow.assistant_message_id,
-              state: liveRunRow.state,
-              stateVersion: liveRunRow.state_version,
-            }
-          : null;
+      // Active-run ownership is branch state, NOT visible-page membership
+      // (§G): an anchored view of older history or a bounded latest page
+      // must still surface the running turn so the client can subscribe,
+      // show the indicator and keep Stop/Jump-to-latest actionable.
+      const activeRun = liveRunRow?.assistant_message_id
+        ? {
+            runId: liveRunRow.id,
+            messageId: liveRunRow.assistant_message_id,
+            state: liveRunRow.state,
+            stateVersion: liveRunRow.state_version,
+          }
+        : null;
       // Provider selection recorded on the branch's assistant messages,
       // resolved from the branch's own rows — NOT the visible page: the
       // recorded model belongs to the branch even when the anchor view
@@ -153,16 +155,39 @@ export function registerConversationRoutes(
       return { headMessageId, activeRun, branchModelRefId };
     };
 
+    // Older-page backfill (§G): return the bounded page ENDING at
+    // `beforeMessageId` (exclusive), walking parents from there. The client
+    // prepends these rows; `historyTruncated` keeps the contract that more
+    // exist. Branch metadata (head/model/active run) still resolves from
+    // branch state, independent of the fetched page.
+    const beforeMessageId = (request.query as { beforeMessageId?: string }).beforeMessageId;
+    if (beforeMessageId) {
+      const beforeRow = repo.conversations.getMessage(beforeMessageId);
+      const beforeBranch = beforeRow?.branch_id;
+      if (!beforeRow || !beforeBranch || beforeBranch !== (query ?? chat.active_branch_id)) {
+        return notFound(reply, "Backfill anchor is not on this branch");
+      }
+      const page = repo.conversations.ancestorPage(beforeBranch, 80, beforeRow.parent_message_id);
+      const meta = resolveBranchMeta(beforeBranch);
+      return {
+        chat,
+        branches,
+        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        activeBranchId: beforeBranch,
+        headMessageId: meta.headMessageId,
+        activeRun: meta.activeRun,
+        branchModelRefId: meta.branchModelRefId,
+        historyTruncated: page.truncated,
+        oldestMessageId: page.messages[0]?.id ?? null,
+      };
+    }
     if (aroundMessageId) {
       const hitBranch = repo.conversations.getMessage(aroundMessageId)?.branch_id;
       if (!hitBranch || hitBranch !== (query ?? chat.active_branch_id)) {
         return notFound(reply, "Search hit is not on this branch");
       }
       const page = repo.conversations.ancestorPage(hitBranch, 80, aroundMessageId);
-      const meta = resolveBranchMeta(
-        hitBranch,
-        page.messages.map((m) => ({ id: m.id, role: m.role, settings_json: m.settings_json ?? null })),
-      );
+      const meta = resolveBranchMeta(hitBranch);
       return {
         chat,
         branches,
@@ -186,10 +211,7 @@ export function registerConversationRoutes(
         // and can be fetched by walking parents from the oldest returned row.
         const page = repo.conversations.ancestorPage(resolvedBranchId, 80);
         const path = page.messages;
-        const meta = resolveBranchMeta(
-          resolvedBranchId,
-          path.map((m) => ({ id: m.id, role: m.role, settings_json: m.settings_json ?? null })),
-        );
+        const meta = resolveBranchMeta(resolvedBranchId);
         return {
           chat,
           branches,

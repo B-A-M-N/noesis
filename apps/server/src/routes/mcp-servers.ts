@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { McpAddServerRequest, McpToolCallRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
+import { loadMcpLaunchProfiles } from "../config.js";
 import { redactSecrets } from "../storage/vault.js";
 import { validate, notFound, unprocessable, conflict } from "./http.js";
 
@@ -37,7 +38,7 @@ const McpUpdateServerSchema = z.object({
  */
 export function registerMcpRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "mcp" | "vault">,
+  ctx: Pick<ServerContext, "db" | "dataDir" | "mcp" | "vault" | "launchProfiles">,
 ): void {
   const { mcp } = ctx;
 
@@ -51,10 +52,32 @@ export function registerMcpRoutes(
     }),
   }));
 
+  // Operator-installed stdio launch profiles: list IDs so the browser can
+  // reference (never name) a launch configuration.
+  app.get("/api/v1/mcp/launch-profiles", async () => ({
+    profiles: ctx.launchProfiles.map((p) => ({ id: p.id, command: p.command })),
+  }));
+
   app.post("/api/v1/mcp/servers", async (request, reply) => {
     const body = validate(McpAddServerRequest, request.body, reply);
     if (!body) return;
     const id = newId("mcp");
+    // Launch authority (§F): stdio command/args/cwd/env resolve ONLY from an
+    // operator-installed profile. Browser-provided launch details are not a
+    // schema field anymore, so anything arriving here is a contract violation.
+    let launch: { command: string; args: string[]; cwd: string | null } | null = null;
+    if (body.transport === "stdio") {
+      if (!body.profileId) return unprocessable(reply, "stdio servers require an operator-installed launch profile ID");
+      // Profiles re-read from the operator file at registration so edits
+      // apply without a server restart; ctx.launchProfiles seeds the
+      // browser-facing catalog.
+      const profiles = loadMcpLaunchProfiles(ctx.dataDir);
+      const profile = profiles.find((p) => p.id === body.profileId);
+      if (!profile) {
+        return unprocessable(reply, `Launch profile "${body.profileId}" is not installed on this server; ask the operator to add it to <NOESIS_DATA_DIR>/mcp-launch-profiles.json`);
+      }
+      launch = { command: profile.command, args: profile.args, cwd: profile.cwd };
+    }
     let secretRef: string | null = null;
     if (body.bearerToken) secretRef = ctx.vault.encrypt(body.bearerToken);
     mcp.registerConfig({
@@ -62,9 +85,7 @@ export function registerMcpRoutes(
       name: body.name,
       transport: body.transport,
       endpoint: body.endpoint,
-      command: body.command,
-      args: body.args,
-      cwd: body.cwd,
+      ...(launch ? { command: launch.command, args: launch.args, cwd: launch.cwd ?? undefined } : {}),
       bearerToken: body.bearerToken,
       approvedToolNames: body.approvedToolNames,
     });
@@ -73,7 +94,7 @@ export function registerMcpRoutes(
       .prepare(
         "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
       )
-      .run(id, body.name, body.transport, body.endpoint ?? null, body.command ?? null, JSON.stringify(body.args ?? []), body.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now);
+      .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now);
     return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport }) });
   });
 
@@ -242,6 +263,14 @@ export function registerMcpRoutes(
       .prepare("UPDATE mcpservers SET oauth_json = ?, oauth_secret_ref = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify(completedMeta), encryptedTokens, new Date().toISOString(), id);
 
+    // The negotiated credential must reach the transport: re-register the
+    // config so warm clients are invalidated and the next connection carries
+    // the issued access token (§F: OAuth wired into the actual client).
+    const cfg = mcp.getConfig(id);
+    if (cfg) {
+      mcp.registerConfig({ ...cfg, bearerToken: tokenJson.access_token });
+    }
+
     return { ok: true, status: "authorized", expiresAt: completedMeta.expiresAt };
   });
 
@@ -252,6 +281,13 @@ export function registerMcpRoutes(
       .prepare("UPDATE mcpservers SET oauth_json = NULL, oauth_secret_ref = NULL, updated_at = ? WHERE id = ?")
       .run(new Date().toISOString(), id);
     if (res.changes === 0) return notFound(reply, "MCP server not found");
+    // Revocation must reach the transport immediately: drop the warm client
+    // so the next call re-reads current (credential-less) state.
+    const cfg = mcp.getConfig(id);
+    if (cfg) {
+      mcp.registerConfig({ ...cfg, bearerToken: undefined });
+      await mcp.disconnect(id).catch(() => {});
+    }
     return { ok: true };
   });
 }

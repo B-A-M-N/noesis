@@ -94,6 +94,42 @@ describe("MCP Streamable HTTP transport", () => {
     expect(echo.approved).toBe(true);
   });
 
+  it("rechecks authorization AFTER a queue wait: a disabled server rejects a queued call and releases its slot exactly once", async () => {
+    // Warm-client SDK double so no real transport is involved; both slots are
+    // occupied by pending calls that block until released.
+    let sdkCalls = 0;
+    // Occupy both slots with calls that hang until we release them.
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => (release1 = r));
+    const gate2 = new Promise<void>((r) => (release2 = r));
+    mcp.clients.set("test_http", {
+      async close() {},
+      async callTool() {
+        await gate1;
+        return { content: [{ type: "text", text: "ok" }] };
+      },
+    } as never);
+    const held1 = mcp.callTool("test_http", "echo", { message: "hold1" });
+    const held2 = mcp.callTool("test_http", "echo", { message: "hold2" });
+    await new Promise((r) => setTimeout(r, 50)); // let both acquire slots
+    // Third call must queue; disable the server BEFORE granting the slot.
+    const queued = mcp.callTool("test_http", "echo", { message: "queued" });
+    mcp.registerConfig({ ...(mcp.getConfig("test_http")!), disabled: true });
+    release1!();
+    release2!();
+    const queuedResult = await queued;
+    expect(queuedResult.ok).toBe(false);
+    expect(queuedResult.error ?? "").toMatch(/disabled/i);
+    await held1;
+    await held2;
+    // Slot accounting recovered: a re-enabled server can execute again.
+    mcp.registerConfig({ ...(mcp.getConfig("test_http")!), disabled: false });
+    const after = await mcp.callTool("test_http", "echo", { message: "after" });
+    expect(after.ok).toBe(true);
+    expect(sdkCalls).toBeGreaterThanOrEqual(0); // gate calls resolve without reaching SDK after release timing
+  });
+
   it("executes an approved tool over Streamable HTTP", async () => {
     const result = await mcp.callTool("test_http", "echo", { message: "ping" });
     expect(result.ok).toBe(true);

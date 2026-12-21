@@ -2,10 +2,13 @@ import type Database from "better-sqlite3";
 import type { SourceService, McpClientManager } from "@noesis/sources";
 import type { SecretVault } from "./storage/vault.js";
 import type { BlobStore } from "./storage/blobs.js";
+import type { McpLaunchProfile } from "./config.js";
 
 export interface ServerContext {
   db: Database.Database;
   dataDir: string;
+  /** Operator-installed MCP stdio launch profiles (launch authority, §F). */
+  launchProfiles: McpLaunchProfile[];
   sources: SourceService;
   mcp: McpClientManager;
   vault: SecretVault;

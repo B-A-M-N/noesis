@@ -82,6 +82,10 @@ export interface ConversationViewProps {
   onContinue: (assistantId: string) => Promise<void>;
   onSaveAsDocument: (assistantMessageId: string, content: string) => Promise<void>;
   onEditResend: (userMessageId: string, newText: string) => Promise<boolean>;
+  /** Bounded-history backfill (§G): true while older ancestors exist. */
+  historyTruncated: boolean;
+  onLoadOlder: () => Promise<void>;
+  loadingOlder: boolean;
 }
 
 function EmptyState({ projectName, onExample }: { projectName: string | null; onExample: (text: string) => void }) {
@@ -168,6 +172,9 @@ export function ConversationView({
   onContinue,
   onSaveAsDocument,
   onEditResend,
+  historyTruncated,
+  onLoadOlder,
+  loadingOlder,
 }: ConversationViewProps) {
   const [liveDraft, setLiveDraft] = useState<ComposerDraftSnapshot>({
     text: "",
@@ -351,6 +358,19 @@ export function ConversationView({
             }}
           >
             <div className="reading-column">
+              {historyTruncated && messages.length > 0 && (
+                <div style={{ display: "flex", justifyContent: "center", padding: "4px 0" }}>
+                  <button
+                    className="btn ghost"
+                    style={{ fontSize: 12 }}
+                    disabled={loadingOlder}
+                    onClick={() => void onLoadOlder()}
+                    aria-label="Load older messages"
+                  >
+                    {loadingOlder ? "Loading…" : "Load older messages"}
+                  </button>
+                </div>
+              )}
               {subagentActivity.length > 0 && (
                 <details className="activity-panel" open aria-label="Subagent activity">
                   <summary>

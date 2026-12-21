@@ -10,15 +10,22 @@ export function MCP({ onError }: MCPTabProps) {
   const [mcpName, setMcpName] = useState("");
   const [mcpTransport, setMcpTransport] = useState<"streamable_http" | "stdio">("streamable_http");
   const [mcpEndpoint, setMcpEndpoint] = useState("");
-  const [mcpCommand, setMcpCommand] = useState("");
-  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpProfileId, setMcpProfileId] = useState("");
   const [mcpBearerToken, setMcpBearerToken] = useState("");
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
+  // Operator-installed stdio launch profiles: launch authority belongs to the
+  // operator, so the browser can only pick a profile ID — never name a command.
+  const [mcpProfiles, setMcpProfiles] = useState<Array<{ id: string; command: string }>>([]);
 
   const loadMcp = async () => {
     try {
       const mcps = await api.listMcpServers();
       setMcpServers(mcps.servers as Array<Record<string, unknown>>);
+      try {
+        setMcpProfiles((await api.listMcpLaunchProfiles()).profiles);
+      } catch {
+        setMcpProfiles([]);
+      }
       onError(null);
     } catch (err) {
       onError(String(err));
@@ -34,24 +41,9 @@ export function MCP({ onError }: MCPTabProps) {
       onError("MCP server name is required.");
       return;
     }
-    let parsedArgs: string[] | undefined;
-    if (mcpTransport === "stdio" && mcpArgs.trim()) {
-      const trimmed = mcpArgs.trim();
-      if (trimmed.startsWith("[")) {
-        try {
-          const arr = JSON.parse(trimmed) as unknown;
-          if (!Array.isArray(arr) || !arr.every((x) => typeof x === "string")) {
-            onError("Stdio arguments JSON must be an array of strings.");
-            return;
-          }
-          parsedArgs = arr;
-        } catch {
-          onError("Invalid JSON array for stdio arguments.");
-          return;
-        }
-      } else {
-        parsedArgs = trimmed.split(/\s+/).filter(Boolean);
-      }
+    if (mcpTransport === "stdio" && !mcpProfileId.trim()) {
+      onError("Select an operator-installed launch profile for stdio servers (no profile available? ask the operator to add one to <NOESIS_DATA_DIR>/mcp-launch-profiles.json).");
+      return;
     }
     try {
       onError(null);
@@ -60,14 +52,12 @@ export function MCP({ onError }: MCPTabProps) {
         transport: mcpTransport,
         endpoint: mcpTransport === "streamable_http" ? mcpEndpoint : undefined,
         bearerToken: mcpTransport === "streamable_http" && mcpBearerToken.trim() ? mcpBearerToken.trim() : undefined,
-        command: mcpTransport === "stdio" ? mcpCommand : undefined,
-        args: parsedArgs,
+        profileId: mcpTransport === "stdio" ? mcpProfileId.trim() : undefined,
         approvedToolNames: [],
       });
       setMcpName("");
       setMcpEndpoint("");
-      setMcpCommand("");
-      setMcpArgs("");
+      setMcpProfileId("");
       setMcpBearerToken("");
       await loadMcp();
     } catch (err) {
@@ -213,23 +203,18 @@ export function MCP({ onError }: MCPTabProps) {
         </div>
       ) : (
         <div className="field">
-          <label htmlFor="mcp-command">Command</label>
-          <input id="mcp-command" value={mcpCommand} onChange={(e) => setMcpCommand(e.target.value)} placeholder="/usr/local/bin/my-mcp-server" />
+          <label htmlFor="mcp-profile">Launch profile (operator-installed)</label>
+          <select id="mcp-profile" value={mcpProfileId} onChange={(e) => setMcpProfileId(e.target.value)}>
+            <option value="">— select a profile —</option>
+            {mcpProfiles.map((p) => (
+              <option key={p.id} value={p.id}>{p.id} ({p.command})</option>
+            ))}
+          </select>
         </div>
       )}
       <details style={{ marginBottom: 10 }}>
         <summary style={{ fontSize: 12, color: "var(--text-muted)", cursor: "pointer" }}>Advanced options</summary>
-        {mcpTransport === "stdio" ? (
-          <div className="field" style={{ marginTop: 6 }}>
-            <label htmlFor="mcp-args">Arguments (space-separated or JSON string array)</label>
-            <input
-              id="mcp-args"
-              value={mcpArgs}
-              onChange={(e) => setMcpArgs(e.target.value)}
-              placeholder='e.g. --flag value or ["--flag", "value"]'
-            />
-          </div>
-        ) : (
+        {mcpTransport === "streamable_http" ? (
           <div className="field" style={{ marginTop: 6 }}>
             <label htmlFor="mcp-bearer">Bearer token (write-only, encrypted at rest)</label>
             <input
@@ -240,6 +225,10 @@ export function MCP({ onError }: MCPTabProps) {
               placeholder="Optional bearer token"
             />
           </div>
+        ) : (
+          <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 6 }}>
+            stdio launch details (command, arguments, environment) are defined by the operator in <code>&lt;NOESIS_DATA_DIR&gt;/mcp-launch-profiles.json</code>; the browser only selects a profile.
+          </p>
         )}
       </details>
       <button className="btn primary" onClick={() => void addMcp()}>Add MCP server</button>

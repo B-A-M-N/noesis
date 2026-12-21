@@ -135,6 +135,10 @@ export interface ChatDetailResponse {
   activeRun?: ActiveRunDescriptor | null;
   /** Present when the read was anchored to a search hit rather than the head. */
   anchorMessageId?: string | null;
+  /** True when older ancestors exist beyond this page (§G backfill contract). */
+  historyTruncated?: boolean;
+  /** Oldest message on the returned page; the backfill anchor for loading more. */
+  oldestMessageId?: string | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
 export interface TurnResponse {
@@ -174,6 +178,12 @@ export const api = {
   listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string; attachmentIds?: string[] }> }>("/drafts"),
   getChat: async (idOrPath: string): Promise<ChatDetailResponse> => {
     const res = await request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`);
+    return { ...res, chat: normalizeChat(res.chat) };
+  },
+  /** Older-history backfill: the bounded page ENDING just before beforeMessageId (§G). */
+  getOlderMessages: async (chatId: string, branchId: string, beforeMessageId: string): Promise<ChatDetailResponse> => {
+    const params = new URLSearchParams({ branchId, beforeMessageId });
+    const res = await request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}?${params.toString()}`);
     return { ...res, chat: normalizeChat(res.chat) };
   },
   createChat: async (title?: string, temporary?: boolean, projectId?: string | null): Promise<{ chat: Chat }> => {
@@ -334,6 +344,7 @@ export const api = {
     ),
 
   listMcpServers: () => request<{ servers: Array<Record<string, unknown>> }>("/mcp/servers"),
+  listMcpLaunchProfiles: () => request<{ profiles: Array<{ id: string; command: string }> }>("/mcp/launch-profiles"),
   addMcpServer: (body: Record<string, unknown>) => request<{ server: Record<string, unknown> }>("/mcp/servers", { method: "POST", body: JSON.stringify(body) }),
   discoverMcp: (id: string) => request<{ discovery: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}/discover`, { method: "POST" }),
   updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean }) =>

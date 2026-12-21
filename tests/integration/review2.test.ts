@@ -343,3 +343,79 @@ describe("Write output persistence", () => {
     expect(resBody).toContain("EDITMARK");
   });
 });
+
+
+
+describe("per-section evidence carry-forward (§F explicit mapping)", () => {
+  it("the synthesis supportedByEvidence binds the claim to the Synthesis section; an appended editorial note keeps the original evidence and inherits none", async () => {
+    const marker = "SECTIONCARRYMARK741";
+    // Dedicated fixture routed by CONTENT (connection tests also reach it):
+    // the synthesis stage is recognized by its system prompt.
+    const frameReply = JSON.stringify({ question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null });
+    const evidenceReply = JSON.stringify({ evidence: [{ sourceLocator: "upload", excerpt: marker + " confirmed", claim: "The marker was confirmed by the source", claimType: "observation", supportsOrConflicts: "supports" }], inaccessibleSources: [], coverageLimits: [] });
+    const comparisonReply = JSON.stringify({ alternatives: [], recommendation: "rec", rationale: "why" });
+    const editsReply = JSON.stringify({ edits: [] });
+    let capturedSynthesisCited: string[] | null = null;
+    const seen: string[] = [];
+    const sse = (res: import("node:http").ServerResponse, reply: string) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: reply } }] }) + "\n\n");
+      res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    };
+    const fixture = http.createServer((q, s) => {
+      let body = "";
+      q.on("data", (c) => (body += c));
+      q.on("end", () => {
+        seen.push(body.slice(0, 4000));
+        if (body.includes("You synthesize a final answer")) {
+          const m = body.match(/\[ev_[a-z0-9_]+\]/);
+          capturedSynthesisCited = m ? [m[0].slice(1, -1)] : [];
+          sse(s, JSON.stringify({ answer: "SYNTHCARRY", supportedByEvidence: capturedSynthesisCited, strongestSupport: "the marker", consequentialUncertainties: [], conditions: [], coverageSummary: "full", reviewStatus: "completed", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] }));
+          return;
+        }
+        if (body.includes("You frame engineering questions")) { sse(s, frameReply); return; }
+        if (body.includes("You extract evidence")) { sse(s, evidenceReply); return; }
+        if (body.includes("You produce exact edit notes")) { sse(s, editsReply); return; }
+        if (body.includes("You compare")) { sse(s, comparisonReply); return; }
+        sse(s, editsReply);
+      });
+    });
+    await new Promise<void>((r) => fixture.listen(0, "127.0.0.1", r));
+    const fport = (fixture.address() as { port: number }).port;
+    await api("connections", { name: "carry-" + Date.now(), kind: "chat_completions", baseUrl: "http://127.0.0.1:" + fport + "/v1", modelIds: ["carry-model"], defaultModelId: "carry-model" }, "POST");
+    const conn = JSON.parse(resBody) as { connection: { id: string } };
+    await api("chats", { title: "sectioncarry" }, "POST");
+    const chatId = bodyOf<{ chat: ChatView }>(resBody).chat.id;
+    await api("sources", { kind: "text", chatId, title: "carry-source.txt", text: "policy line one. " + marker + " confirmed." }, "POST");
+    const srcId = (JSON.parse(resBody) as { source: { id: string } }).source.id;
+    const t = await api("chats/" + chatId + "/turns", { text: "write with evidence", workScope: "write", connectionId: conn.connection.id, modelId: "carry-model", sourceScopeIds: [srcId], idempotencyKey: "carrykey-" + Date.now(), budget: { maxModelCalls: 8, maxToolReads: 2, maxWallClockMs: 120000 } }, "POST");
+    expect(t.status).toBe(202);
+    const runId = bodyOf<{ runId: string }>(resBody).runId;
+    const run = await waitRun(runId, 12_000);
+    expect(run.state, JSON.stringify({ e: run.error, cited: capturedSynthesisCited, seen })).toBe("completed");
+    expect(capturedSynthesisCited).not.toBeNull();
+    expect(capturedSynthesisCited!.length).toBe(1);
+    const docRow = handles.db.prepare("SELECT id FROM documents ORDER BY created_at DESC LIMIT 1").get() as { id: string };
+    expect(docRow).toBeDefined();
+    const rev1 = handles.db.prepare("SELECT id FROM document_versions WHERE document_id = ? AND revision = 1").get(docRow.id) as { id: string };
+    const edges = handles.db.prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?").all(rev1.id) as Array<{ section_id: string; claim_id: string; relation: string }>;
+    expect(edges.length).toBe(1);
+    const sectionsJson = handles.db.prepare("SELECT sections_json FROM document_versions WHERE id = ?").get(rev1.id) as { sections_json: string };
+    const sections = JSON.parse(sectionsJson.sections_json) as Array<{ id: string; title: string; text: string }>;
+    const synthesis = sections.find((sec) => sec.title === "Synthesis")!;
+    expect(synthesis).toBeDefined();
+    expect(edges[0]!.section_id).toBe(synthesis.id);
+    // Editorial append: only a new section; the Synthesis section unchanged.
+    const next = sections.map((sec) => ({ id: sec.id, title: sec.title, text: sec.text }));
+    next.push({ id: "note-new", title: "Note", text: "An unrelated editorial note." });
+    const put = await api("documents/" + docRow.id + "/revisions", { baseRevision: 1, author: "user", sections: next, editRecords: [], changeSummary: "append note" }, "POST");
+    expect(put.status).toBe(200);
+    const rev2 = handles.db.prepare("SELECT id FROM document_versions WHERE document_id = ? AND revision = 2").get(docRow.id) as { id: string };
+    const edges2 = handles.db.prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?").all(rev2.id) as Array<{ section_id: string; claim_id: string; relation: string }>;
+    expect(edges2.length).toBe(1);
+    expect(edges2[0]!.section_id).toBe(synthesis.id);
+    fixture.closeAllConnections?.();
+    await new Promise<void>((r) => fixture.close(() => r()));
+  });
+});

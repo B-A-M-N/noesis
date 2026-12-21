@@ -73,6 +73,10 @@ export type CritiqueOutput = z.infer<typeof CritiqueOutput>;
 
 export const SynthesisOutput = z.object({
   answer: z.string(),
+  // Explicit citation mapping (§F): which VERIFIED evidence packet IDs
+  // substantiate the answer. Validated against this run's accepted packets —
+  // unknown IDs are rejected, substring inference is never used.
+  supportedByEvidence: z.array(z.string()).default([]),
   strongestSupport: z.string(),
   consequentialUncertainties: z.array(z.string()),
   conditions: z.array(z.string()),
@@ -174,7 +178,7 @@ export const TEMPLATES: Record<PromptTemplate["stage"], PromptTemplate> = {
     version: PROMPT_VERSION,
     stage: "synthesis",
     system:
-      "You synthesize a final answer. Lead with the answer, link the strongest support, explain consequential uncertainties and record conditions. Distinguish observed facts, hypotheses, user selections and recommendations. A failed or omitted review must remain visible. Return only valid JSON.",
+      "You synthesize a final answer. Lead with the answer, link the strongest support, explain consequential uncertainties and record conditions. Distinguish observed facts, hypotheses, user selections and recommendations. A failed or omitted review must remain visible. In supportedByEvidence list the bracketed evidence IDs from the Evidence section that actually substantiate your answer (empty only when none do). Return only valid JSON.",
     user: (input) =>
       `Question:\n${String(input["question"] ?? "")}\n\nEvidence:\n${String(input["evidence"] ?? "")}\n\nComparison:\n${String(input["comparison"] ?? "")}\n\nCritique:\n${String(input["critique"] ?? "")}\n\nSynthesize the answer.`,
     schema: SynthesisOutput,

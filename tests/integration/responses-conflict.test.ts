@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -267,13 +267,18 @@ describe("conflicting Responses tool calls never execute", () => {
     // function_call_output correlated to B's call id. The provider fixture
     // then serves a final text answer, so no second dispatch compensates.
     const auditPath = join(dir, `audit-${randomUUID().slice(0, 8)}`);
+    // Operator-owned stdio launch (§F): install the profile, reference its ID.
+    writeFileSync(
+      join(dir, "data", "mcp-launch-profiles.json"),
+      JSON.stringify([{ id: `conflict-${randomUUID().slice(0, 6)}`, command: process.execPath, args: [stdioFixture, auditPath], cwd: null, env: {} }]),
+    );
+    const profileId = (JSON.parse(readFileSync(join(dir, "data", "mcp-launch-profiles.json"), "utf8") as unknown as string)[0] as unknown as { id: string }).id;
     const added = (await json(await api("/api/v1/mcp/servers", {
       method: "POST",
       body: JSON.stringify({
         name: `conflict-mgr-${randomUUID().slice(0, 8)}`,
         transport: "stdio",
-        command: process.execPath,
-        args: [stdioFixture, auditPath],
+        profileId,
         approvedToolNames: ["echo"],
       }),
     }))) as { server: { id: string } };
@@ -336,13 +341,19 @@ describe("conflicting Responses tool calls never execute", () => {
     // exact arguments, correlated function_call_output, completed run with a
     // nonempty expected answer, exactly one terminal event.
     const auditPath = join(dir, `audit-positive-${randomUUID().slice(0, 8)}`);
+    // Operator-owned stdio launch (§F): extend the operator profile file with
+    // this test's profile (reread at registration — no restart needed).
+    const positiveProfileId = `positive-${randomUUID().slice(0, 6)}`;
+    const profilesPath = join(dir, "data", "mcp-launch-profiles.json");
+    const existing = existsSync(profilesPath) ? (JSON.parse(readFileSync(profilesPath, "utf8")) as Array<Record<string, unknown>>) : [];
+    existing.push({ id: positiveProfileId, command: process.execPath, args: [stdioFixture, auditPath], cwd: null, env: {} });
+    writeFileSync(profilesPath, JSON.stringify(existing));
     const added = (await json(await api("/api/v1/mcp/servers", {
       method: "POST",
       body: JSON.stringify({
         name: `positive-mgr-${randomUUID().slice(0, 8)}`,
         transport: "stdio",
-        command: process.execPath,
-        args: [stdioFixture, auditPath],
+        profileId: positiveProfileId,
         approvedToolNames: ["echo"],
       }),
     }))) as { server: { id: string } };

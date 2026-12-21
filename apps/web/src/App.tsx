@@ -38,6 +38,9 @@ interface AppState {
   messages: Message[];
   /** Search-hit anchor: present while viewing an older neighborhood (§search-send). */
   anchorMessageId: string | null;
+  /** Bounded-history backfill (§G): more older ancestors exist; fetchable from oldestMessageId. */
+  historyTruncated: boolean;
+  oldestMessageId: string | null;
   streamingMessageId: string | null;
   streamingText: string;
   activeRunId: string | null;
@@ -71,6 +74,8 @@ export default function App() {
     branches: [],
     messages: [],
     anchorMessageId: null,
+    historyTruncated: false,
+    oldestMessageId: null,
     streamingMessageId: null,
     streamingText: "",
     activeRunId: null,
@@ -101,6 +106,8 @@ export default function App() {
   // REAL head even when the visible page is an older search-hit anchor.
   // Cleared when the read's branch differs from the active one.
   const headRef = useRef<{ branchId: string | null; headMessageId: string | null }>({ branchId: null, headMessageId: null });
+  // Backfill in-flight flag (ref, not state: re-render comes from prepended messages).
+  const loadingOlderRef = useRef(false);
 
   const { theme, cycleTheme } = useTheme();
 
@@ -237,6 +244,8 @@ export default function App() {
           branches: res.branches,
           messages: res.messages,
           anchorMessageId: res.anchorMessageId ?? null,
+          historyTruncated: res.historyTruncated ?? false,
+          oldestMessageId: res.oldestMessageId ?? res.messages[0]?.id ?? null,
           streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
           activeRunId: res.activeRun?.runId ?? null,
@@ -275,6 +284,39 @@ export default function App() {
     },
     [loadChat, nav],
   );
+  /**
+   * Bounded-history backfill (§G): prepend the page ENDING just before the
+   * current oldest visible message. In-flight reads are serialized (ref flag)
+   * so a double click cannot duplicate rows; the branch-checked read cannot
+   * mix rows from another conversation.
+   */
+  const loadOlder = useCallback(async () => {
+    const s = stateRef.current;
+    const chatId = s.activeChatId;
+    const branchId = s.activeBranchId;
+    const oldest = s.oldestMessageId;
+    if (!chatId || !branchId || !oldest || loadingOlderRef.current) return;
+    loadingOlderRef.current = true;
+    try {
+      const res = await api.getOlderMessages(chatId, branchId, oldest);
+      if (stateRef.current.activeChatId !== chatId || stateRef.current.activeBranchId !== branchId) return;
+      setState((prev) => {
+        if (prev.activeChatId !== chatId || prev.activeBranchId !== branchId) return prev;
+        const known = new Set(prev.messages.map((m) => m.id));
+        const fresh = res.messages.filter((m) => !known.has(m.id));
+        return {
+          ...prev,
+          messages: [...fresh, ...prev.messages],
+          historyTruncated: res.historyTruncated ?? false,
+          oldestMessageId: fresh.length > 0 ? fresh[0]!.id : res.oldestMessageId ?? prev.oldestMessageId,
+        };
+      });
+    } catch (err) {
+      setState((prev) => (prev.activeChatId === chatId ? { ...prev, error: toConversationError(err, "load_chat") } : prev));
+    } finally {
+      loadingOlderRef.current = false;
+    }
+  }, []);
 
   useEffect(() => {
     void bootstrap().then((bootstrapped) => {
@@ -664,6 +706,9 @@ export default function App() {
         onContinue={actions.handleContinue}
         onSaveAsDocument={actions.handleSaveAsDocument}
         onEditResend={actions.handleEditResend}
+        historyTruncated={state.historyTruncated}
+        loadingOlder={loadingOlderRef.current}
+        onLoadOlder={() => loadOlder()}
       />
 
       {state.showSettings && (

@@ -203,9 +203,10 @@ export const McpAddServerRequest = z.object({
   name: z.string().min(1).max(100),
   transport: z.enum(["stdio", "streamable_http"]),
   endpoint: z.string().url().optional(),
-  command: z.string().optional(),
-  args: z.array(z.string()).max(50).optional(),
-  cwd: z.string().optional(),
+  // stdio launch authority belongs to the operator (§F): the browser
+  // references an operator-installed profile ID; executable/args/cwd/env are
+  // resolved server-side and never accepted from the request.
+  profileId: z.string().min(1).max(100).optional(),
   bearerToken: z.string().optional(),
   approvedToolNames: z.array(z.string()).default([]),
 });
