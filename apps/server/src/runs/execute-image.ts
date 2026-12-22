@@ -249,6 +249,8 @@ interface FrozenImageJob {
   assetId?: string;
   sourceRevisionId?: string;
   sourceBlobRef?: string;
+  /** §R05: owning attachment id — the live dependency of an edit. */
+  sourceAttachmentId?: string | null;
   sourceMimeType?: string;
   sourcePixelHash?: string;
   isMasked?: boolean;
@@ -368,15 +370,21 @@ export async function executeImageRun(
     editPrep = { decodedSource, providerMaskPng };
   }
 
+  // §R05: image deps are derived from the ACCEPTED job, not asserted empty.
+  // The edit's source attachment (asset ownership) is a live dependency —
+  // deleting the attachment must stop the edit at reservation. Generation
+  // carries only the user prompt, so its dep set is genuinely empty (the
+  // decoder proved independence by construction: prompt + parameters only).
+  const imageResourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }> =
+    frozen.operation === "image_edit" && typeof frozen.sourceAttachmentId === "string" && frozen.sourceAttachmentId.length > 0
+      ? [{ kind: "attachment" as const, id: frozen.sourceAttachmentId }]
+      : [];
   const resv = reserveModelAttempt(deps.db, {
     executingRunId: runId,
     lease,
     connectionId: frozen.connectionId,
     acceptedConnectionRevision: acceptedImageRevision,
-    // Image payloads carry no protected source/attachment bytes: the prompt
-    // is user text and the edit asset was validated at acceptance. The
-    // explicit empty set keeps the "no protected resources" claim verifiable.
-    resourceDeps: [],
+    resourceDeps: imageResourceDeps,
   });
   if (!resv.ok) {
     fail(resv.message);

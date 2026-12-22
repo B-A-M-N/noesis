@@ -165,10 +165,12 @@ export function claimImageEditRun(
     }
 
     // Re-read authoritative asset head inside the claim transaction before creating a run.
+    // §R05: the owning attachment id rides the accepted job so the executor
+    // can bind the edit to its source attachment as a live resource dep.
     const freshAsset = db
-      .prepare("SELECT id, chat_id, branch_id, project_id, head_revision_id, title FROM image_assets WHERE id = ? AND owner_user_id = ?")
+      .prepare("SELECT id, chat_id, branch_id, project_id, head_revision_id, title, attachment_id FROM image_assets WHERE id = ? AND owner_user_id = ?")
       .get(input.assetId, input.userId) as
-      | { id: string; chat_id: string | null; branch_id: string | null; project_id: string | null; head_revision_id: string | null; title: string }
+      | { id: string; chat_id: string | null; branch_id: string | null; project_id: string | null; head_revision_id: string | null; title: string; attachment_id: string | null }
       | undefined;
     if (!freshAsset) {
       return { kind: "not_found", message: "Image asset not found" };
@@ -207,6 +209,9 @@ export function claimImageEditRun(
         branchId,
         projectId: freshAsset.project_id ?? null,
         assetId: input.assetId,
+        // §R05: the source attachment identity travels with the accepted
+        // edit so dispatch can bind it as a live resource dependency.
+        sourceAttachmentId: freshAsset.attachment_id,
         sourceRevisionId: input.sourceRevisionId,
         sourceBlobRef: input.sourceBlobRef,
         sourceMimeType: input.sourceMimeType,
