@@ -85,9 +85,6 @@ afterAll(async () => {
 });
 
 const settleMainApp = async (page: import("@playwright/test").Page): Promise<void> => {
-  // The dismissal is origin-scoped localStorage; setting it before app JS
-  // runs is race-free and identical to a user's persisted choice.
-  await page.addInitScript(() => localStorage.setItem("noesis-connect-dismissed", "1"));
   const signIn = page.locator("h1:has-text('Sign in')");
   if (await signIn.isVisible().catch(() => false)) {
     await page.fill('input[placeholder="Your password"]', "R10-Traversal-1");
@@ -111,6 +108,8 @@ describe("R10 bounded traversal", () => {
     const ctx = await browser.newContext({ baseURL: baseUrl, viewport: { width: 1440, height: 900 } });
     await ctx.request.post("/api/v1/login", { data: { password: "R10-Traversal-1" } });
     const page = await ctx.newPage();
+    // Dismiss-once flag must exist BEFORE the first navigation runs app JS.
+    await page.addInitScript(() => localStorage.setItem("noesis-connect-dismissed", "1"));
 
     try {
       await page.goto(`/?chat=${chatId}&branch=${branchId}`, { waitUntil: "domcontentloaded" });

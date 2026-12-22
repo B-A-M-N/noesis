@@ -82,7 +82,8 @@ function twoPagePdf(): Buffer {
 
 async function newSession(ctx: import("@playwright/test").BrowserContext): Promise<{ page: Page; api: (path: string, init?: RequestInit) => Promise<Response> }> {
   const page = await ctx.newPage();
-  // Skip the one-time connect card the way a real second visit does.
+  // Skip the one-time connect card the way a real second visit does: set the
+  // persisted dismissal BEFORE any navigation runs app JS.
   await page.addInitScript(() => localStorage.setItem("noesis-connect-dismissed", "1"));
   const cookie = (await ctx.request.get("/api/v1/settings").catch(() => null))?.headers()?.["set-cookie"] ?? "";
   const api = (path: string, init: { method?: string; data?: unknown } = {}): Promise<Response> =>
@@ -143,12 +144,12 @@ test.describe("D7 two-session journey", () => {
           .waitFor({ state: "visible", timeout: 20_000 });
         if (await a.page.locator("#setup-secret").isVisible().catch(() => false)) {
           await a.page.fill("#setup-secret", issuedSetupSecret());
-          await a.page.fill("#password", "journey-password-1");
-          await a.page.fill("#confirm", "journey-password-1");
+          await a.page.fill("#password", "e2e-password-123");
+          await a.page.fill("#confirm", "e2e-password-123");
           await a.page.click("button[type=submit]");
           await a.page.waitForLoadState("networkidle");
         } else if (await a.page.locator("h1:has-text('Sign in')").isVisible().catch(() => false)) {
-          await a.page.fill("#password", "journey-password-1");
+          await a.page.fill("#password", "e2e-password-123");
           await a.page.click("button[type=submit]");
           await a.page.waitForLoadState("networkidle");
         }
@@ -243,7 +244,7 @@ test.describe("D7 two-session journey", () => {
         const b = await newSession(ctxB);
         // Sign in as the same owner in context B.
         await b.page.goto("/login", { waitUntil: "domcontentloaded" });
-        await b.page.fill('input[placeholder="Your password"], #password', "journey-password-1");
+        await b.page.fill('input[placeholder="Your password"], #password', "e2e-password-123");
         await b.page.click('button:has-text("Sign in"), button[type=submit]');
         await b.page.waitForTimeout(600);
         await b.page.goto(`/`, { waitUntil: "domcontentloaded" });
