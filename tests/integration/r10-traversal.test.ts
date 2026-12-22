@@ -52,7 +52,6 @@ beforeAll(async () => {
     body: JSON.stringify({ setupSecret: secret, password: "R10-Traversal-1" }),
   });
   expect(boot.status).toBe(201);
-  
 
   // Seed 400 linked messages with deterministic ids.
   const { Repository: Repo } = await import("../../apps/server/src/db/repository.js");
