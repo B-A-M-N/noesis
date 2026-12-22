@@ -30,11 +30,13 @@ import type Database from "better-sqlite3";
 
 export type ResourceDep = { kind: "attachment"; id: string } | { kind: "source"; id: string };
 
-/** Empty dependency set for requests constructed without protected content. */
-export function none(): ResourceDep[] {
-  return [];
-}
-
+/**
+ * §R13/R02: there is deliberately NO exported empty-dependency helper. A
+ * caller with genuinely no protected content derives its dep list from the
+ * materialization that produced the request (independence proven by
+ * construction); a fabricated empty set is exactly the bypass the mutation
+ * checks must catch.
+ */
 /** Mechanical union when composing requests (round N carries round N−1's deps). */
 export function unionDeps(...sets: Array<Iterable<ResourceDep>>): ResourceDep[] {
   const seen = new Set<string>();
