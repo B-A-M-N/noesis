@@ -85,6 +85,9 @@ afterAll(async () => {
 });
 
 const settleMainApp = async (page: import("@playwright/test").Page): Promise<void> => {
+  // The dismissal is origin-scoped localStorage; setting it before app JS
+  // runs is race-free and identical to a user's persisted choice.
+  await page.addInitScript(() => localStorage.setItem("noesis-connect-dismissed", "1"));
   const signIn = page.locator("h1:has-text('Sign in')");
   if (await signIn.isVisible().catch(() => false)) {
     await page.fill('input[placeholder="Your password"]', "R10-Traversal-1");
@@ -93,8 +96,11 @@ const settleMainApp = async (page: import("@playwright/test").Page): Promise<voi
   }
   const connect = page.locator("h1:has-text('Connect a model')");
   if (await connect.isVisible().catch(() => false)) {
-    await page.getByRole("button", { name: "Skip for now" }).click();
-    await page.waitForTimeout(300);
+    // Init script missed (e.g. first navigation predates it): click Skip.
+    const skip = page.getByRole("button", { name: "Skip for now" });
+    await skip.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+    await skip.click();
+    await connect.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
   }
 };
 

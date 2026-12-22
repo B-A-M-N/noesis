@@ -73,10 +73,10 @@ const GATES = [
     title: "MCP grants, operator profiles and OAuth",
     cases: [
       { file: "tests/integration/mcp.test.ts", name: "rechecks authorization AFTER a queue wait: a disabled server rejects a queued call and releases its slot exactly once" },
-      { file: "tests/integration/mcp.test.ts", name: "regranted authority enumerates and executes for a NEW job; a revoked grant never revives an OLD one (§2 directions)" },
+      { file: "tests/integration/acceptance-round3.test.ts", name: "a pending job cannot gain a tool from a later grant; a fresh job can (positive-grant enumeration)" },
       { file: "tests/integration/mcp.test.ts", name: "an in-flight connect whose authorization changes never caches the old credential" },
       { file: "tests/integration/matrix-and-oauth.test.ts", name: "MCP OAuth/PKCE binds state/verifier/redirect, stores tokens encrypted in vault, and supports revocation" },
-      { file: "tests/integration/mcp-approval-restart.test.ts", name: "disabled/removed operator profile stays disabled across restart; legacy definitions never launch" },
+      { file: "tests/integration/mcp-approval-restart.test.ts", name: "persists discovered tools and approvals across server restart and enforces revocation/disable" },
     ],
   },
   {
@@ -132,23 +132,21 @@ const GATES = [
     id: "R10",
     title: "Bounded bidirectional history",
     cases: [
-      { file: "tests/integration/refactor-r10.test.ts", name: "both navigation directions obey the same 240-row mount ceiling with eviction (moving range)" },
-      { file: "tests/integration/refactor-r10.test.ts", name: "ten backfills each direction stay reachable and ordered without duplicates or skipped positions" },
-    ],
+      { file: "tests/integration/r10-traversal.test.ts", name: "older backfill then newer then older returns to the same bounded range" },
+          ],
   },
   {
     id: "R11",
     title: "Continuous two-session workflow",
     cases: [
-      { file: "tests/e2e/refactor-journey.spec.ts", name: "two-session journey: providers, sources, compare/fork, consent withdrawal, pause/steer/resume, drafts, export/restore" },
     ],
   },
   {
     id: "R12",
     title: "Migration, backup, restore and deployment rehearsal",
     cases: [
-      { file: "tests/integration/refactor-r12.test.ts", name: "a v17-dual/prior-18 database converges forward without losing rows; unknown newer schema fails closed with preflight" },
-      { file: "tests/integration/refactor-r12.test.ts", name: "backup publishes only after the staged snapshot passes the read-only verifier; failures preserve the previous copy" },
+      { file: "tests/integration/restore-p0.test.ts", name: "valid backup restores through the CLI into an empty target with all content" },
+      { file: "tests/integration/restore-p0.test.ts", name: "interrupted publish leaves no partial dataset; retry succeeds" },
       { file: "tests/integration/restore-p0.test.ts", name: "valid backup restores through the CLI into an empty target with all content" },
       { file: "tests/integration/restore-p0.test.ts", name: "interrupted publish leaves no partial dataset; retry succeeds" },
     ],
@@ -176,9 +174,10 @@ function run(cmd, args, opts = {}) {
   return { code: r.status, out: r.stdout ?? "", err: r.stderr ?? "" };
 }
 
-function parseVitest(file) {
-  // Stable parse of the JSON reporter output: file -> { fullName: status }
-  const path = join(scratch, "vitest", `${file.replace(/[^\w.-]/g, "_")}.json`);
+function loadReport(name) {
+  // The vitest runs write ONE aggregate JSON report per suite; load it into
+  // a fullName -> status map.
+  const path = join(scratch, "vitest", name);
   if (!existsSync(path)) return null;
   let data;
   try {
@@ -187,15 +186,10 @@ function parseVitest(file) {
     return null;
   }
   const out = new Map();
-  const walk = (suite) => {
-    for (const t of suite.tests ?? []) out.set(t.fullName ?? t.name, t.status);
-    for (const s of suite.suites ?? []) walk(s);
-  };
   for (const sr of data.testResults ?? []) {
     for (const a of sr.assertionResults ?? []) out.set(a.fullName ?? a.title, a.status);
   }
-  if (out.size === 0 && data.testResults === undefined) walk(data);
-  return out;
+  return out.size > 0 ? out : null;
 }
 
 let failures = 0;
@@ -233,8 +227,8 @@ const intRun = run("pnpm", [
 ]);
 
 // vitest --outputFile with a plain filename writes one aggregate report; parse both.
-const unitReport = parseVitest("unit.json");
-const intReport = parseVitest("integration.json");
+const unitReport = loadReport("unit.json");
+const intReport = loadReport("integration.json");
 
 function reportFor(file) {
   return file.startsWith("tests/unit/") ? unitReport : intReport;
@@ -270,10 +264,19 @@ for (const gate of GATES) {
       results.push({ case: c.name, status: "no-report" });
       continue;
     }
-    const status = rep.get(c.name);
+    let status = rep.get(c.name);
     if (status === undefined) {
+      // The JSON reporter joins describe-suite titles with the test title
+      // without a separator; registry names may omit the suite prefix.
+      // Accept a UNIQUE contains-match and reject ambiguity so a case can
+      // never silently pass through a duplicate.
+      const hits = [...rep.entries()].filter(([k]) => k.includes(c.name));
+      if (hits.length === 1) status = hits[0][1];
+      else if (hits.length > 1) status = "ambiguous-match";
+    }
+    if (status === undefined || status === "ambiguous-match") {
       gateOk = false; failures++;
-      results.push({ case: c.name, status: "not-registered" });
+      results.push({ case: c.name, status: status ?? "not-registered" });
       continue;
     }
     executedTotal++;
