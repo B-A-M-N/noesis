@@ -25,7 +25,8 @@
     "db:migrate": "node --import tsx apps/server/src/cli/migrate.ts",
     "backup": "node --import tsx apps/server/src/cli/backup.ts",
     "restore": "node --import tsx apps/server/src/cli/restore.ts",
-    "verify:refactor": "node scripts/verify-refactor.mjs"
+    "verify:refactor": "node scripts/verify-refactor.mjs",
+    "bench:history": "node --import tsx scripts/bench-history.ts"
   },
   "devDependencies": {
     "@noesis/contracts": "workspace:*",
