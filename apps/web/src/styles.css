@@ -1239,6 +1239,69 @@ button {
   padding-top: 6px;
 }
 
+/* §4 MCP mention picker + chips + §7 permission dialog */
+.mention-picker {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: min(360px, 100%);
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.3);
+  z-index: 80;
+}
+.mention-picker-empty { padding: 12px 14px; font-size: 13px; color: var(--text-muted); }
+.mention-picker ul { list-style: none; margin: 0; padding: 4px; }
+.mention-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  min-height: 34px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+.mention-option.active { background: var(--bubble); }
+.mention-name { font-size: 13.5px; font-weight: 600; color: var(--fg); }
+.mention-meta { font-size: 12px; color: var(--text-muted); }
+.mention-add .mention-name { color: var(--accent); }
+
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  font-size: 12.5px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.mention-chip-at { font-weight: 700; color: var(--accent); }
+.mention-chip-status { color: var(--text-muted); }
+.mention-chip-disconnected, .mention-chip-unauthorized, .mention-chip-disabled { border-color: var(--border); background: var(--side); }
+
+.permission-dialog {
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.permission-dialog-detail { font-size: 12.5px; color: var(--text-muted); margin: 0; }
+.permission-dialog-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
 /* Scrollbar */
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-thumb { background: var(--edge); border-radius: 4px; }

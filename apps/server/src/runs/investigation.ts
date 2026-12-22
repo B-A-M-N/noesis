@@ -164,6 +164,17 @@ export async function runInvestigation(
         ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
         ...selectApplicablePins(db, { projectId, chatId, branchId }).map((p) => `Pinned instruction: ${p.text}`),
       ];
+  // §6 selection hint mirrors ordinary chat: accepted per-turn MCP servers
+  // are presented to every structured stage from the accepted snapshot.
+  const selection = (frozen as { mcpSelection?: { mode: "default" | "none" | "selected"; servers?: Array<{ serverId: string }> } | null }).mcpSelection;
+  if (selection?.mode === "selected" && (selection.servers?.length ?? 0) > 0) {
+    const names = selection.servers!.map((s) => mcp?.listConfigs().find((c) => c.id === s.serverId)?.name ?? s.serverId);
+    standingInstructions.push(
+      `The user explicitly selected these MCP servers for this task: ${names.join(", ")}. Use their available approved tools when they help; do not attempt tools from any other server.`,
+    );
+  } else if (selection?.mode === "none") {
+    standingInstructions.push("No external MCP tools are available for this task; answer from the provided material alone.");
+  }
 
   const sourceRefs = resolveFrozenSourceRefs(db, frozen);
   const material = gatherFrozenMaterial(db, sources, blobs, sourceRefs, frozen.attachmentRefs, frozen.attachmentIds);

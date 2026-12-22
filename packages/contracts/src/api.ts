@@ -15,12 +15,43 @@ export const MemoryRequest = z.object({
   scopeId: ID.nullable().optional(),
 });
 
+/**
+ * §6 per-turn MCP selection: typed, runtime-validated intent metadata that
+ * travels with the turn (and the draft), NOT prompt text. Selection narrows
+ * authority; it can never widen it — approved tools + positive grants still
+ * gate every invocation.
+ * - default: preserve the owner's existing configured tool behavior.
+ * - none: offer zero external MCP tools for this turn.
+ * - selected: offer tools ONLY from the listed servers (each optionally
+ *   narrowed to selectedToolNames), subject to approved tools, grants and
+ *   accepted authority.
+ */
+export const McpSelection = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("default") }),
+  z.object({ mode: z.literal("none") }),
+  z.object({
+    mode: z.literal("selected"),
+    servers: z
+      .array(
+        z.object({
+          serverId: ID,
+          selectedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
+        }),
+      )
+      .max(12),
+  }),
+]);
+export type McpSelection = z.infer<typeof McpSelection>;
+
 export const DraftRequest = z.object({
   branchId: ID,
   text: z.string().max(100_000),
   // Attachment IDs selected with this draft; restored with it and submitted
   // with the turn so an upload is never silently dropped.
   attachmentIds: z.array(ID).max(20).optional(),
+  // §10 selected MCP chips persist with the draft (branch-bound). null
+  // clears a stored selection; omitted keeps it.
+  mcpSelection: McpSelection.nullable().optional(),
 });
 
 export const TurnImageSelectionRef = z.object({
@@ -30,6 +61,17 @@ export const TurnImageSelectionRef = z.object({
 });
 export type TurnImageSelectionRef = z.infer<typeof TurnImageSelectionRef>;
 
+/**
+ * §6 per-turn MCP selection: typed, runtime-validated intent metadata that
+ * travels with the turn (and the draft), NOT prompt text. Selection narrows
+ * authority; it can never widen it — approved tools + positive grants still
+ * gate every invocation.
+ * - default: preserve the owner's existing configured tool behavior.
+ * - none: offer zero external MCP tools for this turn.
+ * - selected: offer tools ONLY from the listed servers (each optionally
+ *   narrowed to selectedToolNames), subject to approved tools, grants and
+ *   accepted authority.
+ */
 export const TurnRequest = z.object({
   parentMessageId: ID.nullable().optional(),
   branchId: ID.nullable().optional(),
@@ -62,6 +104,10 @@ export const TurnRequest = z.object({
       crossProviderConsent: z.boolean().optional(),
     })
     .optional(),
+  // §6 per-turn MCP selection from the composer (@mentions / toolbar).
+  // Omitted = { mode: "default" }. Selection only ever narrows the offered
+  // tool set; grants + approved tools still gate every invocation.
+  mcpSelection: McpSelection.optional(),
   // Advanced sampling controls. Nullable distinguishes "provider default"
   // (omit the field on the wire) from an explicit value. Unsupported values
   // fail validation at the trust boundary.
@@ -209,6 +255,15 @@ export const McpAddServerRequest = z.object({
   profileId: z.string().min(1).max(100).optional(),
   bearerToken: z.string().optional(),
   approvedToolNames: z.array(z.string()).default([]),
+  // §5 mention alias (e.g. "kontrol" for @kontrol). Optional: the server
+  // derives a deterministic one when absent and rejects collisions with a
+  // 409 so the client can offer an explicit alternative.
+  mentionAlias: z
+    .string()
+    .min(1)
+    .max(48)
+    .regex(/^[a-z0-9][a-z0-9-]*$/, "lowercase letters, digits and dashes")
+    .optional(),
 });
 
 export const McpToolCallRequest = z.object({
@@ -305,7 +360,7 @@ export const PinRequest = z.object({
 export const GrantRequest = z.object({
   subjectKind: z.enum(["connection", "mcp_server"]),
   subjectId: ID,
-  scope: z.enum(["chat", "project", "global"]),
+  scope: z.enum(["chat", "project", "global", "turn"]),
   scopeId: ID,
   note: z.string().max(2000).optional(),
 });

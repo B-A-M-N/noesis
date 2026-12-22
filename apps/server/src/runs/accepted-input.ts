@@ -166,6 +166,21 @@ const TurnJob = z.object({
     )
     .nullable()
     .default(null),
+  /**
+   * §6 per-turn MCP selection record. Acceptance-time fact for history and
+   * the model hint — the authority itself is acceptedTools/Bindings above;
+   * a missing/legacy field decodes to { mode: "default" }.
+   */
+  mcpSelection: z
+    .discriminatedUnion("mode", [
+      z.object({ mode: z.literal("default") }),
+      z.object({ mode: z.literal("none") }),
+      z.object({
+        mode: z.literal("selected"),
+        servers: z.array(z.object({ serverId: id, selectedToolNames: z.array(z.string()).optional() })).default([]),
+      }),
+    ])
+    .default({ mode: "default" }),
   frozenInstructions: z.array(FrozenInstructionItem).default([]),
   sourceRefs: z.array(FrozenSourceRef).default([]),
   sourceScopeIds: z.array(id).default([]),

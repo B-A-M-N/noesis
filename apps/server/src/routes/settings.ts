@@ -124,6 +124,12 @@ export function registerSettingsRoutes(
     } else if (body.scope === "project") {
       const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId);
       if (!project) return notFound(reply, "Project not found for grant scope");
+    } else if (body.scope === "turn") {
+      // §7 Allow-once: scopeId is the ROOT RUN the grant binds to (the
+      // accepted run that will carry the work). It expires when that run
+      // terminates — enforced by expiryRevokeTurnGrants at finalize.
+      const run = repo.runs.getRun(body.scopeId);
+      if (!run) return notFound(reply, "Run not found for turn grant scope");
     }
     const id = newId("grant");
     ctx.db

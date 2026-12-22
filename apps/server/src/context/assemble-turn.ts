@@ -48,6 +48,12 @@ export interface AssembleTurnInput {
   frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
   maxOutputTokens?: number | null;
   userId?: string | null;
+  /** §6 per-turn MCP selection (accepted snapshot): a concise instruction
+   * describing the requested servers is derived from this at assembly. */
+  mcpSelection?: { mode: "default" | "none" | "selected"; servers?: Array<{ serverId: string; name?: string; selectedToolNames?: string[] }> } | null;
+  /** MCP display names resolved at acceptance, keyed by server ID — used
+   * ONLY for the hint text, never as an execution identity. */
+  mcpServerNames?: Record<string, string>;
 }
 
 export interface AssembleTurnResult extends ReturnType<typeof assembleRequest> {
@@ -225,6 +231,21 @@ export function assembleTurnContext(
     systemParts.push("Response detail: Brief. Give a concise, direct answer focusing on the conclusion and key facts without filler.");
   } else if (input.detail === "comprehensive") {
     systemParts.push("Response detail: Comprehensive. Cover the causal chain, supporting evidence, consequential edge cases, tradeoffs, tests, and limitations where material.");
+  }
+
+  // §6 selection hint: the user explicitly picked servers for THIS turn.
+  // Inform the model of the intent and the exact tool set available so it
+  // can choose an appropriate approved tool. Execution identity stays the
+  // accepted tool bindings; the hint is presentation of accepted authority.
+  if (input.mcpSelection?.mode === "selected" && (input.mcpSelection.servers?.length ?? 0) > 0) {
+    const names = input.mcpSelection.servers!.map(
+      (s) => input.mcpServerNames?.[s.serverId] ?? s.name ?? s.serverId,
+    );
+    systemParts.push(
+      `The user explicitly selected these MCP servers for this turn: ${names.join(", ")}. Use their available approved tools when they help fulfill the request; do not attempt to use tools from any other server.`,
+    );
+  } else if (input.mcpSelection?.mode === "none") {
+    systemParts.push("No external MCP tools are available for this turn; answer from the conversation alone.");
   }
 
   // Ancestry walk:

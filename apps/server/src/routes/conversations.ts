@@ -589,7 +589,7 @@ export function registerConversationRoutes(
   app.get("/api/v1/drafts", async (request) => {
     const userId = currentUser(request);
     const rows = ctx.db
-      .prepare("SELECT d.branch_id, d.text, d.attachment_ids_json, d.updated_at FROM drafts d WHERE d.user_id = ?")
+      .prepare("SELECT d.branch_id, d.text, d.attachment_ids_json, d.mcp_selection_json, d.updated_at FROM drafts d WHERE d.user_id = ?")
       .all(userId) as Array<Record<string, unknown>>;
     return {
       drafts: rows.map((r) => {
@@ -600,6 +600,7 @@ export function registerConversationRoutes(
         return {
           ...safe,
           ...(r["attachment_ids_json"] != null ? { attachmentIds: JSON.parse(r["attachment_ids_json"] as string) } : {}),
+          ...(r["mcp_selection_json"] != null ? { mcpSelection: JSON.parse(r["mcp_selection_json"] as string) } : {}),
         };
       }),
     };
@@ -614,8 +615,8 @@ export function registerConversationRoutes(
     // preserves the existing list; an explicit array (including empty, a
     // deliberate removal) replaces it.
     const existingRow = ctx.db
-      .prepare("SELECT attachment_ids_json FROM drafts WHERE user_id = ? AND branch_id = ?")
-      .get(userId, body.branchId) as { attachment_ids_json: string | null } | undefined;
+      .prepare("SELECT attachment_ids_json, mcp_selection_json FROM drafts WHERE user_id = ? AND branch_id = ?")
+      .get(userId, body.branchId) as { attachment_ids_json: string | null; mcp_selection_json: string | null } | undefined;
     // A delayed save must never recreate a draft for a deleted or expired
     // scope: validate the branch's chat is still live in the same transaction
     // that writes the row.
@@ -638,11 +639,19 @@ export function registerConversationRoutes(
         body.attachmentIds === undefined
           ? existingRow?.attachment_ids_json ?? null
           : JSON.stringify(body.attachmentIds);
+      // §10: selection metadata persists with the draft; omitted = keep,
+      // null = explicit clear, object = replace.
+      const keepSelection =
+        body.mcpSelection === undefined
+          ? existingRow?.mcp_selection_json ?? null
+          : body.mcpSelection === null
+            ? null
+            : JSON.stringify(body.mcpSelection);
       ctx.db
         .prepare(
-          "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, updated_at = excluded.updated_at",
+          "INSERT INTO drafts (id, user_id, branch_id, text, attachment_ids_json, mcp_selection_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, branch_id) DO UPDATE SET text = excluded.text, attachment_ids_json = excluded.attachment_ids_json, mcp_selection_json = excluded.mcp_selection_json, updated_at = excluded.updated_at",
         )
-        .run(newId("draft"), userId, body.branchId, body.text, keepIds, now);
+        .run(newId("draft"), userId, body.branchId, body.text, keepIds, keepSelection, now);
     });
     try {
       write();

@@ -46,6 +46,8 @@ interface FrozenTurnInput {
   acceptedTools?: string[] | null;
   /** §R02: accepted grant identities behind each accepted tool. */
   acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null;
+  /** §6 per-turn MCP selection snapshot (history + model hint). */
+  mcpSelection?: { mode: "default" | "none" | "selected"; servers: Array<{ serverId: string; selectedToolNames?: string[] }> };
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
   imageSelections?: Array<{
@@ -332,6 +334,12 @@ export async function executeClaimedRun(
         frozenInstructions: frozen.frozenInstructions as
           | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
           | undefined,
+        mcpSelection: frozen.mcpSelection as
+          | { mode: "default" | "none" | "selected"; servers: Array<{ serverId: string; selectedToolNames?: string[] }> }
+          | undefined,
+        mcpServerNames: Object.fromEntries(
+          deps.mcp.listConfigs().map((c) => [c.id, c.name]),
+        ) as Record<string, string>,
       },
     );
     initialMessages = assembled.messages;
@@ -728,6 +736,7 @@ export async function executeClaimedRun(
               childBinding: binding,
               // Child tools are bounded by the parent's accepted ceiling.
               parentAcceptedTools: acceptedToolCeiling ?? [],
+              parentAcceptedBindings: acceptedBindings ?? [],
             }),
           ),
         );

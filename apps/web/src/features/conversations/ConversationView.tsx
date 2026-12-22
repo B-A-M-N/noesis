@@ -18,7 +18,7 @@ import type { LayoutPrefs } from "../../workspace/layoutPrefs.js";
 import type { PickerFile } from "../../components/FilePicker.js";
 import type { ProjectSummary } from "../../components/Sidebar.js";
 import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
-import type { SubagentActivityItem } from "../../hooks/useRunStream.js";
+import type { SubagentActivityItem, ToolActivityItem } from "../../hooks/useRunStream.js";
 import type { PendingSelectionItem } from "./useTurnActions.js";
 
 export interface ConversationViewProps {
@@ -35,6 +35,7 @@ export interface ConversationViewProps {
   /** Active/last run ID for actionable failure reporting (Copy details). */
   activeRunId: string | null;
   subagentActivity: SubagentActivityItem[];
+  toolActivity: ToolActivityItem[];
   error: ConversationError | null;
   /** Explanation for a real reasoning fallback on the accepted turn (scoped; cleared on navigation). */
   fallbackNotice: { runId: string; explanation: string } | null;
@@ -157,6 +158,7 @@ export function ConversationView({
   runState,
   activeRunId,
   subagentActivity,
+  toolActivity,
   error,
   fallbackNotice,
   sidePanel,
@@ -706,6 +708,29 @@ export function ConversationView({
                     Show {hiddenNewerCount} newer message{hiddenNewerCount === 1 ? "" : "s"}
                   </button>
                 </div>
+              )}
+              {/* §11 MCP execution activity — real tool events only, never
+                  fabricated progress. Grouped, expandable, safe summary. */}
+              {toolActivity.length > 0 && (
+                <details className="activity-panel" open aria-label="MCP tool activity" data-testid="mcp-activity">
+                  <summary>
+                    {toolActivity.some((t) => t.status === "running")
+                      ? `Using MCP tools… (${toolActivity.filter((t) => t.status !== "running").length}/${toolActivity.length} done)`
+                      : `Completed ${toolActivity.length} MCP tool call${toolActivity.length === 1 ? "" : "s"}`}
+                  </summary>
+                  <div className="activity-list">
+                    {toolActivity.map((item) => (
+                      <div key={item.callId} className="activity-item">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
+                          <strong style={{ fontFamily: "var(--mono)" }}>{item.alias}</strong>
+                          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            {item.status === "running" ? "running…" : item.status === "ok" ? `ok · ${item.durationMs ?? 0}ms` : `failed${item.error ? `: ${item.error.slice(0, 120)}` : ""}`}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
               )}
               {subagentActivity.length > 0 && (
                 <details className="activity-panel" open aria-label="Subagent activity">

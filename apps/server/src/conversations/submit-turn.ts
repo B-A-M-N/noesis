@@ -1,6 +1,7 @@
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { defaultBudgetFor } from "@noesis/runtime";
+import { McpSelection } from "@noesis/contracts";
 import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contracts";
 import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
@@ -258,7 +259,19 @@ export function acceptedToolBindings(
   mcp: ServerContext["mcp"],
   chatId: string,
   projectId: string | null,
+  options?: {
+    /** §6 per-turn selection: narrows the accepted set to these servers. */
+    selection?: { mode: "default" | "none" | "selected"; servers?: Array<{ serverId: string; selectedToolNames?: string[] }> } | null;
+    /** §7 Allow-once: grants created at acceptance, bound to this run ID. */
+    runId?: string | null;
+  },
 ): Array<{ grantId: string; scope: string; scopeId: string | null; serverId: string; toolName: string; alias: string }> {
+  const selection = options?.selection ?? null;
+  if (selection?.mode === "none") return [];
+  const selectedServers: Map<string, { serverId: string; selectedToolNames?: string[] }> | null =
+    selection && selection.mode === "selected" && Array.isArray(selection.servers)
+      ? new Map(selection.servers.map((s) => [s.serverId, s]))
+      : null;
   const grants = db
     .prepare(
       `SELECT id, scope, scope_id, subject_id FROM grants
@@ -266,11 +279,24 @@ export function acceptedToolBindings(
          AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
     )
     .all(chatId, projectId ?? "") as Array<{ id: string; scope: string; scope_id: string | null; subject_id: string }>;
+  // §7: the caller creates turn grants BEFORE calling this (it owns the
+  // transaction); a turn grant for this run is picked up here by ID.
+  const turnGrants = options?.runId
+    ? (db
+        .prepare(
+          `SELECT id, scope, scope_id, subject_id FROM grants
+           WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL AND scope = 'turn' AND scope_id = ?`,
+        )
+        .all(options.runId) as Array<{ id: string; scope: string; scope_id: string | null; subject_id: string }>)
+    : [];
   const bindings: Array<{ grantId: string; scope: string; scopeId: string | null; serverId: string; toolName: string; alias: string }> = [];
-  for (const g of grants) {
+  for (const g of [...grants, ...turnGrants]) {
     const config = mcp.listConfigs().find((c) => c.id === g.subject_id);
     if (!config || config.disabled) continue;
+    if (selectedServers && !selectedServers.has(config.id)) continue;
+    const narrowed = selectedServers?.get(config.id)?.selectedToolNames ?? null;
     for (const tool of mcp.approvedTools(config.id)) {
+      if (narrowed && !narrowed.includes(tool.name)) continue;
       bindings.push({
         grantId: g.id,
         scope: g.scope,
@@ -305,6 +331,14 @@ export async function acceptTurn(
     }
     return { outcome: "conflict", message: "Idempotency key reused with a different payload" };
   }
+
+  // §6 per-turn MCP selection: runtime-validated at the trust boundary;
+  // invalid selections are a 422, never silently widened to "default".
+  const selectionParsed = McpSelection.safeParse(body.mcpSelection ?? { mode: "default" });
+  if (!selectionParsed.success) {
+    return { outcome: "unprocessable", message: "Invalid mcpSelection payload" };
+  }
+  const selection = selectionParsed.data;
 
   // Resolve the branch before anything else. An explicit branch wins;
   // otherwise the chat's persisted active branch; otherwise the first.
@@ -689,6 +723,8 @@ export async function acceptTurn(
   // Omitted expectedHeadMessageId = "I accept whatever the current head is"
   // (single-client convenience). Explicit null = "I expect an empty branch".
   const expectedHead = body.expectedHeadMessageId === undefined ? branch.head_message_id : body.expectedHeadMessageId;
+  let frozenPayloadForPatch: Record<string, unknown> = {};
+  if (process.env.NOESIS_DEBUG_TURN_GRANTS) console.error("[dbg] selection", JSON.stringify(selection), "chat", chatId);
   const appended = repo.conversations.submitTurn(
     { owner: repo.owner, runs: repo.runs },
     {
@@ -706,7 +742,7 @@ export async function acceptTurn(
       connectionId,
       modelId,
       budget,
-      frozenInput: buildAcceptedInput({ operation: "turn", payload: {
+      frozenInput: buildAcceptedInput({ operation: "turn", payload: (frozenPayloadForPatch = {
         text: body.text,
         attachmentIds: effectiveAttachmentIds,
         attachmentRefs: effectiveAttachmentRefs,
@@ -740,21 +776,71 @@ export async function acceptTurn(
         // tools. Computed from CURRENT grants here; a later grant can
         // never widen this accepted selection. When liveTools is false
         // (compare/structured entry points), the list is empty by rule.
+        //
+        // §6 mcpSelection narrows the accepted set to explicitly selected
+        // servers; `none` accepts zero external tools; omitted = default
+        // (previous behavior). Selection can never widen authority.
         acceptedTools: (() => {
           const rawLive = (body as { liveTools?: boolean }).liveTools;
           if (rawLive === false) return [];
-          const resolved = resolveTurnTools(
-            { db: ctx.db, mcp: ctx.mcp },
-            { chatId, projectId: chatRow?.project_id ?? null, includeExternalTools: true },
+          if (selection.mode === "none") return [];
+          if (selection.mode !== "selected") {
+            const resolved = resolveTurnTools(
+              { db: ctx.db, mcp: ctx.mcp },
+              { chatId, projectId: chatRow?.project_id ?? null, includeExternalTools: true },
+            );
+            return [...resolved.aliasMap.keys()];
+          }
+          // Selection: enumerate ONLY the selected servers' approved tools,
+          // intersected with grants at dispatch. Namespaced aliases come
+          // from approvedTools; the selection's server list narrows here.
+          const selected = new Set(selection.servers.map((s) => s.serverId));
+          const narrowedNames = new Map(
+            selection.servers.map((s) => [s.serverId, s.selectedToolNames ? new Set(s.selectedToolNames) : null]),
           );
-          return [...resolved.aliasMap.keys()];
+          const out: string[] = [];
+          for (const config of ctx.mcp.listConfigs()) {
+            if (config.disabled || !selected.has(config.id)) continue;
+            for (const tool of ctx.mcp.approvedTools(config.id)) {
+              const narrowed = narrowedNames.get(config.id) ?? null;
+              if (narrowed && !narrowed.has(tool.name)) continue;
+              out.push(tool.namespacedName);
+            }
+          }
+          return out;
         })(),
         // §review round 3 item 2 / §R02: freeze the GRANT IDENTITY behind
         // every accepted tool. Dispatch intersects this with currently
         // active grant IDs; a distinct later grant cannot revive this job.
-        acceptedToolBindings: acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null),
-      } }),
+        // §6: the per-turn selection narrows this set. §7 turn grants for
+        // "allow once" are created inside the acceptance transaction and
+        // bound to the run, so the final binding set is assembled in TWO
+        // steps: pre-run bindings here, and the authoritative recompute in
+        // `finalizeAcceptedTools` below (which sees the created run ID).
+        acceptedToolBindings: acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, {
+          selection,
+          runId: null,
+        }),
+        // §6: structured selection record for history + the model hint.
+        mcpSelection: selection ?? { mode: "default" },
+      }) }),
     },
+    // §7 Allow-once: "allow for this turn" creates a run-bound grant for
+    // selected servers that have no standing chat/project/global grant
+    // covering them; expired at run finalize.
+    turnGrants:
+      selection.mode === "selected"
+        ? selection.servers
+            .filter((s) => {
+              const standing = acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, { selection });
+              if (process.env.NOESIS_DEBUG_TURN_GRANTS) {
+                const rows = ctx.db.prepare("SELECT scope, scope_id, subject_id, revoked_at FROM grants WHERE subject_kind='mcp_server'").all();
+                console.error("[dbg] standing for", s.serverId, JSON.stringify(standing.map((b) => b.serverId)), "allgrants", JSON.stringify(rows));
+              }
+              return !standing.some((b) => b.serverId === s.serverId);
+            })
+            .map((s) => ({ serverId: s.serverId, note: "Allow once (this turn only)" }))
+        : [],
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
     resolution: effortSelection,
     deriveTitle: true,
@@ -779,6 +865,28 @@ export async function acceptTurn(
       message: "Branch head changed; reload and resubmit against the current head",
       details: { expectedHead: expectedHead, actualHead: appended.actualHead },
     };
+  }
+  // §6/§7: the run now exists and its turn grants (if any) are committed.
+  // Rewrite the frozen accepted tools + bindings to the AUTHORITATIVE set
+  // computed with the run ID — the same values the executor will decode.
+  // This runs before any worker claim (the run is still queued) and is
+  // idempotent with the pre-run computation for the default mode.
+  {
+    const runId = appended.run.id;
+    const finalBindings = acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, {
+      selection,
+      runId,
+    });
+    const finalTools = selection.mode === "none" ? [] : [...new Set(finalBindings.map((b) => b.alias))];
+    const patched = buildAcceptedInput({ operation: "turn", payload: {
+      ...frozenPayloadForPatch,
+      acceptedTools: finalTools,
+      acceptedToolBindings: finalBindings,
+      mcpSelection: selection,
+    } });
+    ctx.db
+      .prepare("UPDATE runs SET frozen_input_json = ? WHERE id = ? AND state = 'queued'")
+      .run(JSON.stringify(patched), runId);
   }
   return {
     outcome: "accepted",

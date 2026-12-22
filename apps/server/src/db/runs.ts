@@ -176,6 +176,13 @@ export class RunStore {
           input.cutoffMs,
         );
       if (upd.changes !== 1) return { ok: false as const, reason: "replaced" as const };
+      // §7: the root's turn grants die with the run here too (lease-loss
+      // failure path) — same rule as finalizeRunFenced.
+      this.db
+        .prepare(
+          `UPDATE grants SET revoked_at = ? WHERE subject_kind = 'mcp_server' AND scope = 'turn' AND scope_id = ? AND revoked_at IS NULL`,
+        )
+        .run(new Date(input.nowMs).toISOString(), input.runId);
       // 2. Attempts that were still dispatched under this exact lease become
       // uncertain; never replayed, never re-marked after a receipt.
       this.db
@@ -255,6 +262,12 @@ export class RunStore {
            WHERE run_id = ? AND state = 'dispatched' AND outcome_unknown = 0 AND received_at IS NULL`,
         )
         .run(input.runId);
+      // §7: turn grants die with a lease-expired child run as well.
+      this.db
+        .prepare(
+          `UPDATE grants SET revoked_at = ? WHERE subject_kind = 'mcp_server' AND scope = 'turn' AND scope_id = ? AND revoked_at IS NULL`,
+        )
+        .run(new Date(input.nowMs).toISOString(), input.runId);
       // Child contract: no user-visible message, terminal event only.
       this.appendEventAuto(input.runId, "terminal", { state: "failed", reason: "Lease expired or parent terminated" });
       return { ok: true as const };
@@ -293,6 +306,15 @@ export class RunStore {
         }
       }
       const now = new Date(input.nowMs ?? Date.now()).toISOString();
+      // §7 Allow-once expiry: turn-scoped grants die with their root run —
+      // success, partial, failure or cancellation. One UPDATE inside the
+      // same finalize transaction; a crash before finalize leaves the grant
+      // revocable through Settings (never silently permanent).
+      this.db
+        .prepare(
+          `UPDATE grants SET revoked_at = ? WHERE subject_kind = 'mcp_server' AND scope = 'turn' AND scope_id = ? AND revoked_at IS NULL`,
+        )
+        .run(now, input.runId);
       if (input.onAuthorized) input.onAuthorized();
       if (input.assistantMessageId && input.finalContent !== undefined && input.messageStatus) {
         this.conversations.updateMessageContent(input.assistantMessageId, input.finalContent, input.messageStatus);

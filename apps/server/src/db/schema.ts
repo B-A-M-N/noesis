@@ -984,6 +984,44 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    // §5 mention aliases: a display name is presentation, never execution
+    // identity. Aliases are unique across the (single-owner) server table so
+    // renames never break mentions and same-named servers cannot silently
+    // substitute for each other. Existing rows receive a deterministic
+    // slug; collisions resolve by appending the server ID suffix.
+    version: 21,
+    up: (db) => {
+      db.exec(`ALTER TABLE mcpservers ADD COLUMN mention_alias TEXT`);
+      db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcpservers_alias ON mcpservers(mention_alias) WHERE mention_alias IS NOT NULL`,
+      );
+      type Row = { id: string; name: string; mention_alias: string | null };
+      const rows = db.prepare("SELECT id, name, mention_alias FROM mcpservers").all() as Row[];
+      const RESERVED = new Set(["noesis", "system", "operator", "internal", "mcp"]);
+      const slug = (name: string) =>
+        name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "mcp";
+      const seen = new Set<string>();
+      for (const row of rows) {
+        if (row.mention_alias) {
+          seen.add(row.mention_alias);
+          continue;
+        }
+        let alias = slug(row.name);
+        if (RESERVED.has(alias) || seen.has(alias)) alias = `${alias}-${row.id.replace(/[^a-z0-9]/gi, "").slice(-6)}`;
+        seen.add(alias);
+        db.prepare("UPDATE mcpservers SET mention_alias = ? WHERE id = ?").run(alias, row.id);
+      }
+    },
+  },
+  {
+    // §10: drafts carry the selected MCP chips (branch-bound selection
+    // metadata). NULL = no selection recorded (default behavior).
+    version: 22,
+    up: (db) => {
+      db.exec("ALTER TABLE drafts ADD COLUMN mcp_selection_json TEXT");
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

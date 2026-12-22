@@ -93,6 +93,9 @@ export async function executeSubagentCall(params: {
   childBinding: FrozenChildBinding;
   /** Parent job's accepted tool ceiling; the child can never exceed it. */
   parentAcceptedTools: string[];
+  /** §6/§R02: the parent job's accepted grant identities. Children inherit
+   * them; a fresh grant can never widen inherited authority. */
+  parentAcceptedBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }>;
 }): Promise<SubagentCallResult> {
   const repo = new Repository(params.db);
 
@@ -280,6 +283,11 @@ export async function executeSubagentCall(params: {
             // The child inherits the PARENT job's accepted tool ceiling:
             // a later grant cannot widen the child's authority either.
             acceptedToolNames: params.parentAcceptedTools ?? [],
+            // §6/§R02: the child also inherits the parent's accepted grant
+            // identities — a fresh grant covering the child's chat can never
+            // widen what the parent job accepted.
+            acceptedToolBindings: params.parentAcceptedBindings ?? [],
+            includeExternalTools: params.parentAcceptedTools.length > 0,
             includeDelegation: false,
           },
         )

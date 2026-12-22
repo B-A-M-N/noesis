@@ -75,6 +75,10 @@ export function resolveTurnTools(
             .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>
         ).map((r) => r.subject_id),
       );
+      // §7 Allow-once: a turn grant bound to this job's run also enumerates
+      // its server. The run ID is provided by the acceptance path via
+      // acceptedToolBindings (grant identity included there), so the
+      // resolved set below already covers it; nothing extra here.
       // §R02: when the job carries accepted grant bindings, the offered
       // set is the intersection of accepted identities with CURRENT
       // active grants of the SAME ID. Revoked → gone for this job. A new

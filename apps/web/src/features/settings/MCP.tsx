@@ -1,31 +1,54 @@
+/**
+ * §3 Settings → MCP connection manager: prominent Add MCP button opening a
+ * focused dialog (URL → auth → connect → discover → approve → finish).
+ * Compact per-server cards with expandable tool details; mention alias
+ * editing; enable/disable; remove. The browser never gains launch
+ * authority — stdio selects an operator-installed profile ID only.
+ */
 import { useEffect, useState } from "react";
+import { invalidateMentionCache } from "../../shared/mcpMentionCache.js";
 import { api } from "../../api.js";
 
 export interface MCPTabProps {
   onError: (msg: string | null) => void;
 }
 
+interface McpServerRow {
+  id: string;
+  name: string;
+  transport: string;
+  disabled: boolean;
+  approvedToolNames: string[];
+  discoveredTools: Array<{ name: string; description?: string }>;
+  mentionAlias: string | null;
+  endpoint?: string | null;
+  hasCredential?: boolean;
+  connected?: boolean;
+}
+
 export function MCP({ onError }: MCPTabProps) {
-  const [mcpServers, setMcpServers] = useState<Array<Record<string, unknown>>>([]);
-  const [mcpName, setMcpName] = useState("");
-  const [mcpTransport, setMcpTransport] = useState<"streamable_http" | "stdio">("streamable_http");
-  const [mcpEndpoint, setMcpEndpoint] = useState("");
-  const [mcpProfileId, setMcpProfileId] = useState("");
-  const [mcpBearerToken, setMcpBearerToken] = useState("");
-  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
-  // Operator-installed stdio launch profiles: launch authority belongs to the
-  // operator, so the browser can only pick a profile ID — never name a command.
-  const [mcpProfiles, setMcpProfiles] = useState<Array<{ id: string; command: string }>>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerRow[]>([]);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  // Add-dialog state (§3: URL first, name suggested from hostname).
+  const [dEndpoint, setDEndpoint] = useState("");
+  const [dName, setDName] = useState("");
+  const [dNameTouched, setDNameTouched] = useState(false);
+  const [dAlias, setDAlias] = useState("");
+  const [dAliasTouched, setDAliasTouched] = useState(false);
+  const [dAuth, setDAuth] = useState<"none" | "bearer" | "oauth">("none");
+  const [dBearer, setDBearer] = useState("");
+  const [dProfileId, setDProfileId] = useState("");
+  const [dProfiles, setDProfiles] = useState<Array<{ id: string; command: string }>>([]);
+  const [dBusy, setDBusy] = useState(false);
+  const [dStatus, setDStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
   const loadMcp = async () => {
     try {
       const mcps = await api.listMcpServers();
-      setMcpServers(mcps.servers as Array<Record<string, unknown>>);
-      try {
-        setMcpProfiles((await api.listMcpLaunchProfiles()).profiles);
-      } catch {
-        setMcpProfiles([]);
-      }
+      setMcpServers(mcps.servers as unknown as McpServerRow[]);
+      invalidateMentionCache();
       onError(null);
     } catch (err) {
       onError(String(err));
@@ -34,39 +57,72 @@ export function MCP({ onError }: MCPTabProps) {
 
   useEffect(() => {
     void loadMcp();
+    api
+      .listMcpLaunchProfiles()
+      .then((r) => setDProfiles(r.profiles))
+      .catch(() => setDProfiles([]));
   }, []);
 
-  const addMcp = async () => {
-    if (!mcpName) {
-      onError("MCP server name is required.");
-      return;
-    }
-    if (mcpTransport === "stdio" && !mcpProfileId.trim()) {
-      onError("Select an operator-installed launch profile for stdio servers (no profile available? ask the operator to add one to <NOESIS_DATA_DIR>/mcp-launch-profiles.json).");
-      return;
-    }
+  const suggest = (url: string) => {
     try {
-      onError(null);
+      return new URL(url).hostname.replace(/^www\./, "").split(".")[0] ?? "";
+    } catch {
+      return "";
+    }
+  };
+
+  const openDialog = () => {
+    setDialogOpen(true);
+    setDEndpoint("");
+    setDName("");
+    setDNameTouched(false);
+    setDAlias("");
+    setDAliasTouched(false);
+    setDAuth("none");
+    setDBearer("");
+    setDProfileId("");
+    setDStatus(null);
+  };
+
+  const submitDialog = async () => {
+    setDBusy(true);
+    setDStatus(null);
+    try {
+      const transport = dProfileId ? "stdio" : "streamable_http";
       await api.addMcpServer({
-        name: mcpName,
-        transport: mcpTransport,
-        endpoint: mcpTransport === "streamable_http" ? mcpEndpoint : undefined,
-        bearerToken: mcpTransport === "streamable_http" && mcpBearerToken.trim() ? mcpBearerToken.trim() : undefined,
-        profileId: mcpTransport === "stdio" ? mcpProfileId.trim() : undefined,
+        name: dName.trim() || suggest(dEndpoint) || "MCP server",
+        transport,
+        endpoint: transport === "streamable_http" ? dEndpoint.trim() : undefined,
+        profileId: transport === "stdio" ? dProfileId : undefined,
+        bearerToken: dAuth === "bearer" && dBearer.trim() ? dBearer.trim() : undefined,
         approvedToolNames: [],
+        ...(dAlias.trim() ? { mentionAlias: dAlias.trim().toLowerCase() } : {}),
       });
-      setMcpName("");
-      setMcpEndpoint("");
-      setMcpProfileId("");
-      setMcpBearerToken("");
+      await loadMcp();
+      // Auto-connect: discover immediately so the owner can approve tools.
+      const servers = (await api.listMcpServers()).servers as unknown as McpServerRow[];
+      const created = servers.find((s) => s.endpoint === dEndpoint.trim()) ?? servers[0];
+      if (created && transport === "streamable_http") {
+        try {
+          await api.discoverMcp(created.id);
+          setDStatus({ ok: true, message: `Connected. Discovered tools — approve the ones the model may use.` });
+        } catch (err) {
+          setDStatus({ ok: false, message: `Registered, but discovery failed: ${err instanceof Error ? err.message : String(err)}` });
+        }
+      } else {
+        setDStatus({ ok: true, message: "Registered. Run Discover to enumerate its tools." });
+      }
+      setDialogOpen(false);
       await loadMcp();
     } catch (err) {
-      onError(String(err));
+      setDStatus({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDBusy(false);
     }
   };
 
   const discoverMcpServer = async (id: string) => {
-    setMcpBusyId(id);
+    setBusyId(id);
     onError(null);
     try {
       await api.discoverMcp(id);
@@ -74,28 +130,26 @@ export function MCP({ onError }: MCPTabProps) {
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMcpBusyId(null);
+      setBusyId(null);
     }
   };
 
   const toggleMcpTool = async (serverId: string, currentApproved: string[], toolName: string, approve: boolean) => {
-    setMcpBusyId(serverId);
+    setBusyId(serverId);
     onError(null);
-    const next = approve
-      ? Array.from(new Set([...currentApproved, toolName]))
-      : currentApproved.filter((t) => t !== toolName);
+    const next = approve ? Array.from(new Set([...currentApproved, toolName])) : currentApproved.filter((t) => t !== toolName);
     try {
       await api.updateMcpServer(serverId, { approvedToolNames: next });
       await loadMcp();
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMcpBusyId(null);
+      setBusyId(null);
     }
   };
 
   const toggleMcpDisabled = async (serverId: string, disabled: boolean) => {
-    setMcpBusyId(serverId);
+    setBusyId(serverId);
     onError(null);
     try {
       await api.updateMcpServer(serverId, { disabled });
@@ -103,32 +157,132 @@ export function MCP({ onError }: MCPTabProps) {
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMcpBusyId(null);
+      setBusyId(null);
+    }
+  };
+
+  const renameAlias = async (serverId: string, alias: string | null) => {
+    setBusyId(serverId);
+    onError(null);
+    try {
+      await api.updateMcpServer(serverId, { mentionAlias: alias });
+      await loadMcp();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
     }
   };
 
   return (
     <div>
-      <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
-        MCP servers extend Noesis with external tools. Local stdio servers run on the backend machine.
-        Tools are denied by default until explicitly approved.
-      </p>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 8px" }}>
+          MCP servers extend Noesis with external tools. Mention one in the composer with @ to use it for a turn.
+          Tools are denied by default until explicitly approved.
+        </p>
+        <button className="btn primary" style={{ flexShrink: 0 }} onClick={openDialog} data-testid="add-mcp">
+          ＋ Add MCP
+        </button>
+      </div>
+
+      {dialogOpen && (
+        <div className="permission-dialog" role="dialog" aria-modal="true" aria-label="Add MCP server" style={{ marginBottom: 12 }} data-testid="add-mcp-dialog">
+          <strong>Connect an MCP server</strong>
+          <div className="field">
+            <label htmlFor="mcp-d-endpoint">Server URL (Streamable HTTP)</label>
+            <input
+              id="mcp-d-endpoint"
+              value={dEndpoint}
+              onChange={(e) => {
+                setDEndpoint(e.target.value);
+                if (!dNameTouched) setDName(suggest(e.target.value));
+                if (!dAliasTouched) setDAlias(suggest(e.target.value).toLowerCase().replace(/[^a-z0-9-]/g, "-"));
+              }}
+              placeholder="https://mcp.example.com/mcp"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="mcp-d-name">Display name</label>
+            <input id="mcp-d-name" value={dName} onChange={(e) => { setDName(e.target.value); setDNameTouched(true); }} />
+          </div>
+          <div className="field">
+            <label htmlFor="mcp-d-alias">Mention name (used as @alias)</label>
+            <input id="mcp-d-alias" value={dAlias} onChange={(e) => { setDAlias(e.target.value); setDAliasTouched(true); }} />
+          </div>
+          <div className="field">
+            <label htmlFor="mcp-d-auth">Authentication</label>
+            <select id="mcp-d-auth" value={dAuth} onChange={(e) => setDAuth(e.target.value as typeof dAuth)}>
+              <option value="none">None</option>
+              <option value="bearer">Bearer token</option>
+              <option value="oauth" disabled title="OAuth sign-in is configured per server after registration">
+                OAuth (configure after adding)
+              </option>
+            </select>
+          </div>
+          {dAuth === "bearer" && (
+            <div className="field">
+              <label htmlFor="mcp-d-bearer">Bearer token (write-only, encrypted at rest)</label>
+              <input id="mcp-d-bearer" type="password" value={dBearer} onChange={(e) => setDBearer(e.target.value)} />
+            </div>
+          )}
+          <details>
+            <summary style={{ fontSize: 12, color: "var(--text-muted)", cursor: "pointer" }}>Advanced: local stdio server</summary>
+            <div className="field" style={{ marginTop: 6 }}>
+              <label htmlFor="mcp-d-profile">Operator-installed launch profile</label>
+              <select id="mcp-d-profile" value={dProfileId} onChange={(e) => setDProfileId(e.target.value)}>
+                <option value="">— use a remote URL above —</option>
+                {dProfiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.id} ({p.command})
+                  </option>
+                ))}
+              </select>
+              {dProfiles.length === 0 && (
+                <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  No profiles installed. The operator adds them to <code>&lt;NOESIS_DATA_DIR&gt;/mcp-launch-profiles.json</code>.
+                </p>
+              )}
+            </div>
+          </details>
+          <div className="permission-dialog-actions">
+            <button className="btn primary" disabled={dBusy || (!dProfileId && !dEndpoint.trim())} onClick={() => void submitDialog()}>
+              {dBusy ? "Connecting…" : "Connect"}
+            </button>
+            <button className="btn ghost" disabled={dBusy} onClick={() => setDialogOpen(false)}>
+              Cancel
+            </button>
+          </div>
+          {dStatus && (
+            <div className={dStatus.ok ? "fallback-notice" : "error-banner"} role={dStatus.ok ? "status" : "alert"}>
+              <span>{dStatus.message}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {mcpServers.length === 0 && !dialogOpen && (
+        <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
+          No MCP servers yet. Click ＋ Add MCP to connect one — then type @ in any chat to use it.
+        </p>
+      )}
+
       {mcpServers.map((server) => {
-        const sid = String(server["id"]);
-        const sname = String(server["name"]);
-        const disabled = Boolean(server["disabled"]);
-        const approved = Array.isArray(server["approvedToolNames"]) ? (server["approvedToolNames"] as string[]) : [];
-        const discovered = Array.isArray(server["discoveredTools"])
-          ? (server["discoveredTools"] as Array<{ name: string; description?: string }>)
-          : [];
-        const isBusy = mcpBusyId === sid;
+        const sid = String(server.id);
+        const disabled = Boolean(server.disabled);
+        const approved = Array.isArray(server.approvedToolNames) ? server.approvedToolNames : [];
+        const discovered = Array.isArray(server.discoveredTools) ? server.discoveredTools : [];
+        const isBusy = busyId === sid;
+        const expanded = expandedId === sid;
         return (
-          <div key={sid} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+          <div key={sid} className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12, marginBottom: 8 }} data-testid="mcp-card">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <div>
-                <strong>{sname}</strong>
+              <div style={{ minWidth: 0 }}>
+                <strong>{server.name}</strong>
                 <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>
-                  {String(server["transport"])}{disabled ? " · disabled" : ""}
+                  @{server.mentionAlias ?? sid} · {server.transport}
+                  {disabled ? " · disabled" : server.connected ? " · connected" : ""}
+                  {discovered.length > 0 ? ` · ${approved.length}/${discovered.length} approved` : ""}
                 </span>
               </div>
               <div style={{ display: "flex", gap: 6 }}>
@@ -141,97 +295,58 @@ export function MCP({ onError }: MCPTabProps) {
                 >
                   {isBusy ? "Working…" : discovered.length > 0 ? "Refresh tools" : "Discover"}
                 </button>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  style={{ fontSize: 12, padding: "2px 8px" }}
-                  disabled={isBusy}
-                  onClick={() => void toggleMcpDisabled(sid, !disabled)}
-                >
+                <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => setExpandedId(expanded ? null : sid)}>
+                  {expanded ? "Hide tools" : "Tools & alias"}
+                </button>
+                <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void toggleMcpDisabled(sid, !disabled)}>
                   {disabled ? "Enable" : "Disable"}
                 </button>
               </div>
             </div>
-            {discovered.length > 0 ? (
-              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  Discovered tools ({approved.length}/{discovered.length} approved):
+            {expanded && (
+              <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                <div className="field">
+                  <label htmlFor={`mcp-alias-${sid}`}>Mention name (@alias)</label>
+                  <input
+                    id={`mcp-alias-${sid}`}
+                    defaultValue={server.mentionAlias ?? ""}
+                    onBlur={(e) => {
+                      const next = e.target.value.trim().toLowerCase();
+                      if (next && next !== (server.mentionAlias ?? "")) void renameAlias(sid, next);
+                    }}
+                  />
                 </div>
-                {discovered.map((t) => {
-                  const isApproved = approved.includes(t.name);
-                  return (
-                    <label key={t.name} style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12 }}>
-                      <input
-                        type="checkbox"
-                        aria-label={`Approve tool ${t.name} on ${sname}`}
-                        checked={isApproved}
-                        disabled={isBusy}
-                        onChange={(e) => void toggleMcpTool(sid, approved, t.name, e.target.checked)}
-                      />
-                      <span>
-                        <code>{t.name}</code>
-                        {t.description ? <span style={{ color: "var(--text-muted)" }}> — {t.description}</span> : null}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : (
-              <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-muted)" }}>
-                No tools discovered yet. Click Discover to enumerate tools before approving.
+                {discovered.length > 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 260, overflowY: "auto" }}>
+                    {discovered.map((t) => {
+                      const isApproved = approved.includes(t.name);
+                      return (
+                        <label key={t.name} style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Approve tool ${t.name} on ${server.name}`}
+                            checked={isApproved}
+                            disabled={isBusy}
+                            onChange={(e) => void toggleMcpTool(sid, approved, t.name, e.target.checked)}
+                          />
+                          <span>
+                            <code>{t.name}</code>
+                            {t.description ? <span style={{ color: "var(--text-muted)" }}> — {t.description}</span> : null}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    No tools discovered yet. Click Discover to enumerate tools before approving.
+                  </div>
+                )}
               </div>
             )}
           </div>
         );
       })}
-      <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "16px 0" }} />
-      <div className="field">
-        <label htmlFor="mcp-name">Name</label>
-        <input id="mcp-name" value={mcpName} onChange={(e) => setMcpName(e.target.value)} placeholder="My MCP server" />
-      </div>
-      <div className="field">
-        <label htmlFor="mcp-transport">Transport</label>
-        <select id="mcp-transport" value={mcpTransport} onChange={(e) => setMcpTransport(e.target.value as typeof mcpTransport)}>
-          <option value="streamable_http">Streamable HTTP</option>
-          <option value="stdio">Local stdio</option>
-        </select>
-      </div>
-      {mcpTransport === "streamable_http" ? (
-        <div className="field">
-          <label htmlFor="mcp-endpoint">Endpoint</label>
-          <input id="mcp-endpoint" value={mcpEndpoint} onChange={(e) => setMcpEndpoint(e.target.value)} placeholder="https://mcp.example.com/mcp" />
-        </div>
-      ) : (
-        <div className="field">
-          <label htmlFor="mcp-profile">Launch profile (operator-installed)</label>
-          <select id="mcp-profile" value={mcpProfileId} onChange={(e) => setMcpProfileId(e.target.value)}>
-            <option value="">— select a profile —</option>
-            {mcpProfiles.map((p) => (
-              <option key={p.id} value={p.id}>{p.id} ({p.command})</option>
-            ))}
-          </select>
-        </div>
-      )}
-      <details style={{ marginBottom: 10 }}>
-        <summary style={{ fontSize: 12, color: "var(--text-muted)", cursor: "pointer" }}>Advanced options</summary>
-        {mcpTransport === "streamable_http" ? (
-          <div className="field" style={{ marginTop: 6 }}>
-            <label htmlFor="mcp-bearer">Bearer token (write-only, encrypted at rest)</label>
-            <input
-              id="mcp-bearer"
-              type="password"
-              value={mcpBearerToken}
-              onChange={(e) => setMcpBearerToken(e.target.value)}
-              placeholder="Optional bearer token"
-            />
-          </div>
-        ) : (
-          <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 6 }}>
-            stdio launch details (command, arguments, environment) are defined by the operator in <code>&lt;NOESIS_DATA_DIR&gt;/mcp-launch-profiles.json</code>; the browser only selects a profile.
-          </p>
-        )}
-      </details>
-      <button className="btn primary" onClick={() => void addMcp()}>Add MCP server</button>
     </div>
   );
 }

@@ -112,26 +112,33 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // explicit scope via `invocation`; the model path passes the run context.
   mcp.authorizeCall = ({ serverId, runId }) => {
     // Scope-aware grant check (§D): a positive CURRENT grant for this exact
-    // server within the RUN's scope — global, the run's chat, or the run's
-    // project. A chat-scoped revocation must not be masked by another
-    // chat's still-active grant.
+    // server within the RUN's scope — global, the run's chat, the run's
+    // project, or a turn grant bound to THIS root run (§7 Allow-once). A
+    // chat-scoped revocation must not be masked by another chat's
+    // still-active grant; a turn grant never outlives its run (revoked at
+    // finalize inside the same transaction as the terminal event).
     const run = runId
-      ? db.prepare("SELECT chat_id FROM runs WHERE id = ?").get(runId) as { chat_id: string } | undefined
+      ? db.prepare("SELECT chat_id, parent_run_id FROM runs WHERE id = ?").get(runId) as { chat_id: string; parent_run_id: string | null } | undefined
       : undefined;
     const chatId = run?.chat_id ?? null;
     const projectId = chatId
       ? (db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined)?.project_id ?? null
       : null;
+    // A child's turn grant is the parent's: resolve to the root run ID.
+    const rootRunId = run?.parent_run_id
+      ? (db.prepare("SELECT parent_run_id FROM runs WHERE id = ?").get(run.parent_run_id) as { parent_run_id: string | null } | undefined)?.parent_run_id ?? run.parent_run_id
+      : runId;
     const row = db
       .prepare(
         `SELECT 1 FROM grants
          WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
            AND (scope = 'global'
                 OR (scope = 'chat' AND scope_id = ?)
-                OR (scope = 'project' AND scope_id = ?))
+                OR (scope = 'project' AND scope_id = ?)
+                OR (scope = 'turn' AND scope_id = ?))
          LIMIT 1`,
       )
-      .get(serverId, chatId ?? "", projectId ?? "");
+      .get(serverId, chatId ?? "", projectId ?? "", rootRunId ?? "");
     return row != null;
   };
   // Hydrate persisted MCP server configs and discovery snapshots across restarts.

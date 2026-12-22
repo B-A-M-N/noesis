@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { api, ApiError, toConversationError } from "./api.js";
 import type { ConversationError } from "./shared/types.js";
 import type { Chat, Message } from "@noesis/contracts";
-import { useRunStream, type SubagentActivityItem } from "./hooks/useRunStream.js";
+import { useRunStream, type SubagentActivityItem, type ToolActivityItem } from "./hooks/useRunStream.js";
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
 import { useSession } from "./hooks/useSession.js";
@@ -54,6 +54,7 @@ interface AppState {
   runState: string;
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
+  toolActivity: ToolActivityItem[];
   error: ConversationError | null;
   fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
@@ -93,6 +94,7 @@ export default function App() {
     runState: "idle",
     runStateVersion: 0,
     subagentActivity: [],
+    toolActivity: [],
     error: null,
     fallbackNotice: null,
     showSettings: false,
@@ -352,6 +354,7 @@ export default function App() {
           runState: res.activeRun ? "running" : "idle",
           runStateVersion: res.activeRun?.stateVersion ?? 0,
           subagentActivity: [],
+    toolActivity: [],
           error: null,
           fallbackNotice: null,
           sidebarOpen: false,
@@ -613,6 +616,7 @@ export default function App() {
       activeRunId: null,
       runState: "idle",
       subagentActivity: [],
+    toolActivity: [],
     }));
   }, [clearPickedSources, nav, streamCleanup]);
 
@@ -786,6 +790,7 @@ export default function App() {
         streamingText={state.streamingText}
         runState={state.runState}
         subagentActivity={state.subagentActivity}
+        toolActivity={state.toolActivity}
         error={state.error}
         fallbackNotice={state.fallbackNotice}
         sidePanel={state.sidePanel}

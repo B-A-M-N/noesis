@@ -14,6 +14,17 @@ export interface SubagentActivityItem {
   usage?: { inputTokens: number; outputTokens: number } | null;
 }
 
+/** §11 MCP execution activity — from REAL tool.started/tool.finished events. */
+export interface ToolActivityItem {
+  callId: string;
+  alias: string;
+  serverId: string | null;
+  status: "running" | "ok" | "failed";
+  startedAt: number;
+  durationMs?: number;
+  error?: string | null;
+}
+
 export interface RunStreamSlice {
   streamingMessageId: string | null;
   streamingText: string;
@@ -21,6 +32,7 @@ export interface RunStreamSlice {
   runState: string;
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
+  toolActivity: ToolActivityItem[];
 }
 
 export interface RunStreamOptions {
@@ -68,6 +80,7 @@ export function useRunStream(options: RunStreamOptions) {
         runState: "running",
         runStateVersion: stateVersion,
         subagentActivity: [],
+        toolActivity: [],
       }));
       optionsRef.current.setMessages((messages) =>
         messages.some((m) => m.id === messageId)
@@ -108,6 +121,48 @@ export function useRunStream(options: RunStreamOptions) {
                 runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0),
               }));
               break;
+            case "tool.started": {
+              const ev = event as { callId: string; tool: string; serverId?: string | null };
+              patch((s) => {
+                if (s.toolActivity.some((t) => t.callId === ev.callId)) return s;
+                return {
+                  ...s,
+                  toolActivity: [
+                    ...s.toolActivity,
+                    { callId: ev.callId, alias: ev.tool, serverId: ev.serverId ?? null, status: "running", startedAt: Date.now() },
+                  ],
+                };
+              });
+              break;
+            }
+            case "tool.finished": {
+              const ev = event as { callId: string; ok: boolean; durationMs: number; error?: string | null };
+              patch((s) => {
+                const idx = s.toolActivity.findIndex((t) => t.callId === ev.callId);
+                if (idx === -1) {
+                  // Reload/reconnect mid-run: reconstruct from the finished event alone.
+                  return {
+                    ...s,
+                    toolActivity: [
+                      ...s.toolActivity,
+                      {
+                        callId: ev.callId,
+                        alias: ev.callId,
+                        serverId: null,
+                        status: ev.ok ? "ok" : "failed",
+                        startedAt: Date.now() - ev.durationMs,
+                        durationMs: ev.durationMs,
+                        error: ev.error ?? null,
+                      },
+                    ],
+                  };
+                }
+                const next = [...s.toolActivity];
+                next[idx] = { ...next[idx]!, status: ev.ok ? "ok" : "failed", durationMs: ev.durationMs, error: ev.error ?? null };
+                return { ...s, toolActivity: next };
+              });
+              break;
+            }
             case "subagent.started": {
               const ev = event as { callId: string; objective: string; modelId?: string | null };
               patch((s) => {

@@ -168,16 +168,24 @@ export const api = {
   },
   // attachmentIds === undefined (unresolved map) travels as an omitted
   // field: the server keeps stored IDs instead of wiping them (check 12).
-  saveDraft: (branchId: string, text: string, attachmentIds?: string[]) =>
+  saveDraft: (branchId: string, text: string, attachmentIds?: string[], mcpSelection?: unknown) =>
     request<{ ok: boolean }>("/drafts", {
       method: "PUT",
-      body: JSON.stringify({ branchId, text, ...(attachmentIds === undefined ? {} : { attachmentIds }) }),
+      body: JSON.stringify({
+        branchId,
+        text,
+        ...(attachmentIds === undefined ? {} : { attachmentIds }),
+        // §10: an explicit selection (even {mode:"none"}-like empties from
+        // the composer) travels; undefined keeps the stored one.
+        ...(mcpSelection === undefined ? {} : { mcpSelection }),
+      }),
     }),
   getAttachmentMeta: (id: string) =>
     request<{ id: string; filename: string; mimeType: string | null; byteSize: number }>(
       `/attachments/${encodeURIComponent(id)}`,
     ),
-  listDrafts: () => request<{ drafts: Array<{ branch_id: string; text: string; attachmentIds?: string[] }> }>("/drafts"),
+  listDrafts: () =>
+    request<{ drafts: Array<{ branch_id: string; text: string; attachmentIds?: string[]; mcpSelection?: unknown }> }>("/drafts"),
   getChat: async (idOrPath: string): Promise<ChatDetailResponse> => {
     const res = await request<ChatDetailResponse>(`/chats/${idOrPath.includes("?") ? idOrPath : encodeURIComponent(idOrPath)}`);
     return { ...res, chat: normalizeChat(res.chat) };
@@ -353,9 +361,29 @@ export const api = {
 
   listMcpServers: () => request<{ servers: Array<Record<string, unknown>> }>("/mcp/servers"),
   listMcpLaunchProfiles: () => request<{ profiles: Array<{ id: string; command: string }> }>("/mcp/launch-profiles"),
+  // §4 mention catalog: sanitized display data for the composer picker.
+  listMcpMentions: () =>
+    request<{
+      mentions: Array<{
+        serverId: string;
+        name: string;
+        alias: string;
+        toolCount: number;
+        approvedCount: number;
+        approvedToolNames: string[];
+        connected: boolean;
+        disabled: boolean;
+        needsGrantHint: boolean;
+      }>;
+    }>("/mcp/mentions"),
+  // §7 grants (incl. one-turn): listing + creation + revocation.
+  listGrants: () => request<{ grants: Array<Record<string, unknown>> }>("/grants"),
+  createGrant: (body: { subjectKind: "mcp_server"; subjectId: string; scope: "chat" | "project" | "global" | "turn"; scopeId: string; note?: string }) =>
+    request<{ grant: { id: string } }>("/grants", { method: "POST", body: JSON.stringify(body) }),
+  revokeGrant: (id: string) => request<{ ok: boolean }>(`/grants/${encodeURIComponent(id)}`, { method: "DELETE" }),
   addMcpServer: (body: Record<string, unknown>) => request<{ server: Record<string, unknown> }>("/mcp/servers", { method: "POST", body: JSON.stringify(body) }),
   discoverMcp: (id: string) => request<{ discovery: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}/discover`, { method: "POST" }),
-  updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean }) =>
+  updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean; mentionAlias?: string | null }) =>
     request<{ server: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
