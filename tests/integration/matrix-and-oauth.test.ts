@@ -365,6 +365,7 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
       const chatId = ((await chatRes.json()) as { chat: { id: string } }).chat.id;
 
       expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: true } }) })).status).toBe(200);
+      requestIndex = 0;
       script = (idx) => {
         if (idx === 0) return { toolCalls: [{ id: "call_r", name: "noesis_spawn_investigation", args: { task: "Child job" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
         const sys = JSON.stringify((bodies[idx]?.["messages"] as Array<{ role?: string }>)?.filter((m) => m.role === "system") ?? []);
@@ -402,6 +403,8 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
       void run;
       // The accepted child revision can no longer be current: zero requests
       // may reach the replacement endpoint.
+      const fz = JSON.parse((handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id=?").get(runId) as { frozen_input_json: string }).frozen_input_json) as { subagents?: { childBindings?: Array<Record<string, unknown>>; enabled?: boolean } };
+      const evs = handles.db.prepare("SELECT type FROM events WHERE run_id=? ORDER BY seq").all(runId) as Array<{ type: string }>;
       expect(replacementRequests, "live revision substitution would dispatch to the replacement").toBe(0);
     } finally {
       script = null;
