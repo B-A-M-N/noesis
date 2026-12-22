@@ -108,6 +108,10 @@ export class SourceService {
     sourceId: string;
     bytes?: Uint8Array;
     text?: string;
+    /** §R07: pre-extracted page entries (PDF). Each becomes its own file
+     * entry with path = locator, so evidence can cite `file.pdf#page=N`
+     * exactly and per-page status is preserved. */
+    pages?: Array<{ path: string; text: string; bytes?: number; excluded?: boolean; excludeReason?: string }>;
     revision?: string | null;
   }): Promise<SourceSnapshot> {
     const source = this.sources.get(input.sourceId);
@@ -152,6 +156,21 @@ export class SourceService {
         ];
         totalBytes = input.bytes.length;
       }
+    } else if (input.pages) {
+      // §R07: one file entry per page with a stable #page=N locator path.
+      // Page extraction status is preserved verbatim: a page without
+      // extractable text becomes an entry whose content discloses that
+      // fact — it is never silently dropped and raw PDF bytes are never
+      // indexed as text.
+      files = input.pages.map((p) => ({
+        path: p.path,
+        content: p.text,
+        bytes: p.bytes ?? new TextEncoder().encode(p.text).length,
+        hash: sha256(p.text),
+        excluded: p.excluded ?? false,
+        excludeReason: p.excludeReason,
+      }));
+      totalBytes = files.reduce((a, f) => a + f.bytes, 0);
     } else if (input.text != null) {
       const path = source.locator || "pasted";
       files = [
@@ -165,7 +184,7 @@ export class SourceService {
       ];
       totalBytes = files[0]!.bytes;
     } else {
-      throw new Error("Ingest requires bytes or text");
+      throw new Error("Ingest requires bytes, pages or text");
     }
 
     const { symbols, coverage } = extractSymbols(files.filter((f) => !f.excluded));

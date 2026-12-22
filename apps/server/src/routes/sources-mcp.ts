@@ -4,6 +4,7 @@ import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { persistSource, persistSnapshot, listScopedSources } from "../db/source-store.js";
 import { decodeAndValidateImage, MAX_IMAGE_BYTES } from "../storage/images.js";
+import { extractPdfPages, looksLikePdf, type PdfExtractionResult } from "@noesis/sources";
 import { validate, badRequest, notFound, unprocessable } from "./http.js";
 
 function currentUser(request: FastifyRequest): string {
@@ -165,29 +166,50 @@ export function registerSourcesAndMcpRoutes(
       });
     }
 
-    // PDF detection by signature AND name (§C): raw PDF bytes must never be
-    // indexed as UTF-8 text — the model would receive binary noise as
-    // "evidence" and search would match it. Bounded extraction with page
-    // provenance is not implemented yet, so PDFs are refused with an
-    // explicit, actionable reason instead of a silently wrong ingestion.
-    const isPdf =
-      (bytes.length >= 5 && String(bytes.slice(0, 5)) === "%PDF-") || /\.pdf$/i.test(filename);
+    // §R07: PDFs are ingested through bounded, page-aware extraction
+    // (packages/sources/pdf.ts). Each page becomes a distinct file entry
+    // with a stable `#page=N` locator and explicit per-page status.
+    // Encrypted, malformed, oversized and scanned pages are disclosed —
+    // raw PDF bytes are NEVER indexed as UTF-8 text.
+    const isPdf = looksLikePdf(bytes, filename);
+    let pdfExtraction: PdfExtractionResult | null = null;
     if (isPdf) {
-      return unprocessable(
-        reply,
-        "PDF files are not supported for indexing yet: text extraction with page references is not implemented. Convert the document to plain text or Markdown before uploading.",
-      );
+      pdfExtraction = await extractPdfPages(bytes, filename);
+      if (pdfExtraction.status === "malformed") {
+        return unprocessable(reply, `PDF could not be parsed: ${pdfExtraction.issues[0] ?? "unknown parser error"}`);
+      }
+      if (pdfExtraction.status === "encrypted") {
+        return unprocessable(reply, "PDF is encrypted: provide a decrypted copy. No extraction was attempted.");
+      }
+      if (pdfExtraction.status === "oversized") {
+        return unprocessable(reply, `PDF exceeds the extraction size limit: ${pdfExtraction.issues[0] ?? ""}`);
+      }
     }
     const record = sources.createSource({
       chatId: uploadChatId,
       projectId: uploadChat?.project_id ?? null,
       title: filename,
-      kind: filename.endsWith(".zip") ? "zip" : "text",
+      kind: isPdf ? "pdf" : filename.endsWith(".zip") ? "zip" : "text",
       origin: "upload",
       locator: filename,
     });
     persistSource(ctx.db, record);
-    const snapshot = await sources.ingest({ sourceId: record.id, bytes });
+    // §R07: PDFs ingest as ONE FILE ENTRY PER PAGE, path = `<filename>#page=N`.
+    // Evidence can then cite the exact page locator (the validator's
+    // exact-path rule resolves it), previews and search keep page
+    // provenance, and pages without extractable text disclose that fact
+    // explicitly. Raw PDF bytes are never indexed as UTF-8 text.
+    const snapshot = isPdf && pdfExtraction
+      ? await sources.ingest({
+          sourceId: record.id,
+          pages: pdfExtraction.pages.map((p) => ({
+            path: p.locator,
+            text: p.status === "ok"
+              ? p.text
+              : `[no extractable text on this page${p.error ? `: ${p.error}` : ""}]`,
+          })),
+        })
+      : await sources.ingest({ sourceId: record.id, bytes });
     persistSnapshot(ctx.db, ctx.blobs, snapshot);
 
     const attachmentId = newId("att");

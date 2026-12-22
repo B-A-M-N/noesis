@@ -5,5 +5,7 @@ export type { McpServerConfig, McpToolDescriptor, McpToolResult, McpDiscovery } 
 export { importZip, looksLikeZip, validateRelativePath, isExcludedPath, MAX_UPLOAD_BYTES, MAX_EXPANDED_BYTES, MAX_FILES } from "./zip.js";
 export type { SnapshotResult, ImportedFile, ImportIssue } from "./zip.js";
 export { literalSearch, pathSearch, extractSymbols, readLines } from "./search.js";
+export { extractPdfPages, extractPdfPageRange, looksLikePdf, MAX_PDF_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TOTAL_CHARS } from "./pdf.js";
+export type { PdfPageExtraction, PdfExtractionResult } from "./pdf.js";
 export type { SearchHit, SymbolInfo } from "./search.js";
 export { sha256, newId, nowIso, estimateTokens } from "./util.js";
