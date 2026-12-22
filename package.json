@@ -27,7 +27,8 @@
     "restore": "node --import tsx apps/server/src/cli/restore.ts",
     "verify:refactor": "node scripts/verify-refactor.mjs",
     "bench:history": "node --import tsx scripts/bench-history.ts",
-    "d1:history-chain": "node scripts/d1-history-chain.mjs"
+    "d1:history-chain": "node scripts/d1-history-chain.mjs",
+    "d8:startup-proof": "node scripts/d8-startup-proof.mjs"
   },
   "devDependencies": {
     "@noesis/contracts": "workspace:*",
