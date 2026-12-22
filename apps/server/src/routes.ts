@@ -13,6 +13,7 @@ import { registerConnectionRoutes } from "./routes/connections.js";
 import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
 import { registerMcpRoutes } from "./routes/mcp-servers.js";
 import { registerDocumentRoutes } from "./routes/documents.js";
+import { registerDecisionRoutes } from "./routes/decisions.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
 import { registerImageRoutes } from "./routes/images.js";
 export { toMessageDTO, type RawMessageRow } from "./routes/message-dto.js";
@@ -60,6 +61,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerSourcesAndMcpRoutes(app, ctx);
   registerMcpRoutes(app, ctx);
   registerDocumentRoutes(app, ctx);
+  registerDecisionRoutes(app, ctx, currentUser);
   registerProjectAndMemoryRoutes(app, ctx, repo);
   registerImageRoutes(app, ctx, repo, currentUser);
 }
