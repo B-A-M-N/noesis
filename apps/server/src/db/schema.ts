@@ -951,6 +951,39 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    // §R06 durable run control: one checkpoint row per pausable run. Holds
+    // the resume cursor (next stage index), the active-time budget already
+    // consumed, the accepted-intent version the checkpoint belongs to, and
+    // the steering command sequence (exactly-once application, dedup by
+    // command ID). Written under the lease at a safe stage boundary before
+    // the lease is released; revalidated on resume.
+    version: 20,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS run_control (
+          run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+          paused INTEGER NOT NULL DEFAULT 0,
+          next_stage_index INTEGER NOT NULL DEFAULT 0,
+          active_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+          command_seq INTEGER NOT NULL DEFAULT 0,
+          accepted_version TEXT,
+          checkpoint_json TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_commands (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL,
+          action TEXT NOT NULL,
+          payload_json TEXT,
+          applied INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_commands_run ON run_commands(run_id, seq);
+      `);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

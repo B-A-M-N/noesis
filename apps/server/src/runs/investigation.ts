@@ -121,7 +121,9 @@ export interface RunInvestigationParams {
  * - Enforces explicit output caps, detail guidance, head+tail truncation accounting,
  *   unambiguous file/excerpt attribution, coverage-gap disclosure, and fenced document publication.
  */
-export async function runInvestigation(params: RunInvestigationParams): Promise<void> {
+export async function runInvestigation(
+  params: RunInvestigationParams,
+): Promise<{ state?: "paused"; stopReason?: string; partial?: boolean } | undefined> {
   const {
     db, sources, blobs, mcp, runId, chatId, branchId, assistantMessageId,
     userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease,
@@ -129,7 +131,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const hasDeadline = params.hasDeadline === true;
   const repo = new Repository(db);
   const runRow = repo.runs.getRun(runId);
-  if (!runRow) return;
+  if (!runRow) return undefined;
 
   const budget = JSON.parse(runRow.budget_json) as { maxModelCalls: number; maxToolReads: number; maxWallClockMs: number };
   const startedAt = Date.now();
@@ -391,11 +393,63 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
     }
   }
 
-  for (const stage of stages) {
+  // §R06: durable pause + steering. Checkpoint state (next stage index,
+  // consumed budget, active elapsed ms) is written under the lease at the
+  // safe boundary BEFORE any pause release; resume revalidates through the
+  // normal claim path and continues from next_stage_index.
+  const runControl = {
+    read: () => db.prepare("SELECT * FROM run_control WHERE run_id = ?").get(runId) as
+      | { paused: number; next_stage_index: number; active_elapsed_ms: number; command_seq: number; checkpoint_json: string | null }
+      | undefined,
+    checkpoint: (nextStage: number, activeMs: number) => {
+      const consumedNow = JSON.parse(repo.runs.getRun(runId)?.consumed_json ?? "{}") as { modelCalls?: number };
+      db.prepare(
+        `INSERT INTO run_control (run_id, paused, next_stage_index, active_elapsed_ms, command_seq, checkpoint_json, updated_at)
+         VALUES (?, 1, ?, ?, 0, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET paused = 1, next_stage_index = excluded.next_stage_index,
+           active_elapsed_ms = excluded.active_elapsed_ms, checkpoint_json = excluded.checkpoint_json, updated_at = excluded.updated_at`,
+      ).run(
+        runId,
+        nextStage,
+        activeMs,
+        JSON.stringify({ consumedModelCalls: consumedNow.modelCalls ?? 0, stagesCompleted: nextStage }),
+        new Date().toISOString(),
+      );
+    },
+  };
+  const startIndex = runControl.read()?.next_stage_index ?? 0;
+  for (let stageIdx = startIndex; stageIdx < stages.length; stageIdx++) {
+    const stage = stages[stageIdx]!;
     const current = repo.runs.getRun(runId);
     if (!current || current.state === "cancelled" || signal.aborted) {
       stopReason = "cancelled";
       break;
+    }
+    // Pause honored ONLY at this safe boundary: no in-flight request exists,
+    // the previous stage's outputs are durable. Checkpoint first, then flip
+    // the run to paused so the UI and the worker stop scheduling.
+    if (runControl.read()?.paused) {
+      runControl.checkpoint(stageIdx, Date.now() - startedAt);
+      db.prepare(
+        `UPDATE runs SET state = 'paused', state_version = state_version + 1, error = NULL,
+         lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state IN ('running','queued')`,
+      ).run(runId);
+      // The lease is released HERE so the resumed (queued) run is claimable
+      // immediately; no further dispatch happens from this executor.
+      return { state: "paused", stopReason: "paused at a safe stage boundary; resume continues from its checkpoint", partial: false };
+    }
+    // Steering: apply every pending command exactly once at the next eligible
+    // stage. Applied commands are marked; a duplicate command ID cannot be
+    // inserted twice (PK), so replay is deduplicated at the route.
+    {
+      const pending = db
+        .prepare("SELECT id, payload_json FROM run_commands WHERE run_id = ? AND applied = 0 ORDER BY seq")
+        .all(runId) as Array<{ id: string; payload_json: string }>;
+      for (const cmd of pending) {
+        const steerText = (JSON.parse(cmd.payload_json) as { text: string }).text;
+        standingInstructions.push(`steering (${cmd.id}): ${steerText}`);
+        db.prepare("UPDATE run_commands SET applied = 1 WHERE id = ?").run(cmd.id);
+      }
     }
     const connRejection = connectionUsable();
     if (connRejection) {
@@ -488,7 +542,7 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
       resourceDeps,
     });
 
-    if (result.leaseLost) return;
+    if (result.leaseLost) return undefined;
 
     // Rejected provider tool calls are a safe, bounded limitation to record:
     // the stage cannot treat them as evidence and the run keeps partial state.

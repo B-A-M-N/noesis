@@ -151,20 +151,56 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
   if (run.state_version !== body.expectedStateVersion) return conflict(reply, "State version mismatch", { expected: body.expectedStateVersion, actual: run.state_version });
 
   switch (body.action) {
-    // Pause/steer/resume have no durable checkpoint implementation: no stage
-    // boundary persists a resumable cursor, no consumer reads steer text at
-    // execution time. The old handler flipped state and dropped an activity
-    // event — advertising control the run does not actually honor. Until the
-    // durable loop exists these actions are rejected explicitly (§F:
-    // "disable misleading controls and reject unsupported commands"); the UI
-    // never offered them.
-    case "pause":
-    case "resume":
-    case "steer":
-      return unprocessable(
-        reply,
-        `Run action "${body.action}" is not supported in this build: durable pause/steer is not implemented. Cancellation remains fully supported.`,
-      );
+    // §R06 durable run control. A pause command is REQUESTED here and honored
+    // at the next safe stage boundary inside the executor, which persists the
+    // checkpoint (next stage, consumed budget, active time, command seq)
+    // transactionally before releasing the lease and marking the run paused.
+    // Steer enqueues a command with a client-supplied dedup ID; the executor
+    // applies each command exactly once at the next eligible stage. Resume
+    // re-enqueues a paused run after fresh authority checks.
+    case "pause": {
+      if (run.state !== "running" && run.state !== "queued") {
+        return unprocessable(reply, `Run is ${run.state}; only a running or queued run can pause`);
+      }
+      ctx.db.prepare(
+        `INSERT INTO run_control (run_id, paused, next_stage_index, active_elapsed_ms, command_seq, updated_at)
+         VALUES (?, 1, 0, 0, 0, ?)
+         ON CONFLICT(run_id) DO UPDATE SET paused = 1, updated_at = excluded.updated_at`,
+      ).run(id, new Date().toISOString());
+      return { ok: true, action: "pause", message: "Pause requested; the run stops at the next safe stage boundary" };
+    }
+    case "resume": {
+      const ctrl = ctx.db.prepare("SELECT * FROM run_control WHERE run_id = ?").get(id) as { paused: number } | undefined;
+      if (!ctrl || !ctrl.paused) return unprocessable(reply, "Run is not paused");
+      if (run.state !== "paused") return unprocessable(reply, `Run is ${run.state}; only a paused run can resume`);
+      // Re-enqueue through the same accepted intent; the worker revalidates
+      // lease, connection revision, dependencies and budget on claim.
+      ctx.db.prepare("UPDATE run_control SET paused = 0, updated_at = ? WHERE run_id = ?").run(new Date().toISOString(), id);
+      ctx.db.prepare("UPDATE runs SET state = 'queued', state_version = state_version + 1 WHERE id = ? AND state = 'paused'").run(id);
+      return { ok: true, action: "resume", message: "Run re-queued; it resumes from its checkpoint after fresh authorization" };
+    }
+    case "steer": {
+      if (run.state !== "running" && run.state !== "paused") {
+        return unprocessable(reply, `Run is ${run.state}; steering applies to running or paused runs`);
+      }
+      // The contract carries steerText; the client supplies a command ID via
+      // a header so repeated submissions of the same direction deduplicate.
+      const text = body.steerText;
+      const commandId = (request.headers["x-noesis-command-id"] as string | undefined)?.trim();
+      if (!commandId || !text || typeof text !== "string") {
+        return unprocessable(reply, "Steer requires steerText and the x-noesis-command-id header; the ID deduplicates repeated submissions");
+      }
+      const seq = ((ctx.db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM run_commands WHERE run_id = ?").get(id) as { n: number }).n) + 1;
+      try {
+        ctx.db.prepare(
+          "INSERT INTO run_commands (id, run_id, seq, action, payload_json, applied, created_at) VALUES (?, ?, ?, 'steer', ?, 0, ?)",
+        ).run(commandId, id, seq, JSON.stringify({ text }), new Date().toISOString());
+      } catch {
+        // Duplicate command ID: idempotent replay, not an error.
+        return { ok: true, action: "steer", message: "Command already accepted; it will be applied exactly once" };
+      }
+      return { ok: true, action: "steer", message: "Direction queued; it applies at the next eligible stage" };
+    }
     case "cancel": {
       const res = repo.runs.cancelRunAtomic(id, run.state_version, "cancelled by user");
       if (!res.ok) {

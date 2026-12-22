@@ -70,6 +70,20 @@ export function renderInvestigationAnswer(
         /* keep comparison only */
       }
     }
+  } else if (parts.synthesisRaw) {
+    // §R06/§G honesty fix: an investigate run whose comparison stage did
+    // not verify must still render the synthesis ANSWER. The old branch
+    // gated the answer on comparison succeeding, so a valid synthesis was
+    // replaced by "No supported answer could be produced" even when the
+    // model produced one. Coverage limitations below still disclose the
+    // unverified stages.
+    try {
+      const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
+      if (synth.answer) lines.push(synth.answer, "");
+      else lines.push(parts.synthesisRaw, "");
+    } catch {
+      lines.push(parts.synthesisRaw, "");
+    }
   }
   if (parts.evidencePackets.length > 0) {
     lines.push(

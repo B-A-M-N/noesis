@@ -247,6 +247,9 @@ export async function executeClaimedRun(
       acceptedConnectionRevision: acceptedRevision,
       lease,
     });
+    // §R06: a paused run leaves NO terminal publication — the durable
+    // checkpoint row is the state of record; the run is 'paused' and the
+    // worker will not reschedule it until resume re-queues it.
     return;
   }
 
