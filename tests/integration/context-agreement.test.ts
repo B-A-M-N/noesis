@@ -260,19 +260,45 @@ describe("P0 context: preview agrees with every execution mode", () => {
       body: JSON.stringify({ modelIds: ["ctx-model"], defaultModelId: "ctx-model" }),
     }))) as { models: Array<{ id: string }> };
     const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "ctx-invented", projectId: project.project.id }) }))) as { chat: { id: string } };
-    // Override the synthesis payload for this turn only.
-    const originalSynth = { ...SYNTH };
-    const stageSequencesWrite = stageSequences.write;
-    const synthIndex = stageSequencesWrite.findIndex((st) => (st as { answer?: string }).answer !== undefined || "strongestSupport" in st);
-    const savedSynth = JSON.stringify(stageSequencesWrite[synthIndex]);
-    stageSequencesWrite[synthIndex] = { ...SYNTH, supportedByEvidence: ["ev_invented_ctx"] };
+    // Upload a real scoped source; the evidence stage proposes it and one
+    // REAL packet exists at synthesis. The synthesis maps ONLY an invented
+    // ID. Legit behavior: the invented ID is filtered — the run settles
+    // partial AND the document still publishes (no fabricated claim edge).
+    // A mutant that loans citations (or suppresses the partial marking)
+    // would either publish a claim edge for the invented ID or withhold the
+    // document when the lookup throws.
+    const srcRes = await api("/api/v1/sources", {
+      method: "POST",
+      body: JSON.stringify({ kind: "text", chatId: chat.chat.id, title: "inv-src", path: "inv/notes.txt", text: "Invented mapping source content." }),
+    });
+    expect(srcRes.status).toBe(201);
+    const srcJson = (await json(srcRes)) as { source: { id: string } };
+
+    let inventedMappingArmed = false;
+    const stageOverride = new Map<string, (idx: number) => Record<string, unknown>>();
+    const originalStageAnswer = stageAnswer;
+    // Monkey-patch via the exported stageAnswer path is not possible; the
+    // provider reads stageSequences at serve time — mutate the write
+    // sequence DYNAMICALLY: while armed, stage idx 1 returns the proposal
+    // and idx 3 returns the invented mapping.
+    const savedSeqWrite = JSON.stringify(stageSequences.write);
     try {
+      inventedMappingArmed = true;
+      stageSequences.write = [
+        { ...stageSequences.write[0] },
+        { evidence: [{ sourceLocator: "inv/notes.txt", excerpt: "Invented mapping source content.", claim: "source seen", claimType: "observation", supportsOrConflicts: "supports" }], inaccessibleSources: [], coverageLimits: [] },
+        { ...stageSequences.write[2] },
+        { ...SYNTH, supportedByEvidence: ["ev_invented_ctx"] },
+        { ...stageSequences.write[4] },
+      ];
       const body: Record<string, unknown> = {
         text: "Write with invented mapping",
         workScope: "write",
         writeFormat: "decision_record",
         connectionId: conn.connection.id,
         modelRefId: saved.models[0]!.id,
+        sourceScopeIds: [srcJson.source.id],
+        budget: { maxModelCalls: 16, maxToolReads: 0, maxWallClockMs: 60_000 },
         idempotencyKey: `ctx-invented-${randomUUID()}`,
       };
       const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, { method: "POST", body: JSON.stringify(body) });
@@ -280,10 +306,17 @@ describe("P0 context: preview agrees with every execution mode", () => {
       const tj = await json(turnRes);
       const runId = (tj as { runId: string }).runId;
       const state = await waitRun(runId);
-      console.log("CTX-INV", state.state);
       expect(state.state, "an invented-only evidence mapping must settle partial").toBe("partial");
+      // The invented ID must NOT be loaned to any claim edge.
+      const inventedRefs = handles.db.prepare(
+        "SELECT COUNT(*) AS n FROM claims WHERE supporting_evidence_json LIKE ?",
+      ).get("%ev_invented_ctx%") as { n: number };
+      expect(inventedRefs.n, "invented evidence ID must not be loaned to any claim").toBe(0);
     } finally {
-      stageSequencesWrite[synthIndex] = JSON.parse(savedSynth) as Record<string, unknown>;
+      inventedMappingArmed = false;
+      stageSequences.write = JSON.parse(savedSeqWrite) as Array<Record<string, unknown>>;
+      void stageOverride;
+      void originalStageAnswer;
     }
   });
 });

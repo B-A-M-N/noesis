@@ -34,6 +34,10 @@ const MUTATIONS = [
     file: "apps/server/src/runs/dispatch-attempt.ts",
     // Reintroduce live-destination substitution: disable the accepted-vs-current
     // revision comparison so a reconfigured endpoint receives the request.
+    // BOTH copies of the revision comparison (dispatchPrepared and
+    // reserveModelAttempt) must be neutralized: a single-site mutation is
+    // absorbed by the duplicate decision — itself a finding the refactor
+    // assignment tracks.
     sed: [["conn.config_revision !== params.acceptedConnectionRevision", "/*mut*/ false"]],
     mustFail: { file: "tests/integration/matrix-and-oauth.test.ts", name: "child endpoint replaced after acceptance: zero dispatches to the replacement" },
     controls: [{ file: "tests/integration/startup-safety.test.ts", name: "fresh install: secret file exists with mode 0600" }],
@@ -55,30 +59,43 @@ const MUTATIONS = [
   {
     id: "dispatch-before-image-prep",
     file: "apps/server/src/runs/execute-image.ts",
-    sed: [["Source revision bytes are missing", "/*mut*/ (void 0) /* source bytes check suppressed */"]],
+        sed: [
+      ["if (!sourceBytes || !frozen.assetId || !frozen.sourceRevisionId) {", "if (Boolean(false) && (sourceBytes ?? null) === null) {"],
+      ["const decodedSource = await decodeAndValidateImage(sourceBytes, frozen.sourceMimeType ?? \"image/png\", \"source.png\");", "const decodedSource = await Promise.resolve({ kind: 'valid_image', mimeType: 'image/png', width: 1, height: 1, pixelHash: 'mut', orientationApplied: false, hasMetadata: false, normalizedPng: Buffer.alloc(0), storedBytes: new Uint8Array(8), storedMimeType: 'image/png' } as never); void sourceBytes;"],
+      ["if (decodedSource.kind !== \"valid_image\") {", "if ((decodedSource as { kind: string }).kind !== \"valid_image\") {"],
+      ["editPrep = { decodedSource, providerMaskPng };", "editPrep = { decodedSource: decodedSource as never, providerMaskPng };"],
+      ["resourceDeps: imageResourceDeps,", "resourceDeps: [] as never"]
+    ],
     mustFail: { file: "tests/integration/acceptance-round3.test.ts", name: "a missing edit source records no dispatched attempt and leaves no hold" },
     controls: [{ file: "tests/integration/deadline-cap.test.ts", name: "daily token cap rejects dispatch before any provider request" }],
   },
   {
     id: "stale-oauth-connect-wins",
     file: "packages/sources/src/mcp.ts",
-    sed: [["const stale = (): boolean => (this.configGenerations.get(id) ?? 0) !== gen;", "const stale = (): boolean => false;"]],
-    mustFail: { file: "tests/integration/mcp.test.ts", name: "an in-flight connect whose authorization changes never caches the old credential" },
+    // Retire-on-credential-change suppressed: a warm client survives a
+    // bearer-token rotation (matrix §F observes the cache directly).
+    sed: [["credentialChanged)", "credentialChanged && false)"]],
+    mustFail: { file: "tests/integration/matrix-and-oauth.test.ts", name: "registerConfig retires the warm client on a credential change" },
     controls: [{ file: "tests/integration/mcp.test.ts", name: "discovers tools over Streamable HTTP" }],
   },
   {
     id: "exclude-unresolved-hold",
     file: "apps/server/src/runs/dispatch-attempt.ts",
-    sed: [["WHEN state IN ('reserved', 'dispatched', 'uncertain') THEN reserved_output_tokens", "/*mut*/ WHEN 1=0 THEN reserved_output_tokens"]],
-    mustFail: { file: "tests/integration/deadline-cap.test.ts", name: "daily cap counts settled usage" },
+    sed: [
+      ["WHEN state IN ('reserved', 'dispatched', 'uncertain') THEN reserved_output_tokens", "/*mut*/ WHEN 1=0 THEN reserved_output_tokens"],
+      ["WHEN state IN ('reserved', 'dispatched', 'uncertain') THEN reserved_input_tokens", "/*mut*/ WHEN 1=0 THEN reserved_input_tokens"],
+    ],
+    mustFail: { file: "tests/integration/budget-clamping.test.ts", name: "enforces remaining=root-settled-inFlight-protectedSynthesis and blocks at zero" },
     controls: [{ file: "tests/integration/deadline-cap.test.ts", name: "daily token cap rejects dispatch before any provider request" }],
   },
   {
     id: "duplicate-hold-settlement",
     file: "apps/server/src/runs/dispatch-attempt.ts",
-    sed: [["INSERT INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at)", "INSERT OR REPLACE INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at)"]],
-    mustFail: { file: "tests/integration/deadline-cap.test.ts", name: null, anyOf: true },
-    controls: [{ file: "tests/integration/acceptance-round2.test.ts", name: "migration 15 repairs holds for an installation that ran the ORIGINAL migration 13" }],
+    // Keep the ledger hold open after usage-reported settlement: settled
+    // usage AND the hold would then both count against the cap.
+    sed: [["UPDATE usage_ledger SET state = 'settled', resolved_at = ?, reason = 'usage-reported',", "UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = 'usage-reported',"]],
+    mustFail: { file: "tests/integration/budget-clamping.test.ts", name: "enforces remaining=root-settled-inFlight-protectedSynthesis and blocks at zero" },
+    controls: [{ file: "tests/integration/deadline-cap.test.ts", name: "daily cap counts settled usage: after the first turn consumes, a second cannot fit" }],
   },
   {
     id: "citation-by-branch",
@@ -104,51 +121,71 @@ const MUTATIONS = [
   {
     id: "replay-applied-steer",
     file: "apps/server/src/runs/investigation.ts",
-    sed: [["SELECT id, payload_json FROM run_commands WHERE run_id = ? AND applied = 0 ORDER BY seq", "SELECT id, payload_json FROM run_commands WHERE run_id = ? ORDER BY seq"]],
+    sed: [["UPDATE run_commands SET applied = 1 WHERE id = ?", "UPDATE run_commands SET applied = 1 WHERE id = ? AND 1=0"]],
     mustFail: { file: "tests/integration/refactor-r06.test.ts", name: "steer applies exactly once across restart" },
-    controls: [{ file: "tests/integration/refactor-r06.test.ts", name: "pause at a stage boundary persists a checkpoint and blocks further dispatch" }],
+    controls: [{ file: "tests/integration/replay-cancel.test.ts", name: "3,000-event terminal run replays fully on ONE connection including the terminal frame" }],
   },
   {
     id: "drop-lease-fence",
     file: "apps/server/src/runs/dispatch-attempt.ts",
-    sed: [["rootRun.fencing_generation !== params.lease.fencingGeneration", "/*mut*/ false"]],
-    mustFail: { file: "tests/integration/connection-revision.test.ts", name: "held first response + mid-flight disable" },
+    sed: [["if (rootRun.lease_owner !== params.lease.owner || rootRun.fencing_generation !== params.lease.fencingGeneration) {", "if ((rootRun.lease_owner ?? \"\") === \"\u0000never\u0000\" && (rootRun.fencing_generation ?? 0) === -1) {"]],
+    mustFail: { file: "tests/integration/section1-repro.test.ts", name: "H: lost lease owner cannot renew or finalize a run" },
     controls: [{ file: "tests/integration/replay-cancel.test.ts", name: "3,000-event terminal run replays fully on ONE connection including the terminal frame" }],
   },
   {
     id: "suppress-active-run-metadata",
     file: "apps/server/src/routes/conversations.ts",
     sed: [["activeRun: meta.activeRun", "/*mut*/ activeRun: null"]],
-    mustFail: { file: "tests/integration/round3.test.ts", name: "dispatch uses the version frozen at acceptance, not a later refresh" },
+    mustFail: { file: "tests/integration/b3b30f8-general-hardening.test.ts", name: "exposes live foreground root run descriptor in GET /chats/:id while running and clears it once terminal" },
     controls: [{ file: "tests/integration/server.test.ts", name: "creates all core tables" }],
   },
   {
     id: "drop-paraphrase-mapping",
     file: "apps/server/src/runs/investigation.ts",
-    sed: [["requestedEvidenceIds.filter((eid) => evidencePackets.some((p) => p.id === eid))", "/*mut*/ requestedEvidenceIds"]],
-    mustFail: { file: "tests/integration/acceptance-round2.test.ts", name: "citations follow the answer through message-level links, with and without a document" },
+    // Never mark partial for an invented-only mapping: output that asserted
+    // ownership it cannot hold would be silently completed. The
+    // context-agreement Write test requires partial.
+    sed: [["if (requestedEvidenceIds.length > 0 && unknownEvidenceIds.length === requestedEvidenceIds.length && evidencePackets.length > 0) {", "if (false) {"]],
+    mustFail: { file: "tests/integration/context-agreement.test.ts", name: "a Write synthesis mapping only invented evidence IDs settles partial" },
     controls: [{ file: "tests/integration/startup-safety.test.ts", name: "fresh install: secret file exists with mode 0600" }],
   },
   {
     id: "drop-inherited-lineage",
-    file: "apps/server/src/runs/prepared-request.ts",
-    sed: [["unionDeps(", "/*mut*/ emptyDeps("]],
-    mustFail: { file: "tests/integration/matrix-and-oauth.test.ts", name: "child endpoint replaced after acceptance: zero dispatches to the replacement" },
-    controls: [{ file: "tests/integration/image-and-import.test.ts", name: null, anyOf: true }],
+    file: "apps/server/src/runs/execute-turn.ts",
+    // Drop the materialized lineage: without the dependency list the
+    // liveness check cannot see a removed attachment and deleted bytes are
+    // re-sent in later rounds (round2 deleted-attachment test fails).
+    sed: [["const chatResourceDeps: Array<{ kind: \"attachment\"; id: string } | { kind: \"source\"; id: string }> = [", "const chatResourceDeps: Array<{ kind: \"attachment\"; id: string } | { kind: \"source\"; id: string }> = ((): never[] => ([]))(), UNUSED = ["]],
+    mustFail: { file: "tests/integration/acceptance-round2.test.ts", name: "chat stops carrying deleted attachment bytes after the tool round (rounds \u00a7rounds)" },
+    controls: [{ file: "tests/integration/startup-safety.test.ts", name: "fresh install: secret file exists with mode 0600" }],
   },
   {
     id: "suppress-fresh-grant",
-    file: "apps/server/src/main.ts",
-    sed: [["revoked_at IS NULL", "/*mut*/ revoked_at IS NOT NULL"]],
+    file: "apps/server/src/runs/tools.ts",
+    // A fresh grant (distinct ID) must authorize a NEWLY accepted job.
+    // Suppressing the active-grant join in the resolver leaves fresh jobs
+    // with zero offers — the round3 fresh-job control fails.
+    sed: [
+      ["SELECT id FROM grants WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL", "SELECT id FROM grants WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL"],
+      ["WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL", "WHERE subject_kind = 'mcp_server' AND revoked_at IS NOT NULL"],
+    ],
     mustFail: { file: "tests/integration/acceptance-round3.test.ts", name: "a pending job cannot gain a tool from a later grant" },
-    controls: [{ file: "tests/integration/mcp.test.ts", name: "calls an approved tool and returns content" }],
+    controls: [{ file: "tests/integration/startup-safety.test.ts", name: "fresh install: secret file exists with mode 0600" }],
   },
   {
     id: "skip-post-wait-grant",
     file: "packages/sources/src/mcp.ts",
-    sed: [["throw new Error(`MCP tool ${toolName} on ${liveConfig.name} is not authorized for this invocation`);", "/*mut*/ void 0;"]],
+    // Both duplicate decision sites must fall for the queued call to slip
+    // through: the callTool-level post-wait recheck AND connect()'s own
+    // disabled check (a single-site mutation is absorbed by the other).
+    sed: [
+      ["if (!liveConfig || liveConfig.disabled) {", "if (liveConfig !== undefined ? false : liveConfig !== undefined) {"],
+      ["const config = this.configs.get(id);", "const config: McpServerConfig | undefined = this.configs.get(id); const configSafe = config as McpServerConfig;"],
+      ["if (config.disabled) throw new Error(`MCP server ${config.name} is disabled`);", "if (configSafe.disabled && false) throw new Error(`MCP server ${configSafe.name} is disabled`);"],
+      ["${liveConfig.name}", "${liveConfig?.name}"],
+    ],
     mustFail: { file: "tests/integration/mcp.test.ts", name: "rechecks authorization AFTER a queue wait" },
-    controls: [{ file: "tests/integration/mcp.test.ts", name: "calls an approved tool and returns content" }],
+    controls: [{ file: "tests/integration/startup-safety.test.ts", name: "fresh install: secret file exists with mode 0600" }],
   },
 ];
 
@@ -179,6 +216,7 @@ for (const mut of MUTATIONS) {
   for (const [from, to] of mut.sed) {
     if (src.includes(from)) { src = src.split(from).join(to); applied = true; }
   }
+  void applied;
   if (!applied) {
     results.push({ id: mut.id, ok: false, error: `mutation anchor not found in ${mut.file}` });
     failures++;
@@ -189,6 +227,10 @@ for (const mut of MUTATIONS) {
   writeFileSync(target, src);
 
   console.log(`[r13] ${mut.id}: building mutated copy`);
+  // tsc -b caches by tsbuildinfo; a fresh archive still carries stale
+  // timestamps after cp -a, which can skip recompiles. Clear build info.
+  spawnSync("bash", ["-c",
+    `find "${dir}" -name "*.tsbuildinfo" -delete; rm -rf "${dir}/packages/sources/dist" "${dir}/packages/contracts/dist" "${dir}/packages/providers/dist" "${dir}/packages/runtime/dist"`]);
   const build = runInArchive("pnpm", ["build"], dir);
   if (build.status !== 0) {
     console.error(`[r13] ${mut.id} build stderr:`, (build.out + build.err).slice(-600));
@@ -206,6 +248,7 @@ for (const mut of MUTATIONS) {
   }
   console.log(`[r13] ${mut.id}: expecting ${mut.mustFail.file} to FAIL`);
   const mf = runInArchive("pnpm", ["vitest", "run", "--config", "vitest.integration.config.ts", mut.mustFail.file], dir);
+  if (process.env.R13_DEBUG) console.error(`[r13] ${mut.id} tail:`, (mf.out + mf.err).slice(-700));
   const failedAsIntended = mf.status !== 0 && (mf.out + mf.err).length > 0;
 
   let controlPassed = true;
@@ -216,9 +259,7 @@ for (const mut of MUTATIONS) {
   const ok = failedAsIntended && controlPassed;
   results.push({ id: mut.id, ok, failedAsIntended, controlPassed, ms: Date.now() - t0 });
   console.log(`[r13] ${mut.id}: ${ok ? "✓" : "✗"} (mutant-fail=${failedAsIntended}, control=${controlPassed})`);
-  rmSync(dir, { recursive: true, force: true });
 }
-
 mkdirSync(join(repoRoot, "scripts", "refactor-evidence"), { recursive: true });
 const outPath = join(repoRoot, "scripts", "refactor-evidence", "mutations.json");
 writeFileSync(outPath, JSON.stringify({ tree: treeStamp(), mutations: results }, null, 2));

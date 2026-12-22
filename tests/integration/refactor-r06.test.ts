@@ -213,6 +213,19 @@ describe("R06 durable run control", () => {
     expect(applied.n).toBe(1);
     const steerBodies = fixtureBodies.filter((b) => JSON.stringify(b).includes("durability guarantee"));
     expect(steerBodies.length).toBeGreaterThan(0);
+    // Exactly-once: the pending-command channel injects the steering text
+    // with its marker only in the stage that applies it. Replaying applied
+    // commands would re-inject it into EVERY later stage.
+    // Exactly-once: the pending-command channel injects the steering text
+    // once. Replaying applied commands would DUPLICATE the marker inside
+    // later stage payloads (the standing-instruction list is rebuilt per
+    // stage). Count occurrences across ALL payloads: one per stage carrying
+    // the standing instruction, never two within one payload.
+    const duplicateInOnePayload = fixtureBodies.filter((b) => {
+      const j = JSON.stringify(b);
+      return (j.match(/steering \(r06-cmd-1\)/g) ?? []).length > 1;
+    });
+    expect(duplicateInOnePayload, "a steer command was replayed within a stage payload").toEqual([]);
     expect(state).not.toBe("paused");
   });
 
