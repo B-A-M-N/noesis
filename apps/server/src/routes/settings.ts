@@ -112,24 +112,42 @@ export function registerSettingsRoutes(
     };
   });
 
-  app.get("/api/v1/grants", async () => ({
-    grants: (ctx.db.prepare("SELECT * FROM grants ORDER BY granted_at DESC").all() as Array<Record<string, unknown>>).map(redactSecrets),
-  }));
+  // Grant listing: filtered + paginated (P0 review §1.4) — never all
+  // historical rows on each chat change. Effective permissions are the
+  // ACTIVE rows (revoked_at IS NULL) ordered most-recent first; `limit`
+  // bounds the page and `scope`/`subjectKind` are optional filters.
+  app.get("/api/v1/grants", async (request) => {
+    const query = request.query as { scope?: string; subjectKind?: string; limit?: string; includeRevoked?: string };
+    const limit = Math.min(200, Math.max(1, Number.parseInt(query.limit ?? "100", 10) || 100));
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (query.includeRevoked !== "1" && query.includeRevoked !== "true") conds.push("revoked_at IS NULL");
+    if (query.scope) { conds.push("scope = ?"); params.push(query.scope); }
+    if (query.subjectKind) { conds.push("subject_kind = ?"); params.push(query.subjectKind); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    const rows = ctx.db
+      .prepare(`SELECT * FROM grants ${where} ORDER BY granted_at DESC LIMIT ?`)
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return { grants: rows.map(redactSecrets) };
+  });
 
   app.post("/api/v1/grants", async (request, reply) => {
     const body = validate(GrantRequest, request.body, reply);
     if (!body) return;
+    // P0 review §1.4: turn grants are minted ONLY inside turn acceptance —
+    // a generic POST endpoint that "checks the run exists" cannot stand
+    // between a revoked grant and a live run. Revive authority by granting
+    // a standing scope or by a fresh explicit Allow-once in the composer.
+    if (body.scope === "turn") {
+      return reply.code(403).send({
+        error: "Turn grants are created internally during turn acceptance and cannot be minted directly",
+      });
+    }
     if (body.scope === "chat") {
       if (!repo.conversations.getChat(body.scopeId)) return notFound(reply, "Chat not found for grant scope");
     } else if (body.scope === "project") {
       const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.scopeId);
       if (!project) return notFound(reply, "Project not found for grant scope");
-    } else if (body.scope === "turn") {
-      // §7 Allow-once: scopeId is the ROOT RUN the grant binds to (the
-      // accepted run that will carry the work). It expires when that run
-      // terminates — enforced by expiryRevokeTurnGrants at finalize.
-      const run = repo.runs.getRun(body.scopeId);
-      if (!run) return notFound(reply, "Run not found for turn grant scope");
     }
     const id = newId("grant");
     ctx.db

@@ -997,7 +997,9 @@ export const MIGRATIONS: Migration[] = [
         `CREATE UNIQUE INDEX IF NOT EXISTS idx_mcpservers_alias ON mcpservers(mention_alias) WHERE mention_alias IS NOT NULL`,
       );
       type Row = { id: string; name: string; mention_alias: string | null };
-      const rows = db.prepare("SELECT id, name, mention_alias FROM mcpservers").all() as Row[];
+      // Stable row order so concurrent-ish upgrades on copies converge to the
+      // same allocation (review §3 P1: deterministic upgrade).
+      const rows = db.prepare("SELECT id, name, mention_alias FROM mcpservers ORDER BY id").all() as Row[];
       const RESERVED = new Set(["noesis", "system", "operator", "internal", "mcp"]);
       const slug = (name: string) =>
         name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "mcp";
@@ -1007,8 +1009,18 @@ export const MIGRATIONS: Migration[] = [
           seen.add(row.mention_alias);
           continue;
         }
-        let alias = slug(row.name);
-        if (RESERVED.has(alias) || seen.has(alias)) alias = `${alias}-${row.id.replace(/[^a-z0-9]/gi, "").slice(-6)}`;
+        const base = slug(row.name);
+        const tail = row.id.replace(/[^a-z0-9]/gi, "").slice(-6);
+        // Reserve suffix space WITHIN the 48-char budget, then retry with
+        // numeric suffixes until the candidate is unique across BOTH the
+        // seen set and the table (P1 §3.2: cloned name/ID tails, reserved
+        // names and duplicate tails must all converge to distinct aliases).
+        let alias = RESERVED.has(base) ? `${base.slice(0, 48 - tail.length - 1).replace(/-+$/, "")}-${tail}` : base;
+        for (let attempt = 0; ; attempt++) {
+          if (!seen.has(alias) && !db.prepare("SELECT 1 FROM mcpservers WHERE mention_alias = ?").get(alias)) break;
+          const suffix = `${tail}${attempt}`;
+          alias = `${base.slice(0, Math.max(1, 48 - suffix.length - 1)).replace(/-+$/, "")}-${suffix}`;
+        }
         seen.add(alias);
         db.prepare("UPDATE mcpservers SET mention_alias = ? WHERE id = ?").run(alias, row.id);
       }

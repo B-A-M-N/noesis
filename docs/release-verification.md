@@ -155,3 +155,49 @@ Spec-vs-implementation audit produced 13 verified defects; each was reproduced a
 | typecheck / lint / build | 0 / 0 / success |
 
 DoD exercise (controlled local provider, real HTTP): provider received the selected model id and `Bearer` credential on every call; auto-title, branch, fork, temporary chat, memory, draft all persisted across a graceful restart.
+
+## Release-review remediation round (2026-12-22)
+
+Independent release review of baseline `e605d07`..`fcd67dd` (40 files, +3,374/−237) produced P0/P1 findings. All P0 and advertised P1 items were fixed on branch `repair/fcd67dd-p0` and verified with the external review kit (`noesis-kit`, SHA256SUMS-verified probes) plus the corrected daily gate. Fix pairs kept atomic; no intermediate build certified.
+
+### Fixes (review §1–§5)
+
+| Review finding | Fix |
+|---|---|
+| P0 selection created grants; no explicit allow-once consent | `McpSelection` is restriction-only (Default / No MCP / Selected, 1–12 unique IDs, tool subsets preserved); one-turn approval is a separately validated submit field, never persisted in drafts, bound to owner/intent/chat/servers/tools |
+| P0 split commit (run + grant survived failed payload write) | Single synchronous transaction owner in the conversation store; run, grants, messages, branch head, idempotency receipt inserted atomically; `frozenPayloadForPatch` post-commit rewrite removed |
+| P0 grant not enforced per call; stale grant after cancel | Per-call binding check (same grant ID, run/root ancestry, state, lease, cancellation) at enumeration, every model round and the final SDK call; shared terminal operation expires root+descendant grants on completion, failure, cancel and recovery |
+| P0 Settings leaked env/args | Explicit public projection in `routes/mcp-servers.ts` + vault; only ID/name/alias/transport/profile label/enabled/tool descriptors/connection status |
+| P0 POST dropped `mcpSelection` | Typed composer serializer; selection in fingerprint and body; verified UI → POST → frozen bindings → provider peer with two same-named tools |
+| P0 picker keyboard chose wrong server; drafts leaked across branches | One shared catalog (single source of truth for composer + picker), `catalogReady` gate so Enter never routes to Settings before load; branch-scoped draft snapshots with revision ops; explicit **No MCP** after last chip removal |
+| P0 wire alias `mcp_<id>:echo` invalid for OpenAI/Anthropic alphabets | Deterministic alias encoder in `packages/sources/src/alias.ts`: ASCII-letter prefix, normalized stem, stable suffix from server ID + tool name, ≤64 chars, collision detection; mapping stored in accepted bindings |
+| P1 Settings registered duplicate URL / discovered wrong ID | Add flow discovers the returned server ID; states Registered→Discovering→Needs approval→Ready/Failed with Retry on that ID |
+| P1 alias uniqueness across migration 21 | Migration hardened (stable order, reserved suffix space, retry-to-unique, persisted actual alias); 409 on conflicts; registry updated only after persistence |
+| P1 run-activity detached from run | Events keyed by run+stage+call ID; shared reset across history/delete/logout; refused/failed/cancelled distinguished from success |
+| P1 nav divider / auto-rail overflow / chat-min-width solver / Escape-drag | Divider after Sidebar (zero net width accounted); compact rail; one solver (chat ≥ 520 preserved whenever feasible, auto sheet below); capture-phase Escape cancellation restores start value with zero writes |
+| P1 mobile 401 startup race | Authenticated session resolved before workspace mount; shared test helper awaits login; deliberate 401 test preserved |
+| P1 daily evidence counting | Real per-case evidence: vitest runner exits enforced; Playwright files run separately and parsed from real Playwright JSON; journey failure folded into exit; stale evidence rejected; deduplicated counts (69 vs previously inflated 1,598) |
+| whitespace | `tests/integration/mcp-selection.test.ts:229` trailing space removed |
+
+### Evidence
+
+| Gate | Result |
+|---|---|
+| `pnpm typecheck` / `pnpm build` | 0 errors / success |
+| Kit `review-proof.spec.ts` integration suite | passed (was failing on baseline) |
+| Kit e2e: `review-proof` + `review-auth` specs | 19 passed, 15 skipped (platform), 0 failed |
+| `tests/e2e/workspace-layout.spec.ts` | 7 passed (1 pane-clamp fix: solver deducts zero net separator width) |
+| `tests/e2e/mcp-mentions.spec.ts` | 5 passed (Add-row keyboard priority fix) |
+| `pnpm verify:daily` (run 1 after checker fix) | 38 case checks, 2 failures → fixed (vitest exit + Playwright JSON capture) |
+| `pnpm verify:daily` (run 2, `/tmp/daily-run4.log`) | **69 executed case checks (deduplicated), 0 failures — PASS** |
+| `pnpm verify:daily` (run 3, confirmation, `/tmp/daily-run5.log`) | **69 executed case checks (deduplicated), 0 failures — PASS** (exit 0) |
+| Unit (vitest JSON) | 163 cases, 13 files, runner exit 0 |
+| Integration (vitest JSON) | 324 cases, 51 files, runner exit 0 |
+| Journey (two-session) | pass, folded into gate exit |
+
+Known-excluded (unchanged from review §6): live provider calls, live OAuth, real-user interactive desktop pass, production rollback rehearsal. MCP OAuth sign-in remains scoped out of the release UI; only bearer/unauthenticated HTTP and installed profiles are advertised.
+
+### Current tree
+
+- Branch `repair/fcd67dd-p0` on top of `fcd67dd` (baseline tip). 33 modified files, +1,002/−328. New: `packages/sources/src/alias.ts`, `scripts/layout-perf.mjs`, `scripts/layout-verify.mjs` (sanitized benchmark replacing owner-only untracked probes).
+- Node v22.22.3, pnpm 11.24.0. Gate marks tree `dirty` until this round is committed; the checker refuses stale-journey reuse on dirty trees, so both passing runs were computed fresh.

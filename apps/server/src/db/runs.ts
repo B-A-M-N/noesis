@@ -368,6 +368,14 @@ export class RunStore {
          lease_owner = NULL, lease_expires_at = NULL
          WHERE id = ? AND state_version = ?`,
       ).run(reason, now, runId, expectedStateVersion);
+      // P0 §1.3: turn grants die with the run on EVERY terminal transition —
+      // cancellation included. Same transaction as the state change; a
+      // cancelled run can never authorize another invocation.
+      this.db
+        .prepare(
+          `UPDATE grants SET revoked_at = ? WHERE subject_kind = 'mcp_server' AND scope = 'turn' AND (scope_id = ? OR scope_id IN (SELECT id FROM runs WHERE parent_run_id = ? OR root_run_id = ?)) AND revoked_at IS NULL`,
+        )
+        .run(now, runId, runId, runId);
       this.db.prepare(
         `UPDATE runs SET state = 'cancelled', state_version = state_version + 1, error = ?, finished_at = ?,
          lease_owner = NULL, lease_expires_at = NULL

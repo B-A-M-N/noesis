@@ -18,6 +18,9 @@ export interface McpMentionPickerProps {
   selectedServerIds: string[];
   onSelect: (option: McpMentionOption) => void;
   onAddMcp: () => void;
+  /** P0 §2: the SHARED catalog (hook state) — one source for render + keys. */
+  items?: McpMentionOption[];
+  itemsReady?: boolean;
 }
 
 type ListState =
@@ -45,23 +48,29 @@ function rank(items: McpMentionOption[], query: string): McpMentionOption[] {
     .map((x) => x.item);
 }
 
-export function McpMentionPicker({ open, query, anchorTop, selectedServerIds, onSelect, onAddMcp }: McpMentionPickerProps) {
+export function McpMentionPicker({ open, query, anchorTop, selectedServerIds, onSelect, onAddMcp, items, itemsReady = true }: McpMentionPickerProps) {
   const [state, setState] = useState<ListState>({ status: "loading" });
   const [activeIdx, setActiveIdx] = useState(0);
   const listRef = useRef<HTMLUListElement>(null);
 
+  // Fallback fetch only when no shared items were provided.
   useEffect(() => {
-    if (!open) return;
+    if (!open || items != null) return;
     let cancelled = false;
     fetchMentions()
-      .then((items) => { if (!cancelled) setState({ status: "ready", items }); })
+      .then((fetched) => { if (!cancelled) setState({ status: "ready", items: fetched }); })
       .catch(() => { if (!cancelled) setState({ status: "error" }); });
     return () => { cancelled = true; };
-  }, [open]);
+  }, [open, items]);
 
-  const selected = new Set(selectedServerIds);
-  const visible = state.status === "ready" ? rank(state.items.filter((i) => !selected.has(i.serverId)), query) : [];
-  const showAddMcp = state.status === "ready" && (visible.length === 0 || query.length > 0);
+  // ONE shared row computation (P0 §2): the same array the composer's key
+  // handler indexes into, so the highlighted row is always the Enter row.
+  const usingShared = items != null;
+  const { rows: visible, showAddMcp } = usingShared
+    ? pickerRows(items!, query, selectedServerIds, itemsReady)
+    : state.status === "ready"
+      ? pickerRows(state.items, query, selectedServerIds)
+      : { rows: [] as McpMentionOption[], showAddMcp: false };
   const rowCount = visible.length + (showAddMcp ? 1 : 0);
 
   useEffect(() => { setActiveIdx(0); }, [query, state.status]);
@@ -83,9 +92,9 @@ export function McpMentionPicker({ open, query, anchorTop, selectedServerIds, on
       aria-label="Mention an MCP server"
       style={{ top: anchorTop }}
     >
-      {state.status === "loading" && <div className="mention-picker-empty">Loading MCP servers…</div>}
+      {(state.status === "loading" || (usingShared && !itemsReady)) && <div className="mention-picker-empty">Loading MCP servers…</div>}
       {state.status === "error" && <div className="mention-picker-empty">Could not load MCP servers.</div>}
-      {state.status === "ready" && rowCount === 0 && (
+      {(state.status === "ready" || (usingShared && itemsReady)) && rowCount === 0 && (
         <div className="mention-picker-empty">No MCP servers match. Connect one to mention it.</div>
       )}
       <ul ref={listRef} role="listbox" aria-label="MCP servers">
@@ -129,6 +138,20 @@ export function McpMentionPicker({ open, query, anchorTop, selectedServerIds, on
       </ul>
     </div>
   );
+}
+
+/** P0 §2 (picker rows): ONE ordered, filtered row array — the composer's key
+ * handler and the picker's render both use it, so Enter/Tab always act on
+ * the row the user sees. `visibleRows` = selectable options; the Add row,
+ * when shown, is index `visibleRows.length`. */
+export function pickerRows(items: McpMentionOption[], query: string, selectedServerIds: string[], itemsReady = true): { rows: McpMentionOption[]; showAddMcp: boolean } {
+  const selected = new Set(selectedServerIds);
+  const rows = rank(items.filter((i) => !selected.has(i.serverId)), query);
+  // P0 §2: the Add row exists ONLY when the catalog has resolved AND no
+  // server matches the query — matching rows always take keyboard priority,
+  // so ArrowDown lands on an option, never on "open Settings".
+  const showAddMcp = itemsReady && rows.length === 0;
+  return { rows, showAddMcp };
 }
 
 /** Keyboard wiring shared with the composer's key handler. Returns true when the key was consumed. */

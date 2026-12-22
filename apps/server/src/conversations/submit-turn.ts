@@ -1,13 +1,13 @@
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { defaultBudgetFor } from "@noesis/runtime";
-import { McpSelection } from "@noesis/contracts";
+import { McpAllowOnce, McpSelection } from "@noesis/contracts";
 import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contracts";
 import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 import { applicableInstructionParts, selectApplicablePins } from "../context/assemble-turn.js";
 import { buildAcceptedInput } from "../runs/accepted-input.js";
-import { resolveTurnTools } from "../runs/tools.js";
+import { encodeToolAlias } from "@noesis/sources";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -339,6 +339,55 @@ export async function acceptTurn(
     return { outcome: "unprocessable", message: "Invalid mcpSelection payload" };
   }
   const selection = selectionParsed.data;
+
+  // P0 §1.2: the explicit Allow-once DECISION is validated separately from
+  // the selection. It must be a subset of the selection's servers and may
+  // never appear without a `selected` mode. Selection metadata alone (from
+  // drafts, old clients or a stale tab) can NEVER mint a grant.
+  let allowOnce: Array<{ serverId: string; selectedToolNames?: string[] }> = [];
+  if (body.allowOnce !== undefined) {
+    const allowParsed = McpAllowOnce.safeParse(body.allowOnce);
+    if (!allowParsed.success) {
+      return { outcome: "unprocessable", message: "Invalid allowOnce payload" };
+    }
+    if (selection.mode !== "selected") {
+      return { outcome: "unprocessable", message: "allowOnce requires mcpSelection mode 'selected'" };
+    }
+    const selectedIds = new Set(selection.servers.map((s) => s.serverId));
+    for (const a of allowParsed.data.servers) {
+      if (!selectedIds.has(a.serverId)) {
+        return {
+          outcome: "unprocessable",
+          message: "allowOnce names a server outside the submitted selection",
+          details: { serverId: a.serverId },
+        };
+      }
+    }
+    allowOnce = allowParsed.data.servers;
+  }
+
+  // P0 §1.1: a `selected` mode must reference REAL, ENABLED servers. Unknown
+  // or disabled entries are rejected with an actionable message BEFORE the
+  // run is accepted — never silently dropped.
+  if (selection.mode === "selected") {
+    for (const s of selection.servers) {
+      const config = ctx.mcp.listConfigs().find((c) => c.id === s.serverId);
+      if (!config) {
+        return {
+          outcome: "unprocessable",
+          message: `Selected MCP server ${s.serverId} no longer exists; remove the chip and pick again`,
+          details: { serverId: s.serverId },
+        };
+      }
+      if (config.disabled) {
+        return {
+          outcome: "unprocessable",
+          message: `Selected MCP server "${config.name}" is disabled; enable it in Settings → MCP or remove the chip`,
+          details: { serverId: s.serverId },
+        };
+      }
+    }
+  }
 
   // Resolve the branch before anything else. An explicit branch wins;
   // otherwise the chat's persisted active branch; otherwise the first.
@@ -723,8 +772,23 @@ export async function acceptTurn(
   // Omitted expectedHeadMessageId = "I accept whatever the current head is"
   // (single-client convenience). Explicit null = "I expect an empty branch".
   const expectedHead = body.expectedHeadMessageId === undefined ? branch.head_message_id : body.expectedHeadMessageId;
-  let frozenPayloadForPatch: Record<string, unknown> = {};
-  if (process.env.NOESIS_DEBUG_TURN_GRANTS) console.error("[dbg] selection", JSON.stringify(selection), "chat", chatId);
+
+  // P0 §1.2 (atomic acceptance): the authoritative MCP tool set is computed
+  // INSIDE the acceptance transaction via this narrow synchronous policy
+  // callback — after the run ID exists and the turn grants are reserved, so
+  // the frozen payload is final at INSERT time. No post-commit rewrite, no
+  // second full scan, no window where a queued row lacks its bindings.
+  const mcpPolicy = (
+    runId: string,
+  ): { acceptedTools: string[]; acceptedToolBindings: Array<{ grantId: string; scope: string; scopeId: string | null; serverId: string; toolName: string; alias: string; wireAlias: string }> } => {
+    const finalBindings = acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, {
+      selection,
+      runId,
+    }).map((b) => ({ ...b, wireAlias: encodeToolAlias(b.serverId, b.toolName) }));
+    const finalTools = [...new Set(finalBindings.map((b) => b.wireAlias))];
+    return { acceptedTools: finalTools, acceptedToolBindings: finalBindings };
+  };
+
   const appended = repo.conversations.submitTurn(
     { owner: repo.owner, runs: repo.runs },
     {
@@ -742,7 +806,7 @@ export async function acceptTurn(
       connectionId,
       modelId,
       budget,
-      frozenInput: buildAcceptedInput({ operation: "turn", payload: (frozenPayloadForPatch = {
+      frozenInput: buildAcceptedInput({ operation: "turn", payload: ({
         text: body.text,
         attachmentIds: effectiveAttachmentIds,
         attachmentRefs: effectiveAttachmentRefs,
@@ -771,75 +835,34 @@ export async function acceptTurn(
         topP: body.topP ?? null,
         maxOutputTokens: body.maxOutputTokens ?? null,
         subagents: { ...effectiveSubagents, childBindings },
-        // Accepted tool ceiling (§review round 3 item 2): the exact MCP
-        // tool names this job may use. Empty = explicitly no external
-        // tools. Computed from CURRENT grants here; a later grant can
-        // never widen this accepted selection. When liveTools is false
-        // (compare/structured entry points), the list is empty by rule.
-        //
-        // §6 mcpSelection narrows the accepted set to explicitly selected
-        // servers; `none` accepts zero external tools; omitted = default
-        // (previous behavior). Selection can never widen authority.
-        acceptedTools: (() => {
-          const rawLive = (body as { liveTools?: boolean }).liveTools;
-          if (rawLive === false) return [];
-          if (selection.mode === "none") return [];
-          if (selection.mode !== "selected") {
-            const resolved = resolveTurnTools(
-              { db: ctx.db, mcp: ctx.mcp },
-              { chatId, projectId: chatRow?.project_id ?? null, includeExternalTools: true },
-            );
-            return [...resolved.aliasMap.keys()];
-          }
-          // Selection: enumerate ONLY the selected servers' approved tools,
-          // intersected with grants at dispatch. Namespaced aliases come
-          // from approvedTools; the selection's server list narrows here.
-          const selected = new Set(selection.servers.map((s) => s.serverId));
-          const narrowedNames = new Map(
-            selection.servers.map((s) => [s.serverId, s.selectedToolNames ? new Set(s.selectedToolNames) : null]),
-          );
-          const out: string[] = [];
-          for (const config of ctx.mcp.listConfigs()) {
-            if (config.disabled || !selected.has(config.id)) continue;
-            for (const tool of ctx.mcp.approvedTools(config.id)) {
-              const narrowed = narrowedNames.get(config.id) ?? null;
-              if (narrowed && !narrowed.has(tool.name)) continue;
-              out.push(tool.namespacedName);
-            }
-          }
-          return out;
-        })(),
-        // §review round 3 item 2 / §R02: freeze the GRANT IDENTITY behind
-        // every accepted tool. Dispatch intersects this with currently
-        // active grant IDs; a distinct later grant cannot revive this job.
-        // §6: the per-turn selection narrows this set. §7 turn grants for
-        // "allow once" are created inside the acceptance transaction and
-        // bound to the run, so the final binding set is assembled in TWO
-        // steps: pre-run bindings here, and the authoritative recompute in
-        // `finalizeAcceptedTools` below (which sees the created run ID).
-        acceptedToolBindings: acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, {
-          selection,
-          runId: null,
-        }),
-        // §6: structured selection record for history + the model hint.
+        // Accepted tool ceiling (§review round 3 item 2) — P0 §1.2: both the
+        // tool names AND the grant identities are computed by the policy
+        // callback INSIDE the acceptance transaction (after the turn grants
+        // are reserved), so this frozen payload is authoritative at INSERT.
+        // There is no post-commit rewrite. Selection metadata alone can
+        // never widen authority: an explicit allowOnce decision is required
+        // to mint the run-bound turn grants created below.
+        acceptedTools: [],
+        acceptedToolBindings: [],
+        // A placeholder resolved by the transaction via mcpPolicy below —
+        // the store overwrites these two keys with the callback result
+        // before the run row INSERT (single write, final at first read).
         mcpSelection: selection ?? { mode: "default" },
       }) }),
     },
-    // §7 Allow-once: "allow for this turn" creates a run-bound grant for
-    // selected servers that have no standing chat/project/global grant
-    // covering them; expired at run finalize.
+    // §7 P0: run-bound "allow once" grants are created ONLY for servers the
+    // user EXPLICITLY approved this turn (allowOnce) that have no standing
+    // grant already covering them. Selection metadata without the decision
+    // creates nothing; a withdrawn standing grant stays withdrawn.
+    mcpPolicy,
     turnGrants:
-      selection.mode === "selected"
-        ? selection.servers
-            .filter((s) => {
+      selection.mode === "selected" && allowOnce.length > 0
+        ? allowOnce
+            .filter((a) => {
               const standing = acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, { selection });
-              if (process.env.NOESIS_DEBUG_TURN_GRANTS) {
-                const rows = ctx.db.prepare("SELECT scope, scope_id, subject_id, revoked_at FROM grants WHERE subject_kind='mcp_server'").all();
-                console.error("[dbg] standing for", s.serverId, JSON.stringify(standing.map((b) => b.serverId)), "allgrants", JSON.stringify(rows));
-              }
-              return !standing.some((b) => b.serverId === s.serverId);
+              return !standing.some((b) => b.serverId === a.serverId);
             })
-            .map((s) => ({ serverId: s.serverId, note: "Allow once (this turn only)" }))
+            .map((a) => ({ serverId: a.serverId, note: "Allow once (this turn only)" }))
         : [],
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },
     resolution: effortSelection,
@@ -866,28 +889,9 @@ export async function acceptTurn(
       details: { expectedHead: expectedHead, actualHead: appended.actualHead },
     };
   }
-  // §6/§7: the run now exists and its turn grants (if any) are committed.
-  // Rewrite the frozen accepted tools + bindings to the AUTHORITATIVE set
-  // computed with the run ID — the same values the executor will decode.
-  // This runs before any worker claim (the run is still queued) and is
-  // idempotent with the pre-run computation for the default mode.
-  {
-    const runId = appended.run.id;
-    const finalBindings = acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null, {
-      selection,
-      runId,
-    });
-    const finalTools = selection.mode === "none" ? [] : [...new Set(finalBindings.map((b) => b.alias))];
-    const patched = buildAcceptedInput({ operation: "turn", payload: {
-      ...frozenPayloadForPatch,
-      acceptedTools: finalTools,
-      acceptedToolBindings: finalBindings,
-      mcpSelection: selection,
-    } });
-    ctx.db
-      .prepare("UPDATE runs SET frozen_input_json = ? WHERE id = ? AND state = 'queued'")
-      .run(JSON.stringify(patched), runId);
-  }
+  // P0 §1.2: no post-commit rewrite exists — the frozen payload was final
+  // inside the transaction (mcpPolicy), so the queue can never observe a
+  // row without its accepted bindings.
   return {
     outcome: "accepted",
     response: {

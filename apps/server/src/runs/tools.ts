@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import type { DispatchRequest } from "@noesis/contracts";
 import type { McpClientManager } from "@noesis/sources";
 import { sha256 } from "@noesis/sources/util";
+import { encodeToolAlias } from "@noesis/sources";
 import { Repository } from "../db/repository.js";
 import { reserveToolRead, type LeaseToken } from "./dispatch-attempt.js";
 
@@ -32,7 +33,7 @@ export interface ResolveTurnToolsScope {
   /** §R02: accepted grant identities. When present, only tools whose
    * ACCEPTED grant is still ACTIVE (same grant ID) may be offered. A
    * distinct later grant never widens this job. */
-  acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null;
+  acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string; wireAlias?: string; scope?: string; scopeId?: string | null }> | null;
   /** Whether to expose the internal delegation tool (parent only, never children). */
   includeDelegation?: boolean;
   /** Whether external MCP tools are allowed for this run (defaults to true; Compare with liveTools=false sets false). */
@@ -115,29 +116,34 @@ export function resolveTurnTools(
           }
           // Accepted ceiling (§review round 3 item 2): a tool not in the
           // accepted selection can never be advertised for this job, even
-          // if a grant issued after acceptance would now cover it.
-          if (ceilingSet && !ceilingSet.has(tool.namespacedName) && !ceilingSet.has(tool.name)) {
+          // if a grant issued after acceptance would now cover it. The
+          // ceiling holds WIRE aliases since P0 §2 — match the binding's
+          // issued alias as well as the canonical namespaced name.
+          if (ceilingSet && !ceilingSet.has(tool.namespacedName) && !ceilingSet.has(tool.name) && !ceilingSet.has(encodeToolAlias(config.id, tool.name))) {
             continue;
           }
-          // §R02: with accepted bindings present, each offered tool must be
-          // backed by an ACCEPTED grant (matched by grant ID + server +
-          // canonical tool name) that is STILL ACTIVE. A replacement grant
-          // has a different ID and cannot revive the old job.
+          // §R02 / P0 §1.3: with accepted bindings present, each offered
+          // tool must be backed by an ACCEPTED grant (matched by grant ID +
+          // server + canonical tool name) that is STILL ACTIVE, AND the
+          // offered wire name must be the binding's issued alias — only
+          // exact issued aliases resolve, never a display alias parsed back.
           if (bindingList) {
-            const backed = bindingList.some(
-              (b) => b.serverId === config.id && b.toolName === tool.name && activeGrantIds.has(b.grantId),
-            );
-            if (!backed) continue;
+            const binding = bindingList.find((b) => b.serverId === config.id && b.toolName === tool.name);
+            if (!binding || !activeGrantIds.has(binding.grantId)) continue;
           }
 
-          // Deterministic collision handling: if alias already exists (or would collide after 64-char truncation),
-          // disambiguate with a stable server hash suffix instead of emitting duplicates or silently overwriting.
-          let alias = tool.namespacedName;
+          // P0 §2 (wire aliases): the provider function name is the
+          // deterministic ASCII encoder output — no ":" or other characters
+          // outside the documented Chat Completions / Anthropic alphabets.
+          // Identical tool names on different servers diverge via the
+          // server-ID-derived suffix; collisions after truncation are
+          // detected and rejected rather than overwritten. The raw MCP tool
+          // name stays authoritative for the SDK call (entry.toolName).
+          let alias = encodeToolAlias(config.id, tool.name);
           if (aliasMap.has(alias)) {
-            const suffix = `_${sha256(config.id).slice(0, 6)}`;
-            alias = `${alias.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
-          }
-          if (aliasMap.has(alias)) {
+            // Same alias from a different resolver pass can only mean a
+            // hash-level collision across distinct identities; never emit
+            // an ambiguous wire name.
             rejectedTools.push({ name: tool.namespacedName, reason: "Duplicate tool alias collision" });
             continue;
           }

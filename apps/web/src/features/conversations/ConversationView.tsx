@@ -95,6 +95,8 @@ export interface ConversationViewProps {
   onOpenPicker: () => void;
   onAttach: (file: File) => Promise<{ attachmentId?: string; assetId?: string; width?: number; height?: number } | void>;
   onExampleSeed: (text: string) => void;
+  /** P1 §3.1: composer "Add MCP…" routes to a controlled Settings tab. */
+  onOpenMcpSettings: () => void;
   onSubmit: (payload: ComposerSubmitPayload) => Promise<ComposerSubmitResult>;
   /** H: composer-owned new-chat adoption flag (see Composer). */
   adoptNextBranchRef?: MutableRefObject<boolean>;
@@ -209,6 +211,7 @@ export function ConversationView({
   onOpenPicker,
   onAttach,
   onExampleSeed,
+  onOpenMcpSettings,
   onSubmit,
   adoptNextBranchRef,
   onStop,
@@ -839,6 +842,7 @@ export function ConversationView({
                 onTogglePickedSource={onTogglePickedSource}
                 onOpenPicker={onOpenPicker}
                 draftSeed={draftSeed}
+                onOpenMcpSettings={onOpenMcpSettings}
               />
             </div>
           </div>

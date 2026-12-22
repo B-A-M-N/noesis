@@ -162,6 +162,10 @@ const TurnJob = z.object({
         serverId: z.string().min(1),
         toolName: z.string().min(1),
         alias: z.string().min(1),
+        // P0 §2: provider wire alias issued at acceptance (ASCII-safe). It
+        // names the tool on the model wire; `toolName` stays the raw MCP
+        // identity for the SDK call. Older rows may omit it (legacy).
+        wireAlias: z.string().min(1).max(64).optional(),
       }),
     )
     .nullable()

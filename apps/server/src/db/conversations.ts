@@ -364,6 +364,12 @@ export class ConversationStore {
       /** §7 Allow-once: MCP server grants created inside THIS transaction,
        * bound to the created run ID; expired at run finalize. */
       turnGrants?: Array<{ serverId: string; note?: string }>;
+      /** P0 §1.2 (atomic acceptance): narrow synchronous policy callback.
+       * Invoked inside the transaction AFTER the run row exists and the
+       * turn grants are inserted; its result finalizes the frozen payload
+       * in the SAME transaction (single UPDATE, one changed row asserted).
+       * No post-commit rewrite ever happens. */
+      mcpPolicy?: (runId: string) => { acceptedTools: string[]; acceptedToolBindings: unknown } | null;
       assistantSettings: unknown;
       resolution?: unknown;
       deriveTitle: boolean;
@@ -447,13 +453,30 @@ export class ConversationStore {
       // §7 Allow-once: grants bind to the run inside the acceptance
       // transaction — the worker can never observe a queued run whose
       // turn grant is not yet written (no window to bypass).
-      if (process.env.NOESIS_DEBUG_TURN_GRANTS) console.error("[dbg] store turnGrants", JSON.stringify(input.turnGrants ?? []), "run", run.id);
       for (const g of input.turnGrants ?? []) {
         this.db
           .prepare(
             "INSERT INTO grants (id, subject_kind, subject_id, scope, scope_id, granted_at, revoked_at, note) VALUES (?, 'mcp_server', ?, 'turn', ?, ?, NULL, ?)",
           )
           .run(newId("grant"), g.serverId, run.id, new Date().toISOString(), g.note ?? null);
+      }
+      // P0 §1.2: finalize the authoritative frozen payload INSIDE this
+      // transaction (the run row exists; grants are bound). One UPDATE,
+      // one changed row asserted — a fault here aborts the whole
+      // acceptance, leaving no partial run/grant/message/head behind.
+      // The payload object is the CALLER'S original (held in input.run) —
+      // no re-parse of the stored JSON (§A single-decoder boundary).
+      if (input.mcpPolicy) {
+        const policy = input.mcpPolicy(run.id);
+        if (policy) {
+          const payload = input.run.frozenInput as Record<string, unknown>;
+          payload["acceptedTools"] = policy.acceptedTools;
+          payload["acceptedToolBindings"] = policy.acceptedToolBindings;
+          const upd = this.db
+            .prepare("UPDATE runs SET frozen_input_json = ? WHERE id = ? AND state = 'queued'")
+            .run(JSON.stringify(payload), run.id);
+          if (upd.changes !== 1) throw new Error("acceptance: frozen payload finalize did not update exactly one queued run");
+        }
       }
       const assistantMessage = this.appendMessage({
         chatId: input.chatId,

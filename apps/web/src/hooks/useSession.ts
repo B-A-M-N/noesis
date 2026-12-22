@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { api } from "../api.js";
+import { api, ApiError } from "../api.js";
 
 const CONNECT_DISMISSED_KEY = "noesis-connect-dismissed";
 
@@ -65,10 +65,36 @@ export function useSession() {
     }
   }, []);
 
+  /**
+   * P1 §5.1: resolve the AUTHENTICATED session before the workspace mounts.
+   * Returns "authenticated" only after the probe succeeds — chat loaders
+   * start exclusively on that result, so a pending protected response can
+   * never show an unauthenticated composer. `connected === null` keeps the
+   * "Connecting…" screen up in the interim.
+   */
+  const resolveSessionState = useCallback(async (): Promise<"authenticated" | "signed_out" | "setup" | "unreachable"> => {
+    try {
+      const probe = await api.sessionProbe();
+      if (probe.state === "setup") {
+        setConnected(false);
+        return "setup";
+      }
+      return "authenticated";
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setConnected(false);
+        return "signed_out";
+      }
+      setConnected(false);
+      return "unreachable";
+    }
+  }, []);
+
   return {
     connected,
     setConnected,
     bootstrap,
+    resolveSessionState,
     connectDismissed,
     dismissConnectScreen,
     reopenConnectScreen,

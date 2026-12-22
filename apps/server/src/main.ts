@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { decodeAcceptedInput } from "./runs/accepted-input.js";
 import DatabaseDefault from "better-sqlite3";
 type DatabaseType = DatabaseDefault.Database;
 import cookie from "@fastify/cookie";
@@ -110,36 +111,79 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // for this exact call, checked immediately before the SDK effect — after
   // queue wait and connection setup. Manually invoked operators pass their
   // explicit scope via `invocation`; the model path passes the run context.
-  mcp.authorizeCall = ({ serverId, runId }) => {
-    // Scope-aware grant check (§D): a positive CURRENT grant for this exact
-    // server within the RUN's scope — global, the run's chat, the run's
-    // project, or a turn grant bound to THIS root run (§7 Allow-once). A
-    // chat-scoped revocation must not be masked by another chat's
-    // still-active grant; a turn grant never outlives its run (revoked at
-    // finalize inside the same transaction as the terminal event).
-    const run = runId
-      ? db.prepare("SELECT chat_id, parent_run_id FROM runs WHERE id = ?").get(runId) as { chat_id: string; parent_run_id: string | null } | undefined
-      : undefined;
-    const chatId = run?.chat_id ?? null;
-    const projectId = chatId
-      ? (db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined)?.project_id ?? null
-      : null;
-    // A child's turn grant is the parent's: resolve to the root run ID.
-    const rootRunId = run?.parent_run_id
-      ? (db.prepare("SELECT parent_run_id FROM runs WHERE id = ?").get(run.parent_run_id) as { parent_run_id: string | null } | undefined)?.parent_run_id ?? run.parent_run_id
-      : runId;
-    const row = db
+  mcp.authorizeCall = ({ serverId, runId, toolName, origin, userId }) => {
+    // P0 §1.3 (per-call enforcement): authorization is GRANT-IDENTITY based,
+    // not scope-based. The executing run's accepted bindings name the exact
+    // grant IDs frozen at acceptance; a CURRENT active grant that is merely
+    // in-scope (e.g. a replacement granted after acceptance) cannot
+    // authorize a call for an old job. A terminal run authorizes nothing —
+    // a cancelled or completed run can never mint another effect.
+    // P0 §1.3: MANUAL operator calls use the EXPLICIT separate authorization
+    // path — an authenticated owner with a positive CURRENT grant for this
+    // server. They never inherit run bindings and can never impersonate the
+    // model path (origin is pinned by the route).
+    if (origin === "manual") {
+      if (!userId) return false;
+      return db
+        .prepare(
+          `SELECT 1 FROM grants
+           WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL LIMIT 1`,
+        )
+        .get(serverId) != null;
+    }
+    if (!runId) return false;
+    type RunRowLite = { id: string; chat_id: string; parent_run_id: string | null; root_run_id: string | null; state: string; frozen_input_json: string };
+    const run = db.prepare("SELECT id, chat_id, parent_run_id, root_run_id, state, frozen_input_json FROM runs WHERE id = ?").get(runId) as RunRowLite | undefined;
+    if (!run) return false;
+    // Only a live, non-terminal run may execute effects.
+    if (["completed", "partial", "failed", "cancelled"].includes(run.state)) return false;
+    // Ancestry: children inherit the ROOT's accepted bindings; an
+    // incomplete lineage fails closed.
+    const rootId = run.root_run_id ?? (run.parent_run_id ? null : run.id);
+    if (run.parent_run_id && rootId == null) return false;
+    // §A: decode through the SINGLE decoder — a legacy/unbound/malformed
+    // row fails closed here too (never invents permission to execute).
+    const decoded = decodeAcceptedInput(run.frozen_input_json);
+    const bindings: Array<{ grantId: string; serverId: string; toolName: string }> =
+      decoded.executable && decoded.job.operation === "turn"
+        ? (decoded.job.acceptedToolBindings ?? [])
+        : [];
+    // Fail closed: no accepted bindings → nothing authorizes (legacy rows
+    // never widen). The binding must match THIS run's root, the exact
+    // server, and the exact tool, and its grant ID must STILL be active.
+    if (bindings.length === 0) return false;
+    const accepted = bindings.find((b) => b.serverId === serverId && (toolName == null || b.toolName === toolName));
+    if (!accepted) return false;
+    const grantActive = db
       .prepare(
         `SELECT 1 FROM grants
-         WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
+         WHERE id = ? AND subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
+         LIMIT 1`,
+      )
+      .get(accepted.grantId, serverId);
+    if (!grantActive) return false;
+    // The grant must still cover the executing scope: the root run's
+    // chat/project (standing scopes) or the root run ID itself (turn grant).
+    const rootRow = rootId != null && rootId !== run.id
+      ? (db.prepare("SELECT id, chat_id, state FROM runs WHERE id = ?").get(rootId) as { id: string; chat_id: string; state: string } | undefined)
+      : { id: run.id, chat_id: run.chat_id, state: run.state };
+    if (!rootRow) return false;
+    // A terminal ROOT authorizes nothing either (children die with it).
+    if (rootRow.id !== run.id && ["completed", "partial", "failed", "cancelled"].includes(rootRow.state)) return false;
+    const covering = db
+      .prepare(
+        `SELECT 1 FROM grants
+         WHERE id = ? AND subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL
            AND (scope = 'global'
                 OR (scope = 'chat' AND scope_id = ?)
                 OR (scope = 'project' AND scope_id = ?)
                 OR (scope = 'turn' AND scope_id = ?))
          LIMIT 1`,
       )
-      .get(serverId, chatId ?? "", projectId ?? "", rootRunId ?? "");
-    return row != null;
+      .get(accepted.grantId, serverId, rootRow.chat_id, rootRow.chat_id
+        ? (db.prepare("SELECT project_id FROM chats WHERE id = ?").get(rootRow.chat_id) as { project_id: string | null } | undefined)?.project_id ?? ""
+        : "", rootRow.id);
+    return covering != null;
   };
   // Hydrate persisted MCP server configs and discovery snapshots across restarts.
   try {

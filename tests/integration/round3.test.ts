@@ -3,6 +3,7 @@ import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { newId } from "@noesis/sources/util";
+import { encodeToolAlias } from "@noesis/sources";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server as HttpServer } from "node:http";
@@ -38,6 +39,9 @@ let toolCallFirst = false;
 let requestIndex = 0;
 let provider: HttpServer | null = null;
 let providerPort = 0;
+// P0 §2: the wire alias for the loop_http echo tool, resolved once the
+// server handles exist; the scripted provider reads it through this ref.
+const wireEchoAliasRef = { current: "echo" };
 
 beforeAll(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), "noesis-round3-"));
@@ -52,7 +56,8 @@ beforeAll(async () => {
       s.writeHead(200, { "content-type": "text/event-stream" });
       if (toolCallFirst && index === 0) {
         // Round one: emit an assembled tool call, then finish with tool_calls.
-        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "loop_http:echo", arguments: "" } }] }, finish_reason: null }] })}\n\n`);
+        // P0 §2: the call names the exact issued WIRE alias.
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: wireEchoAliasRef.current, arguments: "" } }] }, finish_reason: null }] })}\n\n`);
         s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ message: "TOOLMARKER999" }) } }] }, finish_reason: null }] })}\n\n`);
         s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
       } else {
@@ -305,6 +310,9 @@ describe("MCP tool loop", () => {
       scriptedReplies = ["TOOLANSWER: echo:TOOLMARKER999"];
       toolCallFirst = true;
       requestIndex = 0;
+      // P0 §2: the scripted call issues the exact WIRE alias the resolver
+      // will have offered (no colon in the new alphabet).
+      wireEchoAliasRef.current = encodeToolAlias("loop_http", "echo");
 
       const t = await api(`/api/v1/chats/${chat.id}/turns`, {
         method: "POST",
@@ -317,7 +325,7 @@ describe("MCP tool loop", () => {
       // Exactly two inferences: the tool schema is offered in round one,
       // and the RESULT appears only in the second body.
       expect(bodies.length).toBe(2);
-      expect(bodies[0]!.includes("loop_http:echo"), "first call offers the tool").toBe(true);
+      expect(bodies[0]!.includes(wireEchoAliasRef.current), "first call offers the tool").toBe(true);
       expect(bodies[0]!.includes("echo:TOOLMARKER999"), "first call has no result").toBe(false);
       expect(bodies[1]!.includes("echo:TOOLMARKER999"), "second inference carries the correlated tool result").toBe(true);
       expect(bodies[1]!.includes("TOOLANSWER"), "second call is not re-run with tools before answering").toBe(false);

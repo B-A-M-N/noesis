@@ -45,7 +45,7 @@ interface FrozenTurnInput {
    * accepted names. */
   acceptedTools?: string[] | null;
   /** §R02: accepted grant identities behind each accepted tool. */
-  acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null;
+  acceptedToolBindings?: Array<{ grantId: string; scope?: string; scopeId?: string | null; serverId: string; toolName: string; alias: string; wireAlias?: string }> | null;
   /** §6 per-turn MCP selection snapshot (history + model hint). */
   mcpSelection?: { mode: "default" | "none" | "selected"; servers: Array<{ serverId: string; selectedToolNames?: string[] }> };
   attachmentRefs?: FrozenAttachmentRef[];
@@ -436,9 +436,10 @@ export async function executeClaimedRun(
   const acceptedToolCeiling: string[] | null = frozen.acceptedTools ?? null;
   const toolsDeniedByCeiling = acceptedToolCeiling !== null && acceptedToolCeiling.length === 0;
   // §R02: accepted grant identities (null = legacy row; fail closed).
-  const acceptedBindings: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null =
+  type AcceptedBinding = { grantId: string; scope?: string; scopeId?: string | null; serverId: string; toolName: string; alias: string; wireAlias?: string };
+  const acceptedBindings: AcceptedBinding[] | null =
     Array.isArray(frozen.acceptedToolBindings)
-      ? frozen.acceptedToolBindings.map((b) => ({ grantId: b.grantId, serverId: b.serverId, toolName: b.toolName, alias: b.alias }))
+      ? frozen.acceptedToolBindings.map((b) => ({ grantId: b.grantId, scope: b.scope, scopeId: b.scopeId, serverId: b.serverId, toolName: b.toolName, alias: b.alias, wireAlias: b.wireAlias }))
       : null;
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },

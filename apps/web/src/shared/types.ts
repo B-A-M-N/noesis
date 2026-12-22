@@ -43,7 +43,11 @@ export interface ComposerSubmitPayload {
   useSubagents: boolean;
   idempotencyKey: string;
   /** §6 per-turn MCP selection (chips). Omitted = default behavior. */
-  mcpSelection?: { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string }> };
+  mcpSelection: { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string }> };
+  /** §7 P0: the explicit Allow-once decision captured by the permission
+   * dialog. Present ONLY when the user approved this turn; never derived
+   * from selection state, and never persisted in drafts. */
+  allowOnce?: { servers: Array<{ serverId: string }> };
 }
 
 export type ComposerSubmitResult =

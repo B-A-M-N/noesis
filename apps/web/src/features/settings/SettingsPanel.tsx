@@ -10,6 +10,10 @@ interface SettingsPanelProps {
   onClose: () => void;
   onModelsChanged?: () => void;
   onSettingsChanged?: () => void;
+  /** P1 §3.1: open directly on this tab (e.g. "mcp" from the composer). */
+  initialTab?: Tab;
+  /** P1 §3.1: open the MCP connect dialog immediately (composer "Add MCP…"). */
+  autoOpenMcpDialog?: boolean;
 }
 
 type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "usage";
@@ -20,8 +24,8 @@ type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "usage";
  * behind `hidden` guarantees switching tabs or mutating an unrelated resource
  * never resets unsaved edits in another tab.
  */
-export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged }: SettingsPanelProps) {
-  const [tab, setTab] = useState<Tab>("connections");
+export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, initialTab, autoOpenMcpDialog }: SettingsPanelProps) {
+  const [tab, setTab] = useState<Tab>(initialTab ?? "connections");
   const [error, setError] = useState<string | null>(null);
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
 
@@ -95,7 +99,7 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged }: S
           <Memory onError={handleError} />
         </div>
         <div hidden={tab !== "mcp"}>
-          <MCP onError={handleError} />
+          <MCP onError={handleError} autoOpenDialog={autoOpenMcpDialog} />
         </div>
         <div hidden={tab !== "usage"}>
           <Usage />

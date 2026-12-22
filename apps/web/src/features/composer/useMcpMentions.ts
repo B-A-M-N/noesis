@@ -43,13 +43,22 @@ export function detectMentionToken(text: string, caret: number): { query: string
 
 export function useMcpMentions(branchId: string | null | undefined, chatId: string | null | undefined) {
   const [selected, setSelected] = useState<SelectedMcp[]>([]);
+  // P0 §2 (draft ownership): an intentional "No MCP" choice is distinct from
+  // the untouched default. Removing the last chip or an explicit clear sets
+  // it; selecting a server clears it; a branch change resets it.
+  const [explicitNone, setExplicitNone] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const tokenRef = useRef<{ query: string; start: number } | null>(null);
   const [catalog, setCatalog] = useState<McpMentionOption[]>([]);
+  // P0 §2 (single source): the picker renders the SAME rows the composer's
+  // key handler indexes. Readiness is tracked so the Add row never exists
+  // before the catalog resolved — Enter cannot land on it by accident.
+  const [catalogReady, setCatalogReady] = useState(false);
   // Branch-scoped: switching branches resets selection (§10 branch-bound).
   useEffect(() => {
     setSelected([]);
+    setExplicitNone(false);
     setPickerOpen(false);
   }, [branchId, chatId]);
 
@@ -57,8 +66,10 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
     try {
       const res = await api.listMcpMentions();
       setCatalog(res.mentions);
+      setCatalogReady(true);
       return res.mentions;
     } catch {
+      setCatalogReady(true);
       return [];
     }
   }, []);
@@ -80,6 +91,7 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   }, []);
 
   const select = useCallback((option: McpMentionOption) => {
+    setExplicitNone(false);
     setSelected((prev) => {
       if (prev.some((s) => s.serverId === option.serverId)) return prev; // dedup
       return [...prev, { serverId: option.serverId, alias: option.alias, name: option.name }];
@@ -89,31 +101,46 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   }, []);
 
   const remove = useCallback((serverId: string) => {
-    setSelected((prev) => prev.filter((s) => s.serverId !== serverId));
+    setSelected((prev) => {
+      const next = prev.filter((s) => s.serverId !== serverId);
+      // Removing the last chip IS an explicit "No MCP" choice (P0 §2): the
+      // payload becomes `none`, never a silent fall back to default.
+      if (next.length === 0) setExplicitNone(true);
+      return next;
+    });
   }, []);
 
   /** Toolbar toggle: directly add/remove a server without the picker. */
   const toggleServer = useCallback((option: McpMentionOption) => {
-    setSelected((prev) =>
-      prev.some((s) => s.serverId === option.serverId)
-        ? prev.filter((s) => s.serverId !== option.serverId)
-        : [...prev, { serverId: option.serverId, alias: option.alias, name: option.name }],
-    );
+    setSelected((prev) => {
+      const has = prev.some((s) => s.serverId === option.serverId);
+      const next = has ? prev.filter((s) => s.serverId !== option.serverId) : [...prev, { serverId: option.serverId, alias: option.alias, name: option.name }];
+      if (next.length === 0) setExplicitNone(true);
+      else setExplicitNone(false);
+      return next;
+    });
   }, []);
 
-  const clear = useCallback(() => setSelected([]), []);
+  const clear = useCallback(() => {
+    setExplicitNone(true);
+    setSelected([]);
+  }, []);
 
-  /** Typed payload for the turn request. */
+  /** Typed payload for the turn request (P0 §2: distinct Default / No MCP /
+   * Selected states — the composer's display and the POST always agree). */
   const toSelectionPayload = useCallback((): { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string }> } => {
-    if (selected.length === 0) return { mode: "default" };
+    if (selected.length === 0) return explicitNone ? { mode: "none" } : { mode: "default" };
     return { mode: "selected", servers: selected.map((s) => ({ serverId: s.serverId })) };
-  }, [selected]);
+  }, [selected, explicitNone]);
 
   return {
     selected,
+    explicitNone,
+    setExplicitNone,
     pickerOpen,
     pickerQuery,
     catalog,
+    catalogReady,
     openPicker,
     updateQuery,
     closePicker,

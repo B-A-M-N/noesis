@@ -33,6 +33,9 @@ interface BranchRow {
 
 interface AppState {
   bootstrapped: boolean;
+  /** P1 §5.1: true only after the authenticated session probe resolved. The
+   * workspace never mounts on a pending protected response. */
+  sessionResolved: boolean;
   chats: Chat[];
   projects: ProjectSummary[];
   activeProjectId: string | null;
@@ -58,6 +61,8 @@ interface AppState {
   error: ConversationError | null;
   fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
+  /** P1 §3.1: tab the settings panel opens on (null = default). */
+  settingsInitialTab: "general" | "connections" | "subagents" | "memory" | "mcp" | "usage" | null;
   sidePanel: null | "context" | "documents";
   activeDocId: string | null;
   sidebarOpen: boolean;
@@ -76,6 +81,7 @@ export default function App() {
   const [headerOverflowOpen, setHeaderOverflowOpen] = useState(false);
   const [state, setState] = useState<AppState>({
     bootstrapped: false,
+    sessionResolved: false,
     chats: [],
     projects: [],
     activeProjectId: null,
@@ -101,6 +107,7 @@ export default function App() {
     sidePanel: null,
     activeDocId: null,
     sidebarOpen: false,
+    settingsInitialTab: null,
   });
 
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -122,7 +129,18 @@ export default function App() {
   const paneOpen = state.sidePanel !== null;
   const CHAT_MIN = 520;
   const NAV_RAIL_WIDTH = 56;
-  const paneMax = Math.max(300, Math.min(880, availableWidth - NAV_RAIL_WIDTH - CHAT_MIN - 24));
+  // Transient auto-rail: fold navigation when a pane is open and the
+  // viewport cannot fit nav + pane + minimum chat (evaluated with the REAL
+  // nav width, not the rail).
+  const autoRail = paneOpen && !layout.prefs.navCollapsed && availableWidth < layout.prefs.navWidth + 300 + CHAT_MIN;
+  // P1 §4 (solver): deduct the ACTUAL effective nav width (rail when
+  // collapsed/auto-rail, else the saved navWidth). The divider occupies
+  // ZERO net space (12px rule with −6px margins each side), so no extra
+  // separator deduction is needed. The old fixed "- NAV_RAIL_WIDTH - 24"
+  // always deducted the rail even with a 244–340px nav, leaving chat below
+  // the declared 520 minimum at 1280/1100px.
+  const effectiveNavWidth = layout.prefs.navCollapsed || autoRail ? NAV_RAIL_WIDTH : layout.prefs.navWidth;
+  const paneMax = Math.max(300, Math.min(880, availableWidth - effectiveNavWidth - CHAT_MIN));
   // §2 expand/restore: grow to the maximum safe width, then restore the
   // prior width. Transient state; the preferred width is untouched.
   const [paneExpanded, setPaneExpanded] = useState(false);
@@ -134,12 +152,6 @@ export default function App() {
     [layout],
   );
   const paneClamp = paneExpanded ? paneMax : Math.min(layout.prefs.paneWidth, paneMax);
-  // Auto rail: when a pane is open and the viewport cannot fit nav + pane +
-  // minimum chat, fold navigation to its rail temporarily. The owner's
-  // navCollapsed preference is restored when the pane closes (CSS handles
-  // the width via vars, so this is a var-level override only).
-  const autoRail = paneOpen && !layout.prefs.navCollapsed && availableWidth < 1100;
-
   // Publish committed preference changes as CSS custom properties. Drag
   // does NOT go through here (WorkspaceDivider writes vars directly).
   // On fresh boot App may render an early-return screen (Connect/setup)
@@ -226,7 +238,7 @@ export default function App() {
   }, []);
 
   const session = useSession();
-  const { connected, setConnected, bootstrap, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, loadOwnerSettings } = session;
+  const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, loadOwnerSettings } = session;
 
   const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
   const activeProjectDefaultModelRefId =
@@ -422,9 +434,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void bootstrap().then((bootstrapped) => {
-      if (bootstrapped) {
+    // P1 §5.1 (session transition): health first (installation status), then
+    // the authenticated session probe. Chat loaders and picker/settings
+    // loads start ONLY after an authenticated probe — a pending protected
+    // response can never render the workspace (or a composer) unauthenticated.
+    void bootstrap()
+      .then((bootstrapped) => {
+        if (!bootstrapped) return "setup" as const;
         setState((s) => ({ ...s, bootstrapped: true }));
+        return resolveSessionState();
+      })
+      .then((sessionState) => {
+        if (sessionState !== "authenticated") return;
+        setState((s) => ({ ...s, sessionResolved: true }));
         void refreshChats();
         void loadModelPicker();
         void loadOwnerSettings();
@@ -437,8 +459,7 @@ export default function App() {
           const bootstrapToken = nav.capture();
           void loadChat(chat, branch ?? undefined, false, bootstrapToken);
         }
-      }
-    });
+      });
     // Run once: bootstrap is stable and these loaders are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -629,6 +650,15 @@ export default function App() {
   }
   if (!state.bootstrapped) return <SetupScreen onDone={() => window.location.reload()} />;
   if (connected === false) return <SetupScreen onDone={() => window.location.reload()} loginOnly />;
+  // P1 §5.1: the workspace mounts only after the session probe resolved —
+  // a pending protected response can never render an unauthenticated composer.
+  if (!state.sessionResolved) {
+    return (
+      <div className="empty-state">
+        <p>Connecting…</p>
+      </div>
+    );
+  }
   if (connectionsLoaded && !hasConnection && !connectDismissed) {
     return (
       <ConnectModelScreen
@@ -655,23 +685,6 @@ export default function App() {
       className={`app-shell${autoRail ? " ws-auto-rail" : ""}`}
       data-pane-overlay={overlayMode ? "true" : undefined}
     >
-      <WorkspaceDivider
-        label="Navigation width"
-        value={layout.prefs.navCollapsed || autoRail ? NAV_RAIL_WIDTH : layout.prefs.navWidth}
-        min={navDividerMin}
-        max={Math.max(navDividerMin + 20, navDividerMax)}
-        ruleSide="left"
-        onResize={(px) => {
-          const el = shellVarsRef.current;
-          if (el) el.style.setProperty("--ws-nav-width", `${px}px`);
-        }}
-        onCommit={(px) => layout.update({ navWidth: px, navCollapsed: false })}
-        onCancel={(startPx) => {
-          const el = shellVarsRef.current;
-          if (el) el.style.setProperty("--ws-nav-width", `${startPx}px`);
-        }}
-        onReset={() => layout.update({ navWidth: 244, navCollapsed: false })}
-      />
       <Sidebar
         chats={state.chats}
         projects={state.projects}
@@ -770,6 +783,7 @@ export default function App() {
             branches: [],
             activeRunId: null,
             showSettings: false,
+            settingsInitialTab: null,
             sidePanel: null,
           }));
         }}
@@ -777,6 +791,28 @@ export default function App() {
         onCollapsedChange={(collapsed) => layout.update({ navCollapsed: collapsed })}
         onClose={() => setState((s) => ({ ...s, sidebarOpen: false }))}
       />
+      {/* P1 §4: the navigation separator sits AFTER Sidebar and BEFORE the
+        main area — its center aligns with the sidebar edge. Hidden in rail
+        and drawer modes where resizing does not apply. */}
+      {!(layout.prefs.navCollapsed || autoRail || state.sidebarOpen) && (
+        <WorkspaceDivider
+          label="Navigation width"
+          value={layout.prefs.navWidth}
+          min={navDividerMin}
+          max={Math.max(navDividerMin + 20, navDividerMax)}
+          ruleSide="left"
+          onResize={(px) => {
+            const el = shellVarsRef.current;
+            if (el) el.style.setProperty("--ws-nav-width", `${px}px`);
+          }}
+          onCommit={(px) => layout.update({ navWidth: px, navCollapsed: false })}
+          onCancel={(startPx) => {
+            const el = shellVarsRef.current;
+            if (el) el.style.setProperty("--ws-nav-width", `${startPx}px`);
+          }}
+          onReset={() => layout.update({ navWidth: 244, navCollapsed: false })}
+        />
+      )}
 
       <ConversationView
         activeChat={activeChat}
@@ -842,6 +878,7 @@ export default function App() {
         onOpenPicker={() => void loadPickerFiles()}
         onAttach={handleAttach}
         onExampleSeed={(t) => setDraftSeed({ text: t, seq: ++draftSeedSeq.current })}
+        onOpenMcpSettings={() => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "mcp" }))}
         onSubmit={actions.handleSubmit}
         adoptNextBranchRef={composerOwnedChatRef}
         onStop={actions.handleStop}
@@ -862,10 +899,12 @@ export default function App() {
 
       {state.showSettings && (
         <SettingsPanel
+          initialTab={state.settingsInitialTab ?? undefined}
+          autoOpenMcpDialog={state.settingsInitialTab === "mcp"}
           onModelsChanged={() => void loadModelPicker()}
           onSettingsChanged={() => void loadOwnerSettings()}
           onClose={() => {
-            setState((s) => ({ ...s, showSettings: false }));
+            setState((s) => ({ ...s, showSettings: false, settingsInitialTab: null }));
             void loadModelPicker();
             void loadOwnerSettings();
           }}

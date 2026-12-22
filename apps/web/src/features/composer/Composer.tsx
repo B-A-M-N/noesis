@@ -4,11 +4,29 @@ import { useBranchAttachments } from "../../hooks/useBranchAttachments.js";
 import { useBranchDraft } from "./useBranchDraft.js";
 import { useSubmitIntent, type ComposerSubmitPayload, type ComposerSubmitResult } from "./useSubmitIntent.js";
 import { ComposerControls } from "./ComposerControls.js";
-import { McpMentionPicker, mentionPickerKey, type McpMentionOption } from "./McpMentionPicker.js";
+import { McpMentionPicker, mentionPickerKey, pickerRows, type McpMentionOption } from "./McpMentionPicker.js";
 import { McpMentionChip } from "./McpMentionChip.js";
 import { McpPermissionDialog } from "./McpPermissionDialog.js";
 import { useMcpMentions, detectMentionToken, type SelectedMcp } from "./useMcpMentions.js";
 import { api } from "../../api.js";
+
+/**
+ * P0 §2 (parser): true when the caret sits inside an inline code span or a
+ * fenced code block — the mention picker must NEVER open there. Cheap scan
+ * over the text before the caret: fences are lines starting with ``` (odd
+ * count = inside a fence), inline spans are unbalanced single backticks on
+ * the current line.
+ */
+function insideCodeContext(text: string, caret: number): boolean {
+  const before = text.slice(0, caret);
+  const lines = before.split("\n");
+  let fenceCount = 0;
+  for (const line of lines) fenceCount += line.trim().startsWith("```") ? 1 : 0;
+  if (fenceCount % 2 === 1) return true;
+  const currentLine = lines[lines.length - 1] ?? "";
+  const backticks = (currentLine.match(/`/g) ?? []).length;
+  return backticks % 2 === 1;
+}
 
 async function api_listGrantsSafe(): Promise<Array<Record<string, unknown>>> {
   try {
@@ -117,20 +135,16 @@ export function Composer({
     onOpenMcpSettings?.();
   }, [mentions, onOpenMcpSettings]);
   const [permissionTarget, setPermissionTarget] = useState<McpMentionOption | null>(null);
-  const [grantsLoaded, setGrantsLoaded] = useState(false);
+  // P0 §1.2: the Allow-once DECISION is captured per selection and sent as
+  // `allowOnce` on the NEXT submit only. It is never persisted in the draft
+  // and never inferred from selection state; a consumed send clears it.
+  const allowOnceRef = useRef<Set<string>>(new Set());
   const standingGrantsRef = useRef<Array<Record<string, unknown>>>([]);
   useEffect(() => {
     let cancelled = false;
-    api_listGrantsSafe()
-      .then((grants) => {
-        if (!cancelled) {
-          standingGrantsRef.current = grants;
-          setGrantsLoaded(true);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setGrantsLoaded(true);
-      });
+    api_listGrantsSafe().then((grants) => {
+      if (!cancelled) standingGrantsRef.current = grants;
+    });
     return () => {
       cancelled = true;
     };
@@ -148,6 +162,9 @@ export function Composer({
       mentions.closePicker();
       return;
     }
+    // A fresh standing grant was granted in another tab/path: the decision
+    // ref must not carry a stale allow-once for a now-covered server.
+    allowOnceRef.current.delete(option.serverId);
     mentions.select(option);
   };
   // Chip status from the cached sanitized catalog (no live calls).
@@ -162,10 +179,12 @@ export function Composer({
   const mentionAllow = async (scope: "turn" | "chat" | "project" | "global") => {
     if (!permissionTarget) return;
     if (scope === "turn") {
-      // No grant is written for "allow once": the server (acceptance path)
-      // creates a run-bound turn grant for selected servers without a
-      // standing grant when the turn is submitted. Selection alone never
-      // persists authority.
+      // P0 §1.2: no grant is written here. The DECISION is recorded and
+      // travels as `allowOnce` on the next submit; the server (acceptance
+      // path) mints the run-bound grant inside its transaction. Selection
+      // alone never persists authority, and the decision dies with this
+      // composer state — never into the persisted draft.
+      allowOnceRef.current.add(permissionTarget.serverId);
       mentions.select(permissionTarget);
       setPermissionTarget(null);
       return;
@@ -186,6 +205,9 @@ export function Composer({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  // P0 §2: timestamp of the last text paste; the picker stays closed for a
+  // short window after it so pasted "@" never opens the picker.
+  const pastedAtRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
 
@@ -224,6 +246,13 @@ export function Composer({
     },
     // §10: restore persisted MCP chips (never authority — just the picker).
     onHydrateMcpSelection: (selection) => {
+      const mode = (selection as { mode?: string } | null)?.mode;
+      // P0 §2: a persisted `none` restores as the intentional No-MCP state.
+      if (mode === "none") {
+        mentions.setSelected([]);
+        mentions.setExplicitNone(true);
+        return;
+      }
       const servers = (selection as { servers?: Array<{ serverId: string }> } | null)?.servers ?? [];
       if (servers.length === 0) return;
       void mentions.refreshCatalog().then((catalog) => {
@@ -277,7 +306,14 @@ export function Composer({
     prevSelectedLenRef.current = mentions.selected.length;
     if (!branchId) return;
     if (prevLen === 0 && mentions.selected.length === 0) return; // mount/reset, nothing changed
-    if (mentions.selected.length === 0) return; // hydrate-not-yet or deliberate clear handled at submit
+    // P0 §2 (draft ownership): a REMOVAL (or an explicit user clear) persists
+    // `none` — "No MCP" — so the stale selection cannot return on reload and
+    // cannot silently expose every standing server via default. Only the
+    // initial hydration state (never non-zero) skips the write.
+    if (mentions.selected.length === 0) {
+      if (prevLen > 0) setDraftMcpSelection({ mode: "none" });
+      return;
+    }
     setDraftMcpSelection({ mode: "selected", servers: mentions.selected.map((s) => ({ serverId: s.serverId })) });
   }, [branchId, mentions.selected, setDraftMcpSelection]);
 
@@ -322,6 +358,15 @@ export function Composer({
     const idempotencyKey = resolveKey(baseSnapshot);
 
     setSubmitPending(true);
+    // P0 §1.2: allowOnce carries ONLY the servers the user explicitly
+    // approved this turn (dialog decision), restricted to the submitted
+    // selection. Recomputed at submit time from the live decision set —
+    // cached selections or stale chips can never mint a grant.
+    const submittedSelection = mentions.toSelectionPayload();
+    const submittedAllowOnce =
+      submittedSelection.mode === "selected" && allowOnceRef.current.size > 0
+        ? { servers: submittedSelection.servers.filter((s) => allowOnceRef.current.has(s.serverId)).map((s) => ({ serverId: s.serverId })) }
+        : undefined;
     void onSubmit({
       text: submittedText,
       effort,
@@ -331,7 +376,8 @@ export function Composer({
       useSubagents,
       idempotencyKey,
       // §6: typed per-turn MCP selection travels with the submit (chips).
-      mcpSelection: mentions.toSelectionPayload(),
+      mcpSelection: submittedSelection,
+      ...(submittedAllowOnce ? { allowOnce: submittedAllowOnce } : {}),
     })
       .then((result) => {
         settleKey(result);
@@ -340,6 +386,9 @@ export function Composer({
           clearIfUnchanged(submittedGeneration);
           // §10: chips clear only with an accepted submission of THIS draft.
           mentions.clear();
+          // P0 §1.2: a consumed Allow-once decision dies with its accepted
+          // send; the next send needs a fresh decision (or a standing grant).
+          allowOnceRef.current.clear();
           if (cleared && textareaRef.current) textareaRef.current.style.height = "auto";
           // A one-turn reasoning override is consumed by its accepted send:
           // the composer returns to Default so the next message inherits the
@@ -381,20 +430,21 @@ export function Composer({
       // §4: picker navigation consumes Enter/Tab/arrows — Enter must NEVER
       // submit while a mention is being selected.
       if (mentions.pickerOpen) {
-        const rowCount = mentions.catalog.filter(
-          (m) => !mentions.selected.some((s) => s.serverId === m.serverId),
-        ).length + 1; // + Add MCP row
+        // P0 §2: the SAME ordered, filtered row array the picker renders —
+        // the highlighted row is exactly the row Enter/Tab acts on. The Add
+        // row exists only after the catalog resolved.
+        const { rows: visible, showAddMcp } = pickerRows(mentions.catalog, mentions.pickerQuery, mentions.selected.map((s) => s.serverId), mentions.catalogReady);
+        const rowCount = visible.length + (showAddMcp ? 1 : 0);
         const consumed = mentionPickerKey(
           e,
           rowCount,
           mentionActiveIdxRef.current,
           (n) => { mentionActiveIdxRef.current = n; },
           () => {
-            const visible = mentions.catalog.filter((m) => !mentions.selected.some((s) => s.serverId === m.serverId));
             const option = visible[mentionActiveIdxRef.current];
             if (option) {
               mentionSelect(option);
-            } else {
+            } else if (showAddMcp) {
               onAddMcpClick();
             }
           },
@@ -423,12 +473,20 @@ export function Composer({
         value={text}
         onChange={(e) => {
           updateDraft(e.target.value);
-          // §4 trigger: "@" at a token boundary opens the mention picker.
+          // §4 / P0 §2 trigger: "@" at a token boundary OUTSIDE inline and
+          // fenced code opens the mention picker; the query updates on every
+          // keystroke and a completed token (space terminated) closes it.
           const el = e.currentTarget;
-          const token = detectMentionToken(el.value, el.selectionStart ?? el.value.length);
-          if (token) {
-            mentions.openPicker(token.query);
-          } else if (mentions.pickerOpen) {
+          const caret = el.selectionStart ?? el.value.length;
+          const token = detectMentionToken(el.value, caret);
+          const justPasted = Date.now() - pastedAtRef.current < 250;
+          if (token && !justPasted && !insideCodeContext(el.value, caret)) {
+            if (mentions.pickerOpen) {
+              mentions.updateQuery(token.query);
+            } else {
+              mentions.openPicker(token.query);
+            }
+          } else if (mentions.pickerOpen && (!token || justPasted)) {
             mentions.closePicker();
           }
         }}
@@ -437,9 +495,15 @@ export function Composer({
         onCompositionEnd={() => { composing.current = false; }}
         onPaste={(e) => {
           const files = Array.from(e.clipboardData?.files ?? []);
-          if (files.length === 0) return;
-          e.preventDefault();
-          void intake?.(files);
+          if (files.length > 0) {
+            e.preventDefault();
+            void intake?.(files);
+            return;
+          }
+          // P0 §2: text paste must never open the picker, even when the
+          // pasted text contains "@alias" — suppress the trigger that the
+          // change event would otherwise fire.
+          pastedAtRef.current = Date.now();
         }}
         onDrop={(e) => {
           const files = Array.from(e.dataTransfer?.files ?? []);
@@ -465,7 +529,12 @@ export function Composer({
               alias={s.alias}
               name={s.name}
               status={catalogStatus(s.serverId)}
-              onRemove={() => mentions.remove(s.serverId)}
+              onRemove={() => {
+                // Removing the chip also withdraws any pending one-turn
+                // decision for it — the decision never outlives its chip.
+                allowOnceRef.current.delete(s.serverId);
+                mentions.remove(s.serverId);
+              }}
             />
           ))}
         </div>
@@ -490,6 +559,8 @@ export function Composer({
         selectedServerIds={mentions.selected.map((s) => s.serverId)}
         onSelect={mentionSelect}
         onAddMcp={onAddMcpClick}
+        items={mentions.catalog}
+        itemsReady={mentions.catalogReady}
       />
 
       {attachments.length > 0 && (

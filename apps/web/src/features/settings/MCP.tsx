@@ -5,7 +5,7 @@
  * editing; enable/disable; remove. The browser never gains launch
  * authority — stdio selects an operator-installed profile ID only.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invalidateMentionCache } from "../../shared/mcpMentionCache.js";
 import { api } from "../../api.js";
 
@@ -26,7 +26,7 @@ interface McpServerRow {
   connected?: boolean;
 }
 
-export function MCP({ onError }: MCPTabProps) {
+export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?: boolean }) {
   const [mcpServers, setMcpServers] = useState<McpServerRow[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -43,6 +43,9 @@ export function MCP({ onError }: MCPTabProps) {
   const [dProfiles, setDProfiles] = useState<Array<{ id: string; command: string }>>([]);
   const [dBusy, setDBusy] = useState(false);
   const [dStatus, setDStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  // P1 §3.1: the server the dialog just created — retry-discovery targets
+  // THIS ID, never a second registration or a first-row fallback.
+  const [lastCreatedId, setLastCreatedId] = useState<string | null>(null);
 
   const loadMcp = async () => {
     try {
@@ -54,6 +57,18 @@ export function MCP({ onError }: MCPTabProps) {
       onError(String(err));
     }
   };
+
+  // P1 §3.1 (composer → Add MCP): arriving from the composer's mention
+  // picker opens the connect dialog immediately — the click's promised
+  // dialog actually appears.
+  const autoOpenRef = useRef(false);
+  useEffect(() => {
+    if (autoOpenDialog && !autoOpenRef.current) {
+      autoOpenRef.current = true;
+      openDialog();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpenDialog]);
 
   useEffect(() => {
     void loadMcp();
@@ -89,7 +104,11 @@ export function MCP({ onError }: MCPTabProps) {
     setDStatus(null);
     try {
       const transport = dProfileId ? "stdio" : "streamable_http";
-      await api.addMcpServer({
+      // P1 §3.1: discovery targets the server the API JUST created — by its
+      // returned ID. The old endpoint-search/first-row fallback could
+      // discover a DIFFERENT (older) server sharing the URL and swallow the
+      // registration error.
+      const created = await api.addMcpServer({
         name: dName.trim() || suggest(dEndpoint) || "MCP server",
         transport,
         endpoint: transport === "streamable_http" ? dEndpoint.trim() : undefined,
@@ -98,19 +117,23 @@ export function MCP({ onError }: MCPTabProps) {
         approvedToolNames: [],
         ...(dAlias.trim() ? { mentionAlias: dAlias.trim().toLowerCase() } : {}),
       });
+      const createdId = String(created.server.id);
+      setLastCreatedId(createdId);
       await loadMcp();
-      // Auto-connect: discover immediately so the owner can approve tools.
-      const servers = (await api.listMcpServers()).servers as unknown as McpServerRow[];
-      const created = servers.find((s) => s.endpoint === dEndpoint.trim()) ?? servers[0];
-      if (created && transport === "streamable_http") {
+      if (transport === "streamable_http") {
         try {
-          await api.discoverMcp(created.id);
+          await api.discoverMcp(createdId);
           setDStatus({ ok: true, message: `Connected. Discovered tools — approve the ones the model may use.` });
+          setExpandedId(createdId);
         } catch (err) {
+          // Partial success stays VISIBLE: registered, but discovery failed —
+          // retry discovery on THIS ID (never re-register).
           setDStatus({ ok: false, message: `Registered, but discovery failed: ${err instanceof Error ? err.message : String(err)}` });
+          setExpandedId(createdId);
         }
       } else {
         setDStatus({ ok: true, message: "Registered. Run Discover to enumerate its tools." });
+        setExpandedId(createdId);
       }
       setDialogOpen(false);
       await loadMcp();
@@ -257,6 +280,25 @@ export function MCP({ onError }: MCPTabProps) {
             <div className={dStatus.ok ? "fallback-notice" : "error-banner"} role={dStatus.ok ? "status" : "alert"}>
               <span>{dStatus.message}</span>
             </div>
+          )}
+        </div>
+      )}
+
+      {/* P1 §3.1: partial-success errors stay VISIBLE after the dialog
+        closes (dialogOpen=false) — with a Retry-discovery control on the
+        exact server ID. Never a second registration. */}
+      {dStatus && !dialogOpen && (
+        <div className={dStatus.ok ? "fallback-notice" : "error-banner"} role={dStatus.ok ? "status" : "alert"}>
+          <span>{dStatus.message}</span>
+          {!dStatus.ok && lastCreatedId && (
+            <button
+              className="btn ghost"
+              style={{ marginLeft: 8, fontSize: 12 }}
+              disabled={busyId === lastCreatedId}
+              onClick={() => void discoverMcpServer(lastCreatedId)}
+            >
+              {busyId === lastCreatedId ? "Retrying…" : "Retry discovery"}
+            </button>
           )}
         </div>
       )}

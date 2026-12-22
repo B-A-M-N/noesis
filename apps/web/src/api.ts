@@ -143,6 +143,26 @@ export interface ChatDetailResponse {
   newestMessageId?: string | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
+/** P0 §2: typed composer → POST /turns body. `allowOnce` carries the user's
+ * explicit one-turn approval decision (composer dialog), kept OUT of drafts. */
+export interface TurnPostBody {
+  text: string;
+  branchId?: string;
+  expectedHeadMessageId?: string | null;
+  editMessageId?: string;
+  effort?: string;
+  detail?: string;
+  workScope: string;
+  attachmentIds: string[];
+  imageSelections: Array<{ selectionId: string; revisionId: string; delivery: string }>;
+  sourceScopeIds: string[];
+  subagents: { enabled: boolean };
+  modelRefId: string;
+  idempotencyKey: string;
+  mcpSelection?: { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string; selectedToolNames?: string[] }> };
+  allowOnce?: { servers: Array<{ serverId: string; selectedToolNames?: string[] }> };
+}
+
 export interface TurnResponse {
   userMessageId: string;
   messageId: string;
@@ -157,6 +177,11 @@ export interface SearchResponse { results: Array<Record<string, unknown>>; }
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+  // P1 §5.1: the ONE authenticated probe the shell awaits. 401 = signed
+  // out; 200 = setup or authenticated. Protected responses can no longer
+  // race the composer into view.
+  sessionProbe: () =>
+    request<{ state: "setup" | "authenticated"; userId?: string }>("/session"),
   bootstrap: (setupSecret: string, password: string) =>
     request<{ ok: boolean }>("/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret, password }) }),
   login: (password: string) => request<{ ok: boolean }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
@@ -227,7 +252,11 @@ export const api = {
 
   search: (q: string) => request<SearchResponse>(`/search?q=${encodeURIComponent(q)}`),
 
-  submitTurn: (chatId: string, body: Record<string, unknown>) =>
+  // P0 §2 (typed send): the composer path serializes through this typed
+  // shape — never an untyped record. mcpSelection and the explicit one-turn
+  // decision travel with the body so the provider sees EXACTLY what the
+  // composer displayed.
+  submitTurn: (chatId: string, body: TurnPostBody) =>
     request<TurnResponse>(`/chats/${encodeURIComponent(chatId)}/turns`, { method: "POST", body: JSON.stringify(body) }),
 
   branchFrom: (chatId: string, fromMessageId: string, idempotencyKey: string, mode: "branch" | "fork" = "branch", title?: string) =>

@@ -247,9 +247,10 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         if (/frame engineering/.test(sys) && toolMsgs < 2) {
           const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
             `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-          const alias =
-            ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).find((t) => t.function?.name?.endsWith(":read"))
-              ?.function?.name ?? "read";
+          // P0 §2: resolve the alias from the ACTUAL offered definitions —
+          // wire aliases no longer contain ":" (deterministic encoder).
+          const offered = ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).map((t) => t.function?.name ?? "");
+          const alias = offered.find((n) => n.includes("read")) ?? offered[0] ?? "read";
           const call = {
             index: 0,
             id: `call_paged_${toolMsgs + 1}`,
@@ -299,11 +300,13 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
         if (/frame engineering/.test(sys) && toolMsgs < maxCalls) {
           const ev = (delta: Record<string, unknown>, finish_reason: string | null) =>
             `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-          const suffix = scen === "tools" && toolMsgs === 1 ? ":grep" : ":read";
-          const alias =
-            ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).find(
-              (t) => t.function?.name?.endsWith(suffix),
-            )?.function?.name ?? "read";
+          // P0 §2: resolve from the ACTUAL offered definitions. The "tools"
+          // scenario requests the second distinct tool (grep) on round 2.
+          const offered = ((b["tools"] as Array<{ function?: { name?: string } }> | undefined) ?? []).map((t) => t.function?.name ?? "");
+          const wantGrep = scen === "tools" && toolMsgs === 1;
+          const alias = wantGrep
+            ? (offered.find((n) => n.includes("grep")) ?? "read")
+            : (offered.find((n) => n.includes("read")) ?? offered[0] ?? "read");
           const args: Record<string, unknown> = {
             path: "remote.ts",
             limit: 1,

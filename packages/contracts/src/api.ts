@@ -31,6 +31,8 @@ export const McpSelection = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("none") }),
   z.object({
     mode: z.literal("selected"),
+    // 1–12 UNIQUE server IDs: a duplicate entry is a contract violation,
+    // never a widening or a silent dedup that hides a client bug.
     servers: z
       .array(
         z.object({
@@ -38,10 +40,53 @@ export const McpSelection = z.discriminatedUnion("mode", [
           selectedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
         }),
       )
+      .min(1)
       .max(12),
   }),
-]);
+]).superRefine((value, ctx) => {
+  if (value.mode !== "selected") return;
+  const seen = new Set<string>();
+  for (const [i, s] of value.servers.entries()) {
+    if (seen.has(s.serverId)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["servers", i], message: `Duplicate MCP server selection: ${s.serverId}` });
+      continue;
+    }
+    seen.add(s.serverId);
+    const tools = s.selectedToolNames;
+    if (tools) {
+      const toolSeen = new Set<string>();
+      for (const [j, t] of tools.entries()) {
+        if (toolSeen.has(t)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["servers", i, "selectedToolNames", j], message: `Duplicate selected tool: ${t}` });
+        }
+        toolSeen.add(t);
+      }
+    }
+  }
+});
 export type McpSelection = z.infer<typeof McpSelection>;
+
+/**
+ * §7 explicit one-turn approval (P0): the user's Allow-once DECISION travels
+ * SEPARATELY from selection metadata and is validated against the resolved
+ * destination and catalog at acceptance. A bare `mcpSelection` can never
+ * create a grant. `allowOnce` must name exactly the servers the user
+ * confirmed (a subset of the selection, same bound), optionally narrowed to
+ * the exact tools the dialog showed. Never persisted in drafts; never
+ * inferred from a missing grant, cached state or free text.
+ */
+export const McpAllowOnce = z.object({
+  servers: z
+    .array(
+      z.object({
+        serverId: ID,
+        selectedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
+      }),
+    )
+    .min(1)
+    .max(12),
+});
+export type McpAllowOnce = z.infer<typeof McpAllowOnce>;
 
 export const DraftRequest = z.object({
   branchId: ID,
@@ -108,6 +153,11 @@ export const TurnRequest = z.object({
   // Omitted = { mode: "default" }. Selection only ever narrows the offered
   // tool set; grants + approved tools still gate every invocation.
   mcpSelection: McpSelection.optional(),
+  // §7 P0: explicit Allow-once decision, validated separately from the
+  // selection. Must be a subset of mcpSelection.servers; acceptance creates
+  // the run-bound turn grant ONLY for servers listed here and lacking a
+  // standing grant. Selection metadata alone can never mint a grant.
+  allowOnce: McpAllowOnce.optional(),
   // Advanced sampling controls. Nullable distinguishes "provider default"
   // (omit the field on the wire) from an explicit value. Unsupported values
   // fail validation at the trust boundary.

@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type Server as HttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
+import { encodeToolAlias } from "@noesis/sources";
 
 const stdioFixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "mcp-stdio-server.mjs");
 
@@ -376,10 +377,10 @@ describe("conflicting Responses tool calls never execute", () => {
     });
     expect(grantRes.status).toBe(201);
 
-    // The advertised alias is the namespaced tool name "<serverId>:echo"
-    // (runs/tools.ts), so the fixture must call it back under that exact
+    // P0 §2: the advertised alias is the deterministic WIRE alias from the
+    // encoder (no colon); the fixture must call it back under that exact
     // alias for the run to resolve it to this server's echo tool.
-    const positiveAlias = `${added.server.id}:echo`;
+    const positiveAlias = encodeToolAlias(added.server.id, "echo");
 
     providerRequests = 0;
     captures.length = 0;

@@ -11,7 +11,6 @@ import type { FastifyRequest } from "fastify";
 function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
 }
-import { redactSecrets } from "../storage/vault.js";
 import { validate, notFound, unprocessable, conflict } from "./http.js";
 
 const McpOAuthStartRequest = z.object({
@@ -53,6 +52,21 @@ function deriveAlias(name: string, id: string): string {
   const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "mcp";
   return RESERVED_ALIASES.has(base) ? `${base}-${id.replace(/[^a-z0-9]/gi, "").slice(-6)}` : base;
 }
+/** Reserve suffix space within the 48-char alias budget and retry until the
+ * candidate is free — a derived alias can never collide with a stored one. */
+function candidateAlias(base: string, id: string, attempt: number): string {
+  const suffix = attempt === 0 ? id.replace(/[^a-z0-9]/gi, "").slice(-6) : `${id.replace(/[^a-z0-9]/gi, "").slice(-6)}${attempt}`;
+  const stem = base.slice(0, Math.max(1, 48 - suffix.length - 1)).replace(/-+$/, "");
+  return `${stem}-${suffix}`;
+}
+
+function allocateUniqueAliasFrom(db: { prepare: (sql: string) => { get: (param: string) => unknown } }, name: string, id: string): string {
+  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "mcp";
+  for (let attempt = 0; ; attempt++) {
+    const candidate = RESERVED_ALIASES.has(base) || attempt > 0 ? candidateAlias(base, id, attempt) : base;
+    if (!db.prepare("SELECT id FROM mcpservers WHERE mention_alias = ?").get(candidate)) return candidate;
+  }
+}
 
 /**
  * MCP server registry, discovery, tool calls, and OAuth/PKCE client plumbing
@@ -65,20 +79,33 @@ export function registerMcpRoutes(
 ): void {
   const { mcp } = ctx;
 
+  // P0 §1.4 (response projection): the ONLY fields a browser response may
+  // carry. No config spreading and no key-name redaction heuristics — a
+  // launch profile's args/env can never leak through a cleverly named key.
+  function publicServerView(cfgId: string, cfgName: string, transport: string, disabled: boolean, approved: string[]): Record<string, unknown> {
+    const disc = mcp.getDiscovery(cfgId);
+    const row = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(cfgId) as
+      | { mention_alias: string | null }
+      | undefined;
+    return {
+      id: cfgId,
+      name: cfgName,
+      transport,
+      mentionAlias: row?.mention_alias ?? null,
+      disabled,
+      // Safe tool descriptors only: name + description, never input schemas
+      // that could embed operator strings, and never launch metadata.
+      discoveredTools: (disc?.tools ?? []).map((t) => ({ name: t.name, description: t.description })),
+      approvedToolNames: [...approved],
+      approvedCount: approved.length,
+      connected: Boolean(disc) && !disabled,
+    };
+  }
+
   app.get("/api/v1/mcp/servers", async () => ({
-    servers: mcp.listConfigs().map((cfg) => {
-      const disc = mcp.getDiscovery(cfg.id);
-      const row = ctx.db.prepare("SELECT mention_alias, created_at FROM mcpservers WHERE id = ?").get(cfg.id) as
-        | { mention_alias: string | null; created_at: string }
-        | undefined;
-      return {
-        ...(redactSecrets(cfg) as Record<string, unknown>),
-        mentionAlias: row?.mention_alias ?? null,
-        discoveredTools: disc?.tools ?? [],
-        approvedCount: (cfg.approvedToolNames ?? []).length,
-        connected: Boolean(disc) && !cfg.disabled,
-      };
-    }),
+    servers: mcp.listConfigs().map((cfg) =>
+      publicServerView(cfg.id, cfg.name, cfg.transport, Boolean(cfg.disabled), cfg.approvedToolNames ?? []),
+    ),
   }));
 
   // Operator-installed stdio launch profiles: list IDs so the browser can
@@ -113,9 +140,11 @@ export function registerMcpRoutes(
       launchProfileId = body.profileId;
       launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
     }
-    // §5 mention alias: explicit choice or deterministic derivation; must be
-    // unique (DB unique index is the backstop; the pre-check gives 409).
-    const alias = body.mentionAlias ?? deriveAlias(body.name, id);
+    // §5 / P1 mention alias: explicit choice wins; otherwise a UNIQUE
+    // derived alias is allocated up front (retrying with suffixes) and the
+    // ACTUAL value persists — the derived fallback can never duplicate
+    // another server's explicit or derived alias.
+    const alias = body.mentionAlias ?? allocateUniqueAliasFrom(ctx.db, body.name, id);
     if (RESERVED_ALIASES.has(alias)) {
       return unprocessable(reply, `Mention alias "@${alias}" is reserved; choose another`);
     }
@@ -150,7 +179,9 @@ export function registerMcpRoutes(
         "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)",
       )
       .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now, launchProfileId, launchProfileHash, alias);
-    return reply.code(201).send({ server: redactSecrets({ id, name: body.name, transport: body.transport, mentionAlias: alias }) });
+    return reply.code(201).send({
+      server: publicServerView(id, body.name, body.transport, false, body.approvedToolNames ?? []),
+    });
   });
 
   app.patch("/api/v1/mcp/servers/:id", async (request, reply) => {
@@ -175,33 +206,52 @@ export function registerMcpRoutes(
       }
       nextApproved = unique;
     }
-    // §5 alias edit: null clears, string rebinds; uniqueness via pre-check +
-    // DB unique index (retry-safe: a losing race surfaces a 409 next time).
-    let aliasSql = "";
-    let aliasVal: string | null = null;
+    // §5 / P1 alias edit: a store alias is NEVER set to NULL — clearing
+    // falls back to a uniquely ALLOCATED derived alias inside one
+    // transaction, so a derived fallback cannot collide with another
+    // server's explicit alias (review §3 P1: the clear-then-duplicate bug).
+    let nextAliasValue: string | null = null;
+    let aliasUpdate = false;
     if (body.mentionAlias !== undefined) {
+      aliasUpdate = true;
       if (body.mentionAlias === null) {
-        aliasSql = ", mention_alias = NULL";
+        nextAliasValue = allocateUniqueAliasFrom(ctx.db, cfg.name, id);
       } else {
         if (RESERVED_ALIASES.has(body.mentionAlias)) {
           return unprocessable(reply, `Mention alias "@${body.mentionAlias}" is reserved; choose another`);
         }
         const clash = ctx.db.prepare("SELECT id FROM mcpservers WHERE mention_alias = ? AND id != ?").get(body.mentionAlias, id);
         if (clash) return conflict(reply, `Mention alias "@${body.mentionAlias}" is already used by another MCP server`);
-        aliasSql = ", mention_alias = ?";
-        aliasVal = body.mentionAlias;
+        nextAliasValue = body.mentionAlias;
       }
     }
     const nextDisabled = body.disabled !== undefined ? body.disabled : Boolean(cfg.disabled);
     const now = new Date().toISOString();
-    if (aliasSql && aliasVal !== null) {
-      ctx.db
-        .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, mention_alias = ? WHERE id = ?`)
-        .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, aliasVal, id);
-    } else {
-      ctx.db
-        .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?${aliasSql} WHERE id = ?`)
-        .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, id);
+    try {
+      const tx = ctx.db.transaction(() => {
+        if (aliasUpdate) {
+          ctx.db
+            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, mention_alias = ? WHERE id = ?`)
+            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextAliasValue, id);
+        } else {
+          ctx.db
+            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ? WHERE id = ?`)
+            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, id);
+        }
+        if (aliasUpdate) {
+          const stored = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(id) as { mention_alias: string | null };
+          return stored.mention_alias;
+        }
+        return nextAliasValue;
+      });
+      tx();
+    } catch (err) {
+      // The unique index is the backstop: surface a losing race as 409 and
+      // leave the in-memory registry untouched.
+      if (String(err).includes("UNIQUE constraint failed") && String(err).includes("mention_alias")) {
+        return conflict(reply, `Mention alias "@${body.mentionAlias}" is already used by another MCP server`);
+      }
+      throw err;
     }
     mcp.registerConfig({
       ...cfg,
@@ -211,16 +261,8 @@ export function registerMcpRoutes(
     if (nextDisabled) {
       await mcp.disconnect(id).catch(() => {});
     }
-    const updatedCfg = mcp.getConfig(id)!;
-    const aliasRow = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(id) as
-      | { mention_alias: string | null }
-      | undefined;
     return {
-      server: {
-        ...(redactSecrets(updatedCfg) as Record<string, unknown>),
-        mentionAlias: aliasRow?.mention_alias ?? null,
-        discoveredTools: mcp.getDiscovery(id)?.tools ?? [],
-      },
+      server: publicServerView(id, cfg.name, cfg.transport, nextDisabled, nextApproved),
     };
   });
 
@@ -232,7 +274,6 @@ export function registerMcpRoutes(
       .all() as Array<{ id: string; name: string; mention_alias: string | null; approved_tools_json: string; disabled: number }>;
     return {
       mentions: rows.map((r) => {
-        const cfg = mcp.getConfig(r.id);
         const disc = mcp.getDiscovery(r.id);
         const approved = JSON.parse(r.approved_tools_json || "[]") as string[];
         const tools = disc?.tools ?? [];
@@ -240,6 +281,9 @@ export function registerMcpRoutes(
         return {
           serverId: r.id,
           name: r.name,
+          // The stored alias is ALWAYS present post-migration-21 (P1 §3.2);
+          // a NULL here is a pre-21 row — fall back to the deterministic
+          // derivation for display only, never a duplicate-producing clear.
           alias: r.mention_alias ?? deriveAlias(r.name, r.id),
           toolCount: tools.length,
           approvedCount: approvedTools.length,

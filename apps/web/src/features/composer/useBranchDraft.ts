@@ -310,7 +310,14 @@ export function useBranchDraft({
         }
         draftVersionRef.current += 1;
         setTextState("");
-        if (effectiveBranch) enqueueDraftSave(effectiveBranch, "");
+        // P0 §2 (draft ownership): the accepted submit clears the stored
+        // selection together with the text — the next draft starts from the
+        // untouched Default, never a stale chip set. `null` clears the
+        // persisted mcp_selection_json.
+        if (effectiveBranch) {
+          draftMcpSelections.set(effectiveBranch, null);
+          enqueueDraftSave(effectiveBranch, "");
+        }
         return true;
       }
 

@@ -284,6 +284,9 @@ describe("MCP per-turn selection boundaries", () => {
 
     const { status, body } = await submitTurn(chatId, {
       mcpSelection: { mode: "selected", servers: [{ serverId: alphaId }] },
+      // P0 §1.2: a bare selection no longer mints a grant — the explicit
+      // Allow-once decision is required (consent contract repair).
+      allowOnce: { servers: [{ serverId: alphaId }] },
       modelRefId: mref2,
     });
     expect(status).toBe(202);

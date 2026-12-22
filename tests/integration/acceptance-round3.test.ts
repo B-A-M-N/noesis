@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import type { ServerHandles } from "../../apps/server/src/main.js";
+import { encodeToolAlias } from "@noesis/sources";
 import type { FastifyInstance } from "fastify";
 
 let handles: ServerHandles;
@@ -196,7 +197,9 @@ describe("acceptance round 3 — grant directions in time", () => {
     expect(turn2.status).toBe(202);
     const { runId: run2 } = (await turn2.json()) as { runId: string };
     const frozen2 = JSON.parse(handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id=?").get(run2)!.frozen_input_json as string) as { acceptedTools: string[] | null };
-    expect(frozen2.acceptedTools).toEqual(["demo_inspect"]);
+    // P0 §2: acceptedTools holds the deterministic WIRE alias (ASCII-safe);
+    // the raw MCP tool name stays authoritative for the SDK call.
+    expect(frozen2.acceptedTools).toEqual([encodeToolAlias(serverId, "inspect")]);
     const run2state = await waitRun(run2);
     expect(["completed", "partial"]).toContain(run2state.state);
 
@@ -224,7 +227,7 @@ describe("acceptance round 3 — grant directions in time", () => {
     expect(turn3b.status).toBe(202);
     const { runId: run3b } = (await turn3b.json()) as { runId: string };
     const frozen3b = JSON.parse(handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id=?").get(run3b)!.frozen_input_json as string) as { acceptedTools: string[] | null };
-    expect(frozen3b.acceptedTools).toEqual(["demo_inspect"]);
+    expect(frozen3b.acceptedTools).toEqual([encodeToolAlias(serverId, "inspect")]);
     await waitRun(run3b);
   });
 });

@@ -17,6 +17,18 @@ export function registerAuthRoutes(
 ): void {
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.owner.isBootstrapped(), version: "0.1.0" }));
 
+  // P1 §5.1 (session transition): the ONE authenticated probe the shell
+  // awaits before mounting the workspace. Health only reports installation
+  // status; this distinguishes checking / signed-out / authenticated so a
+  // pending protected response can never render an unauthenticated composer.
+  app.get("/api/v1/session", async (request, reply) => {
+    if (!repo.owner.isBootstrapped()) return { state: "setup" as const };
+    const token = getSessionToken(request);
+    const session = token ? resolveSession(ctx.db, token) : null;
+    if (!session) return reply.code(401).send({ state: "signed_out" as const });
+    return { state: "authenticated" as const, userId: session.userId };
+  });
+
   app.post("/api/v1/bootstrap", async (request, reply) => {
     if (repo.owner.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
     const body = validate(BootstrapRequest, request.body, reply);

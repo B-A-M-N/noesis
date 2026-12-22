@@ -40,20 +40,44 @@ export function WorkspaceDivider({
   ruleSide = "left",
 }: DividerProps) {
   const clamped = Math.min(max, Math.max(min, value));
-  const drag = useRef<{ pointerId: number; startX: number; startPx: number; frame: number; pending: number } | null>(
+  const drag = useRef<{ pointerId: number; startX: number; startPx: number; frame: number; pending: number; cancelled: boolean } | null>(
     null,
   );
   const cb = useRef({ onResize, onCommit, onCancel });
   cb.current = { onResize, onCommit, onCancel };
 
+  // P1 §4 (Escape during drag): a capture-phase window listener — focus
+  // may sit anywhere (or nowhere) mid-gesture. Escape cancels the drag:
+  // state clears BEFORE the capture release, the pending frame is dropped,
+  // and the start value is restored with zero persistence writes.
+  useEffect(() => {
+    const cancelIfDragging = (e: KeyboardEvent) => {
+      const d = drag.current;
+      if (!d || d.cancelled) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      d.cancelled = true;
+      if (d.frame) cancelAnimationFrame(d.frame);
+      drag.current = null;
+      document.documentElement.classList.remove("ws-resizing");
+      document.body.style.userSelect = "";
+      cb.current.onCancel(d.startPx);
+    };
+    window.addEventListener("keydown", cancelIfDragging, { capture: true });
+    return () => window.removeEventListener("keydown", cancelIfDragging, { capture: true });
+  }, []);
+
   useEffect(() => {
     return () => {
-      // Unmount during a drag: restore selection/cursor and stop the frame.
+      // Unmount during a drag: treat as cancellation — restore the start
+      // value, never commit a width the user did not release.
       const d = drag.current;
       if (d) {
         if (d.frame) cancelAnimationFrame(d.frame);
         document.documentElement.classList.remove("ws-resizing");
         document.body.style.userSelect = "";
+        if (!d.cancelled) cb.current.onCancel(d.startPx);
       }
       drag.current = null;
     };
@@ -88,7 +112,7 @@ export function WorkspaceDivider({
       onPointerDown={(e) => {
         if (e.button !== 0 || drag.current) return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        drag.current = { pointerId: e.pointerId, startX: e.clientX, startPx: clamped, frame: 0, pending: clamped };
+        drag.current = { pointerId: e.pointerId, startX: e.clientX, startPx: clamped, frame: 0, pending: clamped, cancelled: false };
         document.documentElement.classList.add("ws-resizing");
         document.body.style.userSelect = "none";
         e.preventDefault();
@@ -105,7 +129,9 @@ export function WorkspaceDivider({
         drag.current = null;
         document.documentElement.classList.remove("ws-resizing");
         document.body.style.userSelect = "";
-        cb.current.onCommit(d.pending);
+        // Escape already cancelled and restored the start value: a late
+        // pointer-up after cancellation must NOT commit.
+        if (!d.cancelled) cb.current.onCommit(d.pending);
       }}
       onLostPointerCapture={(e) => {
         const d = drag.current;
@@ -114,7 +140,9 @@ export function WorkspaceDivider({
         drag.current = null;
         document.documentElement.classList.remove("ws-resizing");
         document.body.style.userSelect = "";
-        cb.current.onCommit(d.pending);
+        // Escape already cancelled and restored the start value: a capture
+        // loss following cancellation must NOT commit.
+        if (!d.cancelled) cb.current.onCommit(d.pending);
       }}
       onPointerCancel={(e) => {
         const d = drag.current;

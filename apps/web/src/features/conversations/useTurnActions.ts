@@ -184,6 +184,12 @@ export function useTurnActions(deps: TurnActionsDeps) {
           subagents: { enabled: payload.useSubagents },
           modelRefId: selectedModelRow.id,
           idempotencyKey: payload.idempotencyKey,
+          // P0 §2: the exact displayed selection AND the explicit one-turn
+          // decision travel in the POST body — the provider wire can never
+          // show a server the composer did not show, and only an explicit
+          // decision can mint a run-bound grant.
+          mcpSelection: payload.mcpSelection,
+          ...(payload.allowOnce ? { allowOnce: payload.allowOnce } : {}),
         });
         lazyChatRef.current = null;
         // The accepted turn already appended the user message: the branch
@@ -315,12 +321,22 @@ export function useTurnActions(deps: TurnActionsDeps) {
       const targetChatId = activeChatId;
       const targetBranchId = activeBranchId;
       try {
+        // Inspection fix (P0 §2): edit/resend previously created a request
+        // with NO mcpSelection — the new run silently lost the restriction.
+        // The edited turn now carries the same Default restriction semantics
+        // as any composer send; per-turn selections need fresh consent.
         const res = await api.submitTurn(targetChatId, {
           text: newText,
           branchId: targetBranchId ?? undefined,
           editMessageId: userMessageId,
           modelRefId: selectedModelRow.id,
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          workScope: "chat",
+          attachmentIds: [],
+          imageSelections: [],
+          sourceScopeIds: [],
+          subagents: { enabled: false },
+          mcpSelection: { mode: "default" },
         });
         if (!nav.isCurrent(actionToken)) return true;
         await loadChat(targetChatId, res.branchId, true, actionToken);

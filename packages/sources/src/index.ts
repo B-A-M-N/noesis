@@ -1,6 +1,7 @@
 export { SourceService, detectKind } from "./source-service.js";
 export type { SourceRecord, SourceSnapshot, SourceFileEntry, EvidenceRecord } from "./source-service.js";
 export { McpClientManager, newMcpId } from "./mcp.js";
+export { encodeToolAlias } from "./alias.js";
 export type { McpServerConfig, McpToolDescriptor, McpToolResult, McpDiscovery } from "./mcp.js";
 export { importZip, looksLikeZip, validateRelativePath, isExcludedPath, MAX_UPLOAD_BYTES, MAX_EXPANDED_BYTES, MAX_FILES } from "./zip.js";
 export type { SnapshotResult, ImportedFile, ImportIssue } from "./zip.js";

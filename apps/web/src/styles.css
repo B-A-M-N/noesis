@@ -204,7 +204,24 @@ button {
 /* §3 temporary responsive overrides (NOT persisted): auto rail when a pane
    is open and the viewport cannot fit nav + pane + minimum chat; the pane
    becomes a full-width sheet when even rail + 300 + 520 cannot fit. */
-.app-shell.ws-auto-rail .sidebar { width: 56px; }
+/* P1 §4 (auto rail): a REAL compact rail — 56px wide with overflow
+  forbidden, so interactive controls can never spill behind the pane.
+  Buttons compress to icon-only via the header's flex layout. */
+.app-shell.ws-auto-rail .sidebar {
+  width: 56px;
+  overflow: hidden;
+}
+.app-shell.ws-auto-rail .sidebar-body { display: none; }
+.app-shell.ws-auto-rail .sidebar-header {
+  padding: 4px;
+  gap: 2px;
+  flex-wrap: wrap;
+  justify-content: center;
+  overflow: hidden;
+}
+.app-shell.ws-auto-rail .sidebar-header .brand { display: none; }
+.app-shell.ws-auto-rail .sidebar-header button { flex: none; width: 22px; height: 22px; padding: 0; font-size: 11px; }
+.app-shell.ws-auto-rail .sidebar-header .icon-btn svg { width: 14px; height: 14px; }
 .app-shell[data-pane-overlay="true"] .side-panel {
   position: fixed;
   inset: 54px 0 0 0;
