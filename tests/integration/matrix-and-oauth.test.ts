@@ -315,6 +315,100 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
     void connectionId;
   });
 
+
+  it("child endpoint replaced after acceptance: zero dispatches to the replacement", async () => {
+    // Child connection on the SAME provider; a SECOND fixture represents the
+    // replacement endpoint that must never see a request.
+    const { chromium: _c } = { chromium: null }; void _c;
+    let replacementRequests = 0;
+    const replacement = createServer((q, s) => {
+      let raw = "";
+      q.on("data", (c: Buffer) => { raw += c.toString(); });
+      q.on("end", async () => {
+        replacementRequests += 1;
+        s.writeHead(200, { "content-type": "text/event-stream" });
+        s.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "REPLACED" }, finish_reason: null }] })}\n\n`);
+        s.write("data: [DONE]\n\n");
+        s.end();
+      });
+    });
+    await new Promise<void>((r) => replacement.listen(0, "127.0.0.1", () => r()));
+    try {
+      const conn2 = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: `mx-childrev-${Date.now()}`,
+          kind: "chat_completions",
+          baseUrl: `http://127.0.0.1:${providerPort}`,
+          defaultModelId: "model-M",
+          modelIds: ["model-M"],
+        }),
+      });
+      const childConnId = ((await conn2.json()) as { connection: { id: string } }).connection.id;
+      const modelsRes = await api(`/api/v1/connections/${childConnId}/models`, {
+        method: "POST",
+        body: JSON.stringify({ modelIds: ["model-M"], defaultModelId: "model-M" }),
+      });
+      const childModelRefId = ((await modelsRes.json()) as { models: Array<{ id: string }> }).models[0]!.id;
+      const parentConn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({
+          name: `mx-childrev-parent-${Date.now()}`,
+          kind: "chat_completions",
+          baseUrl: `http://127.0.0.1:${providerPort}`,
+          defaultModelId: "model-M",
+          modelIds: ["model-M"],
+        }),
+      });
+      const connectionId = ((await parentConn.json()) as { connection: { id: string } }).connection.id;
+      const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "mx-childrev" }) });
+      const chatId = ((await chatRes.json()) as { chat: { id: string } }).chat.id;
+
+      expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: true } }) })).status).toBe(200);
+      script = (idx) => {
+        if (idx === 0) return { toolCalls: [{ id: "call_r", name: "noesis_spawn_investigation", args: { task: "Child job" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+        const sys = JSON.stringify((bodies[idx]?.["messages"] as Array<{ role?: string }>)?.filter((m) => m.role === "system") ?? []);
+        if (sys.includes("bounded subagent")) return { text: "CHILD_RESULT", usage: { prompt_tokens: 12, completion_tokens: 6 } };
+        return { text: "PARENT_DONE", usage: { prompt_tokens: 20, completion_tokens: 10 } };
+      };
+      // Hold the parent's first response so the endpoint change lands before
+      // the child dispatch decision.
+      armFirstHold();
+      const turn = await api(`/api/v1/chats/${chatId}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          text: "Delegate a child",
+          workScope: "chat",
+          connectionId,
+          modelId: "model-M",
+          subagents: { enabled: true, modelRefId: childModelRefId, maxChildren: 1 },
+          budget: { maxModelCalls: 4, maxToolReads: 0, maxWallClockMs: 60_000 },
+          idempotencyKey: `mx-childrev-${Date.now()}`,
+        }),
+      });
+      expect(turn.status).toBe(202);
+      const { runId } = (await turn.json()) as { runId: string };
+      for (let i = 0; i < 200 && bodies.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+      expect(bodies.length, "parent request reached the fixture").toBeGreaterThanOrEqual(1);
+      // Reconfigure the child endpoint: identity-affecting change bumps the
+      // connection's config revision.
+      const patch = await api(`/api/v1/connections/${childConnId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ baseUrl: `http://127.0.0.1:${(replacement.address() as { port: number }).port}` }),
+      });
+      expect(patch.status).toBe(200);
+      holdFirst!();
+      const run = await waitRun(runId);
+      void run;
+      // The accepted child revision can no longer be current: zero requests
+      // may reach the replacement endpoint.
+      expect(replacementRequests, "live revision substitution would dispatch to the replacement").toBe(0);
+    } finally {
+      script = null;
+      replacement.closeAllConnections();
+      replacement.close();
+    }
+  });
   it("registerConfig retires the warm client on a credential change: the next connection carries the new token (§F)", async () => {
     const mcp = handles.mcp;
     let connectedWith: string | null = null;

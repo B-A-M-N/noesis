@@ -29,7 +29,8 @@
     "bench:history": "node --import tsx scripts/bench-history.ts",
     "d1:history-chain": "node scripts/d1-history-chain.mjs",
     "d8:startup-proof": "node scripts/d8-startup-proof.mjs",
-    "verify:daily": "node scripts/verify-daily.mjs"
+    "verify:daily": "node scripts/verify-daily.mjs",
+    "r13:mutations": "node scripts/r13-mutations.mjs"
   },
   "devDependencies": {
     "@noesis/contracts": "workspace:*",
