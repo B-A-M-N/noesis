@@ -139,6 +139,8 @@ export interface ChatDetailResponse {
   historyTruncated?: boolean;
   /** Oldest message on the returned page; the backfill anchor for loading more. */
   oldestMessageId?: string | null;
+  /** §R10: newest message on a forward page; the cursor for loading newer. */
+  newestMessageId?: string | null;
 }
 export interface ConnectionListResponse { connections: Array<Record<string, unknown>>; }
 export interface TurnResponse {
@@ -183,6 +185,12 @@ export const api = {
   /** Older-history backfill: the bounded page ENDING just before beforeMessageId (§G). */
   getOlderMessages: async (chatId: string, branchId: string, beforeMessageId: string): Promise<ChatDetailResponse> => {
     const params = new URLSearchParams({ branchId, beforeMessageId });
+    const res = await request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}?${params.toString()}`);
+    return { ...res, chat: normalizeChat(res.chat) };
+  },
+  /** §R10: newer-history forward fill: the bounded page STARTING just after afterMessageId. */
+  getNewerMessages: async (chatId: string, branchId: string, afterMessageId: string): Promise<ChatDetailResponse> => {
+    const params = new URLSearchParams({ branchId, afterMessageId });
     const res = await request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}?${params.toString()}`);
     return { ...res, chat: normalizeChat(res.chat) };
   },

@@ -909,6 +909,48 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    // Convergence (§R12): a database created by the 73ba573 build wrote a
+    // DIFFERENT migration 17 (section_claims lived there) and recorded
+    // version 18 for the profile columns. This build renumbered section
+    // claims back to 16 and moved profiles to 17. Convergence accepts both
+    // historical layouts, applies only the operations that are missing, and
+    // records THIS build's ladder identity. Never rewrites rows, never
+    // lowers a recorded version, and never re-runs a conflicting ALTER.
+    // A future schema (version > 19) is rejected by startup preflight.
+    version: 19,
+    up: (db) => {
+      const hasColumn = (table: string, column: string): boolean =>
+        (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
+          .some((c) => c.name === column);
+      const hasTable = (name: string): boolean =>
+        (db.prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        ).get(name) as { name: string } | undefined) !== undefined;
+      // section_claims must exist under its canonical (original-16) shape.
+      if (!hasTable("section_claims")) {
+        db.exec(`
+          CREATE TABLE section_claims (
+            version_id TEXT NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+            section_id TEXT NOT NULL,
+            claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+            relation TEXT NOT NULL,
+            PRIMARY KEY (version_id, section_id, claim_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_section_claims_version ON section_claims(version_id);
+          CREATE INDEX IF NOT EXISTS idx_section_claims_claim ON section_claims(claim_id);
+        `);
+      }
+      // Profile columns: add whichever is missing (either layout may lack
+      // one or both; the prior-18 shape already has both).
+      if (!hasColumn("mcpservers", "launch_profile_id")) {
+        db.exec("ALTER TABLE mcpservers ADD COLUMN launch_profile_id TEXT");
+      }
+      if (!hasColumn("mcpservers", "launch_profile_hash")) {
+        db.exec("ALTER TABLE mcpservers ADD COLUMN launch_profile_hash TEXT");
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

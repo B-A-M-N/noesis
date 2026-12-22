@@ -81,6 +81,10 @@ export function submitRegenerateTurn(
   const originalFrozen = originalRun?.frozen_input_json
     ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
     : {};
+  // §review round 3 item 2: keep the original accepted tool ceiling.
+  const originalAcceptedTools = Array.isArray(originalFrozen["acceptedTools"])
+    ? (originalFrozen["acceptedTools"] as string[])
+    : null;
   const userSettings = userMessage.settings_json
     ? (JSON.parse(userMessage.settings_json) as Record<string, unknown>)
     : {};
@@ -175,6 +179,10 @@ export function submitRegenerateTurn(
         detail: resolution.effectiveDetail,
         workScope,
         regeneratedFrom: userMessage.id,
+        // §review round 3 item 2: regeneration is a deliberate user
+        // operation over the SAME parent content, so it keeps the
+        // original ceiling verbatim (null → fail closed per call).
+        acceptedTools: originalAcceptedTools,
       } }),
     });
     const assistantMessage = repo.conversations.appendMessage({

@@ -8,6 +8,7 @@ import { resolveFrozenSources } from "./submit-turn.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
 import { buildAcceptedInput } from "../runs/accepted-input.js";
 import { applicableInstructionParts, selectApplicablePins, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import { resolveTurnTools } from "../runs/tools.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -20,7 +21,7 @@ export type CompareOutcome =
 type CompareBody = z.infer<typeof CompareRequest>;
 
 export function submitCompareTurn(
-  ctx: Pick<ServerContext, "db" | "sources" | "enqueueRun">,
+  ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "enqueueRun">,
   userId: string,
   body: CompareBody,
 ): CompareOutcome {
@@ -265,7 +266,18 @@ export function submitCompareTurn(
           effortSelection: side.effortSelection,
           detail: side.resolution.effectiveDetail,
           workScope: "chat",
-          liveTools: body.liveTools,
+          // Accepted tool ceiling (§review round 3 item 2): comparison
+          // sides inherit the same selection rule as ordinary turns. An
+          // explicit liveTools=false is an empty ceiling; otherwise the
+          // current grants at acceptance bound every later dispatch.
+          acceptedTools: resolveTurnTools(
+            { db: ctx.db, mcp: ctx.mcp },
+            {
+              chatId: branch.chat_id,
+              projectId: chat.project_id ?? null,
+              includeExternalTools: body.liveTools !== false,
+            },
+          ).tools.map((t) => t.name),
         } }),
       });
       const assistantMessage = repo.conversations.appendMessage({

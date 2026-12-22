@@ -202,6 +202,57 @@ export class ConversationStore {
     return { messages: ordered, headId: stopAt, truncated };
   }
 
+  /**
+   * §R10: forward page for newer-history navigation. Returns the bounded
+   * page of messages STARTING at `afterMessageId` (exclusive), walking
+   * CHILD links toward the branch head. Ancestry is validated: only
+   * messages whose parent chain terminates at the branch head qualify.
+   * `truncated` reports that newer rows remain beyond the returned page.
+   */
+  descendantPage(branchId: string, limit = 80, afterMessageId: string): { messages: MessageRow[]; headId: string | null; truncated: boolean } {
+    const branch = this.getBranch(branchId);
+    if (!branch) return { messages: [], headId: null, truncated: false };
+    const head = branch.head_message_id;
+    if (!head) return { messages: [], headId: null, truncated: false };
+    // Validate the anchor's ancestry terminates at the head (cycle bound).
+    const ancestors = new Set<string>();
+    let cursor: string | null = afterMessageId;
+    let ok = false;
+    while (cursor && !ancestors.has(cursor) && ancestors.size < 100000) {
+      ancestors.add(cursor);
+      if (cursor === head) { ok = true; break; }
+      const row = this.db.prepare("SELECT parent_message_id FROM messages WHERE id = ?").get(cursor) as { parent_message_id: string | null } | undefined;
+      if (!row) break;
+      cursor = row.parent_message_id;
+    }
+    if (!ok) return { messages: [], headId: head, truncated: false };
+    // Walk children from the anchor toward the head, collecting up to limit.
+    const chain: string[] = [];
+    const firstChild = this.db
+      .prepare("SELECT id FROM messages WHERE parent_message_id = ? AND branch_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+      .get(afterMessageId, branchId) as { id: string } | undefined;
+    cursor = firstChild?.id ?? null;
+    while (cursor && chain.length < limit) {
+      chain.push(cursor);
+      if (cursor === head) break;
+      const next = this.db
+        .prepare("SELECT id FROM messages WHERE parent_message_id = ? AND branch_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+        .get(cursor, branchId) as { id: string } | undefined;
+      cursor = next?.id ?? null;
+    }
+    if (chain.length === 0) return { messages: [], headId: head, truncated: false };
+    const truncated = chain[chain.length - 1] !== head;
+    const placeholders = chain.map(() => "?").join(",");
+    const rows = this.db.prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`).all(...chain) as MessageRow[];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const ordered: MessageRow[] = [];
+    for (const id of chain) {
+      const m = byId.get(id);
+      if (m) ordered.push(m);
+    }
+    return { messages: ordered, headId: head, truncated };
+  }
+
   ancestorPath(branchId: string, upToMessageId?: string | null): MessageRow[] {
     const branch = this.getBranch(branchId);
     if (!branch) return [];

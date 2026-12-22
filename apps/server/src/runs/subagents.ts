@@ -4,7 +4,7 @@ import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import type { LeaseToken } from "./dispatch-attempt.js";
-import { prepareRequest, dispatchPrepared, none } from "./prepared-request.js";
+import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import type { FrozenChildBinding } from "./accepted-input.js";
 import { parseToolArguments, resolveTurnTools, executeExternalToolCall } from "./tools.js";
 

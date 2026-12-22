@@ -6,7 +6,7 @@ import { submitCompareTurn } from "../conversations/compare.js";
 
 export function registerCompareRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "sources" | "enqueueRun">,
+  ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "enqueueRun">,
   currentUser: (request: FastifyRequest) => string,
 ): void {
   app.post("/api/v1/compare", async (request, reply) => {

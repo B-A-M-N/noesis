@@ -243,6 +243,47 @@ export function resolveFrozenSources(
   return { ok: true, refs };
 }
 
+/**
+ * §review round 3 item 2 / §R02: freeze the GRANT IDENTITY behind every
+ * accepted tool at acceptance. A name alone cannot establish which grant,
+ * server and approved descriptor were accepted; a distinct later grant
+ * must never revive an old job. Each binding records the accepted grant
+ * ID, scope, server and canonical tool name. Dispatch intersects this set
+ * with CURRENTLY ACTIVE grant IDs — a revoked accepted grant removes its
+ * authority permanently for this job, and a new grant (different ID) adds
+ * nothing to an already accepted job.
+ */
+export function acceptedToolBindings(
+  db: ServerContext["db"],
+  mcp: ServerContext["mcp"],
+  chatId: string,
+  projectId: string | null,
+): Array<{ grantId: string; scope: string; scopeId: string | null; serverId: string; toolName: string; alias: string }> {
+  const grants = db
+    .prepare(
+      `SELECT id, scope, scope_id, subject_id FROM grants
+       WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL
+         AND (scope = 'global' OR (scope = 'chat' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))`,
+    )
+    .all(chatId, projectId ?? "") as Array<{ id: string; scope: string; scope_id: string | null; subject_id: string }>;
+  const bindings: Array<{ grantId: string; scope: string; scopeId: string | null; serverId: string; toolName: string; alias: string }> = [];
+  for (const g of grants) {
+    const config = mcp.listConfigs().find((c) => c.id === g.subject_id);
+    if (!config || config.disabled) continue;
+    for (const tool of mcp.approvedTools(config.id)) {
+      bindings.push({
+        grantId: g.id,
+        scope: g.scope,
+        scopeId: g.scope_id,
+        serverId: config.id,
+        toolName: tool.name,
+        alias: tool.namespacedName,
+      });
+    }
+  }
+  return bindings;
+}
+
 export async function acceptTurn(
   repo: Repository,
   ctx: Pick<ServerContext, "db" | "sources" | "mcp">,
@@ -708,6 +749,10 @@ export async function acceptTurn(
           );
           return [...resolved.aliasMap.keys()];
         })(),
+        // §review round 3 item 2 / §R02: freeze the GRANT IDENTITY behind
+        // every accepted tool. Dispatch intersects this with currently
+        // active grant IDs; a distinct later grant cannot revive this job.
+        acceptedToolBindings: acceptedToolBindings(ctx.db, ctx.mcp, chatId, chatRow?.project_id ?? null),
       } }),
     },
     assistantSettings: { effort: resolution.effective, detail: resolution.effectiveDetail, workScope: body.workScope, model: modelId, connectionId },

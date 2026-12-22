@@ -29,6 +29,10 @@ export interface ResolveTurnToolsScope {
   /** Accepted tool ceiling (§review round 3 item 2): intersect the offered
    * set with the names accepted for THIS job. Empty array → offer nothing. */
   acceptedToolNames?: string[];
+  /** §R02: accepted grant identities. When present, only tools whose
+   * ACCEPTED grant is still ACTIVE (same grant ID) may be offered. A
+   * distinct later grant never widens this job. */
+  acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null;
   /** Whether to expose the internal delegation tool (parent only, never children). */
   includeDelegation?: boolean;
   /** Whether external MCP tools are allowed for this run (defaults to true; Compare with liveTools=false sets false). */
@@ -71,6 +75,24 @@ export function resolveTurnTools(
             .all(scope.chatId, scope.projectId ?? "") as Array<{ subject_id: string }>
         ).map((r) => r.subject_id),
       );
+      // §R02: when the job carries accepted grant bindings, the offered
+      // set is the intersection of accepted identities with CURRENT
+      // active grants of the SAME ID. Revoked → gone for this job. A new
+      // grant (different ID) covers only newly accepted jobs.
+      const bindingList = scope.acceptedToolBindings ?? null;
+      const activeGrantIds = new Set(
+        (
+          deps.db
+            .prepare("SELECT id FROM grants WHERE subject_kind = 'mcp_server' AND revoked_at IS NULL")
+            .all() as Array<{ id: string }>
+        ).map((r) => r.id),
+      );
+      if (bindingList) {
+        for (const b of bindingList) {
+          if (!activeGrantIds.has(b.grantId)) continue;
+          grantedServers.add(b.serverId);
+        }
+      }
 
       for (const config of configs) {
         if (config.disabled) continue;
@@ -92,6 +114,16 @@ export function resolveTurnTools(
           // if a grant issued after acceptance would now cover it.
           if (ceilingSet && !ceilingSet.has(tool.namespacedName) && !ceilingSet.has(tool.name)) {
             continue;
+          }
+          // §R02: with accepted bindings present, each offered tool must be
+          // backed by an ACCEPTED grant (matched by grant ID + server +
+          // canonical tool name) that is STILL ACTIVE. A replacement grant
+          // has a different ID and cannot revive the old job.
+          if (bindingList) {
+            const backed = bindingList.some(
+              (b) => b.serverId === config.id && b.toolName === tool.name && activeGrantIds.has(b.grantId),
+            );
+            if (!backed) continue;
           }
 
           // Deterministic collision handling: if alias already exists (or would collide after 64-char truncation),

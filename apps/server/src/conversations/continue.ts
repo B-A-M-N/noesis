@@ -88,6 +88,12 @@ export function submitContinueTurn(
   const originalFrozen = originalRun?.frozen_input_json
     ? (JSON.parse(originalRun.frozen_input_json) as Record<string, unknown>)
     : {};
+  // §review round 3 item 2: the continuation inherits the original job's
+  // accepted tool ceiling verbatim, including an explicit empty list. A
+  // legacy row without the field decodes as null (fail closed per call).
+  const originalAcceptedTools = Array.isArray(originalFrozen["acceptedTools"])
+    ? (originalFrozen["acceptedTools"] as string[])
+    : null;
   const inheritedBudget = originalRun?.budget_json
     ? { ...defaultBudgetFor("chat"), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
     : defaultBudgetFor("chat");
@@ -168,6 +174,10 @@ export function submitContinueTurn(
         effortSelection,
         detail: resolution.effectiveDetail,
         workScope: "chat",
+        // §review round 3 item 2: continuation retains the ORIGINAL
+        // accepted ceiling. Continuation of an existing attempt keeps the
+        // original authority; it never re-enumerates current rights.
+        acceptedTools: originalAcceptedTools,
       } }),
     });
     const continueMessage = repo.conversations.appendMessage({

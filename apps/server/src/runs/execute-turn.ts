@@ -44,6 +44,8 @@ interface FrozenTurnInput {
    * (fails closed); [] = explicit empty selection; otherwise the exact
    * accepted names. */
   acceptedTools?: string[] | null;
+  /** §R02: accepted grant identities behind each accepted tool. */
+  acceptedToolBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null;
   attachmentRefs?: FrozenAttachmentRef[];
   attachmentIds?: string[];
   imageSelections?: Array<{
@@ -422,6 +424,11 @@ export async function executeClaimedRun(
   // - otherwise → intersect live enumeration with the accepted names.
   const acceptedToolCeiling: string[] | null = frozen.acceptedTools ?? null;
   const toolsDeniedByCeiling = acceptedToolCeiling !== null && acceptedToolCeiling.length === 0;
+  // §R02: accepted grant identities (null = legacy row; fail closed).
+  const acceptedBindings: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null =
+    Array.isArray(frozen.acceptedToolBindings)
+      ? frozen.acceptedToolBindings.map((b) => ({ grantId: b.grantId, serverId: b.serverId, toolName: b.toolName, alias: b.alias }))
+      : null;
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },
     {
@@ -430,6 +437,7 @@ export async function executeClaimedRun(
       includeDelegation: delegationEnabled,
       includeExternalTools: frozen.liveTools !== false && !toolsDeniedByCeiling,
       acceptedToolNames: acceptedToolCeiling ?? [],
+      acceptedToolBindings: acceptedBindings ?? [],
     },
   );
 

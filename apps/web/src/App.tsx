@@ -41,6 +41,8 @@ interface AppState {
   /** Bounded-history backfill (§G): more older ancestors exist; fetchable from oldestMessageId. */
   historyTruncated: boolean;
   oldestMessageId: string | null;
+  /** §R10: newest fetched row; the forward-fill cursor for Show newer. */
+  newestFetchedId: string | null;
   streamingMessageId: string | null;
   streamingText: string;
   activeRunId: string | null;
@@ -76,6 +78,7 @@ export default function App() {
     anchorMessageId: null,
     historyTruncated: false,
     oldestMessageId: null,
+    newestFetchedId: null,
     streamingMessageId: null,
     streamingText: "",
     activeRunId: null,
@@ -108,6 +111,40 @@ export default function App() {
   const headRef = useRef<{ branchId: string | null; headMessageId: string | null }>({ branchId: null, headMessageId: null });
   // Backfill in-flight flag (ref, not state: re-render comes from prepended messages).
   const loadingOlderRef = useRef(false);
+  const loadingNewerRef = useRef(false);
+  /**
+   * §R10: forward fill — fetch the bounded page after newestFetchedId and
+   * append. Guarded by navigation identity, exactly like loadOlder, so a
+   * branch switch during the fetch cannot mix rows. The forward cursor
+   * never crosses the live streaming row (the stream owns the head).
+   */
+  const loadNewer = useCallback(async () => {
+    const s = stateRef.current;
+    const chatId = s.activeChatId;
+    const branchId = s.activeBranchId;
+    const newest = s.newestFetchedId;
+    if (!chatId || !branchId || !newest || loadingNewerRef.current) return;
+    if (s.streamingMessageId) return; // live stream owns the head
+    loadingNewerRef.current = true;
+    try {
+      const res = await api.getNewerMessages(chatId, branchId, newest);
+      if (stateRef.current.activeChatId !== chatId || stateRef.current.activeBranchId !== branchId) return;
+      setState((prev) => {
+        if (prev.activeChatId !== chatId || prev.activeBranchId !== branchId) return prev;
+        const known = new Set(prev.messages.map((m) => m.id));
+        const fresh = res.messages.filter((m) => !known.has(m.id));
+        return {
+          ...prev,
+          messages: [...prev.messages, ...fresh],
+          newestFetchedId: fresh.length > 0 ? fresh[fresh.length - 1]!.id : res.newestMessageId ?? prev.newestFetchedId,
+        };
+      });
+    } catch (err) {
+      setState((prev) => (prev.activeChatId === chatId ? { ...prev, error: toConversationError(err, "load_chat") } : prev));
+    } finally {
+      loadingNewerRef.current = false;
+    }
+  }, []);
 
   const { theme, cycleTheme } = useTheme();
 
@@ -246,6 +283,7 @@ export default function App() {
           anchorMessageId: res.anchorMessageId ?? null,
           historyTruncated: res.historyTruncated ?? false,
           oldestMessageId: res.oldestMessageId ?? res.messages[0]?.id ?? null,
+          newestFetchedId: res.newestMessageId ?? res.messages[res.messages.length - 1]?.id ?? null,
           streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
           activeRunId: res.activeRun?.runId ?? null,
@@ -709,6 +747,8 @@ export default function App() {
         historyTruncated={state.historyTruncated}
         loadingOlder={loadingOlderRef.current}
         onLoadOlder={() => loadOlder()}
+        newestFetchedId={state.newestFetchedId}
+        onLoadNewer={() => loadNewer()}
       />
 
       {state.showSettings && (

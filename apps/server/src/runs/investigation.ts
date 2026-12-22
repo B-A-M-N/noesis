@@ -273,6 +273,23 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
   const resolvedStageResponseTokens = effortSelection.responseTokens ?? null;
   const stageMaxOutputTokens = frozen.maxOutputTokens ?? resolvedStageResponseTokens ?? defaultDetailCap;
 
+  // §review round 3 item 2: structured stages obey the SAME accepted
+  // ceiling as ordinary chat. The accepted selection was frozen at
+  // acceptance (possibly explicitly empty); a grant issued after
+  // acceptance can never widen a running structured job, and a legacy
+  // row without the field fails closed per call (null → empty offered
+  // set with resubmission advice).
+  const acceptedToolCeiling: string[] | null = (() => {
+    const raw = (frozen as { acceptedTools?: unknown }).acceptedTools;
+    return Array.isArray(raw) ? (raw as string[]) : null;
+  })();
+  // §R02: accepted grant identities (null = legacy row; fail closed).
+  const acceptedBindings: Array<{ grantId: string; serverId: string; toolName: string; alias: string }> | null = (() => {
+    const raw = (frozen as { acceptedToolBindings?: unknown }).acceptedToolBindings;
+    return Array.isArray(raw)
+      ? (raw as Array<{ grantId: string; serverId: string; toolName: string; alias: string }>)
+      : null;
+  })();
   const turnTools = mcp
     ? resolveTurnTools(
         { db, mcp },
@@ -281,6 +298,8 @@ export async function runInvestigation(params: RunInvestigationParams): Promise<
           projectId,
           includeDelegation: false,
           includeExternalTools: frozen.liveTools !== false,
+          acceptedToolNames: acceptedToolCeiling ?? [],
+          acceptedToolBindings: acceptedBindings ?? [],
         },
       )
     : { tools: [], aliasMap: new Map<string, ResolvedToolEntry>(), rejectedTools: [] };

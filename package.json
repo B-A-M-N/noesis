@@ -2,7 +2,7 @@
   "name": "noesis",
   "private": true,
   "version": "0.1.0",
-  "description": "Noesis — standalone engineering-analysis web application",
+  "description": "Noesis \u2014 standalone engineering-analysis web application",
   "type": "module",
   "packageManager": "pnpm@11.24.0",
   "engines": {
@@ -24,7 +24,8 @@
     "eval:reasoning": "node --import tsx scripts/eval-reasoning.ts",
     "db:migrate": "node --import tsx apps/server/src/cli/migrate.ts",
     "backup": "node --import tsx apps/server/src/cli/backup.ts",
-    "restore": "node --import tsx apps/server/src/cli/restore.ts"
+    "restore": "node --import tsx apps/server/src/cli/restore.ts",
+    "verify:refactor": "node scripts/verify-refactor.mjs"
   },
   "devDependencies": {
     "@noesis/contracts": "workspace:*",

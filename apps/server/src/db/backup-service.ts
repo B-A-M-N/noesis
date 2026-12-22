@@ -278,6 +278,20 @@ export async function createBackup(
     const finalDbHash = sha256File(snapshotPath);
     if (finalDbHash !== dbHashBefore) throw new Error("Snapshot changed during backup");
 
+    // §R12: the writer must never publish a snapshot that its own restore
+    // path would refuse. Run the full read-only verifier against the STAGED
+    // copy (manifest + database digest + integrity + FK + retained blobs)
+    // before any rename. A refusal preserves the previous generation and
+    // leaves no staging scratch behind.
+    const stagedVerify = verifyBackupDir(staging);
+    if (!stagedVerify.ok) {
+      rmSync(staging, { recursive: true, force: true });
+      return {
+        ok: false,
+        message: `Refusing backup: the staged snapshot fails verification (${stagedVerify.message}). No dataset was replaced.`,
+      };
+    }
+
     // Publish atomically. A mixed destination (valid backup + foreign
     // entries like notes.txt) is REFUSED — a prior design silently replaced
     // the directory and destroyed the note (check 1). Only a complete,

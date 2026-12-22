@@ -181,6 +181,31 @@ export function registerConversationRoutes(
         oldestMessageId: page.messages[0]?.id ?? null,
       };
     }
+    // §R10: forward-page cursor (the inverse of beforeMessageId). Returns
+    // the bounded page STARTING just after afterMessageId, walking child
+    // links toward the head with ancestry validation. The client appends
+    // these rows; newestMessageId reports the last row for the next call.
+    const afterMessageId = (request.query as { afterMessageId?: string }).afterMessageId;
+    if (afterMessageId) {
+      const afterRow = repo.conversations.getMessage(afterMessageId);
+      const afterBranch = afterRow?.branch_id;
+      if (!afterRow || !afterBranch || afterBranch !== (query ?? chat.active_branch_id)) {
+        return notFound(reply, "Forward anchor is not on this branch");
+      }
+      const page = repo.conversations.descendantPage(afterBranch, 80, afterMessageId);
+      const meta = resolveBranchMeta(afterBranch);
+      return {
+        chat,
+        branches,
+        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        activeBranchId: afterBranch,
+        headMessageId: meta.headMessageId,
+        activeRun: meta.activeRun,
+        branchModelRefId: meta.branchModelRefId,
+        historyTruncated: page.truncated,
+        newestMessageId: page.messages[page.messages.length - 1]?.id ?? null,
+      };
+    }
     if (aroundMessageId) {
       const hitBranch = repo.conversations.getMessage(aroundMessageId)?.branch_id;
       if (!hitBranch || hitBranch !== (query ?? chat.active_branch_id)) {

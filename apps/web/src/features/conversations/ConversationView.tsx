@@ -90,6 +90,9 @@ export interface ConversationViewProps {
   historyTruncated: boolean;
   onLoadOlder: () => Promise<void>;
   loadingOlder: boolean;
+  /** §R10: newest fetched row; present → a forward fill is available. */
+  newestFetchedId: string | null;
+  onLoadNewer: () => Promise<void>;
 }
 
 function EmptyState({ projectName, onExample }: { projectName: string | null; onExample: (text: string) => void }) {
@@ -179,6 +182,8 @@ export function ConversationView({
   historyTruncated,
   onLoadOlder,
   loadingOlder,
+  newestFetchedId,
+  onLoadNewer,
 }: ConversationViewProps) {
   // Moving window viewport (§review round 3 item 5): the mounted slice is a
   // range anchored to stable message IDs, NOT a growing trailing count. On
@@ -205,22 +210,24 @@ export function ConversationView({
   // Rows beyond the window (when returning from an anchored view with newer
   // rows loaded) show a "Show newer messages" control.
   const hiddenNewerCount = Math.max(0, messages.length - windowEnd);
-  const expandWindow = (rows: number) => {
-    // Grow WITHOUT clamping to the current list length: a backfill in flight
-    // will add rows after this call, and clamping to the pre-merge length
-    // would cap the window below the incoming batch.
-    windowRef.current = { ...windowRef.current, size: windowRef.current.size + rows };
-    bumpWindowVersion((v) => v + 1);
-  };
   // Slide BOTH edges backward on older navigation: the incoming batch length
   // is applied AFTER the backfill merge (the pre-merge list cannot anchor a
   // window into rows that do not exist yet). The effect below consumes it.
   const pendingSlideRef = useRef<{ rows: number; armedAtLen: number } | null>(null);
   const slideWindowOlder = (incomingRows: number) => {
-    // Arm the slide: it applies only AFTER the backfill merge grows the
-    // list (the pre-merge list cannot anchor into rows that don't exist).
-    pendingSlideRef.current = { rows: incomingRows, armedAtLen: messages.length };
-    bumpWindowVersion((v) => v + 1);
+    // §R10: the SAME moving range for cached and fetched pages. When the
+    // target rows are already in memory (Show older after Show newer),
+    // slide immediately. When the incoming batch will provide them (first
+    // backfills), arm the slide so it applies only AFTER the merge lands —
+    // the pre-merge list cannot anchor into rows that don't exist yet.
+    const target = windowStart - incomingRows;
+    if (target >= 0) {
+      windowRef.current = { startId: messages[target]?.id ?? null, size: windowRef.current.size };
+      bumpWindowVersion((v) => v + 1);
+    } else {
+      pendingSlideRef.current = { rows: incomingRows, armedAtLen: messages.length };
+      bumpWindowVersion((v) => v + 1);
+    }
   };
   useEffect(() => {
     const pending = pendingSlideRef.current;
@@ -451,7 +458,12 @@ export function ConversationView({
                     <button
                       className="btn ghost"
                       style={{ fontSize: 12 }}
-                      onClick={() => expandWindow(80)}
+                      onClick={() => {
+                        // §R10: cached older rows use the SAME moving range —
+                        // slide both edges backward; the far edge evicts. The
+                        // window size never grows.
+                        slideWindowOlder(80);
+                      }}
                       aria-label="Show older messages"
                     >
                       Show {hiddenRowCount} earlier message{hiddenRowCount === 1 ? "" : "s"}
@@ -464,7 +476,20 @@ export function ConversationView({
                   <button
                     className="btn ghost"
                     style={{ fontSize: 12 }}
-                    onClick={() => slideWindowNewer(80)}
+                    onClick={() => {
+                      // §R10: the SAME moving range governs both directions.
+                      // The window size NEVER grows: both edges move and the
+                      // far edge evicts. Cached rows beyond the far edge slide
+                      // immediately; only when the fetched array is exhausted
+                      // AND the server still holds newer rows (forward cursor
+                      // behind the head) does the ancestry-checked fetch run.
+                      if (hiddenNewerCount > 0) {
+                        slideWindowNewer(80);
+                      } else {
+                        void onLoadNewer();
+                      }
+                    }}
+                    onDoubleClick={resetWindow}
                     aria-label="Show newer messages"
                   >
                     Show {hiddenNewerCount} newer message{hiddenNewerCount === 1 ? "" : "s"}

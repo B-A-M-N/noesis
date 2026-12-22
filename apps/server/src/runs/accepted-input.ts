@@ -147,6 +147,25 @@ const TurnJob = z.object({
    * `null` = legacy row: resolution fails closed per-call (no widening).
    */
   acceptedTools: z.array(z.string()).nullable().default(null),
+  /**
+   * §review round 3 item 2 / §R02: grant identity behind each accepted
+   * tool. Dispatch requires the ACCEPTED grant to still be active; a
+   * distinct later grant never revives this job. null = legacy row
+   * (fail closed per call).
+   */
+  acceptedToolBindings: z
+    .array(
+      z.object({
+        grantId: z.string().min(1),
+        scope: z.string().min(1),
+        scopeId: z.string().nullable(),
+        serverId: z.string().min(1),
+        toolName: z.string().min(1),
+        alias: z.string().min(1),
+      }),
+    )
+    .nullable()
+    .default(null),
   frozenInstructions: z.array(FrozenInstructionItem).default([]),
   sourceRefs: z.array(FrozenSourceRef).default([]),
   sourceScopeIds: z.array(id).default([]),
