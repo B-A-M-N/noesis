@@ -625,3 +625,31 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - Extracted `apps/server/src/routes/message-dto.ts` to eliminate the `routes/conversations.ts -> routes.ts` import cycle and tightened `tests/unit/arch-boundaries.test.ts`.
   - Stabilized `tests/e2e/image-journeys.spec.ts` bootstrap/login readiness and added `tests/integration/audit-kit-regressions.test.ts`.
   - Verified `Noesis-Audit-Probe.mjs --browser`: **21 passed, 0 gaps**.
+
+## 2026-12-22 — daily-driver pass (D1–D8), HEAD e3ec6e470e
+
+- `pnpm verify:daily` (scripts/verify-daily.mjs) — the daily gate: runs
+  `verify:offline` once (build, typecheck, lint, 163 unit, 299 integration,
+  2 performance, restore, reasoning dry-run, 80 e2e), then checks D1–D8
+  through executed runner results. Final run on e3ec6e470e: exit 0,
+  1,523 executed case checks, 0 failures. Evidence: `.verify-daily/`.
+- D1: migration 19 converges real historical layouts (c042462/16, af852c7/17,
+  73ba573/18) with zero row loss; backup publishes only after the staged
+  snapshot passes the read-only verifier; future-schema snapshots fail
+  closed. `pnpm d1:history-chain` proves the chain against actual historical
+  builds (21/21). Permanent: tests/integration/d1-recoverability.test.ts.
+- D7: tests/e2e/refactor-journey.spec.ts — two browser contexts on the real
+  server: bootstrap, two loopback providers sharing one model, project,
+  PDF+text upload, provider-selected turn, compare, fork, A/B draft race,
+  export, operator backup.
+- D8: docs/operations.md runbook; scripts/d8-startup-proof.mjs (11/11) —
+  secret hygiene, bootstrap consumption, restart without re-issue, 401
+  guards, graceful SIGTERM.
+- D6: scripts/bench-history.ts (pnpm bench:history) — 10k mixed-content
+  messages + forks + documents, 30 fresh + 30 reused contexts per viewport;
+  the bench ASSERTS thresholds (open p95 < 1 s controlled, search/jump p95
+  < 500 ms, <= 240 mounted rows). tests/integration/r10-traversal.test.ts
+  proves both-direction bounded traversal against the built client.
+- Remaining for the next milestone: L1 direct-provider check (needs explicit
+  authorization), release-gate items (verify:refactor R13 mutation evidence,
+  R14 recorded offline gate) stay as recorded; no live inference was run.
