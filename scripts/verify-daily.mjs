@@ -64,8 +64,8 @@ const GROUPS = [
     id: "D3",
     title: "Normal chat and unsent work",
     cases: [
-      { file: "tests/integration/refactor-r09.test.ts", name: "reversed completion order" },
-      { file: "tests/integration/refactor-r09.test.ts", name: "settings round-trip preserves numeric values" },
+      { file: "tests/integration/refactor-r09.test.ts", name: "attachment-only save landing BEFORE the text save keeps stored IDs" },
+      { file: "tests/integration/refactor-r09.test.ts", name: "settings round-trip preserves numeric values and a rejected save surfaces the failure" },
       { file: "tests/integration/temp-draft-expiry.test.ts", name: null, anyOf: true },
       { file: "tests/e2e/app.spec.ts", name: null, anyOf: true },
       { file: "tests/e2e/navigation-ownership.spec.ts", name: null, anyOf: true },
