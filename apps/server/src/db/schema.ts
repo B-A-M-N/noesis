@@ -1034,6 +1034,72 @@ export const MIGRATIONS: Migration[] = [
       db.exec("ALTER TABLE drafts ADD COLUMN mcp_selection_json TEXT");
     },
   },
+  {
+    version: 23,
+    up: (db) => {
+      // Cost workstream: cache-aware accounting. Cached input = prefix tokens
+      // served from the provider cache; cache-write input = tokens written to
+      // the cache this call (Anthropic cache_creation). Both are subsets of
+      // input_tokens (cache-write is billed, cache-read is billed cheaper).
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0");
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN cache_write_input_tokens INTEGER NOT NULL DEFAULT 0");
+    },
+  },
+  {
+    version: 24,
+    up: (db) => {
+      // Monetary spending caps per window. Amounts are integer subunits of
+      // cost_currency; NULL cap = unlimited for that window. Column checks
+      // keep historical layouts converging (same contract as migration 19):
+      // a fixture or legacy DB without the settings table yet gets it from
+      // migration 1 on the normal ladder, and convergence never throws.
+      const hasColumn = (table: string, column: string): boolean =>
+        (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
+      if (hasColumn("settings", "spend_cap_daily_amount")) return;
+      if (!hasColumn("settings", "user_id")) {
+        db.exec("CREATE TABLE IF NOT EXISTS settings (user_id TEXT PRIMARY KEY, personal_instructions TEXT NOT NULL DEFAULT '', default_detail TEXT NOT NULL DEFAULT 'adaptive', send_on_enter INTEGER NOT NULL DEFAULT 1, usage_cap_tokens_per_day INTEGER, updated_at TEXT NOT NULL)");
+      }
+      db.exec("ALTER TABLE settings ADD COLUMN spend_cap_daily_amount INTEGER");
+      db.exec("ALTER TABLE settings ADD COLUMN spend_cap_weekly_amount INTEGER");
+      db.exec("ALTER TABLE settings ADD COLUMN spend_cap_monthly_amount INTEGER");
+      db.exec("ALTER TABLE settings ADD COLUMN spend_cap_currency TEXT");
+    },
+  },
+  {
+    version: 25,
+    up: (db) => {
+      // Conversation compaction: persistent per-chat/branch summaries that
+      // cover a contiguous prefix of a branch's history, so context-budget
+      // truncation can re-inject a pinned summary instead of silently
+      // dropping the oldest turns.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_summaries (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          branch_id TEXT,
+          covers_from_message_id TEXT,
+          covers_to_message_id TEXT,
+          summary_text TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_summaries_chat_branch ON chat_summaries(chat_id, branch_id);
+      `);
+    },
+  },
+  {
+    version: 26,
+    up: (db) => {
+      // Responsibility→model routing table (cost workstream §4): JSON object
+      // mapping internal subtask names to {connectionId, modelId}. Absent
+      // entries fall back to the run's primary model. Column-checked like
+      // migration 24 so historical-layout convergence never throws.
+      const hasColumn = (table: string, column: string): boolean =>
+        (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
+      if (!hasColumn("settings", "routing_json")) {
+        db.exec("ALTER TABLE settings ADD COLUMN routing_json TEXT");
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

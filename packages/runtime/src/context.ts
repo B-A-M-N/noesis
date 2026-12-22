@@ -210,16 +210,21 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
     const available = input.contextTokens - input.overheadReserve - input.outputReserve;
     let budget = Math.max(0, available - fixedCost - estimateTokens(input.currentRequest));
     // Walk newest-first, keep what fits; omit oldest overflow explicitly.
+    // Omissions are collected newest-first then reversed so the report —
+    // and every consumer (compaction candidates) — sees OLDEST first,
+    // matching the excluded-by-user entries pushed in history order.
     const kept: typeof history = [];
+    const budgetOmitted: typeof omitted = [];
     for (let i = history.length - 1; i >= 0; i--) {
       const cost = estimateTokens(history[i]!.content);
       if (cost <= budget) {
         kept.unshift(history[i]!);
         budget -= cost;
       } else {
-        omitted.unshift({ messageId: history[i]!.messageId, reason: "omitted: context budget" });
+        budgetOmitted.push({ messageId: history[i]!.messageId, reason: "omitted: context budget" });
       }
     }
+    omitted.push(...budgetOmitted.reverse());
     for (const m of kept) {
       messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }] });
       includedMessageIds.push(m.messageId);

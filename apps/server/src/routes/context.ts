@@ -1,10 +1,17 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { ContextPreviewRequest } from "@noesis/contracts";
+import { ContextPreviewRequest, CompactionApplyRequest } from "@noesis/contracts";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { assembleTurnContext } from "../context/assemble-turn.js";
+import { computeCost, parsePricing } from "../runs/pricing.js";
 import { resolveTurnImageSelections } from "../conversations/submit-turn.js";
 import { conflict, notFound, unprocessable, validate } from "./http.js";
+import { applyCompactionSummary } from "../context/compaction.js";
+
+/** Working window for the compact preview: small enough that a long history
+ * shows real omission candidates, large enough to keep the essential frame
+ * (output reserve + overhead + current request) satisfiable. */
+const COMPACT_PREVIEW_WINDOW_TOKENS = 6_000;
 
 export function registerContextRoutes(
   app: FastifyInstance,
@@ -140,10 +147,111 @@ export function registerContextRoutes(
           effectiveOutputReserve: assembled.effectiveOutputReserve,
           sourceTruncations: assembled.sourceTruncations,
           attachmentWarnings: assembled.attachmentWarnings,
+          // Pre-flight cost estimate (cost workstream §5): token estimate ×
+          // stored pricing for the destination model, input + output reserve.
+          // null when no pricing is configured — the UI shows "unknown".
+          estimatedCost: (() => {
+            if (!connectionId || !modelId) return null;
+            const modelRow = ctx.db
+              .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+              .get(connectionId, modelId) as { pricing_json: string | null } | undefined;
+            const computed = computeCost(parsePricing(modelRow?.pricing_json), {
+              inputTokens: assembled.report.tokenEstimate,
+              outputTokens: assembled.effectiveOutputReserve,
+            });
+            return computed ? { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion } : null;
+          })(),
         },
       };
     } catch (err) {
       return unprocessable(reply, String(err));
     }
+  });
+
+  // Compaction preview: does the branch head turn omit history, and which
+  // messages would a summary need to cover?
+  app.post("/api/v1/chats/:id/compact", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = request.body as { contextTokens?: number; maxSummaryChars?: number } | null;
+    const chat = repo.conversations.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branchId = chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
+    if (!branchId) return notFound(reply, "No branch");
+    const branch = repo.conversations.getBranch(branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
+    try {
+      const assembled = assembleTurnContext(
+        { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
+        {
+          chatId: id,
+          branchId,
+          includeHeadMessageId: branch.head_message_id ?? null,
+          text: "",
+          userId: currentUser(request),
+          assumeBudgetWindow: true,
+          // "What if" window: lets the caller preview compaction against a
+          // smaller window than the destination model reports. Default: the
+          // compacted-request budget — the model window minus the current
+          // history, plus room for the (bounded) summary that replaces it.
+          contextTokensOverride:
+            typeof body?.contextTokens === "number" && body.contextTokens > 0
+              ? Math.floor(body.contextTokens)
+              // Compact preview default: a deliberately small working window
+              // so the preview shows which oldest messages a summary would
+              // replace; compaction is only ever worth it well before the
+              // hard model window.
+              : COMPACT_PREVIEW_WINDOW_TOKENS,
+        },
+      );
+      // Candidates: the history prefix a NEW summary should cover — the
+      // messages the context budget omitted (oldest first), minus anything
+      // an applied summary already stands in for.
+      const existingThrough = assembled.compactionSummary?.throughMessageId ?? null;
+      const omittedIds = assembled.report.omitted
+        .filter((o) => o.reason === "omitted: context budget")
+        .map((o) => o.messageId);
+      const candidates =
+        existingThrough && omittedIds.includes(existingThrough)
+          ? omittedIds.slice(omittedIds.indexOf(existingThrough) + 1)
+          : omittedIds;
+      return {
+        compactionNeeded: candidates.length > 0,
+        candidateMessageIds: candidates,
+        // Size of what compaction would replace: kept wire estimate plus
+        // the omitted prefix the candidates cover.
+        estimatedTokens:
+          assembled.report.tokenEstimate +
+          repo.conversations
+            .listMessages(branchId)
+            .filter((m) => candidates.includes(m.id))
+            .reduce((sum, m) => sum + Math.ceil(m.content.length / 4), 0),
+      };
+    } catch (err) {
+      return unprocessable(reply, String(err));
+    }
+  });
+
+  // Compaction apply: persist an explicit summary covering a history prefix.
+  app.post("/api/v1/chats/:id/compact/apply", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(CompactionApplyRequest, request.body, reply);
+    if (!body) return;
+    const chat = repo.conversations.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branchId = chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
+    if (!branchId) return notFound(reply, "No branch");
+    const coversThrough = body.coversThroughMessageId;
+    if (!coversThrough) return unprocessable(reply, "coversThroughMessageId is required");
+    const message = ctx.db
+      .prepare("SELECT id FROM messages WHERE id = ? AND branch_id = ?")
+      .get(coversThrough, branchId) as { id: string } | undefined;
+    if (!message) return notFound(reply, "Covers-through message not found on this branch");
+    const row = applyCompactionSummary(ctx.db, {
+      chatId: id,
+      branchId,
+      summaryText: body.summaryText,
+      coversThroughMessageId: coversThrough,
+    });
+    return { applied: true, id: row.id };
   });
 }

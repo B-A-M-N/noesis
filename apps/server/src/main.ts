@@ -18,6 +18,7 @@ import { hydrateSources } from "./db/source-store.js";
 import { registerApiRoutes } from "./routes.js";
 import { createBackup } from "./db/backup-service.js";
 import { RunWorker } from "./worker.js";
+import { ToolResultCache } from "./runs/tool-cache.js";
 import type { ServerContext } from "./context.js";
 
 export interface ServerHandles {
@@ -107,6 +108,16 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const sources = new SourceService();
   hydrateSources(db, blobs, sources);
   const mcp = new McpClientManager();
+  // Read-only tool result cache (cost workstream §3): shared across runs,
+  // user-scoped, read-only-hinted tools only; authorization is always
+  // rechecked live before a cached value is served.
+  const toolResultCache = new ToolResultCache();
+  const baseRegisterConfig = mcp.registerConfig.bind(mcp);
+  mcp.registerConfig = (config) => {
+    // Config or approval changes invalidate that server's cached results.
+    toolResultCache.invalidateServer(config.id);
+    baseRegisterConfig(config);
+  };
   // Compulsory per-invocation authorization (§D): one positive CURRENT grant
   // for this exact call, checked immediately before the SDK effect — after
   // queue wait and connection setup. Manually invoked operators pass their

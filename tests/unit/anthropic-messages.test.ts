@@ -76,7 +76,9 @@ describe("AnthropicMessagesAdapter (§7)", () => {
     expect(capturedUrl).toBe("http://127.0.0.1:9999/v1/messages");
     expect(capturedHeaders["x-api-key"]).toBe("sk-ant-secret");
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
-    expect(capturedBody["system"]).toBe("Be concise.");
+    // Prompt caching: the system prompt travels as content blocks with a
+    // cache_control breakpoint on the (single) block.
+    expect(capturedBody["system"]).toEqual([{ type: "text", text: "Be concise.", cache_control: { type: "ephemeral" } }]);
     expect((capturedBody["messages"] as Array<{ role: string }>).every((m) => m.role !== "system")).toBe(true);
 
     const text = chunks.filter((c) => c.kind === "delta").map((c) => (c as { text: string }).text).join("");

@@ -201,3 +201,39 @@ Known-excluded (unchanged from review §6): live provider calls, live OAuth, rea
 
 - Branch `repair/fcd67dd-p0` on top of `fcd67dd` (baseline tip). 33 modified files, +1,002/−328. New: `packages/sources/src/alias.ts`, `scripts/layout-perf.mjs`, `scripts/layout-verify.mjs` (sanitized benchmark replacing owner-only untracked probes).
 - Node v22.22.3, pnpm 11.24.0. Gate marks tree `dirty` until this round is committed; the checker refuses stale-journey reuse on dirty trees, so both passing runs were computed fresh.
+
+## Cost-optimization workstream (2026-12-22)
+
+Mandatory release workstream per the cost review: cache-aware accounting, native prompt caching, context management, cost controls. One module per concern (no god objects); every change verified with regression tests that fail on the old behavior.
+
+### Implemented
+
+| Review item | Implementation |
+|---|---|
+| P0 cached-token accounting | All three adapters parse cache fields: Chat Completions `prompt_tokens_details.cached_tokens`, Responses `input_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens` + `cache_creation_input_tokens`. Ledger columns `cached_input_tokens` / `cache_write_input_tokens` (migration 23) recorded via `UsageStore.recordUsage` from settlement. |
+| P0 cache-aware cost | `apps/server/src/runs/pricing.ts`: `computeCost` prices plain/cached/cache-write/reasoning buckets separately (read rate defaults to 10% of input, writes to 125%); settlement computes cost from stored `models.pricing_json` when the provider does not report it; no pricing → `cost_status` stays `unknown` (never invented). |
+| P0 native prompt caching | Anthropic: `cache_control` breakpoints on the last tool definition and system block (sent as content blocks). OpenAI: `prompt_cache_key` routing hint per chat+run. History assembly pins oldest-first byte-identical order (cache-prefix prerequisite). |
+| P0 cost dashboard | `GET /api/v1/usage` returns `cache` (cached/write/reasoning tokens, hit %), `byModel` / `byConnection` breakdowns, and configured `spendCaps` with per-window consumption. |
+| P0 spending limits | Migration 24: daily/weekly/monthly monetary caps (settings, integer subunits + currency); enforced on the reservation path (`spend_cap_exceeded`, budget-exhausted semantics). |
+| P0 pre-flight estimate | Context preview response includes `estimatedCost` (token estimate + output reserve × stored pricing; null when unpriced). |
+| P0 compaction | Migration 25 `chat_summaries`; `context/compaction.ts`; budget-omitted history can be replaced by a persisted summary injected as a pinned system part (`compactionSummary` + `summaryCoveredCount` in the assembly report); `POST /api/v1/chats/:id/compact` previews candidates, `POST .../compact/apply` persists (owner-only, ≤20k chars). |
+| P0 unknown-window guard | When the destination model has no catalog window, history is budgeted against a conservative 32k floor instead of including everything. |
+| P0 source dedup | `sources/diff.ts` `changedSourceFiles` (hash diff against the latest stored version); identical in-history source content is replaced by an `# unchanged since last analysis (hash …)` marker. |
+| P1 MCP tool result cache | `runs/tool-cache.ts`: user-scoped, TTL-bounded (5 min), read-only-hinted tools only; identical concurrent calls share one execution (`dedupe`); authorization is always rechecked live before a cached value is served; server config changes invalidate that server's entries; errors are never cached. |
+| P1 model routing | `conversations/model-routing.ts`: responsibility→model table (`settings.routing_json`, migration 26) with catalog-liveness check and fallback to the run's primary model; exposed via Settings GET/PUT `modelRouting`. |
+| P1 installed-server discovery | `mcp/discover-installed.ts` scans Claude Desktop/Code, Codex, OpenCode and `~/.mcp.json`; `GET /api/v1/mcp/discover-installed` returns transport/command/args-count/URL and env key NAMES only (values never leave the file); import still goes through the confirmed Add flow — launch authority stays server-owned. |
+
+### Verification
+
+| Gate | Result |
+|---|---|
+| `pnpm typecheck` / `pnpm build` | 0 errors / success |
+| `tests/integration/cache-accounting.test.ts` (new) | 7 passed: cached-token parsing on all three adapters (synthetic frames), cache-tiered pricing + savings math, no-price-never-invented, tool-cache dedup/error/scope rules |
+| `tests/integration/compaction.test.ts` (new) | passed: summary injected only when its coverage was actually omitted; `/compact` candidates oldest-first; apply guards |
+| `tests/integration/source-diff.test.ts` (new) | passed: hash-based change detection; unchanged marker replaces identical content |
+| Unit suite | 163 passed (incl. updated Anthropic system-block assertion for `cache_control`) |
+| Integration suite | 336 passed, 0 failed (54 files, incl. deadline-cap/budget-clamping regression suites) |
+| Browser `app.spec.ts` (desktop) | 18 passed, 0 failed |
+| Migration ladder | Historical-layout convergence hardened: migrations 24/26 use column checks (same contract as migration 19) so legacy layouts converge without throwing |
+
+Known limits (unchanged): live provider cache pricing uses the documented defaults (10% read / 125% write) until operators supply provider-specific rates via `cacheReadPerMillion`/`cacheWritePerMillion` in the catalog pricing; the compaction summary is currently operator-authored (an automatic summarizer call is future work routed through `modelRouting.summarization`).

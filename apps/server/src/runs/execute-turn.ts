@@ -8,6 +8,7 @@ import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import type { SecretVault } from "../storage/vault.js";
 import type { BlobStore } from "../storage/blobs.js";
 import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } from "../context/assemble-turn.js";
+import type { ToolResultCache } from "./tool-cache.js";
 import { cropRegionPng } from "../storage/images.js";
 import type { LeaseToken, AttemptUsage } from "./dispatch-attempt.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
@@ -23,6 +24,9 @@ export interface ExecuteTurnDeps {
   vault: SecretVault;
   blobs: BlobStore;
   registerChildAbort?: (childRunId: string, controller: AbortController) => () => void;
+  /** Optional read-only tool result cache (cost workstream §3); served only
+   * after the live authorization recheck, user-scoped, TTL-bounded. */
+  toolResultCache?: ToolResultCache;
 }
 
 interface FrozenTurnInput {
@@ -523,6 +527,9 @@ export async function executeClaimedRun(
       maxOutputTokens: effectiveMaxOutputTokens,
       temperature: frozen.temperature ?? undefined,
       topP: frozen.topP ?? undefined,
+      // Stable cache-shard hint: one conversation (plus run, so separate runs
+      // over the same chat do not collide) routes to one provider cache shard.
+      promptCacheKey: `chat-${run.chat_id}-run-${run.id}`,
     };
 
     // NO pre-loop historic-revocation veto (§review round 3 item 2): the
@@ -767,6 +774,7 @@ export async function executeClaimedRun(
         aliasMap: turnTools.aliasMap,
         signal: composedSignal,
         lease,
+        toolCache: deps.toolResultCache,
       });
       if (tr.malformedArgs) hadMalformed = true;
       resultByCallId.set(ec.callId, { content: tr.content, isError: tr.isError });

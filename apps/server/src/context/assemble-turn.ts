@@ -1,9 +1,17 @@
 import type Database from "better-sqlite3";
 import type { SourceService } from "@noesis/sources";
 import type { PortableMessage, ContentPart } from "@noesis/contracts";
-import { assembleRequest } from "@noesis/runtime";
+import { assembleRequest, type AssembledRequest } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
+import { findApplicableSummary, summarySystemPart } from "./compaction.js";
 import type { BlobStore } from "../storage/blobs.js";
+
+/** Compaction summary injected for this turn, when one applied. */
+export interface CompactionSummaryInfo {
+  summaryText: string;
+  throughMessageId: string;
+  summaryCoveredCount: number;
+}
 
 export interface FrozenSourceRef {
   sourceId: string;
@@ -47,6 +55,14 @@ export interface AssembleTurnInput {
    * personal instruction must not enter already-accepted queued work). */
   frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
   maxOutputTokens?: number | null;
+  /** Preview/compaction-only override of the model's context window (the
+   * models row wins for real dispatch; tests and "what if" previews use
+   * this to exercise small windows). Never persisted. */
+  contextTokensOverride?: number | null;
+  /** Budget history against the conservative unknown-window floor even when
+   * no model window is known (compaction preview). Without it, an unknown
+   * window includes the full eligible history. */
+  assumeBudgetWindow?: boolean;
   userId?: string | null;
   /** §6 per-turn MCP selection (accepted snapshot): a concise instruction
    * describing the requested servers is derived from this at assembly. */
@@ -56,11 +72,14 @@ export interface AssembleTurnInput {
   mcpServerNames?: Record<string, string>;
 }
 
-export interface AssembleTurnResult extends ReturnType<typeof assembleRequest> {
+export interface AssembleTurnResult extends AssembledRequest {
   modelContextTokens: number | null;
   effectiveOutputReserve: number;
   sourceTruncations: Array<{ sourceId: string; path: string; originalChars: number; keptChars: number }>;
   attachmentWarnings: Array<{ attachmentId: string; filename: string; reason: string }>;
+  compactionSummary?: CompactionSummaryInfo;
+  /** How many of the budget-omitted messages the injected summary covers (0 = none). */
+  summaryCoveredCount: number;
 }
 
 const MAX_EXCERPT_CHARS = 8_000;
@@ -262,7 +281,10 @@ export function assembleTurnContext(
   const visited = new Set<string>();
   let cursor: string | null = null;
   if (input.includeHeadMessageId !== undefined) {
-    cursor = input.includeHeadMessageId;
+    // Explicit null (e.g. a head-less branch or a direct assembly call)
+    // falls back to the branch's current head so history assembly still
+    // sees the branch ancestry.
+    cursor = input.includeHeadMessageId ?? repo.conversations.getBranch(input.branchId)?.head_message_id ?? null;
   } else if (input.parentMessageId) {
     const parentRow = repo.conversations.getMessage(input.parentMessageId);
     cursor = parentRow?.parent_message_id ?? null;
@@ -293,6 +315,12 @@ export function assembleTurnContext(
       messageId: m.id,
       parts: parseValidParts(m.parts_json),
     }));
+  // Prompt-cache prerequisite: the history prefix must be BYTE-IDENTICAL
+  // across turns of the same conversation, so order is pinned chronological
+  // (oldest-first) regardless of how the branch chain was walked. The walk
+  // unshifts each older ancestor ahead of the newer one, so chain is
+  // already oldest-first — no reorder needed. assembleRequest expects
+  // chronological input and omits the OLDEST overflow first.
 
   const excludedMessageIds = chain.filter((m) => m.context_excluded === 1).map((m) => m.id);
 
@@ -339,6 +367,13 @@ export function assembleTurnContext(
     }
     for (const file of snap.files) {
       if (file.excluded) continue;
+      // Incremental analysis: when the same content already appears in the
+      // assembled history for this turn, replace it with a marker instead of
+      // paying to re-include identical bytes.
+      if (history.some((h) => h.content === file.content)) {
+        sourceBlocks.push(`--- ${file.path} ---\n# unchanged since last analysis (hash ${file.hash.slice(0, 8)})`);
+        continue;
+      }
       if (file.content.length > MAX_EXCERPT_CHARS) {
         sourceTruncations.push({
           sourceId: ref.sourceId,
@@ -482,6 +517,17 @@ export function assembleTurnContext(
   const effectiveOutputReserve = input.maxOutputTokens ?? modelMaxOutput ?? 4096;
   // Account for binary image + region crop context overhead (~1,000 tokens per image/region).
   const overheadReserve = 1024 + (imageParts.length + (input.imageSelectionsCount ?? 0)) * 1000;
+  // Unknown-window guard (cost workstream §2): when the catalog has no
+  // context_tokens for the destination model, do NOT include the entire
+  // eligible history — that risks provider-side truncation of the newest
+  // content and pays for tokens that cannot help. Budget history against a
+  // conservative floor (32k input) instead; system/pins/sources/request
+  // still take precedence over old history in assembleRequest.
+  const UNKNOWN_CONTEXT_FLOOR = 32_000;
+  // An explicit override (compaction preview) or a known model window budgets
+  // the history; with neither, the window is UNKNOWN — the report labels the
+  // estimate as such and the full eligible history is included.
+  const effectiveContextTokens = input.contextTokensOverride ?? modelContextTokens ?? (input.assumeBudgetWindow ? UNKNOWN_CONTEXT_FLOOR : null);
 
   const assembled = assembleRequest({
     history: history.map((h) => ({ role: h.role, content: h.content, messageId: h.messageId })),
@@ -491,7 +537,7 @@ export function assembleTurnContext(
     systemParts,
     sourceBlocks,
     attachmentBlocks,
-    contextTokens: modelContextTokens,
+    contextTokens: effectiveContextTokens,
     outputReserve: effectiveOutputReserve,
     overheadReserve,
   });
@@ -546,6 +592,40 @@ export function assembleTurnContext(
     }
   }
 
+  // Conversation compaction (P0 cost workstream): a persisted summary whose
+  // covered prefix lies inside this branch's history stands in for that
+  // prefix — injected as a pinned system part; the covered messages are
+  // reported as budget omissions (they leave the wire history).
+  const orderedIds = history.map((h) => h.messageId);
+  const budgetOmittedIds = assembled.report.omitted
+    .filter((o) => o.reason === "omitted: context budget")
+    .map((o) => o.messageId);
+  // Only inject when the context budget actually omitted messages: a
+  // summary standing in for messages that ARE on the wire wastes tokens.
+  const summaryHit =
+    budgetOmittedIds.length > 0
+      ? findApplicableSummary(db, input.chatId, input.branchId, orderedIds)
+      : null;
+  if (summaryHit) {
+    const coveredIdx = orderedIds.indexOf(summaryHit.throughMessageId);
+    const label = summarySystemPart(summaryHit.summary, summaryHit.throughMessageId);
+    const summaryInfo: CompactionSummaryInfo = {
+      summaryText: summaryHit.summary,
+      throughMessageId: summaryHit.throughMessageId,
+      summaryCoveredCount: coveredIdx + 1,
+    };
+    const summaryMessage: PortableMessage = { role: "system", parts: [{ kind: "text", text: label }] };
+    return {
+      ...assembled,
+      messages: [summaryMessage, ...enrichedMessages],
+      modelContextTokens,
+      effectiveOutputReserve,
+      sourceTruncations,
+      attachmentWarnings,
+      compactionSummary: summaryInfo,
+      summaryCoveredCount: summaryInfo.summaryCoveredCount,
+    };
+  }
   return {
     ...assembled,
     messages: enrichedMessages,
@@ -553,6 +633,7 @@ export function assembleTurnContext(
     effectiveOutputReserve,
     sourceTruncations,
     attachmentWarnings,
+    summaryCoveredCount: 0,
   };
 }
 

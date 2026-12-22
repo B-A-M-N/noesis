@@ -297,6 +297,9 @@ export class ResponsesAdapter extends BaseAdapter {
               inputTokens: usage.input_tokens ?? 0,
               outputTokens: usage.output_tokens ?? 0,
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
+              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0
+                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens ?? 0) }
+                : {}),
             },
           });
         }
@@ -316,6 +319,9 @@ export class ResponsesAdapter extends BaseAdapter {
               inputTokens: usage.input_tokens ?? 0,
               outputTokens: usage.output_tokens ?? 0,
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
+              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0
+                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens ?? 0) }
+                : {}),
             },
           });
         }

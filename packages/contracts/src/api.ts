@@ -467,3 +467,9 @@ export const LoginRequest = z.object({
 
 export type SearchRequest = z.infer<typeof SearchRequest>;
 export type CreateSourceRequest = z.infer<typeof CreateSourceRequest>;
+
+export const CompactionApplyRequest = z.object({
+  summaryText: z.string().min(1).max(20_000),
+  coversThroughMessageId: ID,
+});
+export type CompactionApplyRequest = z.infer<typeof CompactionApplyRequest>;

@@ -5,6 +5,7 @@ import { McpAddServerRequest, McpToolCallRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { loadMcpLaunchProfiles } from "../config.js";
+import { discoverInstalledMcpServers } from "../mcp/discover-installed.js";
 import type { FastifyRequest } from "fastify";
 
 /** Authenticated user ID for this request (same convention as routes.ts). */
@@ -112,6 +113,25 @@ export function registerMcpRoutes(
   // reference (never name) a launch configuration.
   app.get("/api/v1/mcp/launch-profiles", async () => ({
     profiles: ctx.launchProfiles.map((p) => ({ id: p.id, command: p.command })),
+  }));
+
+  // Installed-server discovery (P1 MCP workstream): scan known local MCP
+  // config sources and propose imports. Values of referenced environment
+  // variables are NEVER returned — only key names, so the UI can prompt for
+  // credentials without leaking what the source file holds. No launches or
+  // registrations happen here; the operator confirms per entry through the
+  // existing Add flow (launch authority stays with operator profiles).
+  app.get("/api/v1/mcp/discover-installed", async () => ({
+    discovered: discoverInstalledMcpServers().map((d) => ({
+      source: d.source,
+      configPath: d.configPath,
+      name: d.name,
+      transport: d.transport,
+      command: d.command,
+      argsCount: d.args?.length ?? 0,
+      url: d.url,
+      envKeys: d.envKeys,
+    })),
   }));
 
   app.post("/api/v1/mcp/servers", async (request, reply) => {

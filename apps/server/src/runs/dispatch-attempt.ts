@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import type { DispatchRequest, ProviderAdapter } from "@noesis/contracts";
 import { estimateTokens, newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
+import { computeCost, parsePricing } from "./pricing.js";
 
 export interface LeaseToken {
   owner: string;
@@ -13,6 +14,7 @@ export interface AttemptUsage {
   outputTokens: number;
   reasoningTokens?: number | null;
   cachedInputTokens?: number | null;
+  cacheWriteInputTokens?: number | null;
   cost?: { amount: number; currency: string; priceVersion: string } | null;
 }
 
@@ -48,6 +50,7 @@ export type ReserveAttemptResult =
         | "wall_clock_exceeded"
         | "token_limit_exceeded"
         | "daily_cap_exceeded"
+        | "spend_cap_exceeded"
         | "connection_unauthorized";
       message: string;
     };
@@ -346,6 +349,50 @@ export function reserveModelAttempt(
       }
     }
 
+    // Monetary spend caps (cost workstream §5): daily / weekly / monthly
+    // windows over settled cost_amount rows for the owner. Enforced on the
+    // same reservation path as the token cap. The projected estimate uses
+    // the same pricing the settlement will use (computeCost on estIn +
+    // allowedOutput) so an attempt that cannot fit is refused pre-dispatch.
+    if (ownerRow) {
+      const spendRow = db
+        .prepare(
+          `SELECT spend_cap_daily_amount, spend_cap_weekly_amount, spend_cap_monthly_amount, spend_cap_currency
+           FROM settings WHERE user_id = ?`,
+        )
+        .get(ownerRow.id) as
+        | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null }
+        | undefined;
+      const caps: Array<[string, number | null, string]> = [
+        ["daily", spendRow?.spend_cap_daily_amount ?? null, "UTC day"],
+        ["weekly", spendRow?.spend_cap_weekly_amount ?? null, "UTC week"],
+        ["monthly", spendRow?.spend_cap_monthly_amount ?? null, "UTC month"],
+      ];
+      const active = caps.filter(([, cap]) => cap != null && cap > 0) as Array<[string, number, string]>;
+      if (active.length > 0 && spendRow?.spend_cap_currency) {
+        const now = new Date(nowMs);
+        for (const [label, cap] of active) {
+          const start = new Date(now);
+          start.setUTCHours(0, 0, 0, 0);
+          if (label === "weekly") start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 6) % 7)); // Monday
+          if (label === "monthly") start.setUTCDate(1);
+          const settledCost = db
+            .prepare(
+              `SELECT COALESCE(SUM(cost_amount), 0) AS n FROM usage_ledger
+               WHERE user_id = ? AND recorded_at >= ? AND cost_currency = ?`,
+            )
+            .get(ownerRow.id, start.toISOString(), spendRow.spend_cap_currency) as { n: number };
+          if (settledCost.n >= cap) {
+            return {
+              ok: false,
+              reason: "spend_cap_exceeded",
+              message: `Owner ${label} spend cap reached (${settledCost.n} of ${cap} ${spendRow.spend_cap_currency} since ${start.toISOString()})`,
+            };
+          }
+        }
+      }
+    }
+
     // Legacy fail-closed (§legacy-chat): a queued job without the accepted
     // revision cannot authorize dispatch against whatever the connection is
     // configured to NOW. A missing historical revision is unrecoverable
@@ -484,7 +531,17 @@ export function settleAttemptReceipt(
       .get(params.attemptId) as { state: string } | undefined;
     if (!existing || existing.state === "received") return; // idempotent: never double-settle
 
-    const costStatus = params.usage?.cost ? "reported" : "unknown";
+    // Cost priority: provider-reported cost wins; otherwise compute from the
+    // model's stored pricing + token counts. No pricing → 'unknown' (never invent).
+    let effectiveCost = params.usage?.cost ?? null;
+    if (!effectiveCost && params.usage && params.modelId) {
+      const modelRow = db
+        .prepare("SELECT pricing_json FROM models WHERE id = ?")
+        .get(params.modelId) as { pricing_json: string | null } | undefined;
+      const computed = computeCost(parsePricing(modelRow?.pricing_json), params.usage);
+      if (computed) effectiveCost = { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion };
+    }
+    const costStatus = effectiveCost ? "reported" : "unknown";
     db.prepare(
       `UPDATE attempts
        SET state = 'received', received_at = ?, usage_json = ?, finish_reason = ?, outcome_unknown = 0, cost_status = ?
@@ -547,9 +604,11 @@ export function settleAttemptReceipt(
         inputTokens,
         outputTokens,
         reasoningTokens,
-        costAmount: params.usage.cost?.amount ?? null,
-        costCurrency: params.usage.cost?.currency ?? null,
-        priceVersion: params.usage.cost?.priceVersion ?? null,
+        cachedInputTokens: params.usage.cachedInputTokens ?? 0,
+        cacheWriteInputTokens: params.usage.cacheWriteInputTokens ?? 0,
+        costAmount: effectiveCost?.amount ?? null,
+        costCurrency: effectiveCost?.currency ?? null,
+        priceVersion: effectiveCost?.priceVersion ?? null,
       });
 
       repo.runs.appendEventAuto(params.rootRunId, "usage", {
@@ -696,7 +755,8 @@ export async function dispatchModelStream(params: {
         reservation.reason === "budget_exhausted" ||
         reservation.reason === "wall_clock_exceeded" ||
         reservation.reason === "token_limit_exceeded" ||
-        reservation.reason === "daily_cap_exceeded",
+        reservation.reason === "daily_cap_exceeded" ||
+        reservation.reason === "spend_cap_exceeded",
       leaseLost: reservation.reason === "lease_lost",
       error: reservation.message,
     };

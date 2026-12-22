@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { ToolResultCache, isReadOnlyHint, canonicalArgsKey } from "./tool-cache.js";
 import type { DispatchRequest } from "@noesis/contracts";
 import type { McpClientManager } from "@noesis/sources";
 import { sha256 } from "@noesis/sources/util";
@@ -332,6 +333,7 @@ export interface ToolExecutionResult {
   rawText?: string;
   isError: boolean;
   malformedArgs?: boolean;
+  structuredContent?: Record<string, unknown>;
   truncated?: boolean;
   peerTruncated?: boolean;
   hostTruncated?: boolean;
@@ -360,6 +362,8 @@ export async function executeExternalToolCall(params: {
   aliasMap: Map<string, ResolvedToolEntry>;
   signal: AbortSignal;
   lease?: LeaseToken;
+  /** Optional read-only result cache; authorization always rechecked live. */
+  toolCache?: ToolResultCache;
 }): Promise<ToolExecutionResult> {
   const repo = new Repository(params.db);
 
@@ -440,8 +444,32 @@ export async function executeExternalToolCall(params: {
     return { callId: params.callId, ok: false, content: reservation.message, isError: true };
   }
 
-  // 6. Execute MCP tool call.
+  // 6. Execute MCP tool call. Read-only hinted tools may be served from the
+  // result cache — authorization was rechecked in step 4 for THIS call and
+  // the cache is user-scoped, so a hit never crosses an approval boundary.
   const startedAt = Date.now();
+  const argsKey = canonicalArgsKey(parsed.value);
+  const serverDescriptor = params.mcp.approvedTools(entry.serverId).find((t) => t.name === entry.toolName);
+  const readOnly = isReadOnlyHint(serverDescriptor?.annotations);
+  const cache = params.toolCache;
+  if (readOnly && cache && params.userId) {
+    const cached = cache.get(params.userId, entry.serverId, entry.toolName, argsKey);
+    if (cached) {
+      repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
+        callId: params.callId,
+        ok: true,
+        durationMs: 0,
+        resultDigest: sha256(cached.content).slice(0, 16),
+        error: null,
+        cached: true,
+      });
+      const cachedStructured =
+        cached.structuredContent != null && typeof cached.structuredContent === "object" && !Array.isArray(cached.structuredContent)
+          ? (cached.structuredContent as Record<string, unknown>)
+          : undefined;
+      return { callId: params.callId, ok: true, content: cached.content, rawText: cached.content, isError: false, structuredContent: cachedStructured };
+    }
+  }
   repo.runs.appendEventAuto(params.rootRunId, "tool.started", {
     callId: params.callId,
     tool: entry.toolName,
@@ -454,6 +482,13 @@ export async function executeExternalToolCall(params: {
     runId: params.runId ?? null,
     userId: params.userId ?? null,
   }, params.signal);
+  if (readOnly && cache && params.userId && result.ok) {
+    cache.set(params.userId, entry.serverId, entry.toolName, argsKey, {
+      content: result.content,
+      structuredContent: result.structuredContent ?? null,
+      isError: false,
+    });
+  }
   repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
     callId: params.callId,
     ok: result.ok,

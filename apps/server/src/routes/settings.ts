@@ -8,6 +8,12 @@ import { redactSecrets } from "../storage/vault.js";
 import { badRequest, notFound, validate } from "./http.js";
 import { lookupEffortPreference, writeUserDefaultEffort } from "../conversations/resolve-model-settings.js";
 
+const SpendCap = z.object({
+  /** Integer subunits of spendCapCurrency. */
+  amount: z.number().int().nonnegative().nullable(),
+  currency: z.string().length(3).toUpperCase(),
+});
+
 const SettingsUpdate = z.object({
   theme: z.enum(["dark", "light", "system"]).optional(),
   personalInstructions: z.string().max(50_000).optional(),
@@ -16,6 +22,20 @@ const SettingsUpdate = z.object({
   sendOnEnter: z.boolean().optional(),
   usageCapTokensPerDay: z.number().int().nonnegative().nullable().optional(),
   subagents: SubagentPreferences.optional(),
+  spendCapDaily: SpendCap.nullable().optional(),
+  spendCapWeekly: SpendCap.nullable().optional(),
+  spendCapMonthly: SpendCap.nullable().optional(),
+  /** Responsibility→model routing table (cost workstream §4). Entries must
+   * name live catalog models; resolution falls back to the primary model. */
+  modelRouting: z
+    .object({
+      responsibilities: z.record(
+        z.enum(["title", "summarization", "fileClassification", "evidenceExtraction", "reasoning", "architecturalReview", "finalSynthesis"]),
+        z.object({ connectionId: z.string().min(1), modelId: z.string().min(1) }),
+      ),
+    })
+    .nullable()
+    .optional(),
 });
 
 export function registerSettingsRoutes(
@@ -37,6 +57,13 @@ export function registerSettingsRoutes(
           defaultDetail: row["default_detail"],
           sendOnEnter: row["send_on_enter"] === 1 || row["send_on_enter"] === true,
           usageCapTokensPerDay: row["usage_cap_tokens_per_day"],
+          spendCapDaily: row["spend_cap_daily_amount"] != null
+            ? { amount: row["spend_cap_daily_amount"], currency: row["spend_cap_currency"] ?? "USD" } : null,
+          spendCapWeekly: row["spend_cap_weekly_amount"] != null
+            ? { amount: row["spend_cap_weekly_amount"], currency: row["spend_cap_currency"] ?? "USD" } : null,
+          spendCapMonthly: row["spend_cap_monthly_amount"] != null
+            ? { amount: row["spend_cap_monthly_amount"], currency: row["spend_cap_currency"] ?? "USD" } : null,
+          modelRouting: row["routing_json"] ? JSON.parse(String(row["routing_json"])) : null,
           // Owner subagent default drives the composer toggle; not a secret.
           subagents: row["subagents_json"] ? JSON.parse(String(row["subagents_json"])) : null,
         }
@@ -67,6 +94,22 @@ export function registerSettingsRoutes(
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
+    if (body.spendCapDaily !== undefined) {
+      fields.push("spend_cap_daily_amount = ?", "spend_cap_currency = ?");
+      values.push(body.spendCapDaily?.amount ?? null, body.spendCapDaily?.currency ?? null);
+    }
+    if (body.spendCapWeekly !== undefined) {
+      fields.push("spend_cap_weekly_amount = ?", "spend_cap_currency = ?");
+      values.push(body.spendCapWeekly?.amount ?? null, body.spendCapWeekly?.currency ?? null);
+    }
+    if (body.spendCapMonthly !== undefined) {
+      fields.push("spend_cap_monthly_amount = ?", "spend_cap_currency = ?");
+      values.push(body.spendCapMonthly?.amount ?? null, body.spendCapMonthly?.currency ?? null);
+    }
+    if (body.modelRouting !== undefined) {
+      fields.push("routing_json = ?");
+      values.push(body.modelRouting ? JSON.stringify(body.modelRouting) : null);
+    }
     if (body.subagents !== undefined) { fields.push("subagents_json = ?"); values.push(JSON.stringify(body.subagents)); }
     values.push(userId);
     ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
@@ -106,8 +149,37 @@ export function registerSettingsRoutes(
     // Trailing-24h view; the ENFORCED daily cap window starts at UTC midnight
     // (owner clock) — both are labeled so the numbers cannot be confused.
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const dayStart = new Date();
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const weekStart = new Date();
+    weekStart.setUTCHours(0, 0, 0, 0);
+    weekStart.setUTCDate(weekStart.getUTCDate() - ((weekStart.getUTCDay() + 6) % 7));
+    const monthStart = new Date();
+    monthStart.setUTCHours(0, 0, 0, 0);
+    monthStart.setUTCDate(1);
+    // Spending caps as configured, with window consumption for each.
+    const settingsRow = ctx.db.prepare("SELECT spend_cap_daily_amount, spend_cap_weekly_amount, spend_cap_monthly_amount, spend_cap_currency FROM settings WHERE user_id = ?").get(userId) as
+      | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null } | undefined;
+    const costSince = (iso: string) => {
+      const r = repo.usage.sumUsage(userId, iso);
+      return r.costByCurrency;
+    };
     return {
       usage: repo.usage.sumUsage(userId, since),
+      cache: repo.usage.cacheSummary(userId, since),
+      byModel: repo.usage.breakdown(userId, since, "model_id"),
+      byConnection: repo.usage.breakdown(userId, since, "connection_id"),
+      spendCaps: settingsRow
+        ? {
+            currency: settingsRow.spend_cap_currency,
+            daily: settingsRow.spend_cap_daily_amount != null
+              ? { cap: settingsRow.spend_cap_daily_amount, used: costSince(dayStart.toISOString()) } : null,
+            weekly: settingsRow.spend_cap_weekly_amount != null
+              ? { cap: settingsRow.spend_cap_weekly_amount, used: costSince(weekStart.toISOString()) } : null,
+            monthly: settingsRow.spend_cap_monthly_amount != null
+              ? { cap: settingsRow.spend_cap_monthly_amount, used: costSince(monthStart.toISOString()) } : null,
+          }
+        : null,
       windows: { display: "last-24h", enforcedDailyCap: "utc-midnight" },
     };
   });

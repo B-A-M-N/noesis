@@ -39,6 +39,8 @@ export const DispatchRequest = z.object({
   maxOutputTokens: z.number().int().positive(),
   temperature: z.number().min(0).max(2).nullable().optional(),
   topP: z.number().min(0).max(1).nullable().optional(),
+  /** Stable per-conversation cache-shard hint for providers that support it. */
+  promptCacheKey: z.string().optional(),
 });
 export type DispatchRequest = z.infer<typeof DispatchRequest>;
 
@@ -59,7 +61,18 @@ export const StreamChunk = z.discriminatedUnion("kind", [
     callId: z.string().nullable(),
     reason: z.string(),
   }),
-  z.object({ kind: z.literal("usage"), usage: z.object({ inputTokens: z.number().int(), outputTokens: z.number().int(), reasoningTokens: z.number().int().nullable().optional() }) }),
+  z.object({
+    kind: z.literal("usage"),
+    usage: z.object({
+      inputTokens: z.number().int(),
+      outputTokens: z.number().int(),
+      reasoningTokens: z.number().int().nullable().optional(),
+      /** Prefix tokens served from the provider cache (billed at cache-read rate). */
+      cachedInputTokens: z.number().int().nonnegative().optional(),
+      /** Tokens written to the provider cache this call (billed at cache-write rate). */
+      cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+    }),
+  }),
   z.object({ kind: z.literal("finish"), reason: z.enum(["stop", "length", "tool_calls", "content_filter", "unknown"]) }),
 ]);
 export type StreamChunk = z.infer<typeof StreamChunk>;

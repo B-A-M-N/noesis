@@ -59,6 +59,10 @@ function buildBody(request: DispatchRequest): Record<string, unknown> {
     messages: toChatMessages(request.messages),
     max_tokens: request.maxOutputTokens,
   };
+  // OpenAI caches eligible prefixes automatically; prompt_cache_key improves
+  // routing to the same cache shard for repeated turns of one conversation.
+  // Harmless unknown field for compatible endpoints.
+  if (request.promptCacheKey) body["prompt_cache_key"] = request.promptCacheKey;
   if (request.tools.length > 0) {
     body["tools"] = request.tools.map((t) => ({
       type: "function",
@@ -156,12 +160,23 @@ export class ChatCompletionsAdapter extends BaseAdapter {
         typeof u["completion_tokens_details"] === "object" && u["completion_tokens_details"] !== null
           ? (u["completion_tokens_details"] as Record<string, unknown>)
           : undefined;
+      // prompt_tokens_details.cached_tokens: prefix tokens served from the
+      // provider cache (a subset of prompt_tokens, billed at the cache rate).
+      const promptDetails =
+        typeof u["prompt_tokens_details"] === "object" && u["prompt_tokens_details"] !== null
+          ? (u["prompt_tokens_details"] as Record<string, unknown>)
+          : undefined;
+      const cached =
+        promptDetails && typeof promptDetails["cached_tokens"] === "number" && promptDetails["cached_tokens"] >= 0
+          ? promptDetails["cached_tokens"]
+          : undefined;
       return {
         kind: "usage",
         usage: {
           inputTokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
           outputTokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
           reasoningTokens: details && typeof details["reasoning_tokens"] === "number" ? details["reasoning_tokens"] : null,
+          ...(cached != null ? { cachedInputTokens: Math.min(cached, typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : cached) } : {}),
         },
       };
     };

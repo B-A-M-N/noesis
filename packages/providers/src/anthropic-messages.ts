@@ -96,14 +96,23 @@ function buildAnthropicBody(request: DispatchRequest): Record<string, unknown> {
     messages,
     max_tokens: maxTokens,
   };
-  if (system) body["system"] = system;
-
+  // Explicit prompt caching: mark the stable prefix (tools, then system) so
+  // repeated rounds over the same conversation hit the provider cache. The
+  // system prompt is sent as content blocks with cache_control on its LAST
+  // block — the cache breakpoint covers everything before it, tools included.
   if (request.tools.length > 0) {
-    body["tools"] = request.tools.map((t) => ({
+    const tools = request.tools.map((t) => ({
       name: t.name,
       description: t.description,
       input_schema: t.inputSchema ?? { type: "object", properties: {} },
     }));
+    const lastTool = tools[tools.length - 1] as Record<string, unknown>;
+    lastTool["cache_control"] = { type: "ephemeral" };
+    body["tools"] = tools;
+  }
+  if (system) {
+    const systemBlocks = [{ type: "text", text: system, cache_control: { type: "ephemeral" } }];
+    body["system"] = systemBlocks;
   }
 
   // Thinking budget mapping: NEVER raise max_tokens above request.maxOutputTokens (§2).
@@ -299,6 +308,8 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
       let inputTokens = 0;
       let outputTokens = 0;
       let sawUsage = false;
+      let cacheReadTokens: number | undefined;
+      let cacheWriteTokens: number | undefined;
       let finishReason: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" = "unknown";
       let finishEmitted = false;
 
@@ -326,11 +337,24 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
 
             switch (eventType) {
               case "message_start": {
-                const msg = parsed["message"] as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
+                const msg = parsed["message"] as {
+                  usage?: {
+                    input_tokens?: number;
+                    output_tokens?: number;
+                    cache_read_input_tokens?: number;
+                    cache_creation_input_tokens?: number;
+                  };
+                } | undefined;
                 if (msg?.usage) {
                   sawUsage = true;
                   inputTokens = msg.usage.input_tokens ?? 0;
                   if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
+                  if (typeof msg.usage.cache_read_input_tokens === "number" && msg.usage.cache_read_input_tokens >= 0) {
+                    cacheReadTokens = msg.usage.cache_read_input_tokens;
+                  }
+                  if (typeof msg.usage.cache_creation_input_tokens === "number" && msg.usage.cache_creation_input_tokens >= 0) {
+                    cacheWriteTokens = msg.usage.cache_creation_input_tokens;
+                  }
                 }
                 break;
               }
@@ -396,6 +420,8 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                     usage: {
                       inputTokens,
                       outputTokens,
+                      ...(cacheReadTokens != null ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) } : {}),
+                      ...(cacheWriteTokens != null ? { cacheWriteInputTokens: cacheWriteTokens } : {}),
                     },
                   };
                   sawUsage = false;
@@ -425,6 +451,8 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
             usage: {
               inputTokens,
               outputTokens,
+              ...(cacheReadTokens != null ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) } : {}),
+              ...(cacheWriteTokens != null ? { cacheWriteInputTokens: cacheWriteTokens } : {}),
             },
           };
         }

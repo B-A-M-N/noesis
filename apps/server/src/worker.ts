@@ -4,6 +4,7 @@ import { executeClaimedRun } from "./runs/execute-turn.js";
 import { executeImageRun } from "./runs/execute-image.js";
 import { readAcceptedOperation } from "./runs/accepted-input.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
+import { ToolResultCache } from "./runs/tool-cache.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_MS = 500;
@@ -30,6 +31,9 @@ export class RunWorker {
   private timer: NodeJS.Timeout | null = null;
   private activeRuns = new Map<string, AbortController>();
   private activeTasks = new Set<Promise<void>>();
+  /** Shared read-only tool result cache; constructed lazily on first use so
+   * tests without MCP keep their isolation. */
+  private _toolResultCache?: ToolResultCache;
   private readonly workerId: string;
   private readonly leaseMs: number;
   private readonly pollMs: number;
@@ -47,6 +51,12 @@ export class RunWorker {
     this.maxActiveRuns = options.maxActiveRuns ?? DEFAULT_MAX_ACTIVE;
     this.pollBatchSize = options.pollBatchSize ?? DEFAULT_POLL_BATCH;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /** Lazily created shared cache; one instance per worker lifetime. */
+  private get toolResultCache(): ToolResultCache {
+    this._toolResultCache ??= new ToolResultCache();
+    return this._toolResultCache;
   }
 
   start(): void {
@@ -232,6 +242,7 @@ export class RunWorker {
             mcp: this.ctx.mcp,
             vault: this.ctx.vault,
             blobs: this.ctx.blobs,
+            toolResultCache: this.toolResultCache,
             registerChildAbort: (childRunId, childCtrl) => {
               this.activeRuns.set(childRunId, childCtrl);
               return () => {
