@@ -64,8 +64,10 @@ describe("A: provider presets and model catalog", () => {
     for (const expected of ["openai", "anthropic", "google", "openrouter", "ollama", "lmstudio", "vllm", "llamacpp", "custom"]) {
       expect(ids).toContain(expected);
     }
-    expect(ids.slice(0, 6)).toEqual(["freeinference-staging", "freeinference", "opencode-go", "openrouter", "nvidia-nim", "longcat"]);
-    expect(body.presets[5]).toMatchObject({
+    // No gateway presets: every preset is a direct provider endpoint.
+    expect(ids.some((id: string) => id.includes("freeinference"))).toBe(false);
+    expect(ids.slice(0, 4)).toEqual(["opencode-go", "openrouter", "nvidia-nim", "longcat"]);
+    expect(body.presets[3]).toMatchObject({
       label: "LongCat", kind: "responses", baseUrl: "https://api.longcat.chat/openai/v1", requiresKey: true, local: false,
     });
     expect(new Set(ids).size).toBe(ids.length);

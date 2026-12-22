@@ -20,18 +20,8 @@ export function createAdapter(kind: ConnectionKind, config: AdapterConfig, chatI
       return new ResponsesAdapter(config);
     case "anthropic_messages":
       return new AnthropicMessagesAdapter(config);
-    case "chat_completions": {
-      // Scope the cooperative client identity to the two local gateway roots.
-      if (root === "http://127.0.0.1:18769/v1" || root === "http://127.0.0.1:18769/staging/v1") {
-        const send = config.fetchImpl ?? fetch;
-        return new ChatCompletionsAdapter({
-          ...config,
-          headers: { ...config.headers, "X-Locus-Local-Client": "noesis" },
-          fetchImpl: (input, init) => send(input, { ...init, redirect: "error" }),
-        });
-      }
+    case "chat_completions":
       return new ChatCompletionsAdapter(config);
-    }
     default: {
       const _exhaustive: never = kind;
       throw new Error(`Unsupported connection protocol: ${String(_exhaustive)}`);

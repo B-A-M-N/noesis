@@ -498,7 +498,7 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm test:performance`: 2/2 PASS (10k msgs: transcript p95=23.57ms, FTS p95=0.11ms)
   - `pnpm test:restore`: PASS
   - Diagnostic probes: `Noesis-32554ce-stream.mjs` (9/9 PASS), `Noesis-32554ce-regenerate.mjs` (6/6 PASS), `Noesis-32554ce-check.mjs` (8/8 PASS), `Noesis-227e2694-check.mjs` (ALL PASS).
-- **Withheld / Deferred**: Live provider inference (`pnpm test:live`), FreeInference/FreeInferenceStaging live gateways, real OAuth/PKCE, audio/voice input, image generation, and PDF rasterization remain intentionally withheld/unavailable without live credentials or extra runtime dependencies.
+- **Withheld / Deferred**: Live provider inference (`pnpm test:live`), local gateway presets (removed in favor of direct provider connections), real OAuth/PKCE, audio/voice input, image generation, and PDF rasterization remain intentionally withheld/unavailable without live credentials or extra runtime dependencies.
 
 ## 04f6e46 Remediation + Complete Image Workflow Stages 1–3 (2026-12-18)
 
@@ -522,7 +522,7 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm test:performance`: **2/2** PASS
   - `pnpm test:restore`: PASS
   - All 7 diagnostic probes: `04f6e46-{stream,state,browser}` (3/3, 13/13, 6/6 PASS), `32554ce-{stream,regenerate,check}` (9/9, 6/6, 8/8 PASS), `227e2694-check` (ALL PASS).
-- **Live / Deferred**: Live image/vision provider calls, `pnpm test:live`, FreeInference/staging gateways, real OAuth/PKCE, voice/audio, and PDF rasterization remain withheld/excluded.
+- **Live / Deferred**: Live image/vision provider calls, `pnpm test:live`, local gateway presets (removed), real OAuth/PKCE, voice/audio, and PDF rasterization remain withheld/excluded.
 
 ## e304bff Remediation — Image Privacy, Mask Geometry, Durable Execution & E2E (2026-12-18)
 
@@ -543,7 +543,7 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm install --offline --frozen-lockfile`, `pnpm typecheck`, `pnpm lint` (0 errors, 0 warnings on tracked files), `pnpm build`: PASS
   - `pnpm test`: **131/131** PASS | `pnpm test:integration`: **152/152** PASS | `pnpm test:e2e`: **28/28** PASS (14 desktop + 14 mobile) | `pnpm test:performance`: **2/2** PASS | `pnpm test:restore`: PASS
   - All 11 diagnostic probes PASS (exit 0): `e304bff-{scope,region,execution,workflow}` (3/3, 10/10, 8/8, 7/7), `04f6e46-{stream,state,browser}` (3/3, 13/13, 6/6), `32554ce-{stream,regenerate,check}` (9/9, 6/6, 8/8), `227e2694-check` (15/15).
-- **Withheld / Excluded**: `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, real provider credentials, live OAuth/PKCE, voice/audio, and PDF rasterization.
+- **Withheld / Excluded**: `pnpm test:live`, local gateway presets (removed), real provider credentials, live OAuth/PKCE, voice/audio, and PDF rasterization.
 
 ## f274464 End-to-End Verification & Repair (2026-12-18)
 
@@ -562,7 +562,7 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `pnpm verify:offline`: exit 0 (`typecheck` 0, `lint` 0 errors/0 warnings on 133 files, `build` ok, `test` 131/131, `test:integration` 157/157, `test:e2e` 34/34 [17 desktop + 17 mobile], `test:performance` 2/2 [transcript p95 19.17ms, FTS p95 0.36ms], `test:restore` PASS)
   - External `Noesis-f274464` kit (`run.sh`): 6/6 scripts exit 0 (`journey`, `retry`, `state`, `fence`, `settings`, `preview` — 24/24 PASS)
   - Owner `Noesis-32554ce` probes: 3/3 exit 0 (`stream`, `regenerate`, `check` — 23/23 PASS)
-- **Exclusions**: `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, live providers/credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
+- **Exclusions**: `pnpm test:live`, local gateway presets (removed), live providers/credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
 
 ## WebUI Completions & UI Polish Pass (`18d0184..a2c1afb`, 2026-12-18)
 
@@ -588,7 +588,7 @@ Remaining (live/credential-blocked or tracked): OAuth/PKCE MCP flows (fixture ex
   - `Noesis-b3b30f8` kit (`run-review.sh`): 8/8 scripts exit 0 (`branch`, `context`, `conversations`, `drafts`, `firstsend`, `projectimage`, `scopes`, `reload`)
   - `Noesis-f274464` image regression kit (`image-regression/run.sh`): 6/6 scripts exit 0 (`journey`, `retry`, `state`, `fence`, `settings`, `preview`)
   - Owner `Noesis-32554ce` probes: 3/3 exit 0 (`stream`, `regenerate`, `check`)
-- **Exclusions**: Real physical phone keyboard testing (emulated Chromium viewports only), `pnpm test:live`, FreeInference/FreeInferenceStaging gateways, live provider credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
+- **Exclusions**: Real physical phone keyboard testing (emulated Chromium viewports only), `pnpm test:live`, local gateway presets (removed), live provider credentials, real OAuth/PKCE, voice/audio, and PDF rasterization remain excluded/withheld.
 
 ### 2026-12-18 (Release Review `8560b87` Remediation)
 - **Compare freezing, `liveTools: false`, and browser Compare URL/evidence**:

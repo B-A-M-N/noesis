@@ -96,8 +96,11 @@ export function registerConnectionRoutes(
 
   app.get("/api/v1/provider-presets", async () => ({
     presets: [
-      { id: "freeinference-staging", label: "FreeInferenceStaging", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/staging/v1", requiresKey: false, local: true, hint: "Staging gateway on the backend host. Separate from production." },
-      { id: "freeinference", label: "FreeInference", kind: "chat_completions", baseUrl: "http://127.0.0.1:18769/v1", requiresKey: false, local: true, hint: "Production gateway on the backend host." },
+      // Direct provider connections only: every preset points at the
+      // provider's public endpoint with its own credentials. There is no
+      // gateway dependency (the former 127.0.0.1:18769 presets from 227e269
+      // are removed); a direct FreeInference endpoint is entered via the
+      // Custom preset until its public base URL is supplied.
       { id: "opencode-go", label: "OpenCode Go", kind: "chat_completions", baseUrl: "https://opencode.ai/inference/go/openai/v1", requiresKey: true, local: false, hint: "Go subscription and Console API key. Manual model ID if listing is unavailable." },
       { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
       { id: "nvidia-nim", label: "NVIDIA NIM", kind: "chat_completions", baseUrl: "https://integrate.api.nvidia.com/v1", requiresKey: true, local: false, hint: "Hosted NVIDIA API key and full model ID." },

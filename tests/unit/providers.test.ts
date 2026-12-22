@@ -188,23 +188,30 @@ describe("ResponsesAdapter", () => {
   });
 });
 
-it("scopes Noesis identity to both gateway paths for discovery and inference", async () => {
-  for (const path of ["v1", "staging/v1", "other/v1"]) {
-    const baseUrl = "http://127.0.0.1:18769/" + path;
-    const seen: string[] = [];
+it("never injects gateway-specific identity headers on direct connections", async () => {
+  // The former local-gateway special case (227e269) added an
+  // "X-Locus-Local-Client" header for two hardcoded loopback roots. Direct
+  // provider connections must carry only caller-supplied headers.
+  for (const baseUrl of [
+    "https://api.openai.com/v1",
+    "https://openrouter.ai/api/v1",
+    "http://127.0.0.1:18769/v1",
+    "http://127.0.0.1:18769/staging/v1",
+  ]) {
+    const seen: Array<{ url: string; identity: string | null; redirect: string }> = [];
     const adapter = createAdapter("chat_completions", { baseUrl, fetchImpl: async (input, init) => {
-      seen.push(String(input));
-      const local = path !== "other/v1";
-      expect(new Headers(init?.headers).get("X-Locus-Local-Client")).toBe(local ? "noesis" : null);
-      if (local) expect(init?.redirect).toBe("error");
+      seen.push({ url: String(input), identity: new Headers(init?.headers).get("X-Locus-Local-Client"), redirect: String(init?.redirect ?? "default") });
       return init?.method === "POST"
         ? new Response("data: [DONE]\\n\\n", { headers: { "content-type": "text/event-stream" } })
-        : Response.json({ data: [{ id: "local:8b" }] });
+        : Response.json({ data: [{ id: "direct-8b" }] });
     } });
-    expect(await adapter.listModels?.()).toEqual(["local:8b"]);
-    const stream = await adapter.stream(makeRequest({ model: "local:8b" }), new AbortController().signal);
+    expect(await adapter.listModels?.()).toEqual(["direct-8b"]);
+    const stream = await adapter.stream(makeRequest({ model: "direct-8b" }), new AbortController().signal);
     for await (const chunk of stream.chunks) void chunk;
-    expect(seen).toEqual([baseUrl + "/models", baseUrl + "/chat/completions"]);
+    expect(seen).toEqual([
+      { url: baseUrl + "/models", identity: null, redirect: "default" },
+      { url: baseUrl + "/chat/completions", identity: null, redirect: "default" },
+    ]);
   }
 });
 

@@ -685,7 +685,8 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
   await openSidebarIfNeeded(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const preset = page.getByLabel("Provider preset", { exact: true });
-  await expect(preset.locator("option")).toContainText(["FreeInferenceStaging", "FreeInference", "OpenCode Go", "OpenRouter", "NVIDIA NIM", "LongCat"]);
+  await expect(preset.locator("option")).toContainText(["OpenCode Go", "OpenRouter", "NVIDIA NIM", "LongCat"]);
+  await expect(preset.locator("option")).not.toContainText(["FreeInferenceStaging", "FreeInference"]);
   await preset.selectOption("openrouter");
   await page.fill("#conn-key", "previous-provider");
   await preset.selectOption("longcat");
