@@ -279,6 +279,94 @@ describe("acceptance round 3 — child follow-up authority", () => {
   });
 });
 
+describe("acceptance round 3 — child destination revision", () => {
+  it("a child accepted at revision R receives zero requests after the child endpoint is reconfigured before dispatch", async () => {
+    // Dedicated child fixture on its own port; requests are counted.
+    let childRequests = 0;
+    let childPaths: string[] = [];
+    const childFixture = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        childRequests += 1;
+        childPaths.push(req.url ?? "");
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "CHILD_OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 8, completion_tokens: 4 } })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((r) => childFixture.listen(0, "127.0.0.1", r));
+    const childPort = (childFixture.address() as { port: number }).port;
+    let replacementRequests = 0;
+    const replacementFixture = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        replacementRequests += 1;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "REPLACED" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+      });
+    });
+    await new Promise<void>((r) => replacementFixture.listen(0, "127.0.0.1", r));
+    const replacementPort = (replacementFixture.address() as { port: number }).port;
+    try {
+      const childConn = (
+        (
+          await (
+            await api("/api/v1/connections", {
+              method: "POST",
+              body: JSON.stringify({ name: "child-rev-conn", kind: "chat_completions", baseUrl: `http://127.0.0.1:${childPort}/v1`, defaultModelId: "model-M", modelIds: ["model-M"] }),
+            })
+          ).json()
+        ).connection as { id: string }
+      ).id;
+      const childModelRefId = (((await (await api(`/api/v1/connections/${childConn}/models`, { method: "POST", body: JSON.stringify({ modelIds: ["model-M"], defaultModelId: "model-M" }) })).json()) as { models: Array<{ id: string }> }).models[0]!).id;
+      const parentConn = (
+        (
+          await (
+            await api("/api/v1/connections", {
+              method: "POST",
+              body: JSON.stringify({ name: "childrev-parent", kind: "chat_completions", baseUrl: `http://127.0.0.1:${providerPort}/v1`, defaultModelId: "fixture", modelIds: ["fixture"] }),
+            })
+          ).json()
+        ).connection as { id: string }
+      ).id;
+
+      expect((await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ subagents: { enabled: true, maxChildren: 2, crossProviderConsent: true } }) })).status).toBe(200);
+      const chat = ((await (await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "child-rev" }) })).json()) as { chat: { id: string } }).chat.id;
+      const turn = await api(`/api/v1/chats/${chat}/turns`, {
+        method: "POST",
+        body: JSON.stringify({ text: "delegate", connectionId: parentConn, modelId: "fixture", subagents: { enabled: true, modelRefId: childModelRefId, maxChildren: 1 }, budget: { maxModelCalls: 4, maxToolReads: 0, maxWallClockMs: 20_000 }, idempotencyKey: `r3-childrev-${Date.now()}` }),
+      });
+      expect(turn.status).toBe(202);
+      const { runId } = (await turn.json()) as { runId: string };
+
+      // Reconfigure the child endpoint BEFORE the worker claims the job:
+      // identity-affecting change bumps the connection's config revision.
+      const patch = await api(`/api/v1/connections/${childConn}`, {
+        method: "PATCH",
+        body: JSON.stringify({ baseUrl: `http://127.0.0.1:${replacementPort}/v1` }),
+      });
+      expect(patch.status).toBe(200);
+
+      const run = await waitRun(runId);
+      // The accepted revision no longer matches: ZERO child requests may
+      // reach the replacement endpoint; the child settles non-completed.
+      expect(childRequests).toBe(0);
+      expect(childPaths).toEqual([]);
+      expect(replacementRequests, "live revision substitution would dispatch to the replacement endpoint").toBe(0);
+      const childRun = handles.db.prepare("SELECT state FROM runs WHERE parent_run_id=?").get(runId) as { state: string } | undefined;
+      if (childRun) expect(childRun.state, "a withheld child run must not complete").not.toBe("completed");
+    } finally {
+      childFixture.closeAllConnections();
+      childFixture.close();
+      replacementFixture.closeAllConnections();
+      replacementFixture.close();
+    }
+  });
+});
+
 describe("acceptance round 3 — image preparation before dispatch", () => {
   it("a missing edit source records no dispatched attempt and leaves no hold", async () => {
     // Image-capable connection on a dedicated fixture that answers one edit.
