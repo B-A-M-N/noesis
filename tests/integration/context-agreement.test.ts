@@ -185,6 +185,8 @@ describe("P0 context: preview agrees with every execution mode", () => {
     }
   });
 
+
+
   // Probe kit b6f5f1e checks 9+10: a pin ID reached the wire TWICE (once via
   // standing instructions, once via pinnedItems), and the 11th of eleven
   // equal-length pins was silently dropped by a LIMIT 10.
@@ -245,5 +247,43 @@ describe("P0 context: preview agrees with every execution mode", () => {
     expect((await waitRun(runId2)).state).toBe("completed");
     const wire = wireBodies[0] ?? "";
     for (const marker of pins11) expect(wire).toContain(marker);
+  });
+  it("a Write synthesis mapping only invented evidence IDs settles partial (never silently completed)", async () => {
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ personalInstructions: "PERSONMARK-D" }) });
+    const project = (await json(await api("/api/v1/projects", { method: "POST", body: JSON.stringify({ name: "ctx-invented", instructions: "PROJMARK-D" }) }))) as { project: { id: string } };
+    const conn = (await json(await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ name: "ctx-invented-fixture", kind: "chat_completions", baseUrl: `http://127.0.0.1:${provPort}/v1`, modelIds: ["ctx-model"], defaultModelId: "ctx-model" }),
+    }))) as { connection: { id: string } };
+    const saved = (await json(await api(`/api/v1/connections/${conn.connection.id}/models`, {
+      method: "POST",
+      body: JSON.stringify({ modelIds: ["ctx-model"], defaultModelId: "ctx-model" }),
+    }))) as { models: Array<{ id: string }> };
+    const chat = (await json(await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "ctx-invented", projectId: project.project.id }) }))) as { chat: { id: string } };
+    // Override the synthesis payload for this turn only.
+    const originalSynth = { ...SYNTH };
+    const stageSequencesWrite = stageSequences.write;
+    const synthIndex = stageSequencesWrite.findIndex((st) => (st as { answer?: string }).answer !== undefined || "strongestSupport" in st);
+    const savedSynth = JSON.stringify(stageSequencesWrite[synthIndex]);
+    stageSequencesWrite[synthIndex] = { ...SYNTH, supportedByEvidence: ["ev_invented_ctx"] };
+    try {
+      const body: Record<string, unknown> = {
+        text: "Write with invented mapping",
+        workScope: "write",
+        writeFormat: "decision_record",
+        connectionId: conn.connection.id,
+        modelRefId: saved.models[0]!.id,
+        idempotencyKey: `ctx-invented-${randomUUID()}`,
+      };
+      const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, { method: "POST", body: JSON.stringify(body) });
+      expect(turnRes.status).toBe(202);
+      const tj = await json(turnRes);
+      const runId = (tj as { runId: string }).runId;
+      const state = await waitRun(runId);
+      console.log("CTX-INV", state.state);
+      expect(state.state, "an invented-only evidence mapping must settle partial").toBe("partial");
+    } finally {
+      stageSequencesWrite[synthIndex] = JSON.parse(savedSynth) as Record<string, unknown>;
+    }
   });
 });
