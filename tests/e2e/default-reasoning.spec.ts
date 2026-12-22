@@ -45,7 +45,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     // viewports the sidebar is a drawer that must be opened first. Use touch
     // input (tap) on touch contexts — the shared helper settles the drawer.
     await openSidebarIfNeeded(page);
-    const settingsBtn = page.getByRole("button", { name: "Settings" });
+    const settingsBtn = page.getByRole("button", { name: "Settings", exact: true });
     await settingsBtn.waitFor({ state: "visible", timeout: 10_000 });
     const hasTouch = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch) await settingsBtn.tap();
@@ -64,7 +64,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     // The gear button (aria-label "Settings") lives in the sidebar; on narrow
     // viewports the sidebar is a drawer that must be opened first.
     await openSidebarIfNeeded(page);
-    const settingsBtn2 = page.getByRole("button", { name: "Settings" });
+    const settingsBtn2 = page.getByRole("button", { name: "Settings", exact: true });
     await settingsBtn2.waitFor({ state: "visible", timeout: 10_000 });
     const hasTouch2 = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch2) await settingsBtn2.tap();
@@ -185,7 +185,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     // The gear button (aria-label "Settings") lives in the sidebar; on narrow
     // viewports the sidebar is a drawer that must be opened first.
     await openSidebarIfNeeded(page);
-    const settingsBtn3 = page.getByRole("button", { name: "Settings" });
+    const settingsBtn3 = page.getByRole("button", { name: "Settings", exact: true });
     await settingsBtn3.waitFor({ state: "visible", timeout: 10_000 });
     const hasTouch3 = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch3) await settingsBtn3.tap();

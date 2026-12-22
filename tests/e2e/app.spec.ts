@@ -616,7 +616,7 @@ test("Image workflow E2E: Settings capability toggle, Create image, Lasso mask +
 
     // 1. Enable Image generation & Masked edit strictly through visible Settings checkboxes!
     await openSidebarIfNeeded(page);
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
     const genBox = page.getByLabel(`Image generation for ${modelId}`);
     await genBox.waitFor({ state: "visible", timeout: 10_000 });
     await genBox.check();

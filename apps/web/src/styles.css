@@ -153,7 +153,7 @@ button {
 }
 
 .sidebar {
-  width: 260px;
+  width: var(--ws-nav-width, 260px);
   flex-shrink: 0;
   background: var(--side);
   border-right: 1px solid var(--border);
@@ -162,6 +162,8 @@ button {
   min-height: 0;
   transition: width 0.15s ease;
 }
+
+:root.ws-resizing .sidebar { transition: none; }
 
 .sidebar.collapsed { width: 56px; }
 
@@ -196,6 +198,28 @@ button {
   min-width: 0;
   min-height: 0;
   background: var(--bg);
+  position: relative;
+}
+
+/* §3 temporary responsive overrides (NOT persisted): auto rail when a pane
+   is open and the viewport cannot fit nav + pane + minimum chat; the pane
+   becomes a full-width sheet when even rail + 300 + 520 cannot fit. */
+.app-shell.ws-auto-rail .sidebar { width: 56px; }
+.app-shell[data-pane-overlay="true"] .side-panel {
+  position: fixed;
+  inset: 54px 0 0 0;
+  width: 100% !important;
+  height: calc(100dvh - 54px);
+  z-index: 140;
+  border-right: none;
+}
+.app-shell[data-pane-overlay="true"] .ws-divider { display: none; }
+
+/* Topbar secondary controls: overflow menu on very narrow chat panes. */
+.topbar-overflow-toggle { display: none; }
+@media (max-width: 640px) {
+  .topbar .topbar-panel-btn { display: none; }
+  .topbar-overflow-toggle { display: inline-flex; }
 }
 
 .topbar {
@@ -241,17 +265,20 @@ button {
 .topbar-spacer { flex: 1; min-width: 4px; }
 
 .transcript {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 24px 20px 16px;
+  padding: var(--ws-pad-y, 24px) var(--ws-gutter, 20px) var(--ws-pad-y-end, 16px);
   position: relative;
+  /* Reserve the scrollbar symmetrically so the transcript content keeps the
+     same center line as the (non-scrolling) composer on classic scrollbars. */
+  scrollbar-gutter: stable both-edges;
 }
 
 .reading-column {
-  width: min(100%, 760px);
+  width: min(100%, var(--reading-max, 860px));
   margin: 0 auto;
   min-width: 0;
 }
@@ -263,8 +290,9 @@ button {
 }
 
 .composer-inner {
-  width: min(100%, 760px);
+  width: min(100%, var(--reading-max, 860px));
   margin: 0 auto;
+  min-width: 0;
 }
 
 .jump-latest-btn {
@@ -397,7 +425,8 @@ button {
 }
 
 .message-content {
-  font-size: 16px;
+  /* §3 reading text size (14–22) flows to message + heading scale. */
+  font-size: var(--ws-text-size, 16px);
   line-height: 1.65;
   color: var(--text);
   min-width: 0;
@@ -413,8 +442,8 @@ button {
   line-height: 1.35;
   margin: 20px 0 8px;
 }
-.message-content h2 { font-size: 20px; }
-.message-content h3 { font-size: 17px; }
+.message-content h2 { font-size: calc(var(--ws-text-size, 16px) * 1.25); }
+.message-content h3 { font-size: calc(var(--ws-text-size, 16px) * 1.0625); }
 .message-content a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 
 /* Code blocks & theme-scoped syntax highlighting (high contrast in both light & dark) */
@@ -683,7 +712,9 @@ button {
 
 .popover-label { font-size: 13px; color: var(--text-muted); }
 
-/* Empty state */
+/* Empty state (shared: startup "Connecting…" in App.tsx AND the conversation
+   empty cluster). The conversation variant below adds vertical centering on
+   the stable chat container; the startup variant stays as-is. */
 .empty-state {
   display: flex;
   flex-direction: column;
@@ -695,6 +726,28 @@ button {
   padding: 24px 16px;
 }
 
+/* §1: scoped empty-state class on the SAME stable chat container. Centers
+   the illustration/heading/suggestions + composer as one balanced group in
+   the free space beneath the header; shrinks/scrolls on short screens and
+   clips the decorative art first (media rule below). */
+.chat-column.chat-empty {
+  justify-content: center;
+}
+.chat-column.chat-empty .transcript {
+  flex: 0 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.chat-column.chat-empty .reading-column {
+  flex: 0 1 auto;
+  width: min(100%, var(--reading-max, 860px));
+}
+.chat-column.chat-empty .composer-bar {
+  padding-bottom: 5dvh;
+}
+
 .ridge-terrain {
   width: 100%;
   max-width: 640px;
@@ -704,9 +757,15 @@ button {
   margin-bottom: -10px;
   mask-image: linear-gradient(90deg, transparent 0%, black 14%, black 86%, transparent 100%);
 }
+/* Decorative art clips FIRST when the group cannot fit. */
 @media (max-height: 590px) {
   .ridge-terrain { display: none; }
 }
+
+/* §3 compact spacing variant: tighter transcript/composer rhythm while
+   keeping safe click and touch targets. */
+.chat-column[data-spacing="compact"] { --ws-pad-y: 14px; --ws-pad-y-end: 10px; --ws-gutter: 14px; }
+.chat-column[data-spacing="compact"] .message { margin-bottom: 14px; }
 
 .empty-state h1 {
   font-size: 30px;
@@ -921,40 +980,225 @@ button {
 .details-grid dd { margin: 0; font-family: var(--mono); color: var(--fg); overflow-wrap: anywhere; }
 .continue-hint { outline: 1px solid var(--accent); border-radius: 6px; }
 
-/* Workspace split & optional side panel */
+/* Workspace split (§1): canonical classes. The chat column fills every
+   pixel the navigation rail and left work pane release — the stale
+   `.workspace-chat` flex sizing that left the conversation pinned left
+   against the sidebar is gone. */
 .workspace-split {
   display: flex;
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
 }
-.workspace-chat {
+.chat-column {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 0%;
   min-height: 0;
+  min-width: 0;
+  container-type: inline-size;
 }
-.side-panel {
-  width: 360px;
-  max-width: 100%;
-  border-left: 1px solid var(--border);
+.composer-bar { flex: none; }
+
+/* Left work pane (§2): sits BEFORE chat in DOM and visual order, replaces
+   the fixed 360px .side-panel. Width comes from --ws-pane-width via App.
+   Long content scrolls inside the pane body and cannot widen the app. */
+.work-pane {
+  width: var(--ws-pane-width, 420px);
+  min-width: 0;
+  flex: none;
+  border-right: 1px solid var(--border);
   background: var(--side);
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+.work-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 10px 12px 10px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--fg);
+  flex: none;
+  min-width: 0;
+}
+.work-pane-header strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-pane-header .icon-btn { flex-shrink: 0; }
+.work-pane-body {
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+/* Wide content gets its own overflow area; never widens the whole app. */
+.work-pane-body pre,
+.work-pane-body table,
+.work-pane-body .code-block {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* One reusable divider (§4): thin visible rule with a generous invisible
+   hit area; hover/focus feedback; col-resize cursor. */
+.ws-divider {
+  position: relative;
+  flex: none;
+  width: 12px;
+  margin: 0 -6px;
+  z-index: 30;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  background: transparent;
+}
+.ws-divider::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 2px;
+  background: var(--border);
+}
+.ws-divider:hover::before,
+.ws-divider:focus-visible::before {
+  background: var(--accent);
+  width: 3px;
+  left: 4.5px;
+}
+.ws-divider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ws-divider[data-rule-side="right"]::before {
+  left: auto;
+  right: 5px;
+}
+.ws-divider[data-rule-side="right"]:hover::before,
+.ws-divider[data-rule-side="right"]:focus-visible::before {
+  left: auto;
+  right: 4.5px;
+}
+/* During drag: no width transitions or expensive effects anywhere. */
+:root.ws-resizing,
+:root.ws-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  transition: none !important;
+}
+
+/* Layout menu (§4). */
+.layout-menu {
+  position: absolute;
+  top: 54px;
+  right: 10px;
+  width: min(300px, calc(100vw - 24px));
+  max-height: calc(100dvh - 66px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  z-index: 90;
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.layout-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.layout-menu label { font-size: 13px; color: var(--fg); margin-top: 8px; }
+.layout-menu input[type="range"] { width: 100%; accent-color: var(--accent); }
+.layout-width-segments {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--side);
+  border: 1px solid var(--border);
+}
+.layout-width-segments button {
+  flex: 1;
+  padding: 6px 4px;
+  font-size: 12.5px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+}
+.layout-width-segments button.active { background: var(--bubble); color: var(--fg); }
+.layout-menu-note { font-size: 12px; color: var(--text-muted); margin: 6px 0 0; }
+
+/* Compact header overflow menu shares the layout-menu chrome. */
+.header-overflow { width: 210px; }
+.header-overflow button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13.5px;
+  border-radius: 8px;
+  cursor: pointer;
+  min-height: 36px;
+}
+.header-overflow button:hover { background: var(--bubble); }
+
+/* Left work pane (§2): variable width from --ws-pane-width, divider on its
+   RIGHT (chat side). The whole panel never scrolls; only its body does. */
+.side-panel {
+  width: var(--ws-pane-width, 420px);
+  min-width: 0;
+  flex: none;
+  border-right: 1px solid var(--border);
+  background: var(--side);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
 }
 .side-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 14px;
+  gap: 4px;
+  padding: 10px 12px 10px 14px;
   border-bottom: 1px solid var(--border);
   color: var(--fg);
+  flex: none;
+  min-width: 0;
+}
+.side-panel-header strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .side-panel-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -1012,7 +1256,7 @@ button {
     transition: transform 0.18s ease;
   }
   .sidebar.open { transform: translateX(0); box-shadow: 8px 0 36px rgba(0, 0, 0, 0.4); }
-  .details-panel, .side-panel {
+  .details-panel {
     position: fixed;
     inset: 0;
     width: 100%;
@@ -1020,6 +1264,29 @@ button {
     border-left: none;
   }
   .reading-column { max-width: 100%; }
+  /* §3: on small screens the work pane becomes a full-screen left sheet and
+     dividers disappear. The mobile sidebar drawer is position:fixed above
+     it; focus/Escape are managed by the pane's close affordance. */
+  .side-panel {
+    position: fixed;
+    inset: 54px 0 0 0;
+    width: 100% !important;
+    height: calc(100dvh - 54px);
+    z-index: 140;
+    border-right: none;
+  }
+  .ws-divider { display: none; }
+}
+
+/* §3 container query: a NARROW CHAT inside a wide monitor behaves like a
+   narrow chat — compact composer controls based on the chat container's
+   actual width, not the viewport. Keep primary actions (Send/Stop) visible;
+   long labels hide first. */
+@container (max-width: 560px) {
+  .composer-label-full { display: none; }
+  .composer-label-wide-suffix { display: none; }
+  .composer-controls .selector { padding: 3px 7px; font-size: 11.5px; }
+  .composer-controls { gap: 3px; }
 }
 
 /* Compact single-row phone header (<=52px) and compact composer (<=108px) */

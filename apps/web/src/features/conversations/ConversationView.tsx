@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 
 // Bounded variable-height viewport (§G): at most this many rows mount at
 // once; older/newer material loads through backfill/forward-fill controls.
@@ -11,6 +11,10 @@ import { MessageView } from "../../components/MessageView.js";
 import { RidgeIllustration } from "../../components/RidgeIllustration.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
 import { DocumentPanel } from "../../components/DocumentPanel.js";
+import { LayoutMenu } from "../../workspace/LayoutMenu.js";
+import { WorkspaceDivider } from "../../workspace/WorkspaceDivider.js";
+import { HeaderOverflow } from "../../workspace/HeaderOverflow.js";
+import type { LayoutPrefs } from "../../workspace/layoutPrefs.js";
 import type { PickerFile } from "../../components/FilePicker.js";
 import type { ProjectSummary } from "../../components/Sidebar.js";
 import type { ModelCatalogRow } from "../../hooks/useModelPicker.js";
@@ -55,6 +59,26 @@ export interface ConversationViewProps {
   pickerFiles: PickerFile[];
   pickedSourceIds: string[];
   draftSeed: { text: string; seq: number } | null;
+  /** §4 layout controls (shared state with Settings — one source of truth). */
+  layoutPrefs: LayoutPrefs;
+  onUpdateLayout: (patch: Partial<Omit<LayoutPrefs, "version">>) => void;
+  onResetLayout: () => void;
+  layoutMenuOpen: boolean;
+  onLayoutMenuToggle: (open: boolean) => void;
+  paneExpanded: boolean;
+  onPaneExpandToggle: (expanded: boolean) => void;
+  paneMaxWidth: number;
+  /** Effective pane width (already clamped) for the divider's aria-valuenow. */
+  paneWidth: number;
+  paneMinWidth: number;
+  /** Commit the pane width; reset=true restores the 420 default. */
+  onPaneWidthCommit: (px: number, reset: boolean) => void;
+  /** Shell element so drag can write --ws-pane-width without re-rendering. */
+  shellVarsRef?: MutableRefObject<HTMLDivElement | null>;
+  /** Whether the mobile sidebar drawer is currently open (menu label only). */
+  sidebarDrawerOpen?: boolean;
+  headerOverflowOpen: boolean;
+  onHeaderOverflowToggle: (open: boolean) => void;
   onToggleSidebar: () => void;
   onSelectModel: (opaqueId: string) => void;
   onDismissFallbackNotice: () => void;
@@ -153,6 +177,21 @@ export function ConversationView({
   pickerFiles,
   pickedSourceIds,
   draftSeed,
+  layoutPrefs,
+  onUpdateLayout,
+  onResetLayout,
+  layoutMenuOpen,
+  onLayoutMenuToggle,
+  paneExpanded,
+  onPaneExpandToggle,
+  paneMaxWidth,
+  paneWidth,
+  paneMinWidth,
+  onPaneWidthCommit,
+  shellVarsRef,
+  sidebarDrawerOpen,
+  headerOverflowOpen,
+  onHeaderOverflowToggle,
   onToggleSidebar,
   onSelectModel,
   onDismissFallbackNotice,
@@ -260,6 +299,27 @@ export function ConversationView({
     detail: "adaptive",
     workScope: "chat",
   });
+  // §4: anchor for the Layout menu popover + outside-click handling.
+  const layoutToggleRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    const onDocPointer = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (layoutToggleRef.current?.contains(t)) return;
+      if ((t as HTMLElement | null)?.closest?.(".layout-menu")) return;
+      onLayoutMenuToggle(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onLayoutMenuToggle(false);
+    };
+    document.addEventListener("pointerdown", onDocPointer, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDocPointer, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [layoutMenuOpen, onLayoutMenuToggle]);
+  const spacing = layoutPrefs.spacing;
   const [showImageHistory, setShowImageHistory] = useState(false);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -270,6 +330,44 @@ export function ConversationView({
       transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
     }
   }, [messages.length, streamingText]);
+
+  // §5 scroll-anchor preservation across workspace geometry changes (pane
+  // open/close/resize, reading-width change): capture the transcript's
+  // scroll geometry before the reflow and restore the anchor after. When
+  // following the latest answer, stay at the bottom; when deliberately
+  // scrolled, restore proportionally so the visible anchor stays within a
+  // few pixels where content heights are stable.
+  const scrollGeometryRef = useRef<{ height: number; top: number; following: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    if (!el) return;
+    scrollGeometryRef.current = {
+      height: el.scrollHeight,
+      top: el.scrollTop,
+      following: stickToBottomRef.current,
+    };
+    // Runs BEFORE the browser paints the geometry change.
+  }, [paneWidth, sidePanel, layoutPrefs.readingWidth, layoutPrefs.textSize, layoutPrefs.spacing]);
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    const before = scrollGeometryRef.current;
+    scrollGeometryRef.current = null;
+    if (!el || !before) return;
+    if (before.following) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (before.height <= 0) return;
+    // Re-measure AFTER the reflow and scale the offset.
+    if (el.scrollHeight !== before.height) {
+      el.scrollTop = Math.min(
+        Math.max(0, (before.top / before.height) * el.scrollHeight),
+        el.scrollHeight - el.clientHeight,
+      );
+    } else {
+      el.scrollTop = before.top;
+    }
+  });
 
   const branchIdx = branches.findIndex((b) => b.id === activeBranchId);
 
@@ -314,6 +412,19 @@ export function ConversationView({
           </span>
         )}
         <div className="topbar-spacer" />
+        {/* §2: pane header essentials stay reachable from the chat header too. */}
+        {sidePanel !== null && (
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }} className="topbar-panel-btn">
+            <button
+              className="icon-btn"
+              aria-label={paneExpanded ? "Restore pane width" : "Expand pane"}
+              title={paneExpanded ? "Restore pane width" : "Expand pane to maximum safe width"}
+              onClick={() => onPaneExpandToggle(!paneExpanded)}
+            >
+              {paneExpanded ? "⤡" : "⤢"}
+            </button>
+          </span>
+        )}
         {hasConnection && (
           <select
             className="model-picker"
@@ -347,6 +458,18 @@ export function ConversationView({
           aria-label="Toggle documents panel"
         >
           Docs
+        </button>
+        {/* §4: compact Layout control near Docs/Context in the header. */}
+        <button
+          className="btn ghost layout-toggle-btn"
+          style={{ fontSize: 12, padding: "4px 8px" }}
+          onClick={() => onLayoutMenuToggle(!layoutMenuOpen)}
+          aria-label="Layout settings"
+          aria-expanded={layoutMenuOpen}
+          aria-haspopup="dialog"
+          ref={layoutToggleRef}
+        >
+          Layout
         </button>
         {savedImages.length > 0 && (
           <div style={{ position: "relative" }}>
@@ -397,6 +520,34 @@ export function ConversationView({
         >
           {theme === "dark" ? "☾" : theme === "light" ? "☀" : "◐"}
         </button>
+        <LayoutMenu
+          prefs={layoutPrefs}
+          paneMax={paneMaxWidth}
+          open={layoutMenuOpen}
+          onClose={() => onLayoutMenuToggle(false)}
+          update={onUpdateLayout}
+          reset={onResetLayout}
+        />
+        {/* Compact header: Docs/Context move into an overflow menu before
+            primary actions become unreachable. */}
+        <span style={{ position: "relative", flexShrink: 0 }} className="topbar-overflow-toggle">
+          <button
+            className="icon-btn"
+            aria-label="More header actions"
+            aria-expanded={headerOverflowOpen}
+            onClick={() => onHeaderOverflowToggle(!headerOverflowOpen)}
+          >
+            ⋯
+          </button>
+          <HeaderOverflow
+            sidebarOpen={sidebarDrawerOpen ?? false}
+            onToggleSidebar={onToggleSidebar}
+            sidePanel={sidePanel}
+            onToggleSidePanel={onToggleSidePanel}
+            open={headerOverflowOpen}
+            onClose={() => onHeaderOverflowToggle(false)}
+          />
+        </span>
       </header>
 
       {error && (
@@ -419,8 +570,68 @@ export function ConversationView({
         </div>
       )}
 
+      {/* §2: work pane sits BEFORE chat in DOM and visual order (nav →
+          Docs/Context → chat). Keyed siblings keep the chat subtree
+          identity stable: inserting/unmounting a panel can never remount
+          the composer. */}
       <div className="workspace-split">
-        <div className="chat-column">
+        {sidePanel === "context" && (
+          <ContextPanel
+            chatId={activeChatId}
+            branchId={activeBranchId}
+            messages={messages}
+            modelRefId={selectedModelRow?.id ?? null}
+            pickedSourceIds={pickedSourceIds}
+            draftText={liveDraft.text}
+            draftAttachmentIds={computeEffectiveAttachmentIds(liveDraft.attachmentIds)}
+            imageSelections={pendingImageSelections.map((s) => ({
+              selectionId: s.selectionId,
+              revisionId: s.revisionId,
+              delivery: s.delivery,
+            }))}
+            effort={liveDraft.effort}
+            detail={liveDraft.detail}
+            workScope={liveDraft.workScope}
+            onClose={onCloseSidePanel}
+            onRefreshChat={() => {
+              if (activeChatId) void onRefreshChat(activeChatId, activeBranchId ?? undefined);
+            }}
+          />
+        )}
+
+        {sidePanel === "documents" && (
+          <DocumentPanel
+            chatId={activeChatId}
+            branchId={activeBranchId}
+            projectId={activeProjectId}
+            initialDocId={activeDocId}
+            onClose={onCloseSidePanel}
+          />
+        )}
+
+        {/* §4: divider between the left work pane and chat; the controlled
+            pane is .side-panel (width via --ws-pane-width). */}
+        {sidePanel !== null && (
+          <WorkspaceDivider
+            label="Document / context pane width"
+            value={paneWidth}
+            min={paneMinWidth}
+            max={Math.max(paneMinWidth + 20, paneMaxWidth)}
+            ruleSide="right"
+            onResize={(px) => {
+              const el = shellVarsRef?.current;
+              if (el) el.style.setProperty("--ws-pane-width", `${px}px`);
+            }}
+            onCommit={(px) => onPaneWidthCommit(px, false)}
+            onCancel={(startPx) => {
+              const el = shellVarsRef?.current;
+              if (el) el.style.setProperty("--ws-pane-width", `${startPx}px`);
+            }}
+            onReset={() => onPaneWidthCommit(420, true)}
+          />
+        )}
+
+        <div className={`chat-column${messages.length === 0 && !streamingMessageId ? " chat-empty" : ""}`} data-spacing={spacing}>
           <main
             className="transcript"
             ref={transcriptRef}
@@ -607,40 +818,6 @@ export function ConversationView({
             </div>
           </div>
         </div>
-
-        {sidePanel === "context" && (
-          <ContextPanel
-            chatId={activeChatId}
-            branchId={activeBranchId}
-            messages={messages}
-            modelRefId={selectedModelRow?.id ?? null}
-            pickedSourceIds={pickedSourceIds}
-            draftText={liveDraft.text}
-            draftAttachmentIds={computeEffectiveAttachmentIds(liveDraft.attachmentIds)}
-            imageSelections={pendingImageSelections.map((s) => ({
-              selectionId: s.selectionId,
-              revisionId: s.revisionId,
-              delivery: s.delivery,
-            }))}
-            effort={liveDraft.effort}
-            detail={liveDraft.detail}
-            workScope={liveDraft.workScope}
-            onClose={onCloseSidePanel}
-            onRefreshChat={() => {
-              if (activeChatId) void onRefreshChat(activeChatId, activeBranchId ?? undefined);
-            }}
-          />
-        )}
-
-        {sidePanel === "documents" && (
-          <DocumentPanel
-            chatId={activeChatId}
-            branchId={activeBranchId}
-            projectId={activeProjectId}
-            initialDocId={activeDocId}
-            onClose={onCloseSidePanel}
-          />
-        )}
       </div>
     </div>
   );

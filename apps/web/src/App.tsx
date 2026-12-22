@@ -17,6 +17,11 @@ import { Sidebar, type ProjectSummary } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
 import { CommandPalette } from "./components/CommandPalette.js";
+import { useLayoutPrefs } from "./workspace/useLayoutPrefs.js";
+import { WorkspaceDivider } from "./workspace/WorkspaceDivider.js";
+import { LayoutMenu } from "./workspace/LayoutMenu.js";
+import { HeaderOverflow } from "./workspace/HeaderOverflow.js";
+import type { LayoutPrefs } from "./workspace/layoutPrefs.js";
 
 const LazyImageWorkspace = lazy(() => import("./components/images/ImageWorkspace.js"));
 
@@ -65,6 +70,9 @@ interface AppState {
  * internal behavior; this shell wires them through narrow callbacks.
  */
 export default function App() {
+  const layout = useLayoutPrefs();
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const [headerOverflowOpen, setHeaderOverflowOpen] = useState(false);
   const [state, setState] = useState<AppState>({
     bootstrapped: false,
     chats: [],
@@ -96,6 +104,60 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draftSeed, setDraftSeed] = useState<{ text: string; seq: number } | null>(null);
   const draftSeedSeq = useRef(0);
+  // Workspace shell sizing (§3, §5): drag writes CSS custom properties
+  // directly through this ref (no React re-render per pointer move);
+  // React preference state commits once at release via layout.update.
+  const shellVarsRef = useRef<HTMLDivElement>(null);
+  // Transient responsive overrides (NOT persisted): pane clamp + auto rail.
+  const [availableWidth, setAvailableWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  useEffect(() => {
+    const onResize = () => setAvailableWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const paneOpen = state.sidePanel !== null;
+  const CHAT_MIN = 520;
+  const NAV_RAIL_WIDTH = 56;
+  const paneMax = Math.max(300, Math.min(880, availableWidth - NAV_RAIL_WIDTH - CHAT_MIN - 24));
+  // §2 expand/restore: grow to the maximum safe width, then restore the
+  // prior width. Transient state; the preferred width is untouched.
+  const [paneExpanded, setPaneExpanded] = useState(false);
+  const commitPaneWidth = useCallback(
+    (px: number, reset: boolean) => {
+      setPaneExpanded(false);
+      layout.update(reset ? { paneWidth: 420 } : { paneWidth: px });
+    },
+    [layout],
+  );
+  const paneClamp = paneExpanded ? paneMax : Math.min(layout.prefs.paneWidth, paneMax);
+  // Auto rail: when a pane is open and the viewport cannot fit nav + pane +
+  // minimum chat, fold navigation to its rail temporarily. The owner's
+  // navCollapsed preference is restored when the pane closes (CSS handles
+  // the width via vars, so this is a var-level override only).
+  const autoRail = paneOpen && !layout.prefs.navCollapsed && availableWidth < 1100;
+
+  // Publish committed preference changes as CSS custom properties. Drag
+  // does NOT go through here (WorkspaceDivider writes vars directly).
+  // On fresh boot App may render an early-return screen (Connect/setup)
+  // before .app-shell exists; publishShell runs via a callback ref when the
+  // shell actually mounts, so prefs always land on the live element.
+  const shellLatest = { prefs: layout.prefs, paneClamp, autoRail };
+  const publishShell = useCallback((el: HTMLDivElement | null) => {
+    shellVarsRef.current = el;
+    if (!el) return;
+    const { prefs, paneClamp: clamp, autoRail: rail } = shellLatest;
+    const nav = prefs.navCollapsed || rail ? NAV_RAIL_WIDTH : prefs.navWidth;
+    el.style.setProperty("--ws-nav-width", `${nav}px`);
+    el.style.setProperty("--ws-pane-width", `${clamp}px`);
+    el.style.setProperty("--reading-max", prefs.readingWidth === 0 ? "100%" : `${prefs.readingWidth}px`);
+    el.style.setProperty("--ws-text-size", `${prefs.textSize}px`);
+  }, [layout.prefs, paneClamp, autoRail]);
+  // Re-publish when committed prefs change while the shell is mounted.
+  useEffect(() => {
+    publishShell(shellVarsRef.current);
+  }, [publishShell]);
   // H: set while App is creating a NEW chat for this composer (+ New chat,
   // temp chat). The composer's unsent draft survives the transition into
   // that chat; opening an EXISTING chat never adopts fresh-screen text.
@@ -579,8 +641,33 @@ export default function App() {
   const activeChat = state.chats.find((c) => c.id === state.activeChatId);
   const activeProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
 
+  const overlayMode = paneOpen && availableWidth < NAV_RAIL_WIDTH + 300 + CHAT_MIN;
+  const navDividerMin = 200;
+  const navDividerMax = Math.min(340, Math.max(navDividerMin, availableWidth - 640));
+
   return (
-    <div className="app-shell">
+    <div
+      ref={publishShell}
+      className={`app-shell${autoRail ? " ws-auto-rail" : ""}`}
+      data-pane-overlay={overlayMode ? "true" : undefined}
+    >
+      <WorkspaceDivider
+        label="Navigation width"
+        value={layout.prefs.navCollapsed || autoRail ? NAV_RAIL_WIDTH : layout.prefs.navWidth}
+        min={navDividerMin}
+        max={Math.max(navDividerMin + 20, navDividerMax)}
+        ruleSide="left"
+        onResize={(px) => {
+          const el = shellVarsRef.current;
+          if (el) el.style.setProperty("--ws-nav-width", `${px}px`);
+        }}
+        onCommit={(px) => layout.update({ navWidth: px, navCollapsed: false })}
+        onCancel={(startPx) => {
+          const el = shellVarsRef.current;
+          if (el) el.style.setProperty("--ws-nav-width", `${startPx}px`);
+        }}
+        onReset={() => layout.update({ navWidth: 244, navCollapsed: false })}
+      />
       <Sidebar
         chats={state.chats}
         projects={state.projects}
@@ -682,6 +769,8 @@ export default function App() {
             sidePanel: null,
           }));
         }}
+        collapsed={layout.prefs.navCollapsed}
+        onCollapsedChange={(collapsed) => layout.update({ navCollapsed: collapsed })}
         onClose={() => setState((s) => ({ ...s, sidebarOpen: false }))}
       />
 
@@ -718,6 +807,21 @@ export default function App() {
         pickerFiles={pickerFiles}
         pickedSourceIds={pickedSourceIds}
         draftSeed={draftSeed}
+        layoutPrefs={layout.prefs}
+        onUpdateLayout={layout.update}
+        onResetLayout={layout.reset}
+        layoutMenuOpen={layoutMenuOpen}
+        onLayoutMenuToggle={setLayoutMenuOpen}
+        paneExpanded={paneExpanded}
+        onPaneExpandToggle={setPaneExpanded}
+        paneMaxWidth={paneMax}
+        paneWidth={paneClamp}
+        paneMinWidth={300}
+        onPaneWidthCommit={commitPaneWidth}
+        shellVarsRef={shellVarsRef}
+        sidebarDrawerOpen={state.sidebarOpen}
+        headerOverflowOpen={headerOverflowOpen}
+        onHeaderOverflowToggle={setHeaderOverflowOpen}
         onToggleSidebar={() => setState((s) => ({ ...s, sidebarOpen: !s.sidebarOpen }))}
         onSelectModel={selectModel}
         onDismissFallbackNotice={() => setState((s) => (s.fallbackNotice ? { ...s, fallbackNotice: null } : s))}

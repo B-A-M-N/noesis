@@ -35,6 +35,9 @@ interface SidebarProps {
   onOpenSettings: () => void;
   onLogout?: () => Promise<void>;
   onClose: () => void;
+  /** §4: desktop collapsed preference, owned by App (persisted). */
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 }
 
 function groupByDate(chats: Chat[]): Array<{ label: string; chats: Chat[] }> {
@@ -88,8 +91,17 @@ export function Sidebar({
   onOpenSettings,
   onLogout,
   onClose,
+  collapsed: collapsedProp,
+  onCollapsedChange,
 }: SidebarProps) {
-  const [collapsed, setCollapsed] = useState(false);
+  // §4: one source of truth. App passes the persisted preference; local
+  // state remains only for callers that do not (tests, older embedders).
+  const [localCollapsed, setLocalCollapsed] = useState(false);
+  const collapsed = collapsedProp ?? localCollapsed;
+  const setCollapsed = (next: boolean) => {
+    if (onCollapsedChange) onCollapsedChange(next);
+    else setLocalCollapsed(next);
+  };
   const [menuChatId, setMenuChatId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
