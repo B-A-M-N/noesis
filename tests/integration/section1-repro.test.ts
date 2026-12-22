@@ -468,6 +468,26 @@ describe("§1 reproduction & regression suite", () => {
     });
     expect(finA).toEqual({ ok: false, reason: "lease_lost" });
 
+    // Dispatch-level fence: worker A (stale generation) must be refused at
+    // the reservation boundary too, not only at finalization.
+    const { reserveModelAttempt } = await import("../../apps/server/src/runs/dispatch-attempt.js");
+    const staleDispatch = reserveModelAttempt(handles.db, {
+      executingRunId: runId,
+      lease: { owner: "worker_A", fencingGeneration: 1 },
+      resourceDeps: [],
+      nowMs: 5100,
+    });
+    expect(staleDispatch.ok).toBe(false);
+    if (!staleDispatch.ok) expect(staleDispatch.reason).toBe("lease_lost");
+    // Worker B (current generation) may reserve.
+    const freshDispatch = reserveModelAttempt(handles.db, {
+      executingRunId: runId,
+      lease: { owner: "worker_B", fencingGeneration: 2 },
+      resourceDeps: [],
+      nowMs: 5100,
+    });
+    expect(freshDispatch.ok, `current-lease dispatch must succeed: ${freshDispatch.ok ? "" : freshDispatch.message}`).toBe(true);
+
     // Worker B renews and finalizes -> succeeds once; second terminal is rejected
     const renewedB = repo.runs.renewLease(runId, "worker_B", 30_000, 2, 5100);
     expect(renewedB).toBe(true);
