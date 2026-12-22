@@ -284,6 +284,8 @@ describe("P0 context: preview agrees with every execution mode", () => {
     const savedSeqWrite = JSON.stringify(stageSequences.write);
     try {
       inventedMappingArmed = true;
+      currentMode = "write";
+      roundCounter.set("write", 0);
       stageSequences.write = [
         { ...stageSequences.write[0] },
         { evidence: [{ sourceLocator: "inv/notes.txt", excerpt: "Invented mapping source content.", claim: "source seen", claimType: "observation", supportsOrConflicts: "supports" }], inaccessibleSources: [], coverageLimits: [] },
@@ -315,6 +317,7 @@ describe("P0 context: preview agrees with every execution mode", () => {
     } finally {
       inventedMappingArmed = false;
       stageSequences.write = JSON.parse(savedSeqWrite) as Array<Record<string, unknown>>;
+      currentMode = "chat";
       void stageOverride;
       void originalStageAnswer;
     }
