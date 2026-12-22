@@ -33,7 +33,12 @@ export function registerConnectionRoutes(
   repo: Repository,
 ): void {
   app.get("/api/v1/connections", async (request) => ({
-    connections: repo.catalog.listConnections(currentUser(request)).map(redactSecrets),
+    connections: repo.catalog.listConnections(currentUser(request)).map((c) => ({
+      ...(redactSecrets(c) as Record<string, unknown>),
+      // Non-secret boolean so the UI can offer key replacement without
+      // exposing whether the value itself is present in any form.
+      hasCredential: Boolean((c as { secret_ref?: string | null }).secret_ref),
+    })),
   }));
 
   app.post("/api/v1/connections", async (request, reply) => {
@@ -97,10 +102,12 @@ export function registerConnectionRoutes(
   app.get("/api/v1/provider-presets", async () => ({
     presets: [
       // Direct provider connections only: every preset points at the
-      // provider's public endpoint with its own credentials. There is no
-      // gateway dependency (the former 127.0.0.1:18769 presets from 227e269
-      // are removed); a direct FreeInference endpoint is entered via the
-      // Custom preset until its public base URL is supplied.
+      // provider's official public endpoint with its own credentials. There
+      // is no gateway dependency (the former 127.0.0.1:18769 presets from
+      // 227e269 are removed); production and staging are independent
+      // destinations with independent keys.
+      { id: "freeinference", label: "FreeInference", kind: "chat_completions", baseUrl: "https://freeinference.org/v1", requiresKey: true, local: false, hint: "FreeInference production API. Enter your FreeInference API key." },
+      { id: "freeinference-staging", label: "FreeInference Staging", kind: "chat_completions", baseUrl: "https://staging.freeinference.org/v1", requiresKey: true, local: false, hint: "FreeInference staging API. Enter your staging API key." },
       { id: "opencode-go", label: "OpenCode Go", kind: "chat_completions", baseUrl: "https://opencode.ai/inference/go/openai/v1", requiresKey: true, local: false, hint: "Go subscription and Console API key. Manual model ID if listing is unavailable." },
       { id: "openrouter", label: "OpenRouter", kind: "chat_completions", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true, local: false, hint: "API key from openrouter.ai" },
       { id: "nvidia-nim", label: "NVIDIA NIM", kind: "chat_completions", baseUrl: "https://integrate.api.nvidia.com/v1", requiresKey: true, local: false, hint: "Hosted NVIDIA API key and full model ID." },
@@ -188,7 +195,17 @@ export function registerConnectionRoutes(
       }
       return { ok: true, models, disclosed: body.discloseBillable, inferenceTested: false };
     } catch (err) {
-      return { ok: false, error: String(err), inferenceTested: false };
+      // ProviderError objects (thrown by the adapters) carry typed
+      // code/message/httpStatus; String() on them yields "[object Object]".
+      // Surface the actionable fields while keeping unexpected throws safe.
+      const errObj = err as { code?: string; message?: string; httpStatus?: number };
+      const errorText =
+        typeof errObj?.message === "string" && errObj.message.length > 0
+          ? `${errObj.code ? `${errObj.code} (HTTP ${errObj.httpStatus ?? "?"}): ` : ""}${errObj.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      return { ok: false, error: errorText, inferenceTested: false };
     }
   });
 

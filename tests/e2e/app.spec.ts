@@ -685,8 +685,22 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
   await openSidebarIfNeeded(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const preset = page.getByLabel("Provider preset", { exact: true });
-  await expect(preset.locator("option")).toContainText(["OpenCode Go", "OpenRouter", "NVIDIA NIM", "LongCat"]);
-  await expect(preset.locator("option")).not.toContainText(["FreeInferenceStaging", "FreeInference"]);
+  // Both native direct FreeInference presets are offered, with no loopback
+  // gateway option anywhere in the list.
+  await expect(preset.locator("option")).toContainText([
+    "FreeInference", "FreeInference Staging", "OpenCode Go", "OpenRouter", "NVIDIA NIM", "LongCat",
+  ]);
+  await expect(preset.locator("option")).not.toContainText(["18769", "localhost"]);
+  // Selecting production fills its official endpoint and demands a key.
+  await preset.selectOption("freeinference");
+  await expect(page.locator("#conn-name")).toHaveValue("FreeInference");
+  await expect(page.locator("#conn-url")).toHaveValue("https://freeinference.org/v1");
+  await expect(page.getByRole("button", { name: "Add connection" })).toBeDisabled();
+  // Selecting staging switches destination; key entry is independent.
+  await preset.selectOption("freeinference-staging");
+  await expect(page.locator("#conn-name")).toHaveValue("FreeInference Staging");
+  await expect(page.locator("#conn-url")).toHaveValue("https://staging.freeinference.org/v1");
+  await expect(page.getByRole("button", { name: "Add connection" })).toBeDisabled();
   await preset.selectOption("openrouter");
   await page.fill("#conn-key", "previous-provider");
   await preset.selectOption("longcat");
@@ -741,6 +755,71 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
     expect(requests).toHaveLength(2);
     expect(requests[1]?.slice(0, 2)).toEqual(["/openai/v1/responses", "Bearer fixture-only"]);
     expect(JSON.parse(requests[1]![2])).toMatchObject({ model, stream: true });
+  } finally {
+    if (id) await page.request.delete("/api/v1/connections/" + id);
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("onboarding Connect-a-model offers both direct FreeInference presets (A)", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await openSidebarIfNeeded(page);
+  // Reach the onboarding connect screen by removing all connections: a
+  // fresh context with zero connections shows it after sign-in.
+  const conns = (await (await page.request.get("/api/v1/connections")).json()).connections as Array<{ id: string }>;
+  for (const c of conns) await page.request.delete("/api/v1/connections/" + c.id);
+  await page.reload();
+  await page.locator("h1:has-text('Connect a model')").waitFor({ state: "visible", timeout: 10_000 });
+  const grid = page.locator(".preset-grid");
+  await expect(grid).toContainText("FreeInference");
+  await expect(grid).toContainText("FreeInference Staging");
+  // Both are independent cards; picking staging pre-fills its official URL.
+  await grid.getByRole("button", { name: /FreeInference Staging/ }).click();
+  await expect(page.locator("#cm-url")).toHaveValue("https://staging.freeinference.org/v1");
+  await expect(page.locator("#cm-key")).toHaveAttribute("type", "password");
+});
+
+test("Add connection form stays accessible with a large model catalog (N)", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await openSidebarIfNeeded(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  // Create a connection backed by a fixture advertising 300 models.
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    if (req.url?.includes("/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: Array.from({ length: 300 }, (_, i) => ({ id: `bulk-${i}` })) }));
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  let id = "";
+  try {
+    const preset = page.getByLabel("Provider preset", { exact: true });
+    await preset.selectOption("freeinference");
+    // Point the connection at the loopback fixture (deliberate for this
+    // test; the preset default remains the official URL).
+    await page.fill("#conn-name", "bulk-catalog");
+    await page.fill("#conn-url", "http://127.0.0.1:" + port + "/v1");
+    await page.fill("#conn-key", "bulk-key");
+    await page.getByRole("button", { name: "Add connection" }).click();
+    await expect(page.locator("strong", { hasText: "bulk-catalog" })).toBeVisible();
+    const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "bulk-catalog" }) });
+    await row.getByRole("button", { name: "Test & discover models" }).click();
+    await expect(row.getByText("Models (300)")).toBeVisible();
+    // The Add-connection preset selector must remain visible without
+    // scrolling through the catalog: it is inside the viewport after the
+    // bounded list.
+    await expect(page.getByLabel("Provider preset", { exact: true })).toBeVisible();
+    const { scrollWidth: sw, clientWidth: cw } = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(Math.abs(sw - cw)).toBeLessThanOrEqual(2);
   } finally {
     if (id) await page.request.delete("/api/v1/connections/" + id);
     server.closeAllConnections();

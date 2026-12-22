@@ -64,10 +64,22 @@ describe("A: provider presets and model catalog", () => {
     for (const expected of ["openai", "anthropic", "google", "openrouter", "ollama", "lmstudio", "vllm", "llamacpp", "custom"]) {
       expect(ids).toContain(expected);
     }
-    // No gateway presets: every preset is a direct provider endpoint.
-    expect(ids.some((id: string) => id.includes("freeinference"))).toBe(false);
-    expect(ids.slice(0, 4)).toEqual(["opencode-go", "openrouter", "nvidia-nim", "longcat"]);
-    expect(body.presets[3]).toMatchObject({
+    // No gateway presets: every preset is a direct provider endpoint, and
+    // both FreeInference destinations are first-class with their official
+    // HTTPS base URLs and required keys.
+    expect(ids.some((id: string) => id.includes("18769"))).toBe(false);
+    expect(ids.slice(0, 6)).toEqual([
+      "freeinference", "freeinference-staging", "opencode-go", "openrouter", "nvidia-nim", "longcat",
+    ]);
+    const fi = body.presets.find((p: { id: string }) => p.id === "freeinference");
+    const fis = body.presets.find((p: { id: string }) => p.id === "freeinference-staging");
+    expect(fi).toMatchObject({
+      label: "FreeInference", kind: "chat_completions", baseUrl: "https://freeinference.org/v1", requiresKey: true, local: false,
+    });
+    expect(fis).toMatchObject({
+      label: "FreeInference Staging", kind: "chat_completions", baseUrl: "https://staging.freeinference.org/v1", requiresKey: true, local: false,
+    });
+    expect(body.presets[5]).toMatchObject({
       label: "LongCat", kind: "responses", baseUrl: "https://api.longcat.chat/openai/v1", requiresKey: true, local: false,
     });
     expect(new Set(ids).size).toBe(ids.length);

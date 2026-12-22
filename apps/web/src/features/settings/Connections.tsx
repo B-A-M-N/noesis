@@ -235,6 +235,60 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
               <button className="btn" onClick={() => void testConnection(String(conn["id"]))}>
                 Test & discover models
               </button>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  aria-label={`Enabled for ${String(conn["name"])}`}
+                  checked={conn["enabled"] !== 0}
+                  onChange={async (e) => {
+                    try {
+                      await api.updateConnection(String(conn["id"]), { enabled: e.target.checked });
+                      await load();
+                      onModelsChanged?.();
+                    } catch (err) {
+                      onError(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                />
+                Enabled
+              </label>
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  const next = window.prompt("Connection name", String(conn["name"]));
+                  if (next == null || !next.trim() || next.trim() === String(conn["name"])) return;
+                  void (async () => {
+                    try {
+                      await api.updateConnection(String(conn["id"]), { name: next.trim() });
+                      await load();
+                    } catch (err) {
+                      onError(err instanceof Error ? err.message : String(err));
+                    }
+                  })();
+                }}
+              >
+                Rename
+              </button>
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  const next = window.prompt(
+                    String(conn["hasCredential"]) ? "Replace API key (leave empty to remove)" : "Set API key",
+                  );
+                  if (next == null) return;
+                  void (async () => {
+                    try {
+                      await api.updateConnection(String(conn["id"]), { apiKey: next.trim() || null });
+                      await load();
+                      onModelsChanged?.();
+                    } catch (err) {
+                      onError(err instanceof Error ? err.message : String(err));
+                    }
+                  })();
+                }}
+              >
+                {conn["hasCredential"] ? "Replace API key" : "Set API key"}
+              </button>
               <button
                 className="btn ghost"
                 style={{ color: "var(--danger)" }}
@@ -263,13 +317,20 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
               )}
             </div>
             {connModelRows.length > 0 && (
-              <div
-                style={{
-                  marginTop: 8,
+              <>
+                <div style={{ marginTop: 8, fontSize: 12, fontWeight: 600 }}>
+                  Models ({connModelRows.length})
+                </div>
+                <div
+                  style={{
+                  marginTop: 4,
                   fontSize: 12,
                   color: "var(--text-muted)",
-                  maxHeight: connModelRows.length > 8 ? 360 : undefined,
-                  overflowY: connModelRows.length > 8 ? "auto" : undefined,
+                  // Bound the model list so a connection with hundreds of
+                  // discovered models cannot push the Add-connection form
+                  // below the fold.
+                  maxHeight: 360,
+                  overflowY: "auto",
                 }}
               >
                 {connModelRows.map((m) => {
@@ -348,8 +409,9 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
                     </div>
                   );
                 })}
-                <div style={{ marginTop: 4 }}>Voice and realtime audio are not available in this release.</div>
-              </div>
+                  <div style={{ marginTop: 4 }}>Voice and realtime audio are not available in this release.</div>
+                </div>
+              </>
             )}
           </div>
         );
