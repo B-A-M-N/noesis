@@ -26,13 +26,20 @@ function cancelDraftTimer(branchId: string | null | undefined): void {
  * list over an unloaded one.
  */
 const draftAttachmentIds = new Map<string, string[] | undefined>();
+// §10: selected MCP chips persist branch-bound. undefined = unresolved.
+const draftMcpSelections = new Map<string, unknown | undefined>();
 
 function enqueueDraftSave(branchId: string, value: string): void {
   const attachmentIds = draftAttachmentIds.get(branchId);
+  const mcpSelection = draftMcpSelections.get(branchId);
   const prev = draftQueues.get(branchId) ?? Promise.resolve();
   const next = prev
     .catch(() => {})
-    .then(() => api.saveDraft(branchId, value, attachmentIds).then(() => undefined, () => undefined));
+    .then(() =>
+      api
+        .saveDraft(branchId, value, attachmentIds, mcpSelection === undefined ? undefined : (mcpSelection as never))
+        .then(() => undefined, () => undefined),
+    );
   draftQueues.set(branchId, next);
 }
 
@@ -53,6 +60,8 @@ export interface UseBranchDraftOptions {
   isLazyFirstSendTransition?: (prevBranchId: string | null | undefined, nextBranchId: string | null | undefined) => boolean;
   /** Restores persisted attachment chips when a branch's draft hydrates. */
   onHydrateAttachments?: (attachmentIds: string[]) => void;
+  /** §10: restores persisted MCP mention chips when a branch's draft hydrates. */
+  onHydrateMcpSelection?: (selection: unknown) => void;
   /**
    * H: App sets this to true when it creates a NEW chat for this composer
    * (+ New chat / temp chat). A null→branch transition into that chat is a
@@ -79,6 +88,7 @@ export function useBranchDraft({
   branchId,
   isLazyFirstSendTransition,
   onHydrateAttachments,
+  onHydrateMcpSelection,
   adoptNextBranchRef,
   pendingSubmitBranchRef,
 }: UseBranchDraftOptions) {
@@ -192,6 +202,12 @@ export function useBranchDraft({
             onHydrateAttachments?.(mine.attachmentIds);
           }
         }
+        // §10: selection metadata hydrates with the same rules — only when
+        // unresolved for THIS branch, and only a real row writes it.
+        if (draftMcpSelections.get(nextBranch) === undefined) {
+          draftMcpSelections.set(nextBranch, mine?.mcpSelection ?? null);
+          if (mine?.mcpSelection) onHydrateMcpSelection?.(mine.mcpSelection);
+        }
       })
       .catch(() => {});
 
@@ -303,10 +319,26 @@ export function useBranchDraft({
     [],
   );
 
+  // §10: the composer pushes its chip set here on every relevant change; the
+  // value rides the same debounced/queued save as the text snapshot.
+  const setDraftMcpSelection = useCallback((selection: unknown) => {
+    const targetBranch = currentScopeRef.current.branchId;
+    if (!targetBranch) return;
+    draftMcpSelections.set(targetBranch, selection);
+    const latest = draftTimers.get(targetBranch);
+    const text = latest ? latest.value : textStateRef.current;
+    if (latest) {
+      window.clearTimeout(latest.timerId);
+      draftTimers.delete(targetBranch);
+    }
+    enqueueDraftSave(targetBranch, text);
+  }, []);
+
   return {
     text,
     updateDraft,
     setDraftAttachments,
+    setDraftMcpSelection,
     captureForSubmit,
     clearAfterSubmit,
     getDraftVersion: () => draftVersionRef.current,

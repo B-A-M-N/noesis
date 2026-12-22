@@ -4,6 +4,23 @@ import { useBranchAttachments } from "../../hooks/useBranchAttachments.js";
 import { useBranchDraft } from "./useBranchDraft.js";
 import { useSubmitIntent, type ComposerSubmitPayload, type ComposerSubmitResult } from "./useSubmitIntent.js";
 import { ComposerControls } from "./ComposerControls.js";
+import { McpMentionPicker, mentionPickerKey, type McpMentionOption } from "./McpMentionPicker.js";
+import { McpMentionChip } from "./McpMentionChip.js";
+import { McpPermissionDialog } from "./McpPermissionDialog.js";
+import { useMcpMentions, detectMentionToken, type SelectedMcp } from "./useMcpMentions.js";
+import { api } from "../../api.js";
+
+async function api_listGrantsSafe(): Promise<Array<Record<string, unknown>>> {
+  try {
+    return (await api.listGrants()).grants;
+  } catch {
+    return [];
+  }
+}
+
+function api_createGrantSafe(body: { subjectKind: "mcp_server"; subjectId: string; scope: "chat" | "project" | "global"; scopeId: string; note?: string }): Promise<{ grant: { id: string } }> {
+  return api.createGrant(body);
+}
 
 export type { ComposerSubmitPayload, ComposerSubmitResult };
 
@@ -46,6 +63,8 @@ export interface ComposerProps {
   onTogglePickedSource?: (id: string) => void;
   onOpenPicker?: () => void;
   draftSeed?: { text: string; seq: number } | null;
+  /** §4: open Settings → MCP (Add MCP action in the mention picker). */
+  onOpenMcpSettings?: () => void;
 }
 
 export function Composer({
@@ -68,6 +87,7 @@ export function Composer({
   pickedSourceIds,
   onTogglePickedSource,
   onOpenPicker,
+  onOpenMcpSettings,
   subagentsAvailable = false,
   subagentsDefaultEnabled = false,
   ownerDefaultEffort = null,
@@ -88,6 +108,81 @@ export function Composer({
   const subagents = subagentsOverride ?? subagentsDefaultEnabled;
   const [closePopoversSeq, setClosePopoversSeq] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
+
+  // §4/§6/§7: mention picker, chips and the inline permission dialog.
+  const mentions = useMcpMentions(branchId, chatId);
+  const mentionActiveIdxRef = useRef(0);
+  const onAddMcpClick = useCallback(() => {
+    mentions.closePicker();
+    onOpenMcpSettings?.();
+  }, [mentions, onOpenMcpSettings]);
+  const [permissionTarget, setPermissionTarget] = useState<McpMentionOption | null>(null);
+  const [grantsLoaded, setGrantsLoaded] = useState(false);
+  const standingGrantsRef = useRef<Array<Record<string, unknown>>>([]);
+  useEffect(() => {
+    let cancelled = false;
+    api_listGrantsSafe()
+      .then((grants) => {
+        if (!cancelled) {
+          standingGrantsRef.current = grants;
+          setGrantsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setGrantsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [chatId]);
+  // Selecting a server that lacks a standing grant for this chat opens the
+  // permission dialog BEFORE the chip appears (§7: no silent authority).
+  const mentionSelect = (option: McpMentionOption) => {
+    const hasStanding = standingGrantsRef.current.some((g) => {
+      if (g["subject_kind"] !== "mcp_server" || g["subject_id"] !== option.serverId || g["revoked_at"] != null) return false;
+      const scope = g["scope"];
+      return scope === "global" || (scope === "chat" && g["scope_id"] === chatId) || (scope === "project" && projectId && g["scope_id"] === projectId);
+    });
+    if (!hasStanding) {
+      setPermissionTarget(option);
+      mentions.closePicker();
+      return;
+    }
+    mentions.select(option);
+  };
+  // Chip status from the cached sanitized catalog (no live calls).
+  const catalogStatus = (serverId: string): "connected" | "disconnected" | "unauthorized" | "disabled" => {
+    const c = mentions.catalog.find((m) => m.serverId === serverId);
+    if (!c) return "connected";
+    if (c.disabled) return "disabled";
+    return c.connected ? "connected" : "disconnected";
+  };
+  // The picker anchors just above the composer box.
+  const mentionPickerTop = (): number => -4;
+  const mentionAllow = async (scope: "turn" | "chat" | "project" | "global") => {
+    if (!permissionTarget) return;
+    if (scope === "turn") {
+      // No grant is written for "allow once": the server (acceptance path)
+      // creates a run-bound turn grant for selected servers without a
+      // standing grant when the turn is submitted. Selection alone never
+      // persists authority.
+      mentions.select(permissionTarget);
+      setPermissionTarget(null);
+      return;
+    }
+    const scopeId = scope === "chat" ? chatId : scope === "project" ? projectId : permissionTarget.serverId;
+    if (!scopeId) throw new Error("No chat or project to attach the permission to");
+    await api_createGrantSafe({
+      subjectKind: "mcp_server",
+      subjectId: permissionTarget.serverId,
+      scope: scope === "global" ? "global" : scope,
+      scopeId,
+      note: `Granted from composer (@${permissionTarget.alias})`,
+    });
+    standingGrantsRef.current = await api_listGrantsSafe();
+    mentions.select(permissionTarget);
+    setPermissionTarget(null);
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -114,7 +209,7 @@ export function Composer({
     projectId,
   );
 
-  const { text, updateDraft, setDraftAttachments, captureForSubmit, clearAfterSubmit } = useBranchDraft({
+  const { text, updateDraft, setDraftAttachments, setDraftMcpSelection, captureForSubmit, clearAfterSubmit } = useBranchDraft({
     projectId,
     chatId,
     branchId,
@@ -126,6 +221,21 @@ export function Composer({
       // Re-attach hydrated chips to their already-uploaded records (no
       // re-upload) via the branch-attachments hook.
       hydrateAttachmentsRef.current(ids);
+    },
+    // §10: restore persisted MCP chips (never authority — just the picker).
+    onHydrateMcpSelection: (selection) => {
+      const servers = (selection as { servers?: Array<{ serverId: string }> } | null)?.servers ?? [];
+      if (servers.length === 0) return;
+      void mentions.refreshCatalog().then((catalog) => {
+        mentions.setSelected(
+          servers
+            .filter((s) => !mentions.selected.some((cur) => cur.serverId === s.serverId))
+            .map((s) => {
+              const c = catalog.find((m) => m.serverId === s.serverId);
+              return { serverId: s.serverId, alias: c?.alias ?? s.serverId, name: c?.name ?? s.serverId };
+            }),
+        );
+      });
     },
   });
 
@@ -154,6 +264,22 @@ export function Composer({
     updateDraft(draftSeed.text);
     textareaRef.current?.focus();
   }, [draftSeed, updateDraft]);
+
+  // §10: chip edits persist with the draft (add, remove, clear) so a reload
+  // or chat switch restores them branch-bound. Only when a branch exists.
+  // Skip the transition render: during a branch switch the selection resets
+  // to [] BEFORE the new branch's draft hydrates; writing an explicit empty
+  // then would race (and can clobber) the queued text snapshot and the
+  // incoming selection.
+  const prevSelectedLenRef = useRef(0);
+  useEffect(() => {
+    const prevLen = prevSelectedLenRef.current;
+    prevSelectedLenRef.current = mentions.selected.length;
+    if (!branchId) return;
+    if (prevLen === 0 && mentions.selected.length === 0) return; // mount/reset, nothing changed
+    if (mentions.selected.length === 0) return; // hydrate-not-yet or deliberate clear handled at submit
+    setDraftMcpSelection({ mode: "selected", servers: mentions.selected.map((s) => ({ serverId: s.serverId })) });
+  }, [branchId, mentions.selected, setDraftMcpSelection]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -189,6 +315,9 @@ export function Composer({
       })),
       modelRefId: modelRefId ?? null,
       useSubagents,
+      // §10: selected MCP identities join the fingerprint — a retry with a
+      // different selection is a genuinely different intent.
+      mcpSelection: mentions.toSelectionPayload(),
     });
     const idempotencyKey = resolveKey(baseSnapshot);
 
@@ -201,12 +330,16 @@ export function Composer({
       attachmentIds,
       useSubagents,
       idempotencyKey,
+      // §6: typed per-turn MCP selection travels with the submit (chips).
+      mcpSelection: mentions.toSelectionPayload(),
     })
       .then((result) => {
         settleKey(result);
         if (result.outcome === "accepted") {
           const cleared = clearAfterSubmit(submittedDraft, result.resolvedBranchId ?? null);
           clearIfUnchanged(submittedGeneration);
+          // §10: chips clear only with an accepted submission of THIS draft.
+          mentions.clear();
           if (cleared && textareaRef.current) textareaRef.current.style.height = "auto";
           // A one-turn reasoning override is consumed by its accepted send:
           // the composer returns to Default so the next message inherits the
@@ -238,12 +371,37 @@ export function Composer({
     clearAfterSubmit,
     resolveKey,
     settleKey,
+    mentions,
     setSubmitPending,
   ]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (composing.current) return;
+      // §4: picker navigation consumes Enter/Tab/arrows — Enter must NEVER
+      // submit while a mention is being selected.
+      if (mentions.pickerOpen) {
+        const rowCount = mentions.catalog.filter(
+          (m) => !mentions.selected.some((s) => s.serverId === m.serverId),
+        ).length + 1; // + Add MCP row
+        const consumed = mentionPickerKey(
+          e,
+          rowCount,
+          mentionActiveIdxRef.current,
+          (n) => { mentionActiveIdxRef.current = n; },
+          () => {
+            const visible = mentions.catalog.filter((m) => !mentions.selected.some((s) => s.serverId === m.serverId));
+            const option = visible[mentionActiveIdxRef.current];
+            if (option) {
+              mentionSelect(option);
+            } else {
+              onAddMcpClick();
+            }
+          },
+          () => mentions.closePicker(),
+        );
+        if (consumed) return;
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         // Saved preference gates Enter-submit (§6): when off, plain Enter
         // keeps ordinary newline editing and only the Send button submits.
@@ -263,7 +421,17 @@ export function Composer({
       <textarea
         ref={textareaRef}
         value={text}
-        onChange={(e) => updateDraft(e.target.value)}
+        onChange={(e) => {
+          updateDraft(e.target.value);
+          // §4 trigger: "@" at a token boundary opens the mention picker.
+          const el = e.currentTarget;
+          const token = detectMentionToken(el.value, el.selectionStart ?? el.value.length);
+          if (token) {
+            mentions.openPicker(token.query);
+          } else if (mentions.pickerOpen) {
+            mentions.closePicker();
+          }
+        }}
         onKeyDown={handleKeyDown}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
@@ -286,6 +454,42 @@ export function Composer({
         disabled={disabled}
         aria-label="Message input"
         rows={1}
+      />
+
+      {/* §4: selected MCP chips — removable, branch-bound, never executing. */}
+      {mentions.selected.length > 0 && (
+        <div className="attach-chip" role="status" aria-label="Selected MCP servers" data-testid="mcp-chips">
+          {mentions.selected.map((s: SelectedMcp) => (
+            <McpMentionChip
+              key={s.serverId}
+              alias={s.alias}
+              name={s.name}
+              status={catalogStatus(s.serverId)}
+              onRemove={() => mentions.remove(s.serverId)}
+            />
+          ))}
+        </div>
+      )}
+
+      {permissionTarget && (
+        <McpPermissionDialog
+          serverName={permissionTarget.name}
+          alias={permissionTarget.alias}
+          approvedToolNames={mentions.catalog.find((m) => m.serverId === permissionTarget.serverId)?.approvedToolNames ?? []}
+          chatId={chatId ?? null}
+          projectId={projectId ?? null}
+          onAllow={mentionAllow}
+          onCancel={() => setPermissionTarget(null)}
+        />
+      )}
+
+      <McpMentionPicker
+        open={mentions.pickerOpen && !disabled}
+        query={mentions.pickerQuery}
+        anchorTop={mentionPickerTop()}
+        selectedServerIds={mentions.selected.map((s) => s.serverId)}
+        onSelect={mentionSelect}
+        onAddMcp={onAddMcpClick}
       />
 
       {attachments.length > 0 && (

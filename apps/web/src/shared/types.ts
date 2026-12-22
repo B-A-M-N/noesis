@@ -42,6 +42,8 @@ export interface ComposerSubmitPayload {
   attachmentIds: string[];
   useSubagents: boolean;
   idempotencyKey: string;
+  /** §6 per-turn MCP selection (chips). Omitted = default behavior. */
+  mcpSelection?: { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string }> };
 }
 
 export type ComposerSubmitResult =
