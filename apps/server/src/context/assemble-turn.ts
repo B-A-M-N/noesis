@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import type { SourceService } from "@noesis/sources";
 import type { PortableMessage, ContentPart } from "@noesis/contracts";
 import { assembleRequest, type AssembledRequest } from "@noesis/runtime";
+import { estimateTokens } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import { findApplicableSummary, summarySystemPart } from "./compaction.js";
 import type { BlobStore } from "../storage/blobs.js";
@@ -542,19 +543,22 @@ export function assembleTurnContext(
     overheadReserve,
   });
 
-  // Preserve correlated tool_call/tool_result pairs from persisted parts_json on included assistant turns.
+  // Preserve correlated tool_call/tool_result pairs from persisted parts_json
+  // on included assistant turns. Keyed by STABLE message ID — identical text
+  // on two assistant turns ("Done") must never cross-contaminate their tool
+  // history (round-4 review P2).
   const enrichedMessages: PortableMessage[] = [];
   const excludedSet = new Set(excludedMessageIds);
-  const partsByContent = new Map<string, ContentPart[]>();
+  const partsByMessageId = new Map<string, ContentPart[]>();
   for (const h of history) {
     if (!excludedSet.has(h.messageId) && h.role === "assistant" && h.parts && h.parts.length > 0) {
-      partsByContent.set(h.content, h.parts);
+      partsByMessageId.set(h.messageId, h.parts);
     }
   }
   for (const msg of assembled.messages) {
     const firstPart = msg.parts[0];
+    const savedParts = msg.messageId ? partsByMessageId.get(msg.messageId) : undefined;
     if (msg.role === "assistant" && msg.parts.length === 1 && firstPart?.kind === "text") {
-      const savedParts = partsByContent.get(firstPart.text);
       if (savedParts && hasBalancedToolPairs(savedParts)) {
         const toolCalls = savedParts.filter((p) => p.kind === "tool_call");
         const toolResults = savedParts.filter((p) => p.kind === "tool_result");
@@ -615,9 +619,21 @@ export function assembleTurnContext(
       summaryCoveredCount: coveredIdx + 1,
     };
     const summaryMessage: PortableMessage = { role: "system", parts: [{ kind: "text", text: label }] };
+    // Report honesty (round-4 review P3): the summary's own tokens are part
+    // of the outgoing estimate, and the covered prefix is reported as
+    // omitted. The plan shown in preview matches what dispatch sends.
+    const omittedWithCovered = [
+      ...assembled.report.omitted,
+      ...orderedIds.slice(0, coveredIdx + 1).map((messageId) => ({ messageId, reason: "covered by summary" })),
+    ];
     return {
       ...assembled,
       messages: [summaryMessage, ...enrichedMessages],
+      report: {
+        ...assembled.report,
+        omitted: omittedWithCovered,
+        tokenEstimate: assembled.report.tokenEstimate + estimateTokens(label),
+      },
       modelContextTokens,
       effectiveOutputReserve,
       sourceTruncations,

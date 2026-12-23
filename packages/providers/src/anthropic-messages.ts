@@ -305,8 +305,8 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
     const parser = new SseParser();
 
     async function* generate(): AsyncGenerator<StreamChunk> {
-      let inputTokens = 0;
-      let outputTokens = 0;
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
       let sawUsage = false;
       let cacheReadTokens: number | undefined;
       let cacheWriteTokens: number | undefined;
@@ -358,7 +358,10 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                   // invent cache numbers from a missing field.
                   // Components tracked individually across frames; presence
                   // (including explicit 0) is preserved, absence stays absent.
-                  rawInputTokens = msg.usage.input_tokens ?? 0;
+                  // Presence, not zero, is what settlement judges: an
+                  // absent counter stays undefined (unknown bill), an
+                  // explicit zero stays a measured zero.
+                  if (typeof msg.usage.input_tokens === "number") rawInputTokens = msg.usage.input_tokens;
                   if (typeof msg.usage.cache_read_input_tokens === "number" && msg.usage.cache_read_input_tokens >= 0) {
                     cacheReadTokens = msg.usage.cache_read_input_tokens;
                   }
@@ -366,7 +369,9 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                     cacheWriteTokens = msg.usage.cache_creation_input_tokens;
                   }
                   if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
-                  inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+                  if (rawInputTokens != null || cacheReadTokens != null || cacheWriteTokens != null) {
+                    inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+                  }
                 }
                 break;
               }
@@ -436,7 +441,9 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                   if (typeof usage.input_tokens === "number" && usage.input_tokens >= 0) rawInputTokens = usage.input_tokens;
                   if (typeof usage.cache_read_input_tokens === "number" && usage.cache_read_input_tokens >= 0) cacheReadTokens = usage.cache_read_input_tokens;
                   if (typeof usage.cache_creation_input_tokens === "number" && usage.cache_creation_input_tokens >= 0) cacheWriteTokens = usage.cache_creation_input_tokens;
-                  inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+                  if (rawInputTokens != null || cacheReadTokens != null || cacheWriteTokens != null) {
+                    inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+                  }
                 }
                 break;
               }
@@ -447,7 +454,9 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                     usage: {
                       inputTokens,
                       outputTokens,
-                      ...(cacheReadTokens != null ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) } : {}),
+                      ...(cacheReadTokens != null && inputTokens != null
+                        ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) }
+                        : {}),
                       ...(cacheWriteTokens != null ? { cacheWriteInputTokens: cacheWriteTokens } : {}),
                     },
                   };
@@ -478,7 +487,9 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
             usage: {
               inputTokens,
               outputTokens,
-              ...(cacheReadTokens != null ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) } : {}),
+              ...(cacheReadTokens != null && inputTokens != null
+                ? { cachedInputTokens: Math.min(cacheReadTokens, inputTokens) }
+                : {}),
               ...(cacheWriteTokens != null ? { cacheWriteInputTokens: cacheWriteTokens } : {}),
             },
           };

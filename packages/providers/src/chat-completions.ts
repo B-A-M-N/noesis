@@ -173,10 +173,14 @@ export class ChatCompletionsAdapter extends BaseAdapter {
       return {
         kind: "usage",
         usage: {
-          inputTokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
-          outputTokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
+          // Absent counters stay undefined downstream-parseable as unknown,
+          // never a fabricated zero (shared completeness rule).
+          ...(typeof u["prompt_tokens"] === "number" ? { inputTokens: u["prompt_tokens"] } : {}),
+          ...(typeof u["completion_tokens"] === "number" ? { outputTokens: u["completion_tokens"] } : {}),
           reasoningTokens: details && typeof details["reasoning_tokens"] === "number" ? details["reasoning_tokens"] : null,
-          ...(cached != null ? { cachedInputTokens: Math.min(cached, typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : cached) } : {}),
+          ...(cached != null && typeof u["prompt_tokens"] === "number"
+            ? { cachedInputTokens: Math.min(cached, u["prompt_tokens"]) }
+            : cached != null ? { cachedInputTokens: cached } : {}),
         },
       };
     };

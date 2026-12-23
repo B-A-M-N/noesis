@@ -46,9 +46,40 @@ export function findApplicableSummary(
     .all(chatId, branchId) as ChatSummaryRow[];
   for (const row of rows) {
     if (!row.covers_to_message_id) continue;
-    if (orderedHistoryIds.includes(row.covers_to_message_id)) {
-      return { summary: row.summary_text, throughMessageId: row.covers_to_message_id };
+    const throughIdx = orderedHistoryIds.indexOf(row.covers_to_message_id);
+    if (throughIdx < 0) continue;
+    // Coverage recheck (round-4 review P3): the covered prefix must be the
+    // EXACT contiguous head of this history — starting at the first
+    // eligible message and ending at covers_to_message_id. An exclusion,
+    // revision or ancestry change anywhere inside the covered prefix
+    // invalidates the summary: its text no longer matches the covered
+    // history. A summary that reaches INTO the retained raw head
+    // (throughMessageId at the newest history position) never substitutes
+    // for messages that are still on the wire — such a summary is ignored
+    // here; the caller also refuses to inject when nothing was omitted.
+    const coveredIds = orderedHistoryIds.slice(0, throughIdx + 1);
+    if (coveredIds.length === orderedHistoryIds.length) continue;
+    const placeholders = coveredIds.map(() => "?").join(",");
+    const valid = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE id IN (${placeholders})
+           AND context_excluded = 0
+           AND branch_id = ?`,
+      )
+      .get(...coveredIds, branchId) as { n: number };
+    if (valid.n !== coveredIds.length) continue;
+    // Ancestry: every covered message must be an ancestor-chain of the
+    // through message (same branch, ordered position already implies it in
+    // this model, but a fork re-parent breaks positional identity — verify
+    // the stored from/to pair still brackets this exact prefix).
+    if (row.covers_from_message_id && coveredIds[0] !== row.covers_from_message_id && orderedHistoryIds[0] !== row.covers_from_message_id) {
+      // Stored from-anchor exists and does not match this prefix head:
+      // only apply when the stored anchor itself is no longer in history
+      // (older generations fall back to positional prefix).
+      if (orderedHistoryIds.includes(row.covers_from_message_id)) continue;
     }
+    return { summary: row.summary_text, throughMessageId: row.covers_to_message_id };
   }
   return null;
 }

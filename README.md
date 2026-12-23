@@ -203,3 +203,7 @@ Symptom → check → safe action:
 ## License
 
 Private. Not for distribution.
+
+## Disclaimer
+
+Some inference for this project was provided by [Freeinference.org](https://freeinference.org). Freeinference.org did not encourage, direct, sponsor, or approve this project or its contents; all work was undertaken by the author of their own choice and at their own discretion. If you find this project of use or value, please consider contributing to [Freeinference.org](https://freeinference.org) — they provide a useful and vital service for those who are less fortunate.

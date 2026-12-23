@@ -104,6 +104,40 @@ export class UsageStore {
     };
   }
 
+  /** Outstanding unresolved money holds (round-4 review P5): owner-visible
+   * liabilities that cap admission counts against. Never auto-cleared; an
+   * audited reconciliation action must resolve each one explicitly. */
+  unresolvedLiabilities(userId: string): Array<{
+    attemptId: string;
+    state: string;
+    reason: string | null;
+    reservedCostAmount: number | null;
+    reservedCostCurrency: string | null;
+    reservedPriceVersion: string | null;
+    reservedTotalTokens: number | null;
+    recordedAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT attempt_id, state, reason, reserved_cost_amount, reserved_cost_currency,
+                reserved_price_version, reserved_total_tokens, recorded_at
+         FROM usage_ledger
+         WHERE user_id = ? AND state IN ('hold', 'uncertain') AND attempt_id IS NOT NULL
+         ORDER BY recorded_at ASC`,
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+        attemptId: r.attempt_id as string,
+        state: r.state as string,
+        reason: (r.reason as string | null) ?? null,
+        reservedCostAmount: (r.reserved_cost_amount as number | null) ?? null,
+        reservedCostCurrency: (r.reserved_cost_currency as string | null) ?? null,
+        reservedPriceVersion: (r.reserved_price_version as string | null) ?? null,
+        reservedTotalTokens: (r.reserved_total_tokens as number | null) ?? null,
+        recordedAt: r.recorded_at as string,
+      }));
+  }
+
   /** Cost + token totals grouped by one dimension column over a window. */
   breakdown(userId: string, sinceIso: string, dimension: "model_id" | "connection_id" | "run_id"): Array<{
     key: string | null;
@@ -145,6 +179,11 @@ export class UsageStore {
     inputTokens: number;
     outputTokens: number;
     costAmount: number | null;
+    /** Exact aggregated cost in MILLIONTHS of a subunit (signed remainder
+     * included) for the single known currency — small positive fractional
+     * spend stays distinguishable from zero when rounded display shows 0
+     * (round-4 review P5). */
+    exactCostMicros: number | null;
     /** Token totals grouped per currency; mixing currencies into one number is meaningless. */
     costByCurrency: Array<{ currency: string; amount: number }>;
     /** Settled rows with no price information at all (distinct from amount 0). */
@@ -162,11 +201,12 @@ export class UsageStore {
     // is present (or none).
     const currencyRows = this.db
       .prepare(
-        `SELECT COALESCE(cost_currency, 'unknown') AS currency, ROUND(SUM(cost_amount) + SUM(cost_remainder_micros) / 1000000.0) AS amount
+        `SELECT COALESCE(cost_currency, 'unknown') AS currency, ROUND(SUM(cost_amount) + SUM(cost_remainder_micros) / 1000000.0) AS amount,
+                SUM(cost_amount) * 1000000 + SUM(cost_remainder_micros) AS exact_micros
          FROM usage_ledger WHERE user_id = ? AND recorded_at >= ? AND cost_amount IS NOT NULL
          GROUP BY COALESCE(cost_currency, 'unknown') ORDER BY currency`,
       )
-      .all(userId, sinceIso) as Array<{ currency: string; amount: number }>;
+      .all(userId, sinceIso) as Array<{ currency: string; amount: number; exact_micros: number | null }>;
     const unpriced = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM usage_ledger
@@ -183,6 +223,7 @@ export class UsageStore {
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
       costAmount: singleKnown ? singleKnown.amount : null,
+      exactCostMicros: singleKnown ? singleKnown.exact_micros : null,
       costByCurrency: currencyRows,
       unpricedCount: unpriced.n,
     };

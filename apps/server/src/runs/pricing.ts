@@ -19,8 +19,10 @@ export interface CachePricing {
 }
 
 export interface TokenCounts {
-  inputTokens: number;
-  outputTokens: number;
+  /** Absent/null = the provider frame did not carry the counter (unknown,
+   * not zero). computeCost only prices observed counters. */
+  inputTokens?: number | null;
+  outputTokens?: number | null;
   reasoningTokens?: number | null;
   cachedInputTokens?: number | null;
   cacheWriteInputTokens?: number | null;
@@ -57,9 +59,10 @@ export function computeCost(pricing: CachePricing | null | undefined, tokens: To
 
   const cachedReported = tokens.cachedInputTokens;
   const cacheWriteReported = tokens.cacheWriteInputTokens;
-  const cached = Math.min(cachedReported ?? 0, Math.max(0, tokens.inputTokens));
-  const cacheWrite = Math.min(cacheWriteReported ?? 0, Math.max(0, tokens.inputTokens - cached));
-  const plainInput = Math.max(0, tokens.inputTokens - cached - cacheWrite);
+  const inputTotal = Math.max(0, tokens.inputTokens ?? 0);
+  const cached = Math.min(cachedReported ?? 0, inputTotal);
+  const cacheWrite = Math.min(cacheWriteReported ?? 0, Math.max(0, inputTotal - cached));
+  const plainInput = Math.max(0, inputTotal - cached - cacheWrite);
 
   // A cache tier actually used requires a declared rate; without one the
   // billable amount is unknowable (0.9x/1.25x guesses are not accounting).
@@ -69,7 +72,7 @@ export function computeCost(pricing: CachePricing | null | undefined, tokens: To
   const writeRate = pricing.cacheWritePerMillion ?? inputPerMillion;
   const reasoningRate = pricing.reasoningPerMillion ?? outputPerMillion;
   // Reasoning tokens are part of output for most providers; avoid double-count.
-  const plainOutput = Math.max(0, tokens.outputTokens - (tokens.reasoningTokens ?? 0));
+  const plainOutput = Math.max(0, (tokens.outputTokens ?? 0) - (tokens.reasoningTokens ?? 0));
   const reasoning = tokens.reasoningTokens ?? 0;
 
   // Subunit fractions preserved until aggregation (no per-bucket rounding).

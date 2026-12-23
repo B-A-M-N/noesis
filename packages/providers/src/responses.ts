@@ -299,11 +299,13 @@ export class ResponsesAdapter extends BaseAdapter {
           out.push({
             kind: "usage",
             usage: {
-              inputTokens: usage.input_tokens ?? 0,
-              outputTokens: usage.output_tokens ?? 0,
+              // Absent frame counters stay undefined — a missing counter is
+              // not a measured zero and must not settle an incomplete bill.
+              ...(usage.input_tokens != null ? { inputTokens: usage.input_tokens } : {}),
+              ...(usage.output_tokens != null ? { outputTokens: usage.output_tokens } : {}),
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
-              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0
-                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens ?? 0) }
+              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0 && usage.input_tokens != null
+                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens) }
                 : {}),
             },
           });
@@ -321,11 +323,12 @@ export class ResponsesAdapter extends BaseAdapter {
           out.push({
             kind: "usage",
             usage: {
-              inputTokens: usage.input_tokens ?? 0,
-              outputTokens: usage.output_tokens ?? 0,
+              // Same completeness rule as response.completed (see above).
+              ...(usage.input_tokens != null ? { inputTokens: usage.input_tokens } : {}),
+              ...(usage.output_tokens != null ? { outputTokens: usage.output_tokens } : {}),
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens ?? null,
-              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0
-                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens ?? 0) }
+              ...(usage.input_tokens_details?.cached_tokens != null && usage.input_tokens_details.cached_tokens >= 0 && usage.input_tokens != null
+                ? { cachedInputTokens: Math.min(usage.input_tokens_details.cached_tokens, usage.input_tokens) }
                 : {}),
             },
           });

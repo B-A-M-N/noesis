@@ -105,45 +105,61 @@ export function registerSettingsRoutes(
       .get(userId) as
       | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null }
       | undefined;
-    const merge = (key: "spendCapDaily" | "spendCapWeekly" | "spendCapMonthly", column: string): number | null =>
-      body[key] === undefined ? existing?.[column as "spend_cap_daily_amount"] ?? null : body[key]?.amount ?? null;
-    const finalDaily = merge("spendCapDaily", "spend_cap_daily_amount");
-    const finalWeekly = merge("spendCapWeekly", "spend_cap_weekly_amount");
-    const finalMonthly = merge("spendCapMonthly", "spend_cap_monthly_amount");
-    const requestedCurrencies = (["spendCapDaily", "spendCapWeekly", "spendCapMonthly"] as const)
+    // Window-EXPLICIT merge (round-4 review P4): each window carries its
+    // own currency; a nested null amount is a CLEAR of that window only;
+    // a window omitted (undefined) is untouched. A requested currency can
+    // never relabel a window that this request did not set — the relabel
+    // defect let a weekly null EUR rename a daily 800 USD cap.
+    const windows = ["spendCapDaily", "spendCapWeekly", "spendCapMonthly"] as const;
+    const columns = {
+      spendCapDaily: "spend_cap_daily_amount",
+      spendCapWeekly: "spend_cap_weekly_amount",
+      spendCapMonthly: "spend_cap_monthly_amount",
+    } as const;
+    type WindowKey = (typeof windows)[number];
+    // Currency per window AFTER this request: requested currency wins,
+    // otherwise the window's currently stored amount implies the shared
+    // stored currency. Amount-only writes (currency omitted) keep the
+    // stored currency.
+    const requestedCurrencies = windows
       .filter((k) => body[k] !== undefined && body[k] !== null)
       .map((k) => body[k]!.currency);
     if (new Set(requestedCurrencies).size > 1) {
       reply.code(422);
       return { error: "All active spend caps must share one currency; refusing to mix currencies in one request" };
     }
-    const remainingCaps = [finalDaily, finalWeekly, finalMonthly].filter((v) => v != null);
-    // Final currency: a requested currency when caps remain; otherwise the
-    // stored one only while OTHER windows still hold caps; null when the
-    // last cap was cleared.
-    const finalCurrency =
-      requestedCurrencies[0] ?? (remainingCaps.length > 0 ? existing?.spend_cap_currency ?? null : null);
-    // The MERGED state must be single-currency: every surviving window was
-    // either just requested (its currency must equal the final one) or
-    // retained from before (same check against the stored currency).
+    const finalAmounts: Record<WindowKey, number | null> = {
+      spendCapDaily: 0, spendCapWeekly: 0, spendCapMonthly: 0,
+    } as Record<WindowKey, number | null>;
+    for (const k of windows) {
+      finalAmounts[k] = body[k] === undefined
+        ? existing?.[columns[k] as "spend_cap_daily_amount"] ?? null
+        : body[k]?.amount ?? null;
+    }
+    // Every window that WILL hold an amount must have exactly one currency.
+    const activeWindows = windows.filter((k) => finalAmounts[k] != null);
+    const windowCurrencies = windows
+      .filter((k) => finalAmounts[k] != null)
+      .map((k) => (body[k] !== undefined && body[k] !== null ? body[k]!.currency : existing?.spend_cap_currency ?? null));
+    const finalCurrency = windowCurrencies[0] ?? (activeWindows.length > 0 ? existing?.spend_cap_currency ?? null : null);
     const conflict =
-      (remainingCaps.length > 0 && finalCurrency == null) ||
-      (finalCurrency == null && requestedCurrencies.length > 0) ||
-      (finalCurrency != null && requestedCurrencies.some((c) => c !== finalCurrency)) ||
-      (finalCurrency != null &&
-        remainingCaps.length > requestedCurrencies.length &&
-        existing?.spend_cap_currency != null &&
-        existing.spend_cap_currency !== finalCurrency);
+      // active caps with no currency at all (unpriceable admission)
+      (activeWindows.length > 0 && finalCurrency == null) ||
+      // a window kept its stored amount but the stored currency was cleared
+      (activeWindows.length > requestedCurrencies.length &&
+        existing?.spend_cap_currency == null) ||
+      // a retained window's implied currency differs from the final one
+      windowCurrencies.some((c) => c !== finalCurrency);
     if (conflict) {
       reply.code(422);
       return { error: `All active spend caps must share one currency; refusing to mix with ${existing?.spend_cap_currency ?? "existing"} caps` };
     }
     fields.push("spend_cap_daily_amount = ?");
-    values.push(finalDaily);
+    values.push(finalAmounts.spendCapDaily);
     fields.push("spend_cap_weekly_amount = ?");
-    values.push(finalWeekly);
+    values.push(finalAmounts.spendCapWeekly);
     fields.push("spend_cap_monthly_amount = ?");
-    values.push(finalMonthly);
+    values.push(finalAmounts.spendCapMonthly);
     fields.push("spend_cap_currency = ?");
     values.push(finalCurrency);
     if (body.modelRouting !== undefined) {
@@ -216,6 +232,10 @@ export function registerSettingsRoutes(
     return {
       usage: repo.usage.sumUsage(userId, since),
       cache: repo.usage.cacheSummary(userId, since),
+      // Owner-visible unresolved liabilities (round-4 review P5): every
+      // outstanding hold that admission counts against. Resolution is an
+      // audited owner action; nothing here ever auto-clears them.
+      unresolvedLiabilities: repo.usage.unresolvedLiabilities(userId),
       byModel: repo.usage.breakdown(userId, since, "model_id"),
       byConnection: repo.usage.breakdown(userId, since, "connection_id"),
       spendCaps: settingsRow

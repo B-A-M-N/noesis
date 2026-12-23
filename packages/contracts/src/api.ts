@@ -237,6 +237,21 @@ export const ProviderPreset = z.object({
 
 export type ProviderPreset = z.infer<typeof ProviderPreset>;
 
+/** Shared pricing validation (round-4 review P4): negative, non-finite or
+ * non-numeric tier rates are rejected AT THE API — not just at runtime
+ * parse. Currency and priceVersion are mandatory; rate fields optional. */
+export const PricingSchema = z
+  .object({
+    inputPerMillion: z.number().finite().nonnegative().nullable().optional(),
+    outputPerMillion: z.number().finite().nonnegative().nullable().optional(),
+    reasoningPerMillion: z.number().finite().nonnegative().nullable().optional(),
+    cacheReadPerMillion: z.number().finite().nonnegative().nullable().optional(),
+    cacheWritePerMillion: z.number().finite().nonnegative().nullable().optional(),
+    currency: z.string().min(1).max(16),
+    priceVersion: z.string().min(1).max(64),
+  })
+  .strict();
+
 export const SaveModelCatalogRequest = z.object({
   modelIds: z.array(z.string().min(1).max(200)).max(500),
   defaultModelId: z.string().min(1).max(200).nullable().optional(),
@@ -252,7 +267,7 @@ export const SaveModelCatalogRequest = z.object({
         vision: z.boolean().nullable().optional(),
         tools: z.boolean().nullable().optional(),
         structuredOutput: z.boolean().nullable().optional(),
-        pricing: z.record(z.string(), z.unknown()).nullable().optional(),
+        pricing: PricingSchema.nullable().optional(),
         imageCapabilities: z
           .object({
             input: z.boolean().optional(),

@@ -10,12 +10,22 @@ export interface LeaseToken {
 }
 
 export interface AttemptUsage {
-  inputTokens: number;
-  outputTokens: number;
+  /** Absent/undefined = the provider frame did not carry the counter.
+   * A measured zero is 0; the two are never interchangeable at settlement. */
+  inputTokens?: number | null;
+  outputTokens?: number | null;
   reasoningTokens?: number | null;
   cachedInputTokens?: number | null;
   cacheWriteInputTokens?: number | null;
   cost?: { amount: number; currency: string; priceVersion: string } | null;
+}
+
+/** A receipt is COMPLETE only when every billed counter (input and output)
+ * is actually present and non-negative. A partial receipt is settled only
+ * for the observed portion; the unresolved remainder stays a hold. */
+export function usageComplete(usage: AttemptUsage | null | undefined): boolean {
+  return !!usage && typeof usage.inputTokens === "number" && usage.inputTokens >= 0
+    && typeof usage.outputTokens === "number" && usage.outputTokens >= 0;
 }
 
 export interface PendingToolCall {
@@ -609,7 +619,12 @@ export function settleAttemptReceipt(
     // back to the current catalog row. No pricing → 'unknown' (never invent).
     let costRemainderMicros = 0;
     let effectiveCost = params.usage?.cost ?? null;
-    if (!effectiveCost && params.usage) {
+    // Shared completeness rule (round-4 review P1): absent input/output
+    // counters are UNKNOWN, not zero. Only a complete receipt settles the
+    // full bill; a partial one records its observed portion and leaves the
+    // reserved hold in place for the unresolved remainder.
+    const complete = usageComplete(params.usage);
+    if (!effectiveCost && params.usage && complete) {
       // RESERVED SNAPSHOT (round-3 P0 §2): the exact pricing JSON the cap
       // admitted at reservation. A rate change between reservation and
       // settlement prices the receipt from the snapshot — the amount charged
@@ -631,7 +646,7 @@ export function settleAttemptReceipt(
       costRemainderMicros = computed?.remainderMicros ?? 0;
       if (computed) effectiveCost = { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion };
     }
-    const costStatus = effectiveCost ? "reported" : "unknown";
+    const costStatus = effectiveCost ? "reported" : !params.usage ? "unknown" : complete ? "unknown" : "partial";
     db.prepare(
       `UPDATE attempts
        SET state = 'received', received_at = ?, usage_json = ?, finish_reason = ?, outcome_unknown = 0, cost_status = ?
@@ -649,14 +664,15 @@ export function settleAttemptReceipt(
     // row — the real charge lands in recordUsage below. Without usage the
     // hold stays OPEN with the reserved amounts; deleting the run/chat can
     // never erase it (unique attempt_id keeps reconciliation single).
-    if (params.usage) {
+    if (params.usage && complete) {
       // Money reconciliation (round-3 P0 §2): the settled charge replaces
-      // the hold ONCE. With reported cost the real charge lands in
-      // recordUsage below and the hold releases to zero reserve. Without
-      // provider-reported cost the reserved price snapshot (already
-      // admitted against the cap) becomes the settled amount — a rate
-      // change mid-flight can never convert a 17-unit settlement into 1,700.
-      // Unpriced holds keep their reserved amounts as an explicit liability.
+      // the hold ONCE — but ONLY for a COMPLETE receipt. With reported cost
+      // the real charge lands in recordUsage below and the hold releases to
+      // zero reserve. Without provider-reported cost the reserved price
+      // snapshot (already admitted against the cap) becomes the settled
+      // amount — a rate change mid-flight can never convert a 17-unit
+      // settlement into 1,700. Unpriced holds keep their reserved amounts
+      // as an explicit liability.
       const wasHold = db
         .prepare("SELECT reserved_cost_amount, reserved_cost_currency, reserved_price_version, reserved_total_tokens FROM usage_ledger WHERE attempt_id = ? AND state IN ('hold','uncertain')")
         .get(params.attemptId) as
@@ -683,15 +699,22 @@ export function settleAttemptReceipt(
         );
       }
     } else {
+      // No usage at all, or a PARTIAL receipt: the hold stays open with its
+      // reserved money AND token counts (token exposure is independent of
+      // money and is never released by an incomplete bill).
+      const holdReason = params.usage ? 'usage-partial-at-settlement' : 'usage-missing-at-settlement';
       db.prepare(
-        `UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = 'usage-missing-at-settlement',
+        `UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = ?,
            reserved_total_tokens = MAX(COALESCE(reserved_total_tokens, 0),
              (SELECT COALESCE(reserved_input_tokens + reserved_output_tokens, 0) FROM attempts WHERE id = ?))
          WHERE attempt_id = ?`,
-      ).run(params.attemptId, params.attemptId);
+      ).run(holdReason, params.attemptId, params.attemptId);
     }
 
     if (params.usage) {
+      // Observed counters only: absent = 0 for the RECORDED portion (the
+      // ledger row must reflect what was actually seen; the unresolved
+      // remainder lives in the retained hold above, not in this row).
       const inputTokens = params.usage.inputTokens ?? 0;
       const outputTokens = params.usage.outputTokens ?? 0;
       const reasoningTokens = params.usage.reasoningTokens ?? 0;

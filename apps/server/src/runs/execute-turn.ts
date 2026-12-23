@@ -520,7 +520,9 @@ export async function executeClaimedRun(
     }
 
     const roundReq: DispatchRequest = {
-      messages: convo,
+      // Internal correlation IDs stop here: providers never see messageId
+      // (contracts comment obligation, round-4 review P2).
+      messages: convo.map(({ messageId: _internal, ...rest }) => rest),
       tools: turnTools.tools,
       model: modelId,
       effortSelection,
@@ -566,10 +568,16 @@ export async function executeClaimedRun(
     }
 
     if (round.usage) {
+      // Absent counters accumulate as absent (unknown), never as zero —
+      // the run total is complete only if every round's receipt was.
       totalUsage = totalUsage
         ? {
-            inputTokens: totalUsage.inputTokens + round.usage.inputTokens,
-            outputTokens: totalUsage.outputTokens + round.usage.outputTokens,
+            ...(round.usage.inputTokens != null || totalUsage.inputTokens != null
+              ? { inputTokens: (totalUsage.inputTokens ?? 0) + (round.usage.inputTokens ?? 0) }
+              : {}),
+            ...(round.usage.outputTokens != null || totalUsage.outputTokens != null
+              ? { outputTokens: (totalUsage.outputTokens ?? 0) + (round.usage.outputTokens ?? 0) }
+              : {}),
             reasoningTokens: (totalUsage.reasoningTokens ?? 0) + (round.usage.reasoningTokens ?? 0),
             cachedInputTokens: (totalUsage.cachedInputTokens ?? 0) + (round.usage.cachedInputTokens ?? 0),
             cost: round.usage.cost ?? totalUsage.cost ?? null,

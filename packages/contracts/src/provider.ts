@@ -26,6 +26,9 @@ export const PortableMessage = z.object({
   role: z.enum(["system", "user", "assistant", "tool"]),
   parts: z.array(ContentPart),
   createdAt: ISO.optional(),
+  /** INTERNAL correlation only (tool-pair reconstruction). Never serialized
+   * to a provider: adapters must strip it at the boundary. */
+  messageId: z.string().optional(),
 });
 export type PortableMessage = z.infer<typeof PortableMessage>;
 
@@ -64,8 +67,10 @@ export const StreamChunk = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("usage"),
     usage: z.object({
-      inputTokens: z.number().int(),
-      outputTokens: z.number().int(),
+      /** Absent = the provider frame did not carry the counter. Never a
+       * measured zero: completeness is judged downstream at settlement. */
+      inputTokens: z.number().int().nonnegative().nullable().optional(),
+      outputTokens: z.number().int().nonnegative().nullable().optional(),
       reasoningTokens: z.number().int().nullable().optional(),
       /** Prefix tokens served from the provider cache (billed at cache-read rate). */
       cachedInputTokens: z.number().int().nonnegative().optional(),

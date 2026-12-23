@@ -286,7 +286,7 @@ export class RunStore {
     finalContent?: string;
     messageStatus?: string;
     settingsPatch?: Record<string, unknown>;
-    usage?: { inputTokens: number; outputTokens: number; reasoningTokens?: number | null } | null;
+    usage?: { inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null } | null;
     terminalPayload?: Record<string, unknown>;
     onAuthorized?: () => void;
   }): { ok: true; seq: number | null } | { ok: false; reason: "not_found" | "already_terminal" | "lease_lost" | "lease_expired" | "aborted" } {

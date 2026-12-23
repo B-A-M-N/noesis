@@ -226,14 +226,14 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
     }
     omitted.push(...budgetOmitted.reverse());
     for (const m of kept) {
-      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }] });
+      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }], messageId: m.messageId });
       includedMessageIds.push(m.messageId);
       used += estimateTokens(m.content);
     }
   } else {
     // Unknown window: include everything; the report labels the estimate.
     for (const m of history) {
-      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }] });
+      messages.push({ role: m.role, parts: [{ kind: "text", text: m.content }], messageId: m.messageId });
       includedMessageIds.push(m.messageId);
       used += estimateTokens(m.content);
     }
