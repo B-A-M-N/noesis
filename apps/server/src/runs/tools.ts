@@ -564,6 +564,7 @@ export async function executeExternalToolCall(params: {
       });
       return { callId: params.callId, ok: false, content: errMsg, isError: true };
     }
+    const generation = cache.generation(entry.serverId);
     const value = await cache.dedupe(params.userId, entry.serverId, entry.toolName, argsKey, async () => {
       // Miss path: actual I/O under the live per-call authorization inside
       // callTool (kept unchanged immediately before the SDK effect).
@@ -585,8 +586,8 @@ export async function executeExternalToolCall(params: {
     });
     // Revalidate AGAIN after the shared await — a grant revoked while this
     // caller waited must not receive the result.
-    if (!params.mcp.wouldAuthorizeCall(invocationCtx)) {
-      const errMsg = `Tool "${entry.toolName}" authorization was revoked before result delivery`;
+    if (generation !== cache.generation(entry.serverId) || params.signal.aborted || !params.mcp.wouldAuthorizeCall(invocationCtx)) {
+      const errMsg = `Tool "${entry.toolName}" result discarded after cancellation, configuration or authorization change`;
       repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
         callId: params.callId,
         ok: false,
@@ -606,8 +607,7 @@ export async function executeExternalToolCall(params: {
       });
       return { callId: params.callId, ok: false, content: value.content, isError: true };
     }
-    // cached flag: TRUE for a served-from-store hit or a dedupe waiter; a
-    // shared leader keeps cached=false — it did the real I/O.
+    // Only a stored result counts as a cache hit.
     const wasCached = value.fromCache;
     // One formatter for every path (round-3 P1): truncation/pagination
     // metadata survives the cache exactly as the direct path formats it.
@@ -651,13 +651,6 @@ export async function executeExternalToolCall(params: {
     runId: params.runId ?? null,
     userId: params.userId ?? null,
   }, params.signal);
-  if (readOnly && cache && params.userId && result.ok) {
-    cache.set(params.userId, entry.serverId, entry.toolName, argsKey, {
-      content: result.content,
-      structuredContent: result.structuredContent ?? null,
-      isError: false,
-    });
-  }
   repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
     callId: params.callId,
     ok: result.ok,

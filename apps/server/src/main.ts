@@ -118,6 +118,11 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     toolResultCache.invalidateServer(config.id);
     baseRegisterConfig(config);
   };
+  const baseUnregisterConfig = mcp.unregisterConfig.bind(mcp);
+  mcp.unregisterConfig = (id) => {
+    toolResultCache.invalidateServer(id);
+    baseUnregisterConfig(id);
+  };
   // Compulsory per-invocation authorization (§D): one positive CURRENT grant
   // for this exact call, checked immediately before the SDK effect — after
   // queue wait and connection setup. Manually invoked operators pass their

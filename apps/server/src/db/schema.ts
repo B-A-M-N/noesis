@@ -1176,13 +1176,14 @@ export const MIGRATIONS: Migration[] = [
           ledgerCols.includes("input_tokens") ? "input_tokens"
             : ledgerCols.includes("tokens") ? "COALESCE(tokens, 0) AS input_tokens" : "0 AS input_tokens",
           col("output_tokens", "0"), col("reasoning_tokens", "0"),
-          coalesce("cached_input_tokens", "0", "cached_input_tokens"),
-          coalesce("cache_write_input_tokens", "0", "cache_write_input_tokens"),
+          // Old schemas defaulted both to zero even without provider telemetry.
+          col("cached_input_tokens", "NULL"),
+          col("cache_write_input_tokens", "NULL"),
           col("cost_amount", "NULL"), col("cost_currency", "NULL"), col("price_version", "NULL"),
           ledgerCols.includes("recorded_at") ? "recorded_at"
             : ledgerCols.includes("created_at") ? "COALESCE(created_at, '') AS recorded_at" : "'' AS recorded_at",
           col("attempt_id", "NULL"),
-          coalesce("state", "'hold'", "state"),
+          coalesce("state", ledgerCols.includes("attempt_id") ? "CASE WHEN attempt_id IS NULL THEN 'settled' ELSE 'hold' END" : "'settled'", "state"),
           col("reserved_total_tokens", "NULL"), col("settled_total_tokens", "NULL"),
           col("resolved_at", "NULL"), col("reason", "NULL"),
         ].join(", ");
@@ -1190,11 +1191,20 @@ export const MIGRATIONS: Migration[] = [
           cached_input_tokens, cache_write_input_tokens, cost_amount, cost_currency, price_version, recorded_at,
           attempt_id, state, reserved_total_tokens, settled_total_tokens, resolved_at, reason)
           SELECT ${copyCols} FROM usage_ledger`);
+        db.exec("UPDATE usage_ledger_new SET cached_input_tokens=NULL, cache_write_input_tokens=NULL WHERE cached_input_tokens=0 AND cache_write_input_tokens=0");
         db.exec("DROP TABLE usage_ledger");
         db.exec("ALTER TABLE usage_ledger_new RENAME TO usage_ledger");
         db.exec("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_ledger(user_id, recorded_at)");
         db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_attempt ON usage_ledger(attempt_id)");
       }
+    },
+  },
+  {
+    version: 28,
+    up: (db) => {
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN cost_remainder_micros INTEGER NOT NULL DEFAULT 0");
+      // Charges and historical usage records have no reservation identity.
+      db.exec("UPDATE usage_ledger SET state='settled' WHERE attempt_id IS NULL AND state='hold' AND reserved_total_tokens IS NULL AND reserved_cost_amount IS NULL");
     },
   },
 ];

@@ -12,8 +12,9 @@ export class UsageStore {
     inputTokens: number;
     outputTokens: number;
     reasoningTokens: number;
-    cachedInputTokens?: number;
-    cacheWriteInputTokens?: number;
+    cachedInputTokens?: number | null;
+    cacheWriteInputTokens?: number | null;
+    costRemainderMicros?: number;
     costAmount: number | null;
     costCurrency: string | null;
     priceVersion: string | null;
@@ -27,8 +28,8 @@ export class UsageStore {
     const telemetry = input.cacheTelemetryPresent ?? (input.cachedInputTokens != null || input.cacheWriteInputTokens != null);
     this.db.prepare(
       `INSERT INTO usage_ledger (id, user_id, run_id, connection_id, model_id, input_tokens, output_tokens, reasoning_tokens,
-        cached_input_tokens, cache_write_input_tokens, cost_amount, cost_currency, price_version, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        cached_input_tokens, cache_write_input_tokens, cost_amount, cost_currency, price_version, recorded_at, state, cost_remainder_micros)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?)`,
     ).run(
       newId("use"),
       input.userId,
@@ -41,12 +42,13 @@ export class UsageStore {
       // Telemetry distinction (round-3 P1): a frame that carried counters
       // persists its measured values (zero included); a frame without them
       // persists NULL so coverage math never counts silence as a zero tier.
-      telemetry ? input.cachedInputTokens ?? 0 : null,
-      telemetry ? input.cacheWriteInputTokens ?? 0 : null,
+      telemetry ? input.cachedInputTokens ?? null : null,
+      telemetry ? input.cacheWriteInputTokens ?? null : null,
       input.costAmount,
       input.costCurrency,
       input.priceVersion,
       new Date().toISOString(),
+      input.costRemainderMicros ?? 0,
     );
   }
 
@@ -84,19 +86,19 @@ export class UsageStore {
     const coverage = this.db
       .prepare(
         `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens ELSE 0 END),0) AS measured_input,
                 SUM(CASE WHEN cached_input_tokens IS NOT NULL OR cache_write_input_tokens IS NOT NULL THEN 1 ELSE 0 END) AS with_telemetry
-         FROM usage_ledger WHERE user_id = ? AND recorded_at >= ?`,
+         FROM usage_ledger WHERE user_id = ? AND recorded_at >= ? AND attempt_id IS NULL`,
       )
-      .get(userId, sinceIso) as { total: number; with_telemetry: number | null };
-    const cacheAware = row.input_tokens > 0;
+      .get(userId, sinceIso) as { total: number; measured_input: number; with_telemetry: number | null };
     return {
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
       cachedInputTokens: row.cached_input_tokens,
       cacheWriteInputTokens: row.cache_write_input_tokens,
       reasoningTokens: row.reasoning_tokens,
-      cacheHitPercent: cacheAware && row.input_tokens > 0
-        ? Math.round((row.cached_input_tokens / row.input_tokens) * 100)
+      cacheHitPercent: coverage.measured_input > 0
+        ? Math.round((row.cached_input_tokens / coverage.measured_input) * 100)
         : null,
       telemetryCoverage: { withTelemetry: coverage.with_telemetry ?? 0, total: coverage.total },
     };
@@ -117,9 +119,9 @@ export class UsageStore {
         `SELECT ${col} AS key, COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
-                SUM(cost_amount) AS cost_amount, COALESCE(MAX(cost_currency), '') AS cost_currency
+                ROUND(SUM(cost_amount) + SUM(cost_remainder_micros) / 1000000.0) AS cost_amount, COALESCE(cost_currency, '') AS cost_currency
          FROM usage_ledger WHERE user_id = ? AND recorded_at >= ?
-         GROUP BY ${col} ORDER BY cost_amount DESC`,
+         AND attempt_id IS NULL GROUP BY ${col}, cost_currency ORDER BY cost_amount DESC`,
       )
       .all(userId, sinceIso) as Array<{
         key: string | null;
@@ -160,7 +162,7 @@ export class UsageStore {
     // is present (or none).
     const currencyRows = this.db
       .prepare(
-        `SELECT COALESCE(cost_currency, 'unknown') AS currency, SUM(cost_amount) AS amount
+        `SELECT COALESCE(cost_currency, 'unknown') AS currency, ROUND(SUM(cost_amount) + SUM(cost_remainder_micros) / 1000000.0) AS amount
          FROM usage_ledger WHERE user_id = ? AND recorded_at >= ? AND cost_amount IS NOT NULL
          GROUP BY COALESCE(cost_currency, 'unknown') ORDER BY currency`,
       )

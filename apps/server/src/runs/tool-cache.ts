@@ -44,7 +44,7 @@ export function canonicalArgsKey(args: unknown): string {
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const k of Object.keys(value as Record<string, unknown>).sort()) {
       out[k] = sortKeysDeep((value as Record<string, unknown>)[k]);
     }
@@ -65,6 +65,11 @@ export class ToolResultCache {
   private readonly inflight = new Map<string, Promise<DedupeResult>>();
   /** Per-server configuration epoch; bumped by invalidateServer. */
   private readonly epochs = new Map<string, number>();
+  private revision = 0;
+
+  generation(serverId: string): string {
+    return String(this.revision) + ":" + String(this.epochs.get(serverId) ?? 0);
+  }
 
   constructor(options: ToolResultCacheOptions = {}) {
     this.ttlMs = options.ttlMs ?? 5 * 60_000;
@@ -124,12 +129,12 @@ export class ToolResultCache {
     if (hit) return Promise.resolve({ ...hit, fromCache: true });
     const k = this.key(userId, serverId, toolName, argsKey);
     const existing = this.inflight.get(k);
-    if (existing) return existing.then((v) => ({ ...v, fromCache: true }));
-    const epoch = this.epochs.get(serverId) ?? 0;
+    if (existing) return existing;
+    const epoch = this.generation(serverId);
     const p: Promise<DedupeResult> = run()
       .then((v) => {
         // Only a completion under the CURRENT epoch may populate the store.
-        if ((this.epochs.get(serverId) ?? 0) === epoch) {
+        if (this.generation(serverId) === epoch) {
           this.set(userId, serverId, toolName, argsKey, v, nowMs);
         }
         return { ...v, cachedAtMs: nowMs ?? Date.now(), fromCache: false };
@@ -160,6 +165,7 @@ export class ToolResultCache {
   clear(): void {
     this.entries.clear();
     this.inflight.clear();
+    this.revision++;
     this.epochs.clear();
   }
 }
