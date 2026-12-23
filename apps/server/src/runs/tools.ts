@@ -445,30 +445,89 @@ export async function executeExternalToolCall(params: {
   }
 
   // 6. Execute MCP tool call. Read-only hinted tools may be served from the
-  // result cache — authorization was rechecked in step 4 for THIS call and
-  // the cache is user-scoped, so a hit never crosses an approval boundary.
+  // result cache ONLY when the exact same invocation is fully authorized
+  // RIGHT NOW — the step-4 enabled/approval check is necessary but NOT
+  // sufficient: the cache probe re-runs the manager's full current-grant
+  // verification (accepted grant identity, run state, scope, ceiling) via
+  // wouldAuthorizeCall() before serving cached bytes. Identical concurrent
+  // reads deduplicate through cache.dedupe(); EVERY waiter re-runs the
+  // probe before delivery, so a grant revoked mid-flight stops all of them.
   const startedAt = Date.now();
   const argsKey = canonicalArgsKey(parsed.value);
   const serverDescriptor = params.mcp.approvedTools(entry.serverId).find((t) => t.name === entry.toolName);
   const readOnly = isReadOnlyHint(serverDescriptor?.annotations);
   const cache = params.toolCache;
-  if (readOnly && cache && params.userId) {
-    const cached = cache.get(params.userId, entry.serverId, entry.toolName, argsKey);
-    if (cached) {
+  const invocationCtx = {
+    serverId: entry.serverId,
+    toolName: entry.toolName,
+    origin: (params.origin ?? "model") as "model" | "manual" | "child" | "structured",
+    runId: params.runId ?? null,
+    userId: params.userId ?? null,
+  };
+  const cacheable = Boolean(readOnly && cache && params.userId && params.mcp.wouldAuthorizeCall(invocationCtx));
+  if (cacheable && cache && params.userId) {
+    // Per-waiter revalidation BEFORE delivery: every caller (leader and
+    // dedupe waiters) must still be fully authorized at the moment the
+    // result crosses back to the model round. The probe runs again here,
+    // after the (possibly shared) await resolves.
+    const authorizedNow = params.mcp.wouldAuthorizeCall(invocationCtx);
+    if (!authorizedNow) {
+      const errMsg = `Tool "${entry.toolName}" authorization was revoked before execution`;
       repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
         callId: params.callId,
-        ok: true,
-        durationMs: 0,
-        resultDigest: sha256(cached.content).slice(0, 16),
-        error: null,
-        cached: true,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        resultDigest: null,
+        error: errMsg,
       });
-      const cachedStructured =
-        cached.structuredContent != null && typeof cached.structuredContent === "object" && !Array.isArray(cached.structuredContent)
-          ? (cached.structuredContent as Record<string, unknown>)
-          : undefined;
-      return { callId: params.callId, ok: true, content: cached.content, rawText: cached.content, isError: false, structuredContent: cachedStructured };
+      return { callId: params.callId, ok: false, content: errMsg, isError: true };
     }
+    const value = await cache.dedupe(params.userId, entry.serverId, entry.toolName, argsKey, async () => {
+      // Miss path: actual I/O under the live per-call authorization inside
+      // callTool (kept unchanged immediately before the SDK effect).
+      const res = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, {
+        origin: params.origin ?? "model",
+        runId: params.runId ?? null,
+        userId: params.userId ?? null,
+      }, params.signal);
+      return { content: res.ok ? res.content : (res.error ?? res.content), structuredContent: res.structuredContent ?? null, isError: !res.ok };
+    });
+    // Revalidate AGAIN after the shared await — a grant revoked while this
+    // caller waited must not receive the result.
+    if (!params.mcp.wouldAuthorizeCall(invocationCtx)) {
+      const errMsg = `Tool "${entry.toolName}" authorization was revoked before result delivery`;
+      repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
+        callId: params.callId,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        resultDigest: null,
+        error: errMsg,
+      });
+      return { callId: params.callId, ok: false, content: errMsg, isError: true };
+    }
+    if (value.isError) {
+      repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
+        callId: params.callId,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        resultDigest: null,
+        error: value.content,
+      });
+      return { callId: params.callId, ok: false, content: value.content, isError: true };
+    }
+    repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
+      callId: params.callId,
+      ok: true,
+      durationMs: Date.now() - startedAt,
+      resultDigest: sha256(value.content).slice(0, 16),
+      error: null,
+      cached: cache.get(params.userId, entry.serverId, entry.toolName, argsKey) != null,
+    });
+    const cachedStructured =
+      value.structuredContent != null && typeof value.structuredContent === "object" && !Array.isArray(value.structuredContent)
+        ? (value.structuredContent as Record<string, unknown>)
+        : undefined;
+    return { callId: params.callId, ok: true, content: value.content, rawText: value.content, isError: false, structuredContent: cachedStructured };
   }
   repo.runs.appendEventAuto(params.rootRunId, "tool.started", {
     callId: params.callId,

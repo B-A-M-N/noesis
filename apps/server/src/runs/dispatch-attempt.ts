@@ -180,8 +180,10 @@ export function reserveModelAttempt(
     if (!rootRunId) return { ok: false, reason: "not_found", message: "Run not found" };
 
     const execRun = db
-      .prepare("SELECT id, state, consumed_json FROM runs WHERE id = ?")
-      .get(params.executingRunId) as { id: string; state: string; consumed_json: string } | undefined;
+      .prepare("SELECT id, state, consumed_json, connection_id, model_id FROM runs WHERE id = ?")
+      .get(params.executingRunId) as
+      | { id: string; state: string; consumed_json: string; connection_id: string | null; model_id: string | null }
+      | undefined;
     const rootRun = db
       .prepare(
         "SELECT id, state, budget_json, consumed_json, lease_owner, fencing_generation, started_at FROM runs WHERE id = ?",
@@ -368,25 +370,59 @@ export function reserveModelAttempt(
         ["weekly", spendRow?.spend_cap_weekly_amount ?? null, "UTC week"],
         ["monthly", spendRow?.spend_cap_monthly_amount ?? null, "UTC month"],
       ];
-      const active = caps.filter(([, cap]) => cap != null && cap > 0) as Array<[string, number, string]>;
-      if (active.length > 0 && spendRow?.spend_cap_currency) {
+      // A cap is active whenever the amount is non-null — including 0, which
+      // means "no spend allowed in this window". Currency gates nothing: a
+      // cap without a currency still enforces against rows in ANY currency
+      // (fail-closed), while a currency set restricts the check to rows in
+      // that currency. Clearing another window can no longer disable a
+      // surviving cap.
+      const active = caps.filter(([, cap]) => cap != null) as Array<[string, number, string]>;
+      if (active.length > 0) {
         const now = new Date(nowMs);
+        // In-flight holds count toward every window (they survive chat/run
+        // deletion); the projection uses the accepted model's pricing below.
+        const inFlightAll = db
+          .prepare(
+            `SELECT COALESCE(SUM(reserved_total_tokens), 0) AS n FROM usage_ledger
+             WHERE state = 'hold' AND user_id = ?`,
+          )
+          .get(ownerRow.id) as { n: number };
         for (const [label, cap] of active) {
           const start = new Date(now);
           start.setUTCHours(0, 0, 0, 0);
           if (label === "weekly") start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 6) % 7)); // Monday
           if (label === "monthly") start.setUTCDate(1);
+          const currency = spendRow?.spend_cap_currency;
           const settledCost = db
             .prepare(
               `SELECT COALESCE(SUM(cost_amount), 0) AS n FROM usage_ledger
-               WHERE user_id = ? AND recorded_at >= ? AND cost_currency = ?`,
+               WHERE user_id = ? AND recorded_at >= ? AND (? IS NULL OR cost_currency = ?)`,
             )
-            .get(ownerRow.id, start.toISOString(), spendRow.spend_cap_currency) as { n: number };
-          if (settledCost.n >= cap) {
+            .get(ownerRow.id, start.toISOString(), currency ?? null, currency ?? null) as { n: number };
+          // Conservative projection: assume NO cache discount and full-price
+          // output for the reserved estimate, so a cap can never be exceeded
+          // by a combination of in-flight attempts plus this dispatch.
+          const modelPricing = execRun?.connection_id && execRun?.model_id
+            ? parsePricing((db.prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+                .get(execRun.connection_id, execRun.model_id) as { pricing_json: string | null } | undefined)?.pricing_json)
+            : null;
+          const projectedThis = modelPricing
+            ? computeCost(modelPricing, {
+                inputTokens: estIn,
+                outputTokens: allowedOutput,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+              })?.amount ?? 0
+            : 0;
+          const currencyLabel = currency ?? "any";
+          if (settledCost.n + inFlightAll.n + projectedThis > cap) {
             return {
               ok: false,
               reason: "spend_cap_exceeded",
-              message: `Owner ${label} spend cap reached (${settledCost.n} of ${cap} ${spendRow.spend_cap_currency} since ${start.toISOString()})`,
+              message:
+                modelPricing == null
+                  ? `Owner ${label} spend cap active (${cap} ${currencyLabel}) and the destination model has no usable pricing; a conservative projection is impossible, so dispatch is blocked`
+                  : `Owner ${label} spend cap reached (${settledCost.n} settled + ${inFlightAll.n} reserved + ${projectedThis} projected of ${cap} ${currencyLabel} since ${start.toISOString()})`,
             };
           }
         }
@@ -534,10 +570,10 @@ export function settleAttemptReceipt(
     // Cost priority: provider-reported cost wins; otherwise compute from the
     // model's stored pricing + token counts. No pricing → 'unknown' (never invent).
     let effectiveCost = params.usage?.cost ?? null;
-    if (!effectiveCost && params.usage && params.modelId) {
+    if (!effectiveCost && params.usage && params.connectionId && params.modelId) {
       const modelRow = db
-        .prepare("SELECT pricing_json FROM models WHERE id = ?")
-        .get(params.modelId) as { pricing_json: string | null } | undefined;
+        .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+        .get(params.connectionId, params.modelId) as { pricing_json: string | null } | undefined;
       const computed = computeCost(parsePricing(modelRow?.pricing_json), params.usage);
       if (computed) effectiveCost = { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion };
     }

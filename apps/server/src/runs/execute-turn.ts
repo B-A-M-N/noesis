@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
 import type { ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
@@ -527,9 +528,10 @@ export async function executeClaimedRun(
       maxOutputTokens: effectiveMaxOutputTokens,
       temperature: frozen.temperature ?? undefined,
       topP: frozen.topP ?? undefined,
-      // Stable cache-shard hint: one conversation (plus run, so separate runs
-      // over the same chat do not collide) routes to one provider cache shard.
-      promptCacheKey: `chat-${run.chat_id}-run-${run.id}`,
+      // Keep the routing hint stable across follow-ups without sending internal IDs.
+      promptCacheKey: createHash("sha256")
+        .update(JSON.stringify(["noesis-v1", userId, connectionId, modelId, run.chat_id ?? run.id]))
+        .digest("hex"),
     };
 
     // NO pre-loop historic-revocation veto (§review round 3 item 2): the

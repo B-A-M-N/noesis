@@ -1,4 +1,10 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildServer } from "../../apps/server/src/main.js";
+import { settleAttemptReceipt } from "../../apps/server/src/runs/dispatch-attempt.js";
 import { ChatCompletionsAdapter } from "../../packages/providers/src/chat-completions.js";
 import { ResponsesAdapter } from "../../packages/providers/src/responses.js";
 import { AnthropicMessagesAdapter } from "../../packages/providers/src/anthropic-messages.js";
@@ -108,10 +114,12 @@ describe("cache token accounting across adapters", () => {
       apiKey: "k",
       fetchImpl: async () =>
         sseResponse([
+          // Anthropic semantics: input_tokens EXCLUDES cache reads/writes.
+          // 512 plain + 3072 read + 512 write = 4096 inclusive total.
           JSON.stringify({
             type: "message_start",
             message: {
-              usage: { input_tokens: 4096, output_tokens: 1, cache_read_input_tokens: 3072, cache_creation_input_tokens: 512 },
+              usage: { input_tokens: 512, output_tokens: 1, cache_read_input_tokens: 3072, cache_creation_input_tokens: 512 },
             },
           }),
           JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 512 } }),
@@ -121,7 +129,7 @@ describe("cache token accounting across adapters", () => {
     const chunks = await collect(await adapter.stream(makeRequest(), new AbortController().signal));
     const usage = chunks.find((c) => c.kind === "usage");
     if (usage?.kind === "usage") {
-      expect(usage.usage.inputTokens).toBe(4096);
+      expect(usage.usage.inputTokens).toBe(4096); // inclusive: 512 + 3072 + 512
       expect(usage.usage.cachedInputTokens).toBe(3072);
       expect(usage.usage.cacheWriteInputTokens).toBe(512);
     } else {
@@ -129,9 +137,31 @@ describe("cache token accounting across adapters", () => {
     }
   });
 
-  it("computeCost prices cached input at the read rate and counts savings", () => {
+  it("Anthropic absent cache fields stay absent; reported zeros stay zero", async () => {
+    const adapter = new AnthropicMessagesAdapter({
+      baseUrl: "http://localhost:0",
+      apiKey: "k",
+      fetchImpl: async () =>
+        sseResponse([
+          JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 100, output_tokens: 1 } } }),
+          JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+          JSON.stringify({ type: "message_stop" }),
+        ]),
+    } as never);
+    const chunks = await collect(await adapter.stream(makeRequest(), new AbortController().signal));
+    const usage = chunks.find((c) => c.kind === "usage");
+    if (usage?.kind === "usage") {
+      expect(usage.usage.inputTokens).toBe(100);
+      expect(usage.usage.cachedInputTokens).toBeUndefined();
+      expect(usage.usage.cacheWriteInputTokens).toBeUndefined();
+    } else {
+      expect.unreachable("usage chunk missing");
+    }
+  });
+
+  it("computeCost prices cached input at the declared read rate and counts savings", () => {
     const pricing = parsePricing(
-      JSON.stringify({ inputPerMillion: 3_000_000, outputPerMillion: 15_000_000, currency: "USD", priceVersion: "v1" }),
+      JSON.stringify({ inputPerMillion: 3_000_000, outputPerMillion: 15_000_000, cacheReadPerMillion: 300_000, cacheWritePerMillion: 3_750_000, currency: "USD", priceVersion: "v1" }),
     );
     expect(pricing).not.toBeNull();
     // 4096 input, 3072 cached → plain 1024 at full price + 3072 at 10%.
@@ -144,26 +174,95 @@ describe("cache token accounting across adapters", () => {
     expect(cost.cachedSavingsInputTokens).toBe(2765);
   });
 
-  it("computeCost prices Anthropic cache writes at the write rate", () => {
+  it("computeCost prices Anthropic cache writes at the declared write rate", () => {
     const pricing = parsePricing(
-      JSON.stringify({ inputPerMillion: 3_000_000, outputPerMillion: 15_000_000, currency: "USD", priceVersion: "v1" }),
+      JSON.stringify({ inputPerMillion: 3_000_000, outputPerMillion: 15_000_000, cacheReadPerMillion: 300_000, cacheWritePerMillion: 3_750_000, currency: "USD", priceVersion: "v1" }),
     );
     // 4096 input = 3072 read + 512 write + 512 plain.
     const cost = computeCost(pricing, { inputTokens: 4096, outputTokens: 0, cachedInputTokens: 3072, cacheWriteInputTokens: 512 });
     if (!cost) return expect(cost).not.toBeNull();
-    const expected =
-      Math.round(
-        (512 / 1e6) * 3_000_000 + // plain 512
-          (3072 / 1e6) * 300_000 + // read at 10%
-          (512 / 1e6) * 3_750_000, // write at 125%
-      );
+    const expected = Math.round(
+      (512 / 1e6) * 3_000_000 + // plain 512
+        (3072 / 1e6) * 300_000 + // read at declared rate
+        (512 / 1e6) * 3_750_000, // write at declared rate
+    );
     expect(cost.amount).toBe(expected);
+  });
+
+  it("cached tokens without a declared read rate are unpriceable — never guessed", () => {
+    const pricing = parsePricing(
+      JSON.stringify({ inputPerMillion: 3_000_000, outputPerMillion: 15_000_000, currency: "USD", priceVersion: "v1" }),
+    );
+    // Reported cached tokens + no cacheReadPerMillion → cost unknown.
+    expect(computeCost(pricing, { inputTokens: 4096, outputTokens: 100, cachedInputTokens: 3072 })).toBeNull();
+    // Zero plain input with cache telemetry absent is fine (all input at input rate).
+    const noCache = computeCost(pricing, { inputTokens: 100, outputTokens: 10 });
+    expect(noCache?.amount).toBe(Math.round((100 / 1e6) * 3_000_000 + (10 / 1e6) * 15_000_000));
   });
 
   it("computeCost returns null without pricing — never invents a price", () => {
     expect(computeCost(null, { inputTokens: 100, outputTokens: 10 })).toBeNull();
     expect(parsePricing("not json")).toBeNull();
     expect(parsePricing(JSON.stringify({ inputPerMillion: 1 }))).toBeNull(); // missing currency
+  });
+
+  it("settlement looks up pricing by connection AND model id, not provider name", async () => {
+    // Two connections expose the SAME provider model name at different
+    // prices; the charge must use the DESTINATION connection's row.
+    const dir = mkdtempSync(join(tmpdir(), "noesis-priced-"));
+    writeFileSync(join(dir, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    const handles = await buildServer({
+      dataDir: join(dir, "data"),
+      masterKeyPath: join(dir, "master.key"),
+      host: "127.0.0.1",
+      port: 0,
+      logLevel: "silent",
+    });
+    try {
+      const db = handles.db;
+      // createChat test fixture: insert the owner + settings rows directly
+      // (no HTTP bootstrap needed for a settlement-level test).
+      const uid = "user-priced";
+      const nowIso = new Date().toISOString();
+      db.prepare("INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES (?, 'x', 'y', ?, ?)").run(uid, nowIso, nowIso);
+      db.prepare("INSERT OR IGNORE INTO settings (user_id, updated_at) VALUES (?, ?)").run(uid, nowIso);
+      const mk = (name: string, price: number) => {
+        const now = new Date().toISOString();
+        db.prepare("INSERT INTO connections (id, name, kind, base_url, enabled, config_revision, created_at, updated_at) VALUES (?, ?, 'responses', 'http://localhost:0', 1, 1, ?, ?)")
+          .run(`conn-${name}`, name, now, now);
+        db.prepare("INSERT INTO models (id, connection_id, model_id, pricing_json) VALUES (?, ?, 'shared-model-name', ?)")
+          .run(`mdl-${name}`, `conn-${name}`, JSON.stringify({ inputPerMillion: price, outputPerMillion: price, currency: "USD", priceVersion: "t" }));
+      };
+      mk("cheap", 1_000_000);
+      mk("dear", 9_000_000);
+      const runId = "run-priced";
+      // Settlement only reads run rows for consumed counters; chat/branch FKs
+      // need real parents. Insert the chain directly.
+      db.prepare("INSERT INTO chats (id, title, created_at, updated_at) VALUES ('chat-x', 't', ?, ?)").run(nowIso, nowIso);
+      db.prepare("INSERT INTO branches (id, chat_id, created_at) VALUES ('br-x', 'chat-x', ?)").run(nowIso);
+      db.prepare("INSERT INTO runs (id, chat_id, branch_id, state, work_scope, connection_id, model_id, created_at, budget_json, consumed_json) VALUES (?, 'chat-x', 'br-x', 'running', 'chat', 'conn-dear', 'shared-model-name', ?, '{}', '{}')")
+        .run(runId, nowIso);
+      // Settlement requires its attempt row to exist and not be settled.
+      db.prepare("INSERT INTO attempts (id, run_id, root_run_id, state, kind, usage_json, outcome_unknown, created_at, cost_status) VALUES ('att-priced', ?, ?, 'reserved', 'model_call', NULL, 0, ?, 'unknown')")
+        .run(runId, runId, nowIso);
+      settleAttemptReceipt(db, {
+        attemptId: "att-priced",
+        executingRunId: runId,
+        rootRunId: runId,
+        userId: uid,
+        connectionId: "conn-dear",
+        modelId: "shared-model-name",
+        finishReason: "stop",
+        usage: { inputTokens: 2_400, outputTokens: 20 },
+      });
+      const row = db.prepare("SELECT cost_amount FROM usage_ledger WHERE run_id = ? AND cost_amount IS NOT NULL").get(runId) as { cost_amount: number };
+      // (2400 + 20) tokens × 9_000_000/1M = 21,780 subunits — the DEAR row.
+      expect(row.cost_amount).toBe(21_780);
+    } finally {
+      await handles.app.close();
+      handles.db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("ToolResultCache dedupes identical concurrent reads and never caches errors", async () => {

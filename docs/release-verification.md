@@ -191,9 +191,35 @@ Independent release review of baseline `e605d07`..`fcd67dd` (40 files, +3,374/�
 | `pnpm verify:daily` (run 1 after checker fix) | 38 case checks, 2 failures → fixed (vitest exit + Playwright JSON capture) |
 | `pnpm verify:daily` (run 2, `/tmp/daily-run4.log`) | **69 executed case checks (deduplicated), 0 failures — PASS** |
 | `pnpm verify:daily` (run 3, confirmation, `/tmp/daily-run5.log`) | **69 executed case checks (deduplicated), 0 failures — PASS** (exit 0) |
+
+## Round 2 — LongCat live review (`286ce93978` → fixes), 22 December 2026
+
+Owner-side live verification against LongCat-2.6-Flash-Preview (saved credential, temporary
+DBs, owner store untouched) confirmed real inference and provider-reported cache counters,
+and found four blockers. All four are fixed on this branch; the reviewer's offline
+regression harness (`noesis-cost-check.mjs`) reports **9/9 PASS** (7 failed on the
+original commit, 3 on their candidate patch, 0 after these repairs).
+
+| Blocker | Fix |
+|---|---|
+| Responses adapter dropped `prompt_cache_key`; key changed per run | Candidate patch applied: opaque sha256 hint scoped to user+connection+model+chat, serialized only for the official LongCat Responses endpoint |
+| Settlement priced by provider name instead of catalog row | Lookup by `(connection_id, model_id)`; regression test with the same model name on two connections at different prices asserts the destination row's price is charged |
+| Daily cap bypassed (2,420 settled under a 2,421 cap allowed a second 2,420 call); clearing the weekly cap wiped the shared currency and disabled daily enforcement | Caps are enforced whenever the amount is non-null (0 = block-all, distinct from no-cap); currency is no longer a precondition and clearing one window never disturbs another; conflicting currencies are rejected atomically (422); enforcement counts settled + in-flight holds + a conservative full-price projection of this dispatch, and unpriceable destinations are blocked fail-closed when any cap is active |
+| Anthropic accounting under-counted input (exclusive components recorded as inclusive) | `input_tokens` is normalized to inclusive (raw + cache_read + cache_creation) at both `message_start` and `message_delta`; absent cache fields stay absent, reported zeros stay zero; pricing uses declared `cacheReadPerMillion`/`cacheWritePerMillion` rates only — cached tokens without a declared read rate are unpriceable (never a 0.9×/1.25× guess) |
+| MCP cached results served on enabled+approved check alone | Cache hits now require the manager's full current-grant authorization probe (`wouldAuthorizeCall`) before and after (per-waiter) delivery; identical concurrent reads deduplicate with per-caller revalidation; the immediate-before-I/O check is unchanged |
+
 | Unit (vitest JSON) | 163 cases, 13 files, runner exit 0 |
 | Integration (vitest JSON) | 324 cases, 51 files, runner exit 0 |
 | Journey (two-session) | pass, folded into gate exit |
+
+### Round-2 evidence
+
+Unit 163/163, integration 339/339 (54 files), typecheck/build clean,
+`verify:daily` 69 case checks 0 failures on the fixed tree. Remaining round-2
+exclusions (unchanged): dollar reconciliation against provider usage records, the
+daily-use gaps the reviewer lists (installed-MCP import UI, dashboard frontend,
+routing runtime binding, incremental-analysis integration, compaction web caller),
+and the staging/OAuth/rollback rehearsals.
 
 Known-excluded (unchanged from review §6): live provider calls, live OAuth, real-user interactive desktop pass, production rollback rehearsal. MCP OAuth sign-in remains scoped out of the release UI; only bearer/unauthenticated HTTP and installed profiles are advertised.
 

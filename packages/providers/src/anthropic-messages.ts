@@ -347,14 +347,25 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                 } | undefined;
                 if (msg?.usage) {
                   sawUsage = true;
-                  inputTokens = msg.usage.input_tokens ?? 0;
-                  if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
+                  // Anthropic reports EXCLUSIVE components: input_tokens is
+                  // the UNCACHED count, reads and writes are separate. Noesis
+                  // requires an INCLUSIVE total (reads+writes are subsets of
+                  // input). Cache fields may be ABSENT (no cache telemetry)
+                  // or PRESENT WITH 0 — preserve that distinction; do not
+                  // invent cache numbers from a missing field.
+                  const rawInput = msg.usage.input_tokens ?? 0;
+                  let rawRead: number | null = null;
+                  let rawWrite: number | null = null;
                   if (typeof msg.usage.cache_read_input_tokens === "number" && msg.usage.cache_read_input_tokens >= 0) {
-                    cacheReadTokens = msg.usage.cache_read_input_tokens;
+                    rawRead = msg.usage.cache_read_input_tokens;
                   }
                   if (typeof msg.usage.cache_creation_input_tokens === "number" && msg.usage.cache_creation_input_tokens >= 0) {
-                    cacheWriteTokens = msg.usage.cache_creation_input_tokens;
+                    rawWrite = msg.usage.cache_creation_input_tokens;
                   }
+                  inputTokens = rawInput + (rawRead ?? 0) + (rawWrite ?? 0);
+                  if (rawRead != null) cacheReadTokens = rawRead;
+                  if (rawWrite != null) cacheWriteTokens = rawWrite;
+                  if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
                 }
                 break;
               }
@@ -405,11 +416,27 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                 if (delta?.stop_reason) {
                   finishReason = mapStopReason(delta.stop_reason);
                 }
-                const usage = parsed["usage"] as { output_tokens?: number; input_tokens?: number } | undefined;
+                const usage = parsed["usage"] as {
+                  output_tokens?: number;
+                  input_tokens?: number;
+                  cache_read_input_tokens?: number;
+                  cache_creation_input_tokens?: number;
+                } | undefined;
                 if (usage) {
                   sawUsage = true;
                   if (usage.output_tokens != null) outputTokens = usage.output_tokens;
-                  if (usage.input_tokens != null) inputTokens = usage.input_tokens;
+                  // Same exclusive→inclusive normalization as message_start;
+                  // when a delta re-reports input components they REPLACE the
+                  // earlier ones (message_start components are superseded).
+                  let rawRead: number | null = null;
+                  let rawWrite: number | null = null;
+                  if (typeof usage.cache_read_input_tokens === "number" && usage.cache_read_input_tokens >= 0) rawRead = usage.cache_read_input_tokens;
+                  if (typeof usage.cache_creation_input_tokens === "number" && usage.cache_creation_input_tokens >= 0) rawWrite = usage.cache_creation_input_tokens;
+                  if (usage.input_tokens != null) {
+                    inputTokens = usage.input_tokens + (rawRead ?? 0) + (rawWrite ?? 0);
+                    if (rawRead != null) cacheReadTokens = rawRead;
+                    if (rawWrite != null) cacheWriteTokens = rawWrite;
+                  }
                 }
                 break;
               }

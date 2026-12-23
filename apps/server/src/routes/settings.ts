@@ -94,18 +94,51 @@ export function registerSettingsRoutes(
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
+    // Cap updates MERGE with stored values: an absent window keeps its cap;
+    // clearing one window must not disturb the shared currency while any
+    // other window stays set. Currency must be consistent across active
+    // limits — a conflicting currency is rejected atomically (422) rather
+    // than silently rewriting enforcement. Explicit amount 0 = "block all
+    // spend in this window" and is distinct from null = no cap.
+    const existing = ctx.db
+      .prepare(
+        "SELECT spend_cap_daily_amount, spend_cap_weekly_amount, spend_cap_monthly_amount, spend_cap_currency FROM settings WHERE user_id = ?",
+      )
+      .get(userId) as
+      | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null }
+      | undefined;
+    const currentCurrency = existing?.spend_cap_currency ?? null;
+    const capsBeingSet = (["spendCapDaily", "spendCapWeekly", "spendCapMonthly"] as const)
+      .filter((k) => body[k] !== undefined && body[k] !== null)
+      .map((k) => body[k]!.currency);
+    const conflicting = capsBeingSet.find((c) => currentCurrency != null && c !== currentCurrency)
+      ?? (capsBeingSet.length > 1 && new Set(capsBeingSet).size > 1 ? capsBeingSet[1] : undefined);
+    if (conflicting) {
+      reply.code(422);
+      return { error: `All active spend caps must share one currency; refusing to mix with ${currentCurrency ?? "existing"} caps` };
+    }
+    const retainedCaps = (["spend_cap_daily_amount", "spend_cap_weekly_amount", "spend_cap_monthly_amount"] as const)
+      .map((k) => existing?.[k] ?? null);
+    const clearingAll =
+      body.spendCapDaily?.amount == null && body.spendCapWeekly?.amount == null && body.spendCapMonthly?.amount == null &&
+      retainedCaps.every((v) => v == null);
     if (body.spendCapDaily !== undefined) {
-      fields.push("spend_cap_daily_amount = ?", "spend_cap_currency = ?");
-      values.push(body.spendCapDaily?.amount ?? null, body.spendCapDaily?.currency ?? null);
+      fields.push("spend_cap_daily_amount = ?");
+      values.push(body.spendCapDaily?.amount ?? null);
+      if (body.spendCapDaily?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapDaily.currency); }
     }
     if (body.spendCapWeekly !== undefined) {
-      fields.push("spend_cap_weekly_amount = ?", "spend_cap_currency = ?");
-      values.push(body.spendCapWeekly?.amount ?? null, body.spendCapWeekly?.currency ?? null);
+      fields.push("spend_cap_weekly_amount = ?");
+      values.push(body.spendCapWeekly?.amount ?? null);
+      if (body.spendCapWeekly?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapWeekly.currency); }
     }
     if (body.spendCapMonthly !== undefined) {
-      fields.push("spend_cap_monthly_amount = ?", "spend_cap_currency = ?");
-      values.push(body.spendCapMonthly?.amount ?? null, body.spendCapMonthly?.currency ?? null);
+      fields.push("spend_cap_monthly_amount = ?");
+      values.push(body.spendCapMonthly?.amount ?? null);
+      if (body.spendCapMonthly?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapMonthly.currency); }
     }
+    // Shared currency is cleared only when the LAST cap is removed.
+    if (clearingAll) { fields.push("spend_cap_currency = ?"); values.push(null); }
     if (body.modelRouting !== undefined) {
       fields.push("routing_json = ?");
       values.push(body.modelRouting ? JSON.stringify(body.modelRouting) : null);

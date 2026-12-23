@@ -91,6 +91,27 @@ export class McpClientManager {
     userId?: string | null;
   }) => boolean) | null = null;
 
+  /**
+   * Probe the FULL current authorization for one invocation without any
+   * transport effect. Used by the read-only result cache so a cached hit is
+   * served only when the SAME call would be authorized to execute now:
+   * accepted grant identity, run state, tool approval and scope all
+   * rechecked live. Never grants anything by itself.
+   */
+  wouldAuthorizeCall(ctx: {
+    serverId: string;
+    toolName: string;
+    origin: "model" | "manual" | "child" | "structured";
+    runId?: string | null;
+    userId?: string | null;
+  }): boolean {
+    const config = this.configs.get(ctx.serverId);
+    if (!config || config.disabled) return false;
+    const descriptor = this.discoveryCache.get(ctx.serverId)?.tools.find((t) => t.name === ctx.toolName);
+    if (!descriptor?.approved) return false;
+    return this.authorizeCall ? this.authorizeCall(ctx) : false;
+  }
+
   registerConfig(config: McpServerConfig): void {
     const previous = this.configs.get(config.id);
     // Credential/endpoint changes must also retire the warm client (§F):

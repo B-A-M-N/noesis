@@ -40,13 +40,18 @@ function toInputItems(messages: PortableMessage[]): ResponsesInputItem[] {
   return items;
 }
 
-function buildBody(request: DispatchRequest): Record<string, unknown> {
+function buildBody(request: DispatchRequest, baseUrl: string): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: request.model,
     stream: true,
     input: toInputItems(request.messages),
     max_output_tokens: request.maxOutputTokens,
   };
+  // Avoid adding optional fields to unverified Responses-compatible gateways.
+  const endpoint = baseUrl.replace(/\/+$/, "");
+  if (request.promptCacheKey && endpoint === "https://api.longcat.chat/openai/v1") {
+    body["prompt_cache_key"] = request.promptCacheKey;
+  }
   if (request.tools.length > 0) {
     body["tools"] = request.tools.map((t) => ({
       type: "function",
@@ -108,7 +113,7 @@ export class ResponsesAdapter extends BaseAdapter {
       res = await this.fetchImpl()(url, {
         method: "POST",
         headers: this.authHeaders(),
-        body: JSON.stringify(buildBody(request)),
+        body: JSON.stringify(buildBody(request, this.config.baseUrl)),
         signal: controller.signal,
       });
     } catch (err) {

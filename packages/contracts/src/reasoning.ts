@@ -83,6 +83,10 @@ export const ModelCapability = z.object({
       inputPerMillion: z.number().nonnegative().nullable(),
       outputPerMillion: z.number().nonnegative().nullable(),
       reasoningPerMillion: z.number().nonnegative().nullable().optional(),
+      /** Cache-read rate per million; omit/null when the provider has no cache tier. */
+      cacheReadPerMillion: z.number().nonnegative().nullable().optional(),
+      /** Cache-write (creation) rate per million; omit/null when writes bill at the input rate. */
+      cacheWritePerMillion: z.number().nonnegative().nullable().optional(),
       currency: z.string().length(3),
       priceVersion: z.string(),
       verifiedAt: z.string().nullable().optional(),
