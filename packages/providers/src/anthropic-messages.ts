@@ -310,6 +310,9 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
       let sawUsage = false;
       let cacheReadTokens: number | undefined;
       let cacheWriteTokens: number | undefined;
+      /** UNCACHED plain input as reported; the inclusive total is derived at
+       * emission from plain + read + write (Anthropic exclusive semantics). */
+      let rawInputTokens: number | undefined;
       let finishReason: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" = "unknown";
       let finishEmitted = false;
 
@@ -353,19 +356,17 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                   // input). Cache fields may be ABSENT (no cache telemetry)
                   // or PRESENT WITH 0 — preserve that distinction; do not
                   // invent cache numbers from a missing field.
-                  const rawInput = msg.usage.input_tokens ?? 0;
-                  let rawRead: number | null = null;
-                  let rawWrite: number | null = null;
+                  // Components tracked individually across frames; presence
+                  // (including explicit 0) is preserved, absence stays absent.
+                  rawInputTokens = msg.usage.input_tokens ?? 0;
                   if (typeof msg.usage.cache_read_input_tokens === "number" && msg.usage.cache_read_input_tokens >= 0) {
-                    rawRead = msg.usage.cache_read_input_tokens;
+                    cacheReadTokens = msg.usage.cache_read_input_tokens;
                   }
                   if (typeof msg.usage.cache_creation_input_tokens === "number" && msg.usage.cache_creation_input_tokens >= 0) {
-                    rawWrite = msg.usage.cache_creation_input_tokens;
+                    cacheWriteTokens = msg.usage.cache_creation_input_tokens;
                   }
-                  inputTokens = rawInput + (rawRead ?? 0) + (rawWrite ?? 0);
-                  if (rawRead != null) cacheReadTokens = rawRead;
-                  if (rawWrite != null) cacheWriteTokens = rawWrite;
                   if (msg.usage.output_tokens != null) outputTokens = msg.usage.output_tokens;
+                  inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
                 }
                 break;
               }
@@ -425,18 +426,17 @@ export class AnthropicMessagesAdapter extends BaseAdapter {
                 if (usage) {
                   sawUsage = true;
                   if (usage.output_tokens != null) outputTokens = usage.output_tokens;
-                  // Same exclusive→inclusive normalization as message_start;
-                  // when a delta re-reports input components they REPLACE the
-                  // earlier ones (message_start components are superseded).
-                  let rawRead: number | null = null;
-                  let rawWrite: number | null = null;
-                  if (typeof usage.cache_read_input_tokens === "number" && usage.cache_read_input_tokens >= 0) rawRead = usage.cache_read_input_tokens;
-                  if (typeof usage.cache_creation_input_tokens === "number" && usage.cache_creation_input_tokens >= 0) rawWrite = usage.cache_creation_input_tokens;
-                  if (usage.input_tokens != null) {
-                    inputTokens = usage.input_tokens + (rawRead ?? 0) + (rawWrite ?? 0);
-                    if (rawRead != null) cacheReadTokens = rawRead;
-                    if (rawWrite != null) cacheWriteTokens = rawWrite;
-                  }
+                  // Same exclusive→inclusive normalization as message_start.
+                  // Each component updates ONLY when this frame reports it
+                  // (presence includes explicit 0); a partial delta that
+                  // repeats just one field keeps the other components from
+                  // message_start, and the inclusive total is derived from
+                  // the COMBINED state at emission — never recomputed from
+                  // the delta alone (round-3 P1 robustness).
+                  if (typeof usage.input_tokens === "number" && usage.input_tokens >= 0) rawInputTokens = usage.input_tokens;
+                  if (typeof usage.cache_read_input_tokens === "number" && usage.cache_read_input_tokens >= 0) cacheReadTokens = usage.cache_read_input_tokens;
+                  if (typeof usage.cache_creation_input_tokens === "number" && usage.cache_creation_input_tokens >= 0) cacheWriteTokens = usage.cache_creation_input_tokens;
+                  inputTokens = (rawInputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
                 }
                 break;
               }

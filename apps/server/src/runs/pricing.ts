@@ -41,7 +41,8 @@ export interface ComputedCost {
  * cache-write buckets are priced separately at DECLARED rates. No universal
  * discount/multiplier assumptions:
  * - reported cached tokens without a declared read rate → null (unknown, never invent);
- * - cache writes bill at the declared write rate, else the input rate (writes are input);
+ * - cache writes bill at the declared write rate, else the input rate (writes are
+ *   input — documented default policy; a declared rate always wins);
  * - missing cache telemetry (fields absent) is distinct from a reported zero
  *   (fields present, 0) — telemetry absence never implies a zero-price tier.
  * Returns null when pricing is absent, incomplete, or cannot cover the
@@ -61,7 +62,6 @@ export function computeCost(pricing: CachePricing | null | undefined, tokens: To
   // A cache tier actually used requires a declared rate; without one the
   // billable amount is unknowable (0.9x/1.25x guesses are not accounting).
   if (cached > 0 && pricing.cacheReadPerMillion == null) return null;
-  if (cacheWrite > 0 && pricing.cacheWritePerMillion == null && pricing.cacheReadPerMillion == null) return null;
 
   const readRate = pricing.cacheReadPerMillion ?? null;
   const writeRate = pricing.cacheWritePerMillion ?? inputPerMillion;
@@ -91,6 +91,34 @@ export function computeCost(pricing: CachePricing | null | undefined, tokens: To
   };
 }
 
+/**
+ * Worst-case money projection for ONE dispatch, used by the reservation path
+ * (monetary admission): assumes NO cache discount and full-price output, so
+ * a cap can never be exceeded by this attempt regardless of how the provider
+ * buckets the tokens. Returns null when pricing is absent/incomplete — an
+ * unpriceable destination is NOT zero; under any active cap it must block.
+ * Rounds UP (ceil) at subunit precision: a reservation must never round an
+ * unaffordable cost down through the cap.
+ */
+export function projectWorstCaseCost(
+  pricing: CachePricing | null | undefined,
+  tokens: { inputTokens: number; outputTokens: number },
+): { amount: number; currency: string; priceVersion: string } | null {
+  if (!pricing) return null;
+  const { inputPerMillion, outputPerMillion } = pricing;
+  if (inputPerMillion == null || outputPerMillion == null) return null;
+  if (![inputPerMillion, outputPerMillion].every((r) => Number.isFinite(r) && r >= 0)) return null;
+  // Cache reads are never more expensive than plain input; cache writes are
+  // never cheaper than plain input (documented write policy). Reasoning is
+  // part of output. This is the maximum the invoice can reach for these
+  // token counts — every realized bucket is priced at or below these rates.
+  const input = Math.max(0, tokens.inputTokens);
+  const output = Math.max(0, tokens.outputTokens);
+  const amount = Math.ceil((input / 1_000_000) * inputPerMillion + (output / 1_000_000) * outputPerMillion);
+  if (!Number.isSafeInteger(amount)) return null;
+  return { amount, currency: pricing.currency, priceVersion: pricing.priceVersion };
+}
+
 /** Parse stored pricing_json into CachePricing, or null when unusable. */
 export function parsePricing(pricingJson: string | null | undefined): CachePricing | null {
   if (!pricingJson) return null;
@@ -101,6 +129,10 @@ export function parsePricing(pricingJson: string | null | undefined): CachePrici
     const currency = typeof raw["currency"] === "string" ? raw["currency"] : null;
     const priceVersion = typeof raw["priceVersion"] === "string" ? raw["priceVersion"] : null;
     if (!currency || !priceVersion) return null;
+    // A negative or non-finite rate is invalid data, not a discount — the
+    // parsed pricing is unusable so admission and settlement both fail closed.
+    const rates = [inputPerMillion, outputPerMillion];
+    if (rates.some((r) => r != null && (!Number.isFinite(r) || r < 0))) return null;
     return {
       inputPerMillion,
       outputPerMillion,

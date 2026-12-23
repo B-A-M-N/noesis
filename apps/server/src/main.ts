@@ -341,7 +341,10 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     },
   };
 
-  const worker = new RunWorker(ctx);
+  // ONE shared result cache (round-3 P0 §3): execution (worker) and the
+  // registration invalidation hook above use the same instance, so an
+  // endpoint replacement can never leave stale bytes in a second cache.
+  const worker = new RunWorker({ ...ctx, toolResultCache });
 
   const app = Fastify({
     logger: { level: config.logLevel },

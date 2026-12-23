@@ -85,21 +85,19 @@ export function registerSettingsRoutes(
     const values: unknown[] = [now];
     if (body.theme != null) { fields.push("theme = ?"); values.push(body.theme); }
     if (body.personalInstructions != null) { fields.push("personal_instructions = ?"); values.push(body.personalInstructions); }
-    // Default reasoning goes through the ONE shared user-scope writer so the
-    // canonical preference and the legacy mirror stay coherent on set AND
-    // clear, in the same transaction as the other settings fields below.
-    if (body.defaultEffort !== undefined) {
-      writeUserDefaultEffort(ctx.db, userId, body.defaultEffort, now);
-    }
+    // Default reasoning goes through the ONE shared user-scope writer, but
+    // AFTER cap validation (round-3 P1): a 422 must leave the previous
+    // effort in place, so the write is deferred to the end of the handler.
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
-    // Cap updates MERGE with stored values: an absent window keeps its cap;
-    // clearing one window must not disturb the shared currency while any
-    // other window stays set. Currency must be consistent across active
-    // limits — a conflicting currency is rejected atomically (422) rather
-    // than silently rewriting enforcement. Explicit amount 0 = "block all
-    // spend in this window" and is distinct from null = no cap.
+    // Cap updates MERGE into the FINAL state first, then validate that state
+    // (round-3 P1): a rejected request must leave every table unchanged —
+    // the previous code wrote defaultEffort before a 422 currency conflict.
+    // Zero amounts stay active (block-all); null = no cap for the window.
+    // Currency derives from the remaining non-null amounts: the last cap
+    // cleared removes it; a new currency is accepted only when NO cap
+    // survived the merge.
     const existing = ctx.db
       .prepare(
         "SELECT spend_cap_daily_amount, spend_cap_weekly_amount, spend_cap_monthly_amount, spend_cap_currency FROM settings WHERE user_id = ?",
@@ -107,45 +105,63 @@ export function registerSettingsRoutes(
       .get(userId) as
       | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null }
       | undefined;
-    const currentCurrency = existing?.spend_cap_currency ?? null;
-    const capsBeingSet = (["spendCapDaily", "spendCapWeekly", "spendCapMonthly"] as const)
+    const merge = (key: "spendCapDaily" | "spendCapWeekly" | "spendCapMonthly", column: string): number | null =>
+      body[key] === undefined ? existing?.[column as "spend_cap_daily_amount"] ?? null : body[key]?.amount ?? null;
+    const finalDaily = merge("spendCapDaily", "spend_cap_daily_amount");
+    const finalWeekly = merge("spendCapWeekly", "spend_cap_weekly_amount");
+    const finalMonthly = merge("spendCapMonthly", "spend_cap_monthly_amount");
+    const requestedCurrencies = (["spendCapDaily", "spendCapWeekly", "spendCapMonthly"] as const)
       .filter((k) => body[k] !== undefined && body[k] !== null)
       .map((k) => body[k]!.currency);
-    const conflicting = capsBeingSet.find((c) => currentCurrency != null && c !== currentCurrency)
-      ?? (capsBeingSet.length > 1 && new Set(capsBeingSet).size > 1 ? capsBeingSet[1] : undefined);
-    if (conflicting) {
+    if (new Set(requestedCurrencies).size > 1) {
       reply.code(422);
-      return { error: `All active spend caps must share one currency; refusing to mix with ${currentCurrency ?? "existing"} caps` };
+      return { error: "All active spend caps must share one currency; refusing to mix currencies in one request" };
     }
-    const retainedCaps = (["spend_cap_daily_amount", "spend_cap_weekly_amount", "spend_cap_monthly_amount"] as const)
-      .map((k) => existing?.[k] ?? null);
-    const clearingAll =
-      body.spendCapDaily?.amount == null && body.spendCapWeekly?.amount == null && body.spendCapMonthly?.amount == null &&
-      retainedCaps.every((v) => v == null);
-    if (body.spendCapDaily !== undefined) {
-      fields.push("spend_cap_daily_amount = ?");
-      values.push(body.spendCapDaily?.amount ?? null);
-      if (body.spendCapDaily?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapDaily.currency); }
+    const remainingCaps = [finalDaily, finalWeekly, finalMonthly].filter((v) => v != null);
+    // Final currency: a requested currency when caps remain; otherwise the
+    // stored one only while OTHER windows still hold caps; null when the
+    // last cap was cleared.
+    const finalCurrency =
+      requestedCurrencies[0] ?? (remainingCaps.length > 0 ? existing?.spend_cap_currency ?? null : null);
+    // The MERGED state must be single-currency: every surviving window was
+    // either just requested (its currency must equal the final one) or
+    // retained from before (same check against the stored currency).
+    const conflict =
+      (remainingCaps.length > 0 && finalCurrency == null) ||
+      (finalCurrency == null && requestedCurrencies.length > 0) ||
+      (finalCurrency != null && requestedCurrencies.some((c) => c !== finalCurrency)) ||
+      (finalCurrency != null &&
+        remainingCaps.length > requestedCurrencies.length &&
+        existing?.spend_cap_currency != null &&
+        existing.spend_cap_currency !== finalCurrency);
+    if (conflict) {
+      reply.code(422);
+      return { error: `All active spend caps must share one currency; refusing to mix with ${existing?.spend_cap_currency ?? "existing"} caps` };
     }
-    if (body.spendCapWeekly !== undefined) {
-      fields.push("spend_cap_weekly_amount = ?");
-      values.push(body.spendCapWeekly?.amount ?? null);
-      if (body.spendCapWeekly?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapWeekly.currency); }
-    }
-    if (body.spendCapMonthly !== undefined) {
-      fields.push("spend_cap_monthly_amount = ?");
-      values.push(body.spendCapMonthly?.amount ?? null);
-      if (body.spendCapMonthly?.currency) { fields.push("spend_cap_currency = ?"); values.push(body.spendCapMonthly.currency); }
-    }
-    // Shared currency is cleared only when the LAST cap is removed.
-    if (clearingAll) { fields.push("spend_cap_currency = ?"); values.push(null); }
+    fields.push("spend_cap_daily_amount = ?");
+    values.push(finalDaily);
+    fields.push("spend_cap_weekly_amount = ?");
+    values.push(finalWeekly);
+    fields.push("spend_cap_monthly_amount = ?");
+    values.push(finalMonthly);
+    fields.push("spend_cap_currency = ?");
+    values.push(finalCurrency);
     if (body.modelRouting !== undefined) {
       fields.push("routing_json = ?");
       values.push(body.modelRouting ? JSON.stringify(body.modelRouting) : null);
     }
     if (body.subagents !== undefined) { fields.push("subagents_json = ?"); values.push(JSON.stringify(body.subagents)); }
     values.push(userId);
-    ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
+    // Everything above validated — one transaction covers the settings row
+    // AND the effort preference + mirror, so a failure anywhere rolls back
+    // both (round-3 P1: rejection leaves all tables unchanged).
+    const applyAll = ctx.db.transaction(() => {
+      ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
+      if (body.defaultEffort !== undefined) {
+        writeUserDefaultEffort(ctx.db, userId, body.defaultEffort, now);
+      }
+    });
+    applyAll();
     return { ok: true };
   });
 

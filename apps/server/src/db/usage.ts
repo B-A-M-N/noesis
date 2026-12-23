@@ -17,7 +17,14 @@ export class UsageStore {
     costAmount: number | null;
     costCurrency: string | null;
     priceVersion: string | null;
+    /** Cache telemetry availability (round-3 P1): true when the provider
+     * frame actually carried cache counters (measured zero included). Absent
+     * fields — cachedInputTokens/cacheWriteInputTokens undefined — persist
+     * as NULL so a missing frame is never read back as a measured zero and
+     * cache-hit coverage stays honest. */
+    cacheTelemetryPresent?: boolean;
   }): void {
+    const telemetry = input.cacheTelemetryPresent ?? (input.cachedInputTokens != null || input.cacheWriteInputTokens != null);
     this.db.prepare(
       `INSERT INTO usage_ledger (id, user_id, run_id, connection_id, model_id, input_tokens, output_tokens, reasoning_tokens,
         cached_input_tokens, cache_write_input_tokens, cost_amount, cost_currency, price_version, recorded_at)
@@ -31,8 +38,11 @@ export class UsageStore {
       input.inputTokens,
       input.outputTokens,
       input.reasoningTokens,
-      input.cachedInputTokens ?? 0,
-      input.cacheWriteInputTokens ?? 0,
+      // Telemetry distinction (round-3 P1): a frame that carried counters
+      // persists its measured values (zero included); a frame without them
+      // persists NULL so coverage math never counts silence as a zero tier.
+      telemetry ? input.cachedInputTokens ?? 0 : null,
+      telemetry ? input.cacheWriteInputTokens ?? 0 : null,
       input.costAmount,
       input.costCurrency,
       input.priceVersion,
@@ -50,6 +60,10 @@ export class UsageStore {
     reasoningTokens: number;
     /** 0–100; null when no cache-aware rows exist. */
     cacheHitPercent: number | null;
+    /** Rows in the window whose provider frames actually carried cache
+     * counters vs rows total (round-3 P1): hit percentages next to their
+     * coverage, so missing telemetry is visible instead of silent. */
+    telemetryCoverage: { withTelemetry: number; total: number };
   } {
     const row = this.db
       .prepare(
@@ -67,6 +81,13 @@ export class UsageStore {
         cache_write_input_tokens: number;
         reasoning_tokens: number;
       };
+    const coverage = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN cached_input_tokens IS NOT NULL OR cache_write_input_tokens IS NOT NULL THEN 1 ELSE 0 END) AS with_telemetry
+         FROM usage_ledger WHERE user_id = ? AND recorded_at >= ?`,
+      )
+      .get(userId, sinceIso) as { total: number; with_telemetry: number | null };
     const cacheAware = row.input_tokens > 0;
     return {
       inputTokens: row.input_tokens,
@@ -77,6 +98,7 @@ export class UsageStore {
       cacheHitPercent: cacheAware && row.input_tokens > 0
         ? Math.round((row.cached_input_tokens / row.input_tokens) * 100)
         : null,
+      telemetryCoverage: { withTelemetry: coverage.with_telemetry ?? 0, total: coverage.total },
     };
   }
 

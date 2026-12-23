@@ -1100,6 +1100,103 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 27,
+    up: (db) => {
+      // Monetary admission (round-3 P0 §2): durable MONEY holds on the
+      // ledger. reserved_total_tokens alone cannot measure exposure — two
+      // concurrent 595-token holds at 10 subunits/token are 11,900 subunits
+      // of projected spend, not 1,190. Each hold now carries the worst-case
+      // projected amount, its currency, and the pricing snapshot version
+      // accepted at reservation so settlement reconciles against the price
+      // the cap admitted, not whatever the catalog says after a rate change.
+      // Existing unresolved rows keep their token holds; their money amount
+      // stays NULL = unknown liability (never treated as zero).
+      const hasColumn = (table: string, column: string): boolean =>
+        (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
+      if (hasColumn("usage_ledger", "reserved_cost_amount")) return;
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN reserved_cost_amount INTEGER");
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN reserved_cost_currency TEXT");
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN reserved_price_version TEXT");
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN settled_cost_amount INTEGER");
+      // Full pricing snapshot the cap admitted: settlement prices the
+      // receipt from THIS JSON even if the catalog rate changed mid-flight.
+      db.exec("ALTER TABLE usage_ledger ADD COLUMN reserved_pricing_json TEXT");
+      // Telemetry availability (round-3 P1): cached counters must persist
+      // as NULL when a provider frame carried none — a missing frame is
+      // data absence, not a measured zero tier. Migration 23 created the
+      // columns NOT NULL; SQLite cannot alter that in place, so the ledger
+      // is rebuilt with nullable columns (same contract, NULL now legal).
+      const recreate = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_ledger'`).get() as { sql: string } | undefined;
+      if (recreate && recreate.sql.includes("cached_input_tokens INTEGER NOT NULL")) {
+        db.exec(`CREATE TABLE usage_ledger_new (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          run_id TEXT,
+          connection_id TEXT,
+          model_id TEXT,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_input_tokens INTEGER,
+          cache_write_input_tokens INTEGER,
+          cost_amount INTEGER,
+          cost_currency TEXT,
+          price_version TEXT,
+          recorded_at TEXT NOT NULL,
+          attempt_id TEXT UNIQUE,
+          state TEXT NOT NULL DEFAULT 'hold',
+          reserved_total_tokens INTEGER,
+          settled_total_tokens INTEGER,
+          resolved_at TEXT,
+          reason TEXT,
+          reserved_cost_amount INTEGER,
+          reserved_cost_currency TEXT,
+          reserved_price_version TEXT,
+          settled_cost_amount INTEGER,
+          reserved_pricing_json TEXT
+        )`);
+        // Column-NAMED copy (not SELECT *): historical layouts may lack the
+        // later columns (state from migration 13, telemetry from 23); every
+        // source column is copied where it exists, NULL where it does not,
+        // and state falls back to its migration-13 vocabulary.
+        const ledgerCols = (db.prepare("PRAGMA table_info(usage_ledger)").all() as Array<{ name: string }>).map((c) => c.name);
+        // has(name) → plain column reference; missing → literal fallback
+        // aliased to the new column name. The legacy D1 fixture layout is
+        // (id, user_id, tokens, created_at) — every modern column absent.
+        const col = (name: string, fallback: string): string =>
+          ledgerCols.includes(name) ? name : `${fallback} AS ${name}`;
+        const coalesce = (name: string, fallback: string, castAs: string): string =>
+          ledgerCols.includes(name) ? `COALESCE(${name}, ${fallback}) AS ${castAs}` : `${fallback} AS ${castAs}`;
+        const copyCols = [
+          col("id", "'l-legacy-' || rowid"), col("user_id", "(SELECT id FROM users ORDER BY created_at ASC LIMIT 1)"),
+          col("run_id", "NULL"), col("connection_id", "NULL"), col("model_id", "NULL"),
+          // Legacy token counts live in a single `tokens` column; attribute
+          // them to input so a migrated legacy row stays visible in usage.
+          ledgerCols.includes("input_tokens") ? "input_tokens"
+            : ledgerCols.includes("tokens") ? "COALESCE(tokens, 0) AS input_tokens" : "0 AS input_tokens",
+          col("output_tokens", "0"), col("reasoning_tokens", "0"),
+          coalesce("cached_input_tokens", "0", "cached_input_tokens"),
+          coalesce("cache_write_input_tokens", "0", "cache_write_input_tokens"),
+          col("cost_amount", "NULL"), col("cost_currency", "NULL"), col("price_version", "NULL"),
+          ledgerCols.includes("recorded_at") ? "recorded_at"
+            : ledgerCols.includes("created_at") ? "COALESCE(created_at, '') AS recorded_at" : "'' AS recorded_at",
+          col("attempt_id", "NULL"),
+          coalesce("state", "'hold'", "state"),
+          col("reserved_total_tokens", "NULL"), col("settled_total_tokens", "NULL"),
+          col("resolved_at", "NULL"), col("reason", "NULL"),
+        ].join(", ");
+        db.exec(`INSERT INTO usage_ledger_new (id, user_id, run_id, connection_id, model_id, input_tokens, output_tokens, reasoning_tokens,
+          cached_input_tokens, cache_write_input_tokens, cost_amount, cost_currency, price_version, recorded_at,
+          attempt_id, state, reserved_total_tokens, settled_total_tokens, resolved_at, reason)
+          SELECT ${copyCols} FROM usage_ledger`);
+        db.exec("DROP TABLE usage_ledger");
+        db.exec("ALTER TABLE usage_ledger_new RENAME TO usage_ledger");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_ledger(user_id, recorded_at)");
+        db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_attempt ON usage_ledger(attempt_id)");
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

@@ -112,6 +112,15 @@ export class McpClientManager {
     return this.authorizeCall ? this.authorizeCall(ctx) : false;
   }
 
+  /** Current configuration generation for one server (cache identity,
+   * round-3 P0 §3): bumped on EVERY registration change — endpoint,
+   * credential, profile, approval set, disablement, unregister/re-add.
+   * Unknown server = 0. The result cache includes this in stored and
+   * in-flight identities so old-identity results can never be served. */
+  getServerGeneration(id: string): number {
+    return this.configGenerations.get(id) ?? 0;
+  }
+
   registerConfig(config: McpServerConfig): void {
     const previous = this.configs.get(config.id);
     // Credential/endpoint changes must also retire the warm client (§F):

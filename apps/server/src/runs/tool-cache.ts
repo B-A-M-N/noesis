@@ -1,9 +1,17 @@
-// Tool result cache (cost workstream §3): cache eligible READ-ONLY tool
-// results with explicit freshness rules and deduplicate identical concurrent
-// requests. Single responsibility: (serverId, toolName, canonical args, user)
-// → cached result. Authorization is NEVER cached — every hit re-runs the
-// caller's live approval check (executeExternalToolCall step 4) before the
-// cached value is returned.
+// Tool result cache (cost workstream §3; round-3 P0 §3): cache eligible
+// READ-ONLY tool results with explicit freshness rules and deduplicate
+// identical concurrent requests. Single responsibility: (serverId, toolName,
+// canonical args, user) → cached result. Authorization is NEVER cached —
+// every hit re-runs the caller's live approval check (step 4 of
+// executeExternalToolCall) before the cached value is returned.
+//
+// Configuration identity (round-3 P0 §3): the cache keeps a per-server EPOCH
+// bumped by invalidateServer() — which the server's registration hook calls
+// on EVERY identity change (endpoint, credential, approval, disablement,
+// unregister/re-add). Stored entries are dropped wholesale and in-flight
+// promises are detached: a completion captured before the change can never
+// write stored state, so no old-identity bytes are ever served after a
+// replacement.
 
 export interface ToolResultCacheEntry {
   content: string;
@@ -26,17 +34,37 @@ export function isReadOnlyHint(annotations: Record<string, unknown> | undefined 
   return annotations["readOnlyHint"] === true;
 }
 
-/** Canonical JSON of already-validated args — key component. */
+/** Canonical JSON of already-validated args — key component. Object keys
+ * are sorted recursively (stable across key insertion order); arrays keep
+ * their order (element order is semantic for tool arguments). */
 export function canonicalArgsKey(args: unknown): string {
-  return JSON.stringify(args, (_k, v: unknown) => (v === undefined ? null : v), 0);
+  return JSON.stringify(sortKeysDeep(args), (_k, v: unknown) => (v === undefined ? null : v), 0);
 }
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      out[k] = sortKeysDeep((value as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Dedupe result: the entry plus whether it came from the store or a
+ * shared/current execution (cache-flag provenance for tool events). */
+export type DedupeResult = ToolResultCacheEntry & { fromCache: boolean };
 
 export class ToolResultCache {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly entries = new Map<string, ToolResultCacheEntry>();
-  /** In-flight dedup: identical key shares one promise. */
-  private readonly inflight = new Map<string, Promise<ToolResultCacheEntry>>();
+  /** In-flight dedup: identical key + epoch shares one promise. */
+  private readonly inflight = new Map<string, Promise<DedupeResult>>();
+  /** Per-server configuration epoch; bumped by invalidateServer. */
+  private readonly epochs = new Map<string, number>();
 
   constructor(options: ToolResultCacheOptions = {}) {
     this.ttlMs = options.ttlMs ?? 5 * 60_000;
@@ -49,11 +77,12 @@ export class ToolResultCache {
   }
 
   get(userId: string, serverId: string, toolName: string, argsKey: string, nowMs?: number): ToolResultCacheEntry | null {
-    const entry = this.entries.get(this.key(userId, serverId, toolName, argsKey));
+    const k = this.key(userId, serverId, toolName, argsKey);
+    const entry = this.entries.get(k);
     if (!entry) return null;
     const now = nowMs ?? Date.now();
     if (now - entry.cachedAtMs > this.ttlMs) {
-      this.entries.delete(this.key(userId, serverId, toolName, argsKey));
+      this.entries.delete(k);
       return null;
     }
     return entry;
@@ -73,9 +102,16 @@ export class ToolResultCache {
     }
   }
 
-  /** Deduplicate an identical in-flight execution. `run` is only invoked
-   * when no cache hit and no identical promise exists. The authorization
-   * check must happen inside `run` (never here). */
+  /**
+   * Deduplicate an identical in-flight execution. `run` is only invoked when
+   * no cache hit and no identical promise exists. The authorization check
+   * must happen inside `run` (never here).
+   *
+   * The epoch is captured at call time. A completion under a stale epoch is
+   * returned to its own (already per-waiter-validated) awaiters but NEVER
+   * written into the store, and the finally handler deletes only its own
+   * inflight slot — a replacement execution under the new epoch is untouched.
+   */
   dedupe(
     userId: string,
     serverId: string,
@@ -83,34 +119,47 @@ export class ToolResultCache {
     argsKey: string,
     run: () => Promise<Omit<ToolResultCacheEntry, "cachedAtMs">>,
     nowMs?: number,
-  ): Promise<ToolResultCacheEntry> {
+  ): Promise<DedupeResult> {
     const hit = this.get(userId, serverId, toolName, argsKey, nowMs);
-    if (hit) return Promise.resolve(hit);
+    if (hit) return Promise.resolve({ ...hit, fromCache: true });
     const k = this.key(userId, serverId, toolName, argsKey);
     const existing = this.inflight.get(k);
-    if (existing) return existing;
-    const p = run()
+    if (existing) return existing.then((v) => ({ ...v, fromCache: true }));
+    const epoch = this.epochs.get(serverId) ?? 0;
+    const p: Promise<DedupeResult> = run()
       .then((v) => {
-        this.set(userId, serverId, toolName, argsKey, v, nowMs);
-        return { ...v, cachedAtMs: nowMs ?? Date.now() };
+        // Only a completion under the CURRENT epoch may populate the store.
+        if ((this.epochs.get(serverId) ?? 0) === epoch) {
+          this.set(userId, serverId, toolName, argsKey, v, nowMs);
+        }
+        return { ...v, cachedAtMs: nowMs ?? Date.now(), fromCache: false };
       })
       .finally(() => {
-        this.inflight.delete(k);
+        // Delete ONLY this promise's own inflight slot — never a newer
+        // epoch's replacement execution.
+        if (this.inflight.get(k) === p) this.inflight.delete(k);
       });
     this.inflight.set(k, p);
     return p;
   }
 
   /** Config-change invalidation: a server's results are dropped wholesale
-   * when its configuration or tool approval set changes. */
+   * when its configuration or tool approval set changes, and its epoch
+   * advances so in-flight completions from the previous identity can no
+   * longer refill the cache. */
   invalidateServer(serverId: string): void {
-    for (const k of [...this.entries.keys()]) {
+    this.epochs.set(serverId, (this.epochs.get(serverId) ?? 0) + 1);
+    for (const k of this.entries.keys()) {
       if (k.split("\u0000")[1] === serverId) this.entries.delete(k);
+    }
+    for (const k of this.inflight.keys()) {
+      if (k.split("\u0000")[1] === serverId) this.inflight.delete(k);
     }
   }
 
   clear(): void {
     this.entries.clear();
     this.inflight.clear();
+    this.epochs.clear();
   }
 }

@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import type { DispatchRequest, ProviderAdapter } from "@noesis/contracts";
 import { estimateTokens, newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
-import { computeCost, parsePricing } from "./pricing.js";
+import { computeCost, parsePricing, projectWorstCaseCost } from "./pricing.js";
 
 export interface LeaseToken {
   owner: string;
@@ -351,11 +351,10 @@ export function reserveModelAttempt(
       }
     }
 
-    // Monetary spend caps (cost workstream §5): daily / weekly / monthly
-    // windows over settled cost_amount rows for the owner. Enforced on the
-    // same reservation path as the token cap. The projected estimate uses
-    // the same pricing the settlement will use (computeCost on estIn +
-    // allowedOutput) so an attempt that cannot fit is refused pre-dispatch.
+    // Monetary spend caps (cost workstream §5; round-3 P0 §1): daily /
+    // weekly / monthly windows over settled cost rows for the owner,
+    // enforced on the same reservation path as the token cap.
+    let reservedMoney: { amount: number; currency: string; priceVersion: string } | undefined;
     if (ownerRow) {
       const spendRow = db
         .prepare(
@@ -371,61 +370,85 @@ export function reserveModelAttempt(
         ["monthly", spendRow?.spend_cap_monthly_amount ?? null, "UTC month"],
       ];
       // A cap is active whenever the amount is non-null — including 0, which
-      // means "no spend allowed in this window". Currency gates nothing: a
-      // cap without a currency still enforces against rows in ANY currency
-      // (fail-closed), while a currency set restricts the check to rows in
-      // that currency. Clearing another window can no longer disable a
-      // surviving cap.
+      // means "no spend allowed in this window" (monetary admission, round-3
+      // P0 §1). Under ANY active cap an unpriceable destination is refused
+      // before transport: missing/incomplete pricing and a missing or
+      // unmatched currency are unknown liability, never zero. Without a cap
+      // no money check runs and unpriced usage stays cost_status 'unknown'.
       const active = caps.filter(([, cap]) => cap != null) as Array<[string, number, string]>;
       if (active.length > 0) {
         const now = new Date(nowMs);
-        // In-flight holds count toward every window (they survive chat/run
-        // deletion); the projection uses the accepted model's pricing below.
-        const inFlightAll = db
-          .prepare(
-            `SELECT COALESCE(SUM(reserved_total_tokens), 0) AS n FROM usage_ledger
-             WHERE state = 'hold' AND user_id = ?`,
-          )
-          .get(ownerRow.id) as { n: number };
+        // Destination pricing snapshot: resolved from the ACTUAL accepted
+        // connection+model pair on the executing run, reused verbatim for
+        // reservation projection AND the hold so settlement reconciles
+        // against the price version the cap admitted.
+        const modelPricing = execRun?.connection_id && execRun?.model_id
+          ? parsePricing((db.prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+              .get(execRun.connection_id, execRun.model_id) as { pricing_json: string | null } | undefined)?.pricing_json)
+          : null;
+        // Worst-case projection: full input + full output at declared rates,
+        // rounded UP. null = unpriceable (missing, incomplete, or invalid).
+        const projection = projectWorstCaseCost(modelPricing, { inputTokens: estIn, outputTokens: allowedOutput });
+        if (!projection) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: `Owner spend cap active and the destination model pricing is missing or incomplete; the cost of this dispatch cannot be bounded, so dispatch is blocked. Configure pricing or raise the cap after accounting for it.`,
+          };
+        }
+        if (spendRow?.spend_cap_currency == null) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: `Owner spend cap has no currency; enforcement cannot attribute settled amounts and refuses to aggregate unlike values. Set the cap currency or clear all caps.`,
+          };
+        }
+        if (projection.currency !== spendRow.spend_cap_currency) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: `Destination model prices in ${projection.currency} but the spend cap is in ${spendRow.spend_cap_currency}; unlike currencies cannot be compared, so dispatch is blocked`,
+          };
+        }
+        // Money exposure = settled rows in the cap currency this window
+        // (including rows converted at settlement from the reserved snapshot)
+        // PLUS every unresolved money hold (they survive chat/run deletion).
+        // Token holds are NEVER added to a money remainder: 595 reserved
+        // tokens at 10 subunits/token is 5,950 subunits of exposure, not 595.
         for (const [label, cap] of active) {
           const start = new Date(now);
           start.setUTCHours(0, 0, 0, 0);
           if (label === "weekly") start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 6) % 7)); // Monday
           if (label === "monthly") start.setUTCDate(1);
-          const currency = spendRow?.spend_cap_currency;
+          const currency = spendRow.spend_cap_currency;
           const settledCost = db
             .prepare(
               `SELECT COALESCE(SUM(cost_amount), 0) AS n FROM usage_ledger
-               WHERE user_id = ? AND recorded_at >= ? AND (? IS NULL OR cost_currency = ?)`,
+               WHERE user_id = ? AND recorded_at >= ? AND cost_currency = ?`,
             )
-            .get(ownerRow.id, start.toISOString(), currency ?? null, currency ?? null) as { n: number };
-          // Conservative projection: assume NO cache discount and full-price
-          // output for the reserved estimate, so a cap can never be exceeded
-          // by a combination of in-flight attempts plus this dispatch.
-          const modelPricing = execRun?.connection_id && execRun?.model_id
-            ? parsePricing((db.prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
-                .get(execRun.connection_id, execRun.model_id) as { pricing_json: string | null } | undefined)?.pricing_json)
-            : null;
-          const projectedThis = modelPricing
-            ? computeCost(modelPricing, {
-                inputTokens: estIn,
-                outputTokens: allowedOutput,
-                cachedInputTokens: 0,
-                cacheWriteInputTokens: 0,
-              })?.amount ?? 0
-            : 0;
-          const currencyLabel = currency ?? "any";
-          if (settledCost.n + inFlightAll.n + projectedThis > cap) {
+            .get(ownerRow.id, start.toISOString(), currency) as { n: number };
+          const heldMoney = db
+            .prepare(
+              `SELECT COALESCE(SUM(reserved_cost_amount), 0) AS n FROM usage_ledger
+               WHERE state = 'hold' AND user_id = ? AND reserved_cost_currency = ?`,
+            )
+            .get(ownerRow.id, currency) as { n: number };
+          const remaining = cap - settledCost.n - heldMoney.n;
+          if (projection.amount > remaining) {
             return {
               ok: false,
               reason: "spend_cap_exceeded",
-              message:
-                modelPricing == null
-                  ? `Owner ${label} spend cap active (${cap} ${currencyLabel}) and the destination model has no usable pricing; a conservative projection is impossible, so dispatch is blocked`
-                  : `Owner ${label} spend cap reached (${settledCost.n} settled + ${inFlightAll.n} reserved + ${projectedThis} projected of ${cap} ${currencyLabel} since ${start.toISOString()})`,
+              message: `Owner ${label} spend cap reached (worst-case projection ${projection.amount} + ${settledCost.n} settled + ${heldMoney.n} reserved exceeds remaining ${Math.max(0, remaining)} of ${cap} ${currency} since ${start.toISOString()})`,
             };
           }
         }
+        // Money hold payload for the insertion below; set only when a cap is
+        // active (admission guarantees the projection exists then). The
+        // SNAPSHOT is the full rate table (not just the projected amount):
+        // settlement recomputes the real cost from the receipt tokens at
+        // THESE rates, so a mid-flight catalog change never reprices an
+        // admitted dispatch.
+        reservedMoney = { ...projection, ...modelPricing, priceVersion: modelPricing!.priceVersion };
       }
     }
 
@@ -476,9 +499,20 @@ export function reserveModelAttempt(
     // a lasting hold when usage never arrives.
     if (ownerRow) {
       db.prepare(
-        `INSERT INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at)
-         VALUES (?, ?, ?, ?, 'hold', ?)`,
-      ).run("ledger-" + attemptId, ownerRow.id, attemptId, estIn + allowedOutput, nowIso);
+        `INSERT INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at,
+           reserved_cost_amount, reserved_cost_currency, reserved_price_version, reserved_pricing_json)
+         VALUES (?, ?, ?, ?, 'hold', ?, ?, ?, ?, ?)`,
+      ).run(
+        "ledger-" + attemptId,
+        ownerRow.id,
+        attemptId,
+        estIn + allowedOutput,
+        nowIso,
+        reservedMoney?.amount ?? null,
+        reservedMoney?.currency ?? null,
+        reservedMoney?.priceVersion ?? null,
+        reservedMoney ? JSON.stringify(reservedMoney) : null,
+      );
     }
 
     consumed.modelCalls += 1;
@@ -568,13 +602,30 @@ export function settleAttemptReceipt(
     if (!existing || existing.state === "received") return; // idempotent: never double-settle
 
     // Cost priority: provider-reported cost wins; otherwise compute from the
-    // model's stored pricing + token counts. No pricing → 'unknown' (never invent).
+    // pricing snapshot RESERVED for this attempt (round-3 P0 §2) — the price
+    // version the spend cap admitted, never a later catalog change. Only
+    // when the hold carries no snapshot (legacy rows, direct calls) fall
+    // back to the current catalog row. No pricing → 'unknown' (never invent).
     let effectiveCost = params.usage?.cost ?? null;
-    if (!effectiveCost && params.usage && params.connectionId && params.modelId) {
-      const modelRow = db
-        .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
-        .get(params.connectionId, params.modelId) as { pricing_json: string | null } | undefined;
-      const computed = computeCost(parsePricing(modelRow?.pricing_json), params.usage);
+    if (!effectiveCost && params.usage) {
+      // RESERVED SNAPSHOT (round-3 P0 §2): the exact pricing JSON the cap
+      // admitted at reservation. A rate change between reservation and
+      // settlement prices the receipt from the snapshot — the amount charged
+      // is always the amount the cap admitted, at the version recorded then.
+      const holdRow = db
+        .prepare("SELECT reserved_pricing_json, reserved_cost_currency FROM usage_ledger WHERE attempt_id = ? AND reserved_pricing_json IS NOT NULL")
+        .get(params.attemptId) as { reserved_pricing_json: string; reserved_cost_currency: string } | undefined;
+      let pricing: ReturnType<typeof parsePricing> = null;
+      if (holdRow) {
+        pricing = parsePricing(holdRow.reserved_pricing_json);
+      } else if (params.connectionId && params.modelId) {
+        // Legacy rows / direct calls without a hold snapshot: current catalog.
+        const modelRow = db
+          .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+          .get(params.connectionId, params.modelId) as { pricing_json: string | null } | undefined;
+        pricing = parsePricing(modelRow?.pricing_json);
+      }
+      const computed = computeCost(pricing, params.usage);
       if (computed) effectiveCost = { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion };
     }
     const costStatus = effectiveCost ? "reported" : "unknown";
@@ -596,10 +647,38 @@ export function settleAttemptReceipt(
     // hold stays OPEN with the reserved amounts; deleting the run/chat can
     // never erase it (unique attempt_id keeps reconciliation single).
     if (params.usage) {
-      db.prepare(
-        `UPDATE usage_ledger SET state = 'settled', resolved_at = ?, reason = 'usage-reported',
-           settled_total_tokens = 0, reserved_total_tokens = 0 WHERE attempt_id = ?`,
-      ).run(nowIso, params.attemptId);
+      // Money reconciliation (round-3 P0 §2): the settled charge replaces
+      // the hold ONCE. With reported cost the real charge lands in
+      // recordUsage below and the hold releases to zero reserve. Without
+      // provider-reported cost the reserved price snapshot (already
+      // admitted against the cap) becomes the settled amount — a rate
+      // change mid-flight can never convert a 17-unit settlement into 1,700.
+      // Unpriced holds keep their reserved amounts as an explicit liability.
+      const wasHold = db
+        .prepare("SELECT reserved_cost_amount, reserved_cost_currency, reserved_price_version, reserved_total_tokens FROM usage_ledger WHERE attempt_id = ? AND state = 'hold'")
+        .get(params.attemptId) as
+        | { reserved_cost_amount: number | null; reserved_cost_currency: string | null; reserved_price_version: string | null; reserved_total_tokens: number | null }
+        | undefined;
+      if (effectiveCost) {
+        db.prepare(
+          `UPDATE usage_ledger SET state = 'settled', resolved_at = ?, reason = 'usage-reported',
+             settled_total_tokens = 0, reserved_total_tokens = 0,
+             settled_cost_amount = ?, reserved_cost_amount = NULL, reserved_cost_currency = NULL, reserved_price_version = NULL
+           WHERE attempt_id = ? AND state = 'hold'`,
+        ).run(nowIso, effectiveCost.amount, params.attemptId);
+      } else if (wasHold) {
+        db.prepare(
+          `UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = 'usage-missing-at-settlement',
+             settled_total_tokens = 0, reserved_total_tokens = 0,
+             reserved_cost_amount = ?, reserved_cost_currency = ?, reserved_price_version = ?
+           WHERE attempt_id = ? AND state = 'hold'`,
+        ).run(
+          wasHold.reserved_cost_amount ?? 0,
+          wasHold.reserved_cost_currency ?? null,
+          wasHold.reserved_price_version ?? null,
+          params.attemptId,
+        );
+      }
     } else {
       db.prepare(
         `UPDATE usage_ledger SET state = 'hold', resolved_at = NULL, reason = 'usage-missing-at-settlement',
@@ -642,6 +721,9 @@ export function settleAttemptReceipt(
         reasoningTokens,
         cachedInputTokens: params.usage.cachedInputTokens ?? 0,
         cacheWriteInputTokens: params.usage.cacheWriteInputTokens ?? 0,
+        // Provider frame carried the counters (measured zero included) vs
+        // fields absent — persisted distinctly (round-3 P1).
+        cacheTelemetryPresent: params.usage.cachedInputTokens != null || params.usage.cacheWriteInputTokens != null,
         costAmount: effectiveCost?.amount ?? null,
         costCurrency: effectiveCost?.currency ?? null,
         priceVersion: effectiveCost?.priceVersion ?? null,

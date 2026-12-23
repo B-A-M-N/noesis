@@ -343,6 +343,78 @@ export interface ToolExecutionResult {
 }
 
 /**
+ * One result formatter for every tool path (round-3 P1): direct execution,
+ * cache hits and shared dedupe all route truncation/pagination metadata
+ * through this function so a cached hit keeps exactly the provenance a cold
+ * call would carry (server ID is implied by the event, text limit applied
+ * once, peer vs host truncation distinguished, pagination fields returned).
+ */
+export interface ToolMetaInput {
+  content: string;
+  structuredContent: unknown | null;
+  isError: boolean;
+  truncated?: boolean;
+  peerTruncated?: boolean;
+  hostSliced?: boolean;
+}
+
+export function formatToolMeta(input: ToolMetaInput): {
+  boundedText: string;
+  formattedContent: string;
+  truncated: boolean;
+  peerTruncated: boolean;
+  hostTruncated: boolean;
+  nonLineOffset: boolean;
+  nextOffset: number | null;
+  returnedLines: number | null;
+} {
+  const hostSliced = Boolean(input.hostSliced) || input.content.length > 32_000;
+  const boundedText = input.content.length > 32_000 ? input.content.slice(0, 32_000) : input.content;
+  const sc =
+    input.structuredContent && typeof input.structuredContent === "object" && !Array.isArray(input.structuredContent)
+      ? (input.structuredContent as Record<string, unknown>)
+      : null;
+  const nextOffset = sc && typeof sc["nextOffset"] === "number" && Number.isSafeInteger(sc["nextOffset"]) ? sc["nextOffset"] : null;
+  const returnedLines = sc && typeof sc["returnedLines"] === "number" && Number.isSafeInteger(sc["returnedLines"]) ? sc["returnedLines"] : null;
+  const peerTruncated = Boolean(input.peerTruncated || sc?.["truncated"] === true);
+  const hostTruncated = Boolean(input.hostSliced || hostSliced);
+  const truncated = Boolean(input.truncated || peerTruncated || hostTruncated);
+
+  const metaParts: string[] = [];
+  if (truncated) metaParts.push("truncated=true");
+  if (peerTruncated) metaParts.push("peerTruncated=true");
+  if (hostTruncated) metaParts.push("hostTruncated=true");
+  if (returnedLines !== null) metaParts.push(`returnedLines=${returnedLines}`);
+  if (nextOffset !== null) metaParts.push(`nextOffset=${nextOffset}`);
+
+  const formattedContent =
+    !input.isError && metaParts.length > 0
+      ? `${boundedText}\n\n[tool metadata: ${metaParts.join("; ")}]`
+      : boundedText;
+
+  return {
+    boundedText,
+    formattedContent,
+    truncated,
+    peerTruncated,
+    hostTruncated,
+    nonLineOffset: sc?.["offsetUnit"] != null && sc["offsetUnit"] !== "lines" && sc["offsetUnit"] !== "line",
+    nextOffset,
+    returnedLines,
+  };
+}
+
+/** Shape the cache run() returns: entry fields plus preserved metadata. */
+interface CacheRunResult {
+  content: string;
+  structuredContent: unknown | null;
+  isError: boolean;
+  truncated?: boolean;
+  peerTruncated?: boolean;
+  hostSliced?: boolean;
+}
+
+/**
  * Execute one external MCP tool call with strict authorization, schema validation,
  * and atomic tool-read reservation BEFORE MCP I/O.
  * Invalid aliases, revoked grants, and malformed arguments produce zero MCP I/O
@@ -466,6 +538,16 @@ export async function executeExternalToolCall(params: {
   };
   const cacheable = Boolean(readOnly && cache && params.userId && params.mcp.wouldAuthorizeCall(invocationCtx));
   if (cacheable && cache && params.userId) {
+    // A cold cacheable read ALSO emits tool.started: the model round sees a
+    // start event for every real I/O, and terminal events carry matched IDs
+    // (round-3 P1: one cold call plus one hit previously emitted only two
+    // tool.finished events, both flagged cached).
+    repo.runs.appendEventAuto(params.rootRunId, "tool.started", {
+      callId: params.callId,
+      tool: entry.toolName,
+      serverId: entry.serverId,
+      argumentsDigest: sha256(params.rawArgs).slice(0, 16),
+    });
     // Per-waiter revalidation BEFORE delivery: every caller (leader and
     // dedupe waiters) must still be fully authorized at the moment the
     // result crosses back to the model round. The probe runs again here,
@@ -490,7 +572,16 @@ export async function executeExternalToolCall(params: {
         runId: params.runId ?? null,
         userId: params.userId ?? null,
       }, params.signal);
-      return { content: res.ok ? res.content : (res.error ?? res.content), structuredContent: res.structuredContent ?? null, isError: !res.ok };
+      return {
+        content: res.ok ? res.content : (res.error ?? res.content),
+        structuredContent: res.structuredContent ?? null,
+        isError: !res.ok,
+        // Metadata preserved through the cache so a hit keeps pagination and
+        // truncation provenance (round-3 P1: both lost truncated/offset).
+        truncated: Boolean(res.truncated || res.peerTruncated),
+        peerTruncated: Boolean(res.peerTruncated),
+        structured: res.structuredContent ?? null,
+      } as CacheRunResult;
     });
     // Revalidate AGAIN after the shared await — a grant revoked while this
     // caller waited must not receive the result.
@@ -515,19 +606,38 @@ export async function executeExternalToolCall(params: {
       });
       return { callId: params.callId, ok: false, content: value.content, isError: true };
     }
+    // cached flag: TRUE for a served-from-store hit or a dedupe waiter; a
+    // shared leader keeps cached=false — it did the real I/O.
+    const wasCached = value.fromCache;
+    // One formatter for every path (round-3 P1): truncation/pagination
+    // metadata survives the cache exactly as the direct path formats it.
+    const meta = formatToolMeta(value as CacheRunResult);
     repo.runs.appendEventAuto(params.rootRunId, "tool.finished", {
       callId: params.callId,
       ok: true,
       durationMs: Date.now() - startedAt,
       resultDigest: sha256(value.content).slice(0, 16),
       error: null,
-      cached: cache.get(params.userId, entry.serverId, entry.toolName, argsKey) != null,
+      cached: wasCached,
     });
     const cachedStructured =
       value.structuredContent != null && typeof value.structuredContent === "object" && !Array.isArray(value.structuredContent)
         ? (value.structuredContent as Record<string, unknown>)
         : undefined;
-    return { callId: params.callId, ok: true, content: value.content, rawText: value.content, isError: false, structuredContent: cachedStructured };
+    return {
+      callId: params.callId,
+      ok: true,
+      content: meta.formattedContent,
+      rawText: meta.boundedText,
+      isError: false,
+      structuredContent: cachedStructured,
+      truncated: meta.truncated,
+      peerTruncated: meta.peerTruncated,
+      hostTruncated: meta.hostTruncated,
+      nextOffset: meta.nextOffset,
+      returnedLines: meta.returnedLines,
+      nonLineOffset: meta.nonLineOffset,
+    };
   }
   repo.runs.appendEventAuto(params.rootRunId, "tool.started", {
     callId: params.callId,
@@ -558,42 +668,21 @@ export async function executeExternalToolCall(params: {
 
   const rawText = result.ok ? result.content : (result.error ?? result.content);
   const hostSliced = rawText.length > 32_000;
-  const boundedText = hostSliced ? rawText.slice(0, 32_000) : rawText;
 
-  const sc =
-    result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent)
-      ? (result.structuredContent as Record<string, unknown>)
-      : null;
-  const nextOffset = sc && typeof sc["nextOffset"] === "number" && Number.isSafeInteger(sc["nextOffset"]) ? sc["nextOffset"] : null;
-  const returnedLines = sc && typeof sc["returnedLines"] === "number" && Number.isSafeInteger(sc["returnedLines"]) ? sc["returnedLines"] : null;
-  const peerTruncated = Boolean(result.peerTruncated || sc?.["truncated"] === true);
-  const hostTruncated = Boolean(result.hostTruncated || hostSliced);
-  const truncated = Boolean(result.truncated || peerTruncated || hostTruncated);
-
-  const metaParts: string[] = [];
-  if (truncated) metaParts.push("truncated=true");
-  if (peerTruncated) metaParts.push("peerTruncated=true");
-  if (hostTruncated) metaParts.push("hostTruncated=true");
-  if (returnedLines !== null) metaParts.push(`returnedLines=${returnedLines}`);
-  if (nextOffset !== null) metaParts.push(`nextOffset=${nextOffset}`);
-
-  const formattedContent =
-    result.ok && metaParts.length > 0
-      ? `${boundedText}\n\n[tool metadata: ${metaParts.join("; ")}]`
-      : boundedText;
+  const meta = formatToolMeta({ content: rawText, structuredContent: result.structuredContent ?? null, isError: !result.ok, truncated: Boolean(result.truncated || result.peerTruncated), peerTruncated: Boolean(result.peerTruncated), hostSliced });
 
   return {
     callId: params.callId,
     serverId: entry.serverId,
     ok: result.ok,
-    content: formattedContent,
-    rawText: boundedText,
+    content: meta.formattedContent,
+    rawText: meta.boundedText,
     isError: !result.ok,
-    truncated,
-    peerTruncated,
-    hostTruncated,
-    nonLineOffset: sc?.["offsetUnit"] != null && sc["offsetUnit"] !== "lines" && sc["offsetUnit"] !== "line",
-    nextOffset,
-    returnedLines,
+    truncated: meta.truncated,
+    peerTruncated: meta.peerTruncated,
+    hostTruncated: meta.hostTruncated,
+    nonLineOffset: meta.nonLineOffset,
+    nextOffset: meta.nextOffset,
+    returnedLines: meta.returnedLines,
   };
 }

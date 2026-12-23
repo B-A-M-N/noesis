@@ -31,8 +31,11 @@ export class RunWorker {
   private timer: NodeJS.Timeout | null = null;
   private activeRuns = new Map<string, AbortController>();
   private activeTasks = new Set<Promise<void>>();
-  /** Shared read-only tool result cache; constructed lazily on first use so
-   * tests without MCP keep their isolation. */
+  /** Shared read-only tool result cache. When the server context supplies
+   * one (production main.ts), the SAME instance serves execution and the
+   * config-change invalidation hook — two caches would let an endpoint
+   * replacement leave stale bytes in the worker's copy (round-3 P0 §3).
+   * Without one (tests), lazily constructed for isolation. */
   private _toolResultCache?: ToolResultCache;
   private readonly workerId: string;
   private readonly leaseMs: number;
@@ -42,7 +45,7 @@ export class RunWorker {
   private readonly now: () => number;
 
   constructor(
-    private readonly ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "vault" | "blobs">,
+    private readonly ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "vault" | "blobs"> & { toolResultCache?: ToolResultCache },
     options: RunWorkerOptions = {},
   ) {
     this.workerId = options.workerId ?? `worker_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -53,9 +56,9 @@ export class RunWorker {
     this.now = options.now ?? (() => Date.now());
   }
 
-  /** Lazily created shared cache; one instance per worker lifetime. */
+  /** Context-supplied shared cache when present; lazily created otherwise. */
   private get toolResultCache(): ToolResultCache {
-    this._toolResultCache ??= new ToolResultCache();
+    this._toolResultCache ??= this.ctx.toolResultCache ?? new ToolResultCache();
     return this._toolResultCache;
   }
 
