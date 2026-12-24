@@ -22,7 +22,11 @@ const webRoot = join(repoRoot, "apps", "web", "dist");
 export default defineConfig({
   testDir: ".",
   timeout: 60_000,
-  retries: 0,
+  // Local runs are deterministic (full suite green repeatedly); GitHub
+  // runners are shared and slow — a stub-provider SSE turn occasionally
+  // misses its window. One CI retry absorbs that without masking real
+  // regressions (a genuine break fails both attempts).
+  retries: process.env.CI ? 1 : 0,
   workers: 1,
   fullyParallel: false,
   use: {
