@@ -53,6 +53,15 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await page.getByRole("button", { name: "General" }).click();
     const select = page.locator("#default-effort-select");
     await select.waitFor({ state: "visible", timeout: 10_000 });
+    // Retry-safety: a previous attempt already saved High, so selecting
+    // "high" again would be a no-op (dirty=false) and Save stays disabled.
+    // Reset through the API first so this attempt starts from Auto.
+    await page.request.put("/api/v1/settings", { data: { defaultEffort: null } }).catch(() => {});
+    await page.reload();
+    await openSidebarIfNeeded(page);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "General" }).click();
+    await select.waitFor({ state: "visible", timeout: 10_000 });
     await select.selectOption("high");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.locator("#default-effort-select")).toHaveValue("high");
