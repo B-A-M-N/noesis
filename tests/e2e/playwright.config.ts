@@ -36,7 +36,10 @@ export default defineConfig({
     e2eDataDir: e2eDataDir,
   } as unknown as PlaywrightTestOptions,
   webServer: {
-    command: `node --enable-source-maps "${serverEntry}"`,
+    // Server stdout is the ground truth for stalled turns; redirect the
+    // whole stream to a file (CI uploads it) instead of relying on the
+    // runner keeping it in memory.
+    command: `node --enable-source-maps "${serverEntry}" >> "${join(repoRoot, "e2e-server.log")}" 2>&1`,
     url: `http://127.0.0.1:${e2ePort}/api/v1/health`,
     reuseExistingServer: false,
     timeout: 30_000,
@@ -44,7 +47,7 @@ export default defineConfig({
       NOESIS_DATA_DIR: e2eDataDir,
       NOESIS_MASTER_KEY: masterKeyPath,
       NOESIS_PORT: String(e2ePort),
-      NOESIS_LOG_LEVEL: "error",
+      NOESIS_LOG_LEVEL: process.env.CI ? "info" : "error",
       NOESIS_WEB_ROOT: webRoot,
     },
   },

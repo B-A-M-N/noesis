@@ -19,3 +19,4 @@ blob-report/
 apps/web/dist/
 apps/server/dist/
 packages/*/dist/
+e2e-server.log
