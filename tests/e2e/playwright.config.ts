@@ -49,6 +49,7 @@ export default defineConfig({
       NOESIS_PORT: String(e2ePort),
       NOESIS_LOG_LEVEL: process.env.CI ? "info" : "error",
       NOESIS_WEB_ROOT: webRoot,
+      ...(process.env.CI ? { NOESIS_WORKER_TRACE: "1" } : {}),
     },
   },
   projects: [

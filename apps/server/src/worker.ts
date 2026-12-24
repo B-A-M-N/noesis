@@ -203,6 +203,12 @@ export class RunWorker {
   }
 
   private async runWithLease(runId: string, fencingGeneration: number): Promise<void> {
+    // Diagnosis-only lifecycle tracing (NOESIS_WORKER_TRACE=1): when a run
+    // stalls on a loaded CI runner this records claim→execute→finalize with
+    // timestamps, so the stall point is observable from the server log.
+    const trace = process.env["NOESIS_WORKER_TRACE"] === "1";
+    const t0 = Date.now();
+    if (trace) console.log(`[worker-trace] claim ${runId} at ${t0}`);
     const controller = new AbortController();
     this.activeRuns.set(runId, controller);
     const repo = new Repository(this.ctx.db);
@@ -215,9 +221,11 @@ export class RunWorker {
       try {
         const ok = repo.runs.renewLease(runId, this.workerId, this.leaseMs, fencingGeneration, this.now());
         if (!ok) {
+          if (trace) console.log(`[worker-trace] lease-lost ${runId} after ${Date.now() - t0}ms — aborting`);
           controller.abort();
         }
-      } catch {
+      } catch (renewErr) {
+        if (trace) console.log(`[worker-trace] renew-error ${runId}: ${renewErr instanceof Error ? renewErr.message : String(renewErr)}`);
         controller.abort();
       }
     }, renewIntervalMs);
@@ -259,6 +267,7 @@ export class RunWorker {
         );
       }
     } catch (err) {
+      if (trace) console.log(`[worker-trace] error ${runId} after ${Date.now() - t0}ms: ${err instanceof Error ? err.message : String(err)}`);
       // Mark any still-dispatched attempt uncertain and finalize cleanly via fenced repo.
       const uncertain = this.ctx.db
         .prepare("SELECT id FROM attempts WHERE run_id = ? AND state IN ('reserved','dispatched') ORDER BY created_at DESC LIMIT 1")
@@ -276,6 +285,7 @@ export class RunWorker {
     } finally {
       clearInterval(renewTimer);
       this.activeRuns.delete(runId);
+      if (trace) console.log(`[worker-trace] done ${runId} after ${Date.now() - t0}ms`);
     }
   }
 }
