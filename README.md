@@ -26,6 +26,25 @@ Noesis owns conversation state, investigation records, and deliverable revisions
 - pnpm 11 (via corepack)
 - Docker (optional, for container deployment)
 
+## Screenshots
+
+First-run setup (one-time secret → owner account), live chat with a real
+provider, per-run details, and the mobile layout:
+
+<p>
+  <img src="docs/screenshots/01-setup.png" alt="One-time setup secret" width="420">
+  <img src="docs/screenshots/02-onboard.png" alt="Owner account creation" width="420">
+</p>
+<p>
+  <img src="docs/screenshots/06-chat-reply.png" alt="Live chat reply with run details" width="700">
+</p>
+<p>
+  <img src="docs/screenshots/07-run-details.png" alt="Run details panel: model, finish reason, outcome" width="700">
+</p>
+<p>
+  <img src="docs/screenshots/08-mobile.png" alt="Mobile layout" width="320">
+</p>
+
 ## Architecture
 
 ```

@@ -52,7 +52,7 @@ function toChatMessages(messages: PortableMessage[]): ChatMessage[] {
   return out;
 }
 
-function buildBody(request: DispatchRequest): Record<string, unknown> {
+function buildBody(request: DispatchRequest, baseUrl: string): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: request.model,
     stream: true,
@@ -61,8 +61,13 @@ function buildBody(request: DispatchRequest): Record<string, unknown> {
   };
   // OpenAI caches eligible prefixes automatically; prompt_cache_key improves
   // routing to the same cache shard for repeated turns of one conversation.
-  // Harmless unknown field for compatible endpoints.
-  if (request.promptCacheKey) body["prompt_cache_key"] = request.promptCacheKey;
+  // Harmless for OpenAI, but NVIDIA NIM's gateway 422s on the field
+  // ("input rejected by content safety screening" — its screener sees the
+  // extra key as malformed input), so only emit it for known-tolerant
+  // hosts: OpenAI itself and OpenRouter.
+  const host = new URL(baseUrl).hostname;
+  const cacheKeyTolerant = /(^|\.)openai\.com$/.test(host) || /(^|\.)openrouter\.ai$/.test(host);
+  if (request.promptCacheKey && cacheKeyTolerant) body["prompt_cache_key"] = request.promptCacheKey;
   if (request.tools.length > 0) {
     body["tools"] = request.tools.map((t) => ({
       type: "function",
@@ -120,7 +125,7 @@ export class ChatCompletionsAdapter extends BaseAdapter {
       res = await this.fetchImpl()(url, {
         method: "POST",
         headers: this.authHeaders(),
-        body: JSON.stringify(buildBody(request)),
+        body: JSON.stringify(buildBody(request, this.config.baseUrl)),
         signal: controller.signal,
       });
     } catch (err) {
