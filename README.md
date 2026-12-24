@@ -202,7 +202,7 @@ Symptom → check → safe action:
 
 ## License
 
-Private. Not for distribution.
+MIT — see [LICENSE](LICENSE).
 
 ## Disclaimer
 
