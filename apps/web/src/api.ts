@@ -1,6 +1,26 @@
 import { RUN_EVENT_TYPES, type ProviderPreset, type Chat, type Message, type RunEvent, type RunView, type EffortSelection } from "@noesis/contracts";
 import type { ConversationError } from "./shared/types.js";
 
+export interface UsageResponse {
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    exactCostMicros: number | null;
+    costByCurrency: Array<{ currency: string; amount: number; exact_micros: number | null }>;
+    unpricedCount: number;
+  };
+  unresolvedLiabilities?: Array<{
+    attemptId: string;
+    state: string;
+    reason: string | null;
+    reservedCostAmount: number | null;
+    reservedCostCurrency: string | null;
+    reservedPriceVersion: string | null;
+    reservedTotalTokens: number | null;
+    recordedAt: string;
+  }>;
+}
+
 const BASE = "/api/v1";
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -421,7 +441,7 @@ export const api = {
   getSettings: () => request<{ settings: Record<string, unknown> | null }>("/settings"),
   updateSettings: (patch: Record<string, unknown>) => request<{ ok: boolean }>("/settings", { method: "PUT", body: JSON.stringify(patch) }),
 
-  getUsage: () => request<{ usage: Record<string, unknown> }>("/usage"),
+  getUsage: () => request<UsageResponse>("/usage"),
 
   listProjects: (includeArchived = false) =>
     request<{ projects: Array<Record<string, unknown>> }>(`/projects${includeArchived ? "?includeArchived=1" : ""}`),

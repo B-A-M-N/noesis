@@ -35,6 +35,7 @@ export function findApplicableSummary(
   chatId: string,
   branchId: string,
   orderedHistoryIds: string[],
+  eligibleEnds?: ReadonlySet<string>,
 ): SummaryHit | null {
   if (orderedHistoryIds.length === 0) return null;
   const rows = db
@@ -47,7 +48,7 @@ export function findApplicableSummary(
   for (const row of rows) {
     if (!row.covers_to_message_id) continue;
     const throughIdx = orderedHistoryIds.indexOf(row.covers_to_message_id);
-    if (throughIdx < 0) continue;
+    if (throughIdx < 0 || (eligibleEnds && !eligibleEnds.has(row.covers_to_message_id))) continue;
     // Coverage recheck (round-4 review P3): the covered prefix must be the
     // EXACT contiguous head of this history — starting at the first
     // eligible message and ending at covers_to_message_id. An exclusion,

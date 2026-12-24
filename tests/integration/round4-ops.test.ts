@@ -1,25 +1,24 @@
-// Round-4 operational items from the 23 December review of 47123a1
-// (README "Promotion checklist" / "P0 · Pending MCP delivery" caveats):
-//
-// 1. Independent MCP waiter cancellation — a cancelled leader must NOT
-//    interrupt other waiters' view of the result, and a cancelled caller
-//    must not receive a result after its own abort (review: "A cancelled
-//    leader can interrupt other waiters. The patch checks cancellation
-//    before returning a result but does not introduce independent
-//    transport ownership." — this pins the check-cancellation behavior
-//    with distinct callers so the regression is observable).
-// 2. Endpoint/credential rotation under synthetic load — concurrent
-//    readers across a rotation must never receive old-identity bytes.
-// 3. Schema changes invalidate cached results.
-// 4. Ledger restore rehearsal on an authorized disposable copy:
-//    amounts, distinct currencies, unresolved attempts, telemetry.
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolResultCache } from "../../apps/server/src/runs/tool-cache.js";
 import { openDatabase, runMigrations, MIGRATIONS } from "../../apps/server/src/db/schema.js";
 import type Database from "better-sqlite3";
+
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createBackup } from "../../apps/server/src/db/backup-service.js";
+import { UsageStore } from "../../apps/server/src/db/usage.js";
+import { executeExternalToolCall } from "../../apps/server/src/runs/tools.js";
+import { McpClientManager } from "../../packages/sources/src/mcp.js";
+
+import { assembleTurnContext } from "../../apps/server/src/context/assemble-turn.js";
+import { applyCompactionSummary } from "../../apps/server/src/context/compaction.js";
+import { Repository } from "../../apps/server/src/db/repository.js";
+import { SourceService } from "@noesis/sources";
 
 const tmps: string[] = [];
 afterEach(() => {
@@ -32,238 +31,175 @@ function tempDir(): string {
   return dir;
 }
 
-// ---------------------------------------------------------------------------
-// 1. Waiter cancellation independence
-// ---------------------------------------------------------------------------
+function gate() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => { release = resolve; });
+  return { ready, release };
+}
 
-describe("MCP waiter cancellation independence (round-4 operational)", () => {
-  it("a follower whose signal never aborts still receives the shared result when the leader aborts", async () => {
-    const cache = new ToolResultCache();
-    const leaderSignal = new AbortController();
-    let release: ((v: { content: string; structuredContent: unknown; isError: boolean }) => void) | undefined;
-    const leader = cache.dedupe("u", "srv", "read", "{}", () =>
-      new Promise<{ content: string; structuredContent: unknown; isError: boolean }>((resolve) => {
-        release = resolve;
-      }),
-    );
-    // Follower joins the identical in-flight execution; its own abort state
-    // is independent (in the real path the per-waiter revalidation in
-    // executeExternalToolCall gates delivery — the shared promise itself
-    // must not be poisoned by one waiter's cancellation).
-    const follower = cache.dedupe("u", "srv", "read", "{}", () => {
-      throw new Error("follower must share the leader's execution, not start its own");
-    });
-    release!({ content: "shared bytes", structuredContent: null, isError: false });
-    const [leaderOut, followerOut] = await Promise.all([leader, follower]);
-    // Neither waiter is marked as a storage hit (in-flight sharing, not a
-    // cache hit — the round-4 kit's "an inflight waiter is not a cache
-    // storage hit" check).
-    expect(leaderOut.fromCache).toBe(false);
-    expect(followerOut.fromCache).toBe(false);
-    expect(leaderOut.content).toBe("shared bytes");
-    expect(followerOut.content).toBe("shared bytes");
-    // The leader's own signal aborting after completion does not retract
-    // the follower's result: cancellation is checked per-waiter before
-    // delivery, not on the shared promise.
-    expect(leaderSignal.signal.aborted).toBe(false);
-  });
-
-  it("caller abort does not affect the cache contract; per-waiter delivery gating is separate", async () => {
-    const cache = new ToolResultCache();
-    const abort = new AbortController();
-    let executions = 0;
-    const first = cache.dedupe("u", "srv", "read", "{}", async () => {
-      executions += 1;
-      abort.abort(); // one caller cancels mid-flight
-      return { content: "first", structuredContent: null, isError: false };
-    });
-    const firstOut = await first;
-    expect(firstOut.content).toBe("first");
-    expect(executions).toBe(1);
-    // The cache itself is signal-agnostic: an aborting CALLER is gated in
-    // executeExternalToolCall (signal.aborted check after the shared await,
-    // before delivery) — not by poisoning the shared promise. A fresh
-    // non-aborted caller under an unchanged epoch is served from the store
-    // or re-executes per normal TTL rules; either way it gets validated
-    // bytes, never aborted-transport state.
-    const second = await cache.dedupe("u", "srv", "read", "{}", async () => {
-      executions += 1;
-      return { content: "second", structuredContent: null, isError: false };
-    });
-    // Unchanged epoch: the first result was stored normally, so the second
-    // caller is a storage hit (the abort gate lives in the tool path, not
-    // the cache).
-    expect(second.content).toBe("first");
-    expect(second.fromCache).toBe(true);
-    // No in-flight waiter is ever marked a storage hit.
-    expect(firstOut.fromCache).toBe(false);
-  });
-
-  it("rotation mid-load: pending followers never receive old-endpoint bytes", async () => {
-    const cache = new ToolResultCache();
-    let endpoint = "old";
-    let releaseLeader: ((v: { content: string; structuredContent: unknown; isError: boolean }) => void) | undefined;
-    // Leader starts under the OLD endpoint identity.
-    const leader = cache.dedupe("u", "srv", "read", "{}", () =>
-      new Promise<{ content: string; structuredContent: unknown; isError: boolean }>((resolve) => {
-        releaseLeader = resolve;
-      }),
-    );
-    // Rotation happens while the leader is in flight.
-    cache.invalidateServer("srv");
-    endpoint = "new";
-    // A follower starting after rotation runs under the NEW identity: it
-    // must NOT share the leader's old-identity in-flight promise.
-    let followerExecutions = 0;
-    const follower = cache.dedupe("u", "srv", "read", "{}", async () => {
-      followerExecutions += 1;
-      return { content: `bytes-from-${endpoint}`, structuredContent: null, isError: false };
-    });
-    // Old-identity completion resolves for its own awaiters but must never
-    // refill the store (round-3 P0 §3: stale completion cannot write).
-    releaseLeader!({ content: "bytes-from-old", structuredContent: null, isError: false });
-    const [leaderOut, followerOut] = await Promise.all([leader, follower]);
-    expect(leaderOut.content).toBe("bytes-from-old"); // its own validated awaiters only
-    expect(followerExecutions).toBe(1); // fresh execution under the new identity
-    expect(followerOut.content).toBe("bytes-from-new"); // never old bytes
-    expect(followerOut.fromCache).toBe(false);
-    // And the store holds ONLY the new-identity result: a third caller gets
-    // new bytes from storage.
-    const third = await cache.dedupe("u", "srv", "read", "{}", async () => {
-      throw new Error("must be served from the store");
-    });
-    expect(third.content).toBe("bytes-from-new");
-    expect(third.fromCache).toBe(true);
-  });
-
-  it("a schema-discovery change invalidates stored results (registerConfig path)", async () => {
-    const cache = new ToolResultCache();
-    cache.set("u", "srv", "read", "{}", { content: "pre-rotation", structuredContent: null, isError: false });
-    expect(cache.get("u", "srv", "read", "{}")?.content).toBe("pre-rotation");
-    // Any re-registration (endpoint, credential, approval set, schema) bumps
-    // the epoch and drops stored entries — the manager hook in main.ts calls
-    // invalidateServer on EVERY registerConfig/unregisterConfig.
-    cache.invalidateServer("srv");
-    expect(cache.get("u", "srv", "read", "{}")).toBeNull();
-    // In-flight old-identity completions cannot refill either.
-    let complete: ((v: { content: string; structuredContent: unknown; isError: boolean }) => void) | undefined;
-    const pending = cache.dedupe("u", "srv", "read", "{}", () => new Promise<{ content: string; structuredContent: unknown; isError: boolean }>((r) => (complete = r)));
-    cache.invalidateServer("srv"); // rotation while pending
-    complete!({ content: "stale", structuredContent: null, isError: false });
-    const out = await pending;
-    expect(out.content).toBe("stale"); // returned to its own awaiters only
-    expect(cache.get("u", "srv", "read", "{}")).toBeNull(); // but never stored
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 1b. Live rotation under synthetic load through the REAL tool path:
-//     concurrent executeExternalToolCall callers while the server config
-//     is re-registered (endpoint change). Uses the real McpClientManager,
-//     real cache wiring semantics, and a stubbed client transport — no
-//     network.
-// ---------------------------------------------------------------------------
-
-describe("endpoint rotation under synthetic load (round-4 operational)", () => {
-  it("concurrent readers across a rotation never receive old-identity bytes from the store", async () => {
-    const { McpClientManager } = await import("../../packages/sources/src/mcp.js");
-    const { executeExternalToolCall } = await import("../../apps/server/src/runs/tools.js");
-    const { ToolResultCache: Cache } = await import("../../apps/server/src/runs/tool-cache.js");
-    const dir = tempDir();
-    const db = openDatabase(join(dir, "noesis.db"));
-    runMigrations(db.db);
-    const d = db.db as Database.Database;
-    d.prepare("INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES ('u','x','y','2026-01-01','2026-01-01')").run();
-    d.prepare("INSERT INTO chats (id, title, created_at, updated_at) VALUES ('ch','t','2026-01-01','2026-01-01')").run();
-    d.prepare("INSERT INTO branches (id, chat_id, created_at) VALUES ('br','ch','2026-01-01')").run();
-    d.prepare(
-      "INSERT INTO runs (id, chat_id, branch_id, state, work_scope, created_at, budget_json, consumed_json) VALUES ('r','ch','br','running','chat','2026-01-01',?, '{}')",
-    ).run(JSON.stringify({ maxModelCalls: 9, maxToolReads: 99, maxWallClockMs: 30000, maxOutputTokens: 4096, maxInputTokens: 999999 }));
-
-    const mcp = new McpClientManager();
-    const cache = new Cache();
-    // Wire the same hook contract as main.ts: EVERY registerConfig bumps
-    // the cache epoch and drops stored/in-flight identity.
-    const baseRegister = mcp.registerConfig.bind(mcp);
-    mcp.registerConfig = (config) => {
-      cache.invalidateServer(config.id);
-      baseRegister(config);
+// Real MCP Streamable HTTP. Capture credentials and path at arrival. Never
+// derive the response from whichever configuration happens to be current.
+async function peer() {
+  const arrived = gate();
+  const release = gate();
+  const calls: string[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405).end(); return; }
+    const who = req.url + " " + req.headers.authorization;
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const message = JSON.parse(raw);
+    if (message.id == null) { res.writeHead(202).end(); return; }
+    const reply = (result: unknown) => {
+      if (res.destroyed) return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
     };
-    mcp.authorizeCall = () => true;
+    if (message.method === "initialize") {
+      reply({ protocolVersion: message.params.protocolVersion, capabilities: { tools: {} },
+        serverInfo: { name: "local-fixture", version: "1" } });
+      return;
+    }
+    if (message.method !== "tools/call") { res.writeHead(400).end(); return; }
+    calls.push(who);
+    if (calls.length === 1) { arrived.release(); await release.ready; }
+    reply({ content: [{ type: "text", text: who }] });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing loopback port");
+  return { base: "http://127.0.0.1:" + address.port, calls, arrived, release, server };
+}
 
-    const config = {
-      id: "srv1", name: "rot", transport: "streamable_http" as const,
-      endpoint: "http://old.example/mcp", disabled: false, approvedToolNames: ["read"],
-    };
-    mcp.registerConfig(config as never);
-    mcp.hydrateDiscovery({
-      serverId: "srv1",
-      tools: [{ name: "read", namespacedName: "rot_read", description: "read", inputSchema: { type: "object", properties: {} }, schemaHash: "t", approved: true, annotations: { readOnlyHint: true } }],
-      resources: [], prompts: [],
-    });
-    // Stubbed transport client: the endpoint identity is observable through
-    // the returned bytes; callTool counts.
-    let endpoint = "old";
-    mcp.clients.set("srv1", {
-      async close() {},
-      async callTool() {
-        return { content: [{ type: "text", text: `bytes-from-${endpoint}` }] };
-      },
-    } as never);
-
-    const aliasMap = new Map([["rot_read", { alias: "rot_read", serverId: "srv1", toolName: "read", inputSchema: { type: "object", properties: {} } }]]);
-    const mkParams = (callId: string) => ({
-      db: d, mcp, rootRunId: "r", callId, rawName: "rot_read",
-      origin: "model" as const, runId: "r", userId: "u",
-      rawArgs: "{}", aliasMap,
-      signal: new AbortController().signal,
-      toolCache: cache,
-    });
-
-    // Load: five concurrent readers start under the OLD endpoint.
-    const inflight = Array.from({ length: 5 }, (_, i) => executeExternalToolCall(mkParams(`c-${i}`)));
-    // Rotation mid-flight: re-register with a NEW endpoint. The endpoint
-    // change retires the warm client (manager §F), so calls under the new
-    // identity reconnect — the stub must be re-set under the same id,
-    // mirroring what a real transport change does.
-    endpoint = "new";
-    mcp.registerConfig({ ...config, endpoint: "http://new.example/mcp" } as never);
-    mcp.clients.set("srv1", {
-      async close() {},
-      async callTool() {
-        return { content: [{ type: "text", text: `bytes-from-${endpoint}` }] };
-      },
-    } as never);
-    // Late readers start under the NEW identity.
-    const late = executeExternalToolCall(mkParams("c-late"));
-    const results = await Promise.all([...inflight, late]);
-
-    // No result anywhere carries old-endpoint bytes EXCEPT the pre-rotation
-    // callers' own validated in-flight completions (returned to them only).
-    const lateOut = results[results.length - 1]!;
-    expect(lateOut.content).toBe("bytes-from-new");
-    expect(lateOut.isError).toBe(false);
-    // The store serves only new-identity bytes afterwards.
-    const after = await executeExternalToolCall(mkParams("c-after"));
-    expect(after.content).toBe("bytes-from-new");
-    // Old in-flight callers may keep their own completions (they were
-    // validated before rotation) — but nothing old is ever SERVED FROM THE
-    // STORE: the post-rotation reads all see new bytes.
-    expect(lateOut.content).not.toContain("old");
-    expect(after.content).not.toContain("old");
+async function setup() {
+  const p = await peer();
+  const d = openDatabase(join(tempDir(), "noesis.db")).db;
+  runMigrations(d);
+  d.exec(`
+    INSERT INTO users (id,password_hash,password_salt,created_at,updated_at) VALUES ('u','x','y','2026','2026');
+    INSERT INTO chats (id,title,created_at,updated_at) VALUES ('ch','t','2026','2026');
+    INSERT INTO branches (id,chat_id,created_at) VALUES ('br','ch','2026');
+  `);
+  const mcp = new McpClientManager();
+  const cache = new ToolResultCache();
+  const baseRegister = mcp.registerConfig.bind(mcp);
+  mcp.registerConfig = (config) => { cache.invalidateServer(config.id); baseRegister(config); };
+  mcp.authorizeCall = () => true;
+  const register = (path: string, token: string, schemaHash = "v1") => {
+    mcp.registerConfig({ id: "s", name: "fixture", transport: "streamable_http",
+      endpoint: p.base + path, bearerToken: token, approvedToolNames: ["read"] });
+    mcp.hydrateDiscovery({ serverId: "s", protocolVersion: null, capabilities: null, toolSchemaHash: schemaHash, tools: [{ serverId: "s", serverName: "fixture", name: "read",
+      namespacedName: "fixture_read", description: "read", inputSchema: { type: "object" },
+      schemaHash, approved: true, annotations: { readOnlyHint: true } }], resources: [], prompts: [] });
+  };
+  register("/a", "test-a");
+  let index = 0;
+  const read = (signal = new AbortController().signal) => {
+    const runId = "r-" + (++index);
+    d.prepare(`INSERT INTO runs (id,chat_id,branch_id,state,work_scope,created_at,budget_json,consumed_json)
+       VALUES (?,'ch','br','running','chat','2026',?,?)`)
+      .run(runId, JSON.stringify({maxToolReads: 5}), JSON.stringify({toolReads: 0}));
+    const entry = { alias: "fixture_read", serverId: "s", toolName: "read", inputSchema: { type: "object" } };
+    return executeExternalToolCall({ db: d, mcp, rootRunId: runId, callId: "call-" + index,
+      rawName: "fixture_read", runId, userId: "u", rawArgs: "{}", signal,
+      aliasMap: new Map([["fixture_read", entry]]), toolCache: cache });
+  };
+  async function close() {
+    p.release.release();
+    await mcp.disconnectAll();
+    p.server.close();
+    p.server.closeAllConnections();
     d.close();
+  }
+  return { ...p, cache, read, close, register };
+}
+
+describe("MCP reads over loopback", () => {
+  it.each([0, 1])("cancelling reader %i detaches only that reader while the peer is held", async (index) => {
+    const h = await setup();
+    try {
+      const cs = [new AbortController(), new AbortController()];
+      const done = [false, false];
+      const reads = cs.map((c, i) => h.read(c.signal).finally(() => { done[i] = true; }));
+      await h.arrived.ready;
+      cs[index]!.abort();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const early = [...done];
+      h.release.release();
+      const outputs = await Promise.all(reads);
+      expect(early[index]).toBe(true);
+      expect(early[1 - index]).toBe(false);
+      expect(outputs[index]!.ok).toBe(false);
+      expect(outputs[index]!.content).not.toContain("test-a");
+      expect(outputs[1 - index]!.content).toBe("/a Bearer test-a");
+      expect((await h.read()).content).toBe("/a Bearer test-a");
+      expect(h.calls).toEqual(["/a Bearer test-a"]);
+    } finally { await h.close(); }
+  });
+
+  it.each([
+    ["endpoint", "/b", "test-a"],
+    ["credential", "/a", "test-b"],
+  ])("rotates %s while five subscribers are awaiting a held HTTP response", async (_, path, token) => {
+    const h = await setup();
+    try {
+      const old = Array.from({ length: 5 }, () => h.read());
+      await h.arrived.ready;
+      expect(h.calls).toEqual(["/a Bearer test-a"]);
+      h.register(path, token);
+      const late = await h.read();
+      const expected = path + " Bearer " + token;
+      expect(late.content).toBe(expected);
+      h.release.release();
+      for (const out of await Promise.all(old)) {
+        expect(out.ok).toBe(false);
+        expect(out.content).not.toContain("/a Bearer test-a");
+      }
+      expect((await h.read()).content).toBe(expected);
+      expect(h.calls).toEqual(["/a Bearer test-a", expected]);
+      expect(h.cache.get("u","s","read","{}")?.content).toBe(expected);
+      h.register(path, token, "v2");
+      expect(h.cache.get("u","s","read","{}")).toBeNull();
+      expect((await h.read()).content).toBe(expected);
+      expect(h.calls).toHaveLength(3);
+    } finally { await h.close(); }
+  });
+
+  it("the last subscriber cancels the read and a late completion cannot replace a newer hit", async () => {
+    const cache = new ToolResultCache();
+    const key = ["u","s","read","{}"] as const;
+    const a = new AbortController(), b = new AbortController();
+    const release = gate();
+    let shared: AbortSignal | undefined;
+    const result = (content: string) => ({ content, structuredContent: null, isError: false });
+    const first = cache.dedupe(...key, async (s) => {
+      shared = s;
+      await release.ready;
+      return result("late");
+    }, undefined, a.signal);
+    const second = cache.dedupe(...key, async () => { throw Error("duplicate"); }, undefined, b.signal);
+    a.abort();
+    expect(shared?.aborted).toBe(false);
+    b.abort();
+    expect(shared?.aborted).toBe(true);
+    expect((await first).isError).toBe(true);
+    expect((await second).isError).toBe(true);
+    await cache.dedupe(...key, async () => result("new"));
+    release.release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(cache.get(...key)?.content).toBe("new");
+    expect((await cache.dedupe(...key, async () => result("never"), undefined, a.signal)).isError).toBe(true);
   });
 });
 
-// ---------------------------------------------------------------------------
-// 2. Restore rehearsal on a disposable copy: ledger amounts, currencies,
-//    unresolved attempts, telemetry availability.
-// ---------------------------------------------------------------------------
 
 describe("restore rehearsal — ledger invariants on a disposable copy (round-4 operational)", () => {
   it("restored ledger preserves amounts, distinct currencies, unresolved holds and telemetry NULLs", async () => {
     const dir = tempDir();
-    const dbPath = join(dir, "noesis.db");
+    const source = join(dir, "data");
+    mkdirSync(source);
+    const dbPath = join(source, "noesis.db");
     const db = openDatabase(dbPath);
     runMigrations(db.db);
     const d = db.db as Database.Database;
@@ -275,7 +211,6 @@ describe("restore rehearsal — ledger invariants on a disposable copy (round-4 
 
     // Settled receipts: two currencies (never collapsed), one with
     // measured-zero telemetry, one with absent telemetry.
-    const { UsageStore } = await import("../../apps/server/src/db/usage.js");
     const usage = new UsageStore(d);
     usage.recordUsage({ userId: "u", runId: "r", connectionId: "c", modelId: "m1", inputTokens: 16, outputTokens: 1, reasoningTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: null, costAmount: 17, costCurrency: "EUR", priceVersion: "v1" });
     usage.recordUsage({ userId: "u", runId: "r", connectionId: "c", modelId: "m1", inputTokens: 16, outputTokens: 1, reasoningTokens: 0, costAmount: 17, costCurrency: "USD", priceVersion: "v1" });
@@ -285,16 +220,21 @@ describe("restore rehearsal — ledger invariants on a disposable copy (round-4 
     ).run();
     d.prepare("INSERT INTO attempts (id, run_id, root_run_id, state, kind, outcome_unknown, created_at, cost_status) VALUES ('att-hold','r','r','uncertain','model_call',1,'2026-01-01','partial')").run();
 
-    // --- Backup → disposable restore copy ---
-    const restorePath = join(dir, "restored.db");
-    await d.backup(restorePath);
+    const backup = join(dir, "backup");
+    const target = join(dir, "restored");
+    const created = await createBackup(d, source, backup);
     d.close();
+    expect(created.ok).toBe(true);
+    const cli = fileURLToPath(new URL("../../apps/server/src/cli/restore.ts", import.meta.url));
+    const out = spawnSync(process.execPath, ["--import","tsx",cli,"--path",backup,"--data-dir",target], {encoding:"utf8"});
+    expect(out.status, out.stderr).toBe(0);
+    const restorePath = join(target, "noesis.db");
     const restored = openDatabase(restorePath);
     const r = restored.db as Database.Database;
     try {
       // Migration state converges: a second run applies zero further migrations.
       const before = r.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number };
-      runMigrations(r);
+      expect(runMigrations(r).applied).toEqual([]);
       const after = r.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number };
       expect(after.v).toBe(before.v);
 
@@ -304,6 +244,12 @@ describe("restore rehearsal — ledger invariants on a disposable copy (round-4 
       expect(rows[0]!.cost_currency).toBe("EUR");
       expect(rows[0]!.cost_amount).toBe(17);
       expect(rows[1]!.cost_currency).toBe("USD");
+      expect(rows[1]!.cost_amount).toBe(17);
+      expect(rows[1]!.cache_write_input_tokens).toBeNull();
+      expect(r.pragma("foreign_key_check")).toEqual([]);
+      const totals = new UsageStore(r).sumUsage("u", "2000");
+      expect(totals.costAmount).toBeNull();
+      expect(totals.costByCurrency).toHaveLength(2);
       // Measured zero vs absent telemetry stays distinct after restore.
       expect(rows[0]!.cached_input_tokens).toBe(0); // measured zero
       expect(rows[0]!.cache_write_input_tokens).toBeNull(); // absent
@@ -318,10 +264,9 @@ describe("restore rehearsal — ledger invariants on a disposable copy (round-4 
       expect(hold.reserved_total_tokens).toBe(595);
 
       // Unresolved liabilities remain visible to the owner surface.
-      const { UsageStore: Store2 } = await import("../../apps/server/src/db/usage.js");
-      const liabilities = new Store2(r).unresolvedLiabilities("u");
+      const liabilities = new UsageStore(r).unresolvedLiabilities("u");
       expect(liabilities).toHaveLength(1);
-      expect(liabilities[0].attemptId).toBe("att-hold");
+      expect(liabilities[0]!.attemptId).toBe("att-hold");
 
       // SQLite integrity on reopen.
       const integrity = r.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
@@ -332,52 +277,100 @@ describe("restore rehearsal — ledger invariants on a disposable copy (round-4 
   });
 });
 
-// ---------------------------------------------------------------------------
-// 3. Migration 27→28 upgrade with legacy zero telemetry (separate from
-//    fresh installs, per the review's P1 ledger note).
-// ---------------------------------------------------------------------------
-
-describe("migration 27→28 on an upgrading database (round-4 P1 ledger note)", () => {
-  it("ambiguous zero telemetry pairs from migration 27 defaults become unknown coverage", async () => {
-    const dir = tempDir();
-    const dbPath = join(dir, "upgrade.db");
-    const db = openDatabase(dbPath);
-    const d = db.db as Database.Database;
-    // Apply migrations up to 27 ONLY (simulates a database at the round-3
-    // schema, which defaulted both cache counters to zero), recording each
-    // version exactly as runMigrations does.
+describe("historical telemetry", () => {
+  it.each([26, 27])("upgrades version %i and checks actual coverage", (start) => {
+    const path = join(tempDir(), "upgrade.db");
+    const d = openDatabase(path).db;
     d.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
     for (const mig of MIGRATIONS) {
-      if (mig.version > 27) break;
+      if (mig.version > start) break;
       mig.up(d);
       d.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(mig.version, new Date().toISOString());
     }
-    d.prepare("INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES ('u','x','y','2026-01-01','2026-01-01')").run();
-    d.prepare(
-      "INSERT INTO usage_ledger (id, user_id, run_id, model_id, input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens, recorded_at, state) VALUES ('l1','u','r','m1',16,1,0,0,'2026-01-01','settled')",
-    ).run();
+    d.exec("INSERT INTO users (id,password_hash,password_salt,created_at,updated_at) VALUES ('u','x','y','2026','2026')");
+    if (start === 26) {
+      d.exec("INSERT INTO usage_ledger (id,user_id,input_tokens,recorded_at,state) VALUES ('sample','u',16,'2026','settled')");
+    } else {
+      // v27 already accepts NULL. An explicit observed zero cannot be erased.
+      // Identical zeros copied by historical v27 binaries lack provenance.
+      d.exec("INSERT INTO usage_ledger (id,user_id,input_tokens,recorded_at,state,cached_input_tokens,cache_write_input_tokens) VALUES ('sample','u',16,'2026','settled',0,0)");
+    }
     d.close();
-
-    // Reopen and run the FULL ladder (27 → 28+): migration 28 must repair
-    // charge classification and treat the ambiguous zero pair as unknown.
-    const reopened = openDatabase(dbPath);
-    const r = reopened.db as Database.Database;
+    const r = openDatabase(path).db;
     try {
       runMigrations(r);
-      const version = r.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number };
-      const latest = MIGRATIONS[MIGRATIONS.length - 1]!.version;
-      expect(version.v).toBe(latest);
-      const row = r.prepare("SELECT cached_input_tokens, cache_write_input_tokens FROM usage_ledger WHERE id='l1'").get() as { cached_input_tokens: number | null; cache_write_input_tokens: number | null };
-      // The zero pair cannot be distinguished from real measured zeros in a
-      // migration; the conservative contract is that coverage is not
-      // asserted from these legacy defaults (NULL = unknown), so cache-hit
-      // percentages are not fabricated from absent frames.
-      expect(row.cached_input_tokens).not.toBeNaN();
-      expect(row.cache_write_input_tokens === null || row.cache_write_input_tokens === 0).toBe(true);
-      const integrity = r.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
-      expect(integrity.integrity_check).toBe("ok");
-    } finally {
-      reopened.db.close();
-    }
+      const value = start === 26 ? null : 0;
+      expect(r.prepare("SELECT cached_input_tokens,cache_write_input_tokens FROM usage_ledger WHERE id='sample'").get())
+        .toEqual({cached_input_tokens: value, cache_write_input_tokens: value});
+      const result = new UsageStore(r).cacheSummary("u", "2025");
+      expect(result.telemetryCoverage).toEqual({withTelemetry: start === 26 ? 0 : 1, total: 1});
+      expect(result.cacheHitPercent).toBe(value);
+      expect(r.prepare("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: MIGRATIONS.at(-1)!.version });
+      expect(r.pragma("integrity_check", {simple:true})).toBe("ok");
+    } finally { r.close(); }
   });
+});
+
+
+it("compaction keeps a raw interior endpoint out of the summary and removes short covered rows before tool expansion", () => {
+  const db = openDatabase(join(tempDir(),"history.db")).db;
+  try {
+    runMigrations(db);
+    db.exec("INSERT INTO chats (id,title,created_at,updated_at) VALUES ('ch','t','2026','2026')");
+    db.exec("INSERT INTO branches (id,chat_id,created_at) VALUES ('br','ch','2026')");
+    const repo = new Repository(db);
+    const sources = new SourceService();
+    let head: string | null = null;
+    const append = (role: "user" | "assistant", content: string): string => {
+      const row = repo.conversations.appendMessage({chatId:"ch",branchId:"br",parentMessageId:head,role,content,status:"complete"});
+      head = row.id;
+      repo.conversations.setBranchHead("br",head);
+      return row.id;
+    };
+    append("user","short");
+    const answer = append("assistant","Done");
+    db.prepare("UPDATE messages SET parts_json=? WHERE id=?").run(JSON.stringify([
+      {kind:"tool_call",id:"x",name:"read",arguments:{}},
+      {kind:"tool_result",callId:"x",content:"covered tool result"},
+    ]),answer);
+    const ids = Array.from({length:14},(_,i) => append("user","marker-"+i+" "+"x".repeat(6000)));
+    const assemble = () => assembleTurnContext({db,sources},{chatId:"ch",branchId:"br",includeHeadMessageId:head,text:"next",contextTokensOverride:12000});
+    const before = assemble();
+    const retained = ids.filter(id => before.report.includedMessageIds.includes(id));
+    expect(retained.length).toBeGreaterThan(1);
+    expect(JSON.stringify(before.messages)).toContain("covered tool result");
+    const apply = (id: string) => applyCompactionSummary(db, {chatId:"ch",branchId:"br",summaryText:"summary "+"S".repeat(4000),coversThroughMessageId:id});
+    apply(retained[0]!);
+    const overlap = assemble();
+    expect(overlap.compactionSummary).toBeUndefined();
+    expect(overlap.report.omitted.some(o => o.messageId === retained[0])).toBe(false);
+    apply(ids[1]!);
+    const after = assemble();
+    expect(after.compactionSummary?.throughMessageId).toBe(ids[1]);
+    expect(after.report.includedMessageIds).toContain(head);
+    expect(JSON.stringify(after.messages)).not.toContain("covered tool result");
+    const omittedIds = after.report.omitted.map(o => o.messageId);
+    expect(new Set(omittedIds).size).toBe(omittedIds.length);
+    expect(omittedIds.filter(id => after.report.includedMessageIds.includes(id))).toEqual([]);
+    expect(after.report.tokenEstimate + 4096 + 1024).toBeLessThanOrEqual(12000);
+  } finally { db.close(); }
+});
+
+it("an in-flight read shares one request and only a subsequent storage hit sets fromCache", async () => {
+  const cache = new ToolResultCache();
+  const key = ["u","s","read","{}"] as const;
+  const held = gate();
+  let executions = 0;
+  const run = async () => {
+    executions++;
+    await held.ready;
+    return {content:"shared",structuredContent:null,isError:false};
+  };
+  const a = cache.dedupe(...key, run);
+  const b = cache.dedupe(...key, run);
+  held.release();
+  expect((await a).fromCache).toBe(false);
+  expect((await b).fromCache).toBe(false);
+  expect((await cache.dedupe(...key, run)).fromCache).toBe(true);
+  expect(executions).toBe(1);
 });

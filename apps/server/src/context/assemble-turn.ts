@@ -530,7 +530,7 @@ export function assembleTurnContext(
   // estimate as such and the full eligible history is included.
   const effectiveContextTokens = input.contextTokensOverride ?? modelContextTokens ?? (input.assumeBudgetWindow ? UNKNOWN_CONTEXT_FLOOR : null);
 
-  const assembled = assembleRequest({
+  const request = {
     history: history.map((h) => ({ role: h.role, content: h.content, messageId: h.messageId })),
     excludedMessageIds,
     pinnedItems,
@@ -541,7 +541,52 @@ export function assembleTurnContext(
     contextTokens: effectiveContextTokens,
     outputReserve: effectiveOutputReserve,
     overheadReserve,
-  });
+  };
+  let assembled = assembleRequest(request);
+  let compactionSummary: CompactionSummaryInfo | undefined;
+  // The history packer may keep short, older messages around larger omissions.
+  // Only accept a summary ending on a budget omission. Repack the suffix
+  // before expanding tool pairs so every covered row leaves as a unit.
+  const eligibleEnds = new Set(assembled.report.omitted
+    .filter((row) => row.reason === "omitted: context budget")
+    .map((row) => row.messageId));
+  if (eligibleEnds.size && effectiveContextTokens != null) {
+    const ids = history.map((row) => row.messageId);
+    const hit = findApplicableSummary(db, input.chatId, input.branchId, ids, eligibleEnds);
+    if (hit) {
+      const count = ids.indexOf(hit.throughMessageId) + 1;
+      const label = summarySystemPart(hit.summary, hit.throughMessageId);
+      const tokens = estimateTokens(label);
+      const newest = assembled.report.includedMessageIds.at(-1);
+      const covered = ids.slice(0, count);
+      const prefix = new Set(covered);
+      const remaining = request.history.slice(count);
+      const essential = assembleRequest({ ...request, history: [] }).report.tokenEstimate;
+      if (newest && !prefix.has(newest) &&
+          essential + tokens + overheadReserve + effectiveOutputReserve <= effectiveContextTokens) {
+        const packed = assembleRequest({
+          ...request, history: remaining, overheadReserve: overheadReserve + tokens,
+        });
+        if (packed.report.includedMessageIds.includes(newest)) {
+          const summary: PortableMessage = { role: "system", parts: [{ kind: "text", text: label }] };
+          assembled = {
+            ...packed,
+            messages: [summary, ...packed.messages],
+            report: {
+              ...packed.report,
+              systemParts: packed.report.systemParts + 1,
+              tokenEstimate: packed.report.tokenEstimate + tokens,
+              omitted: [
+                ...covered.map((messageId) => ({ messageId, reason: "covered by summary" })),
+                ...packed.report.omitted,
+              ],
+            },
+          };
+          compactionSummary = { summaryText: hit.summary, throughMessageId: hit.throughMessageId, summaryCoveredCount: count };
+        }
+      }
+    }
+  }
 
   // Preserve correlated tool_call/tool_result pairs from persisted parts_json
   // on included assistant turns. Keyed by STABLE message ID — identical text
@@ -596,52 +641,6 @@ export function assembleTurnContext(
     }
   }
 
-  // Conversation compaction (P0 cost workstream): a persisted summary whose
-  // covered prefix lies inside this branch's history stands in for that
-  // prefix — injected as a pinned system part; the covered messages are
-  // reported as budget omissions (they leave the wire history).
-  const orderedIds = history.map((h) => h.messageId);
-  const budgetOmittedIds = assembled.report.omitted
-    .filter((o) => o.reason === "omitted: context budget")
-    .map((o) => o.messageId);
-  // Only inject when the context budget actually omitted messages: a
-  // summary standing in for messages that ARE on the wire wastes tokens.
-  const summaryHit =
-    budgetOmittedIds.length > 0
-      ? findApplicableSummary(db, input.chatId, input.branchId, orderedIds)
-      : null;
-  if (summaryHit) {
-    const coveredIdx = orderedIds.indexOf(summaryHit.throughMessageId);
-    const label = summarySystemPart(summaryHit.summary, summaryHit.throughMessageId);
-    const summaryInfo: CompactionSummaryInfo = {
-      summaryText: summaryHit.summary,
-      throughMessageId: summaryHit.throughMessageId,
-      summaryCoveredCount: coveredIdx + 1,
-    };
-    const summaryMessage: PortableMessage = { role: "system", parts: [{ kind: "text", text: label }] };
-    // Report honesty (round-4 review P3): the summary's own tokens are part
-    // of the outgoing estimate, and the covered prefix is reported as
-    // omitted. The plan shown in preview matches what dispatch sends.
-    const omittedWithCovered = [
-      ...assembled.report.omitted,
-      ...orderedIds.slice(0, coveredIdx + 1).map((messageId) => ({ messageId, reason: "covered by summary" })),
-    ];
-    return {
-      ...assembled,
-      messages: [summaryMessage, ...enrichedMessages],
-      report: {
-        ...assembled.report,
-        omitted: omittedWithCovered,
-        tokenEstimate: assembled.report.tokenEstimate + estimateTokens(label),
-      },
-      modelContextTokens,
-      effectiveOutputReserve,
-      sourceTruncations,
-      attachmentWarnings,
-      compactionSummary: summaryInfo,
-      summaryCoveredCount: summaryInfo.summaryCoveredCount,
-    };
-  }
   return {
     ...assembled,
     messages: enrichedMessages,
@@ -649,7 +648,8 @@ export function assembleTurnContext(
     effectiveOutputReserve,
     sourceTruncations,
     attachmentWarnings,
-    summaryCoveredCount: 0,
+    ...(compactionSummary ? { compactionSummary } : {}),
+    summaryCoveredCount: compactionSummary?.summaryCoveredCount ?? 0,
   };
 }
 

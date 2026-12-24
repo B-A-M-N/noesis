@@ -565,14 +565,14 @@ export async function executeExternalToolCall(params: {
       return { callId: params.callId, ok: false, content: errMsg, isError: true };
     }
     const generation = cache.generation(entry.serverId);
-    const value = await cache.dedupe(params.userId, entry.serverId, entry.toolName, argsKey, async () => {
+    const value = await cache.dedupe(params.userId, entry.serverId, entry.toolName, argsKey, async (sharedSignal) => {
       // Miss path: actual I/O under the live per-call authorization inside
       // callTool (kept unchanged immediately before the SDK effect).
       const res = await params.mcp.callTool(entry.serverId, entry.toolName, parsed.value, {
         origin: params.origin ?? "model",
         runId: params.runId ?? null,
         userId: params.userId ?? null,
-      }, params.signal);
+      }, sharedSignal);
       return {
         content: res.ok ? res.content : (res.error ?? res.content),
         structuredContent: res.structuredContent ?? null,
@@ -583,7 +583,7 @@ export async function executeExternalToolCall(params: {
         peerTruncated: Boolean(res.peerTruncated),
         structured: res.structuredContent ?? null,
       } as CacheRunResult;
-    });
+    }, undefined, params.signal);
     // Revalidate AGAIN after the shared await — a grant revoked while this
     // caller waited must not receive the result.
     if (generation !== cache.generation(entry.serverId) || params.signal.aborted || !params.mcp.wouldAuthorizeCall(invocationCtx)) {

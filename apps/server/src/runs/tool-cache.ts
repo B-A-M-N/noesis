@@ -57,12 +57,23 @@ function sortKeysDeep(value: unknown): unknown {
  * shared/current execution (cache-flag provenance for tool events). */
 export type DedupeResult = ToolResultCacheEntry & { fromCache: boolean };
 
+interface PendingRead {
+  controller: AbortController;
+  result: Promise<DedupeResult>;
+  subscribers: number;
+  settled: boolean;
+}
+
+function cancelledRead(): DedupeResult {
+  return { content: "Read cancelled", isError: true, structuredContent: null, cachedAtMs: 0, fromCache: false };
+}
+
 export class ToolResultCache {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly entries = new Map<string, ToolResultCacheEntry>();
   /** In-flight dedup: identical key + epoch shares one promise. */
-  private readonly inflight = new Map<string, Promise<DedupeResult>>();
+  private readonly inflight = new Map<string, PendingRead>();
   /** Per-server configuration epoch; bumped by invalidateServer. */
   private readonly epochs = new Map<string, number>();
   private revision = 0;
@@ -122,30 +133,62 @@ export class ToolResultCache {
     serverId: string,
     toolName: string,
     argsKey: string,
-    run: () => Promise<Omit<ToolResultCacheEntry, "cachedAtMs">>,
+    run: (signal: AbortSignal) => Promise<Omit<ToolResultCacheEntry, "cachedAtMs">>,
     nowMs?: number,
+    signal?: AbortSignal,
   ): Promise<DedupeResult> {
+    if (signal?.aborted) return Promise.resolve(cancelledRead());
     const hit = this.get(userId, serverId, toolName, argsKey, nowMs);
     if (hit) return Promise.resolve({ ...hit, fromCache: true });
     const k = this.key(userId, serverId, toolName, argsKey);
     const existing = this.inflight.get(k);
-    if (existing) return existing;
+    if (existing) return this.subscribe(k, existing, signal);
     const epoch = this.generation(serverId);
-    const p: Promise<DedupeResult> = run()
-      .then((v) => {
-        // Only a completion under the CURRENT epoch may populate the store.
-        if (this.generation(serverId) === epoch) {
-          this.set(userId, serverId, toolName, argsKey, v, nowMs);
+    const controller = new AbortController();
+    const pending: PendingRead = {
+      controller, subscribers: 0, settled: false,
+      result: run(controller.signal)
+        .then((v) => {
+          if (!controller.signal.aborted && this.generation(serverId) === epoch) {
+            this.set(userId, serverId, toolName, argsKey, v, nowMs);
+          }
+          return { ...v, cachedAtMs: nowMs ?? Date.now(), fromCache: false };
+        })
+        .finally(() => {
+          pending.settled = true;
+          if (this.inflight.get(k) === pending) this.inflight.delete(k);
+        }),
+    };
+    this.inflight.set(k, pending);
+    return this.subscribe(k, pending, signal);
+  }
+
+  /** Each waiter owns its lifetime. Only the last departure cancels the transport. */
+  private subscribe(key: string, pending: PendingRead, signal?: AbortSignal): Promise<DedupeResult> {
+    pending.subscribers++;
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const detach = () => {
+        if (done) return false;
+        done = true;
+        signal?.removeEventListener("abort", abort);
+        pending.subscribers--;
+        if (!pending.settled && pending.subscribers === 0) {
+          if (this.inflight.get(key) === pending) this.inflight.delete(key);
+          pending.controller.abort();
         }
-        return { ...v, cachedAtMs: nowMs ?? Date.now(), fromCache: false };
-      })
-      .finally(() => {
-        // Delete ONLY this promise's own inflight slot — never a newer
-        // epoch's replacement execution.
-        if (this.inflight.get(k) === p) this.inflight.delete(k);
-      });
-    this.inflight.set(k, p);
-    return p;
+        return true;
+      };
+      const abort = () => {
+        if (detach()) resolve(cancelledRead());
+      };
+      pending.result.then(
+        (value) => { if (detach()) resolve(value); },
+        (error: unknown) => { if (detach()) reject(error); },
+      );
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+    });
   }
 
   /** Config-change invalidation: a server's results are dropped wholesale

@@ -1,65 +1,70 @@
 import { useEffect, useState } from "react";
-import { api } from "../../api.js";
+import { api, type UsageResponse } from "../../api.js";
 
-interface UsageView {
-  inputTokens?: number;
-  outputTokens?: number;
-  costAmount?: number | null;
-  costByCurrency?: Array<{ currency: string; amount: number }>;
-  unpricedCount?: number;
+function subunits(micros: number | null | undefined, rounded: number): string {
+  if (micros == null) return String(rounded);
+  return (micros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 });
 }
 
 export function Usage() {
-  const [usage, setUsage] = useState<UsageView | null>(null);
+  const [data, setData] = useState<UsageResponse | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
-    void api.getUsage().then((res) => setUsage(res.usage as UsageView)).catch(() => {});
-  }, []);
+    let active = true;
+    void api.getUsage().then(
+      (res) => { if (active) setData(res); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [reload]);
 
-  // Currency-honest rendering (audit currency): each currency is its own
-  // line; a mixed-currency period has no meaningful single total, and
-  // unpriced settled calls are counted, not silently folded into a sum.
-  const byCurrency = usage?.costByCurrency ?? [];
-  const singleKnown = byCurrency.length === 1 && byCurrency[0]!.currency !== "unknown" ? byCurrency[0]! : null;
-
+  const usage = data?.usage;
+  const pending = data?.unresolvedLiabilities;
   return (
     <div>
       <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
         Usage over the last 24 hours. The daily cap is enforced from UTC midnight.
       </p>
-      {usage ? (
+      {failed && <p role="alert">Could not load usage or outstanding reservations.</p>}
+      {usage && (
         <div className="field">
-          <div>Input tokens: <strong>{String(usage.inputTokens ?? 0)}</strong></div>
-          <div>Output tokens: <strong>{String(usage.outputTokens ?? 0)}</strong></div>
-          {byCurrency.length > 1 ? (
-            <>
-              <div>Cost by currency:</div>
-              {byCurrency.map((c) => (
-                <div key={c.currency} style={{ paddingLeft: 14 }}>
-                  {c.currency}: <strong>{String(c.amount)} subunits</strong>
-                </div>
-              ))}
-            </>
-          ) : (
-            <div>
-              Cost:{" "}
-              <strong>
-                {singleKnown
-                  ? `${singleKnown.amount} subunits (${singleKnown.currency})`
-                  : byCurrency.length === 1
-                    ? "unknown currency"
-                    : "unknown (pricing not configured)"}
-              </strong>
+          <div>Input tokens: <strong>{usage.inputTokens}</strong></div>
+          <div>Output tokens: <strong>{usage.outputTokens}</strong></div>
+          {usage.costByCurrency.length === 0 && <div>Cost unavailable</div>}
+          {usage.costByCurrency.map((c) => (
+            <div key={c.currency}>
+              Cost ({c.currency}): <strong>{subunits(c.exact_micros ??
+                (usage.costByCurrency.length === 1 ? usage.exactCostMicros : null), c.amount)} subunits</strong>
             </div>
-          )}
-          {(usage.unpricedCount ?? 0) > 0 && (
-            <div style={{ color: "var(--text-muted)" }}>
-              Unpriced calls: {String(usage.unpricedCount)} (excluded from the totals above)
-            </div>
-          )}
+          ))}
+          {usage.unpricedCount > 0 && <div>Unpriced calls excluded from totals: {usage.unpricedCount}</div>}
+          <h3>Outstanding reservations · all dates</h3>
+          <p>Reservations can affect spending limits. A reservation is not a final charge.</p>
+          {!pending && <p>Reservation data unavailable.</p>}
+          {pending?.length === 0 && <p>No outstanding reservations.</p>}
+          {pending?.map((item) => (
+            <details key={item.attemptId} style={{ overflowWrap: "anywhere" }}>
+              <summary>
+                {item.state} · {item.reservedCostAmount == null ? "Amount unknown" :
+                  item.reservedCostAmount + " subunits (" + (item.reservedCostCurrency ?? "unknown currency") + ")"}
+                {" · "}{item.recordedAt}
+              </summary>
+              <div>Attempt: {item.attemptId}</div>
+              <div>Reason: {item.reason ?? "Pending"}</div>
+              <div>Reserved tokens: {item.reservedTotalTokens ?? "unknown"}</div>
+              <div>Price version: {item.reservedPriceVersion ?? "unknown"}</div>
+            </details>
+          ))}
         </div>
-      ) : (
-        <p>Loading…</p>
+      )}
+      {!failed && !data ? <p role="status">Loading…</p> : (
+        <button type="button" onClick={() => {
+          setData(null);
+          setFailed(false);
+          setReload((n) => n + 1);
+        }}>{failed ? "Retry" : "Refresh usage"}</button>
       )}
     </div>
   );
