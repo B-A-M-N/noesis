@@ -1,5 +1,10 @@
 # Noesis
 
+![CI](https://github.com/B-A-M-N/noesis/actions/workflows/ci.yml/badge.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Node](https://img.shields.io/badge/node-22.12%2B-green.svg)
+![PRs welcome](https://img.shields.io/badge/PRs-welcome-ff69b4.svg)
+
 Standalone, self-hosted engineering-analysis web application. Open a chat, pick a model, and talk through a problem. Bring in source files, documentation, and live evidence. Ask the model to investigate uncertainties. Challenge its conclusions. When ready, produce an implementable document — without giving the application authority to modify your system.
 
 Noesis owns conversation state, investigation records, and deliverable revisions. A model API can be replaced mid-conversation. No external coding runtime, repository indexing service, or proprietary agent protocol is required.
@@ -20,6 +25,39 @@ Noesis owns conversation state, investigation records, and deliverable revisions
 - Node.js 22.12 or later
 - pnpm 11 (via corepack)
 - Docker (optional, for container deployment)
+
+## Architecture
+
+```
+apps/
+  server/     Fastify + Node 22: runs, dispatch, budget accounting, MCP client,
+              usage ledger, migrations (28), backup/restore
+  web/        React + Vite SPA: composer, transcript, run details, settings
+packages/
+  contracts/  Shared zod schemas: portable messages, usage, effort, API types
+  providers/  Streaming adapters: Chat Completions, Responses API, Anthropic Messages
+  runtime/    Context assembly, budget windowing, tool-call stitching
+  sources/    MCP client manager, file ingestion, symbol extraction
+tests/
+  integration/  Real SQLite, migrations, MCP transports, synthetic providers
+  e2e/          Playwright (desktop + mobile widths)
+  unit/         Property and unit tests
+```
+
+Data flow: `composer → idempotent turn submission → leased worker with fencing →
+streaming dispatch through a provider adapter → per-round usage receipt →
+settlement against reserved price snapshot → transcript + usage ledger`.
+Every billable dispatch reserves a durable money hold against active caps and
+settles from the receipt — a mid-flight catalog rate change cannot reprice an
+admitted call. Partial receipts keep the hold open instead of faking a bill.
+
+## Security model
+
+- Deny-by-default MCP tool authority, re-checked per invocation.
+- Provider credentials encrypted with AES-256-GCM; master key lives outside the data volume.
+- Caps are fail-closed: unpriceable destinations are blocked while any cap is active.
+- MCP cache identity fencing: endpoint/credential rotation invalidates stored and in-flight results; late completions can never refill stale bytes.
+- No shell, terminal, git write access, or autonomous deployment anywhere in v1.
 
 ## Quick start (source run)
 
@@ -193,12 +231,27 @@ Symptom → check → safe action:
 
 ## Privacy and security
 
-- Credentials are encrypted with AES-256-GCM using a master key stored outside the data volume.
 - Secrets are redacted from logs and API responses.
 - The Markdown renderer blocks active HTML, remote tracking images, and unsafe links.
 - No analytics. No background inference on idle conversations.
 - Model APIs, user uploads, and local storage work independently. Native MCP is the general external tool boundary.
-- v1 has no shell, editor, terminal, git write access, or autonomous deployment. The model may write example code or proposed diffs in a response; the host never applies them.
+- The model may write example code or proposed diffs in a response; the host never applies them.
+
+## Contributing
+
+Issues and PRs are welcome. The CI gate is the contract: `pnpm build`,
+`pnpm typecheck`, `pnpm lint`, unit + integration + e2e must pass with zero
+new warnings. Behavior changes need a regression test that fails without the
+change. `pnpm test:live` makes real billable provider calls — never wire it
+into CI.
+
+## Project status
+
+v1, daily-driver quality on the owner installation. Verified gates as of
+2026-12-23: 163 unit, 366 integration, 2 performance, Playwright e2e
+(desktop + mobile), restore/reasoning dry-run, all green; 28-schema migration
+ladder converges from every historical layout since v13. Known limits are
+documented in `docs/release-verification.md`.
 
 ## License
 
