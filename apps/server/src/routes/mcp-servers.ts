@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import { McpAddServerRequest, McpToolCallRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { loadMcpLaunchProfiles } from "../config.js";
-import { discoverInstalledMcpServers } from "../mcp/discover-installed.js";
+import { discoverInstalledMcpServers, resolveDiscoveredEnv } from "../mcp/discover-installed.js";
 import type { FastifyRequest } from "fastify";
 
 /** Authenticated user ID for this request (same convention as routes.ts). */
@@ -13,6 +15,13 @@ function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
 }
 import { validate, notFound, unprocessable, conflict } from "./http.js";
+
+/** Body of POST /mcp/import-installed: the operator-confirmed subset of
+ * discovered installed servers to register. Explicit per-request — scanning
+ * alone never registers anything. */
+const ImportInstalledMcpRequest = z.object({
+  names: z.array(z.string().min(1).max(120)).min(1).max(64),
+});
 
 const McpOAuthStartRequest = z.object({
   authorizationEndpoint: z.string().url(),
@@ -133,6 +142,115 @@ export function registerMcpRoutes(
       envKeys: d.envKeys,
     })),
   }));
+
+  // Import an operator-confirmed subset of installed servers. stdio entries
+  // get a merged launch profile in <dataDir>/mcp-launch-profiles.json
+  // (operator-owned file, deduped by profile id, fingerprint covers
+  // command+args+env); every server registers with ZERO approved tools, then
+  // tool discovery runs. Explicit POST — scanning alone never registers.
+  app.post("/api/v1/mcp/import-installed", async (request, reply) => {
+    const body = validate(ImportInstalledMcpRequest, request.body, reply);
+    if (!body) return;
+    const discovered = discoverInstalledMcpServers();
+    const results: Array<{ name: string; ok: boolean; serverId?: string; tools?: number; error?: string }> = [];
+    const profilesPath = join(ctx.dataDir, "mcp-launch-profiles.json");
+    const readProfiles = (): Array<Record<string, unknown>> => {
+      if (!existsSync(profilesPath)) return [];
+      try {
+        const raw = JSON.parse(readFileSync(profilesPath, "utf8")) as unknown;
+        return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+      } catch {
+        return [];
+      }
+    };
+    const profiles = readProfiles();
+    let profilesDirty = false;
+
+    for (const name of body.names) {
+      const entry = discovered.find((d) => d.name === name);
+      if (!entry) {
+        results.push({ name, ok: false, error: "Not found among installed MCP servers; rerun discovery" });
+        continue;
+      }
+      const transport = entry.transport === "http" ? "streamable_http" : "stdio";
+      if (ctx.db.prepare("SELECT id FROM mcpservers WHERE name = ?").get(entry.name)) {
+        results.push({ name, ok: false, error: "Already registered; delete it first to re-import" });
+        continue;
+      }
+      const id = newId("mcp");
+      const alias = allocateUniqueAliasFrom(ctx.db, entry.name, id);
+      if (RESERVED_ALIASES.has(alias)) {
+        results.push({ name, ok: false, error: `Mention alias "@${alias}" is reserved; register manually with a custom alias` });
+        continue;
+      }
+      try {
+        let launchProfileId: string | null = null;
+        let launchProfileHash: string | null = null;
+        let launch: { command: string; args: string[]; env?: Record<string, string> } | null = null;
+        if (transport === "stdio") {
+          launchProfileId = `imported-${entry.source}-${entry.name}`.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
+          const profile = { id: launchProfileId, command: entry.command!, args: entry.args ?? [], env: resolveDiscoveredEnv(entry) };
+          launch = { command: profile.command, args: profile.args, env: Object.keys(profile.env).length > 0 ? profile.env : undefined };
+          launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, env: profile.env })).digest("hex");
+          const idx = profiles.findIndex((p) => p["id"] === launchProfileId);
+          if (idx >= 0) profiles[idx] = profile;
+          else profiles.push(profile);
+          profilesDirty = true;
+        }
+        const endpoint = transport === "streamable_http" ? entry.url! : `stdio:${launchProfileId}`;
+        mcp.registerConfig({
+          id,
+          name: entry.name,
+          transport,
+          endpoint,
+          ...(launch ? { command: launch.command, args: launch.args, env: launch.env } : {}),
+          approvedToolNames: [],
+        });
+        const now = new Date().toISOString();
+        ctx.db
+          .prepare(
+            "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, NULL, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            id,
+            entry.name,
+            transport,
+            endpoint,
+            launch?.command ?? null,
+            JSON.stringify(launch?.args ?? []),
+            JSON.stringify([]),
+            now,
+            now,
+            launchProfileId,
+            launchProfileHash,
+            alias,
+          );
+        // Tool discovery mirrors POST /mcp/servers/:id/discover: same
+        // persistence contract, failures leave the server registered with
+        // zero discovered tools rather than rolling back the import.
+        let tools = 0;
+        try {
+          const discovery = await mcp.discover(id, true);
+          const updatedApproved = mcp.getConfig(id)?.approvedToolNames ?? [];
+          ctx.db
+            .prepare("UPDATE mcpservers SET discovery_json = ?, approved_tools_json = ?, updated_at = ? WHERE id = ?")
+            .run(JSON.stringify(discovery), JSON.stringify(updatedApproved), new Date().toISOString(), id);
+          tools = discovery.tools?.length ?? 0;
+        } catch {
+          // discovery failure is non-fatal for the import itself
+        }
+        results.push({ name, ok: true, serverId: id, tools });
+      } catch (err) {
+        results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (profilesDirty) {
+      writeFileSync(profilesPath, JSON.stringify(profiles, null, 2) + "\n", { mode: 0o600 });
+      ctx.launchProfiles = loadMcpLaunchProfiles(ctx.dataDir);
+    }
+    return { results };
+  });
 
   app.post("/api/v1/mcp/servers", async (request, reply) => {
     const body = validate(McpAddServerRequest, request.body, reply);

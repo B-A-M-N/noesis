@@ -41,6 +41,12 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
   const [dBearer, setDBearer] = useState("");
   const [dProfileId, setDProfileId] = useState("");
   const [dProfiles, setDProfiles] = useState<Array<{ id: string; command: string }>>([]);
+  const [importPanelOpen, setImportPanelOpen] = useState(false);
+  const [installedServers, setInstalledServers] = useState<Array<{ source: string; configPath: string; name: string; transport: "stdio" | "http"; command?: string; argsCount: number; url?: string; envKeys: string[] }>>([]);
+  const [importLoaded, setImportLoaded] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importSelection, setImportSelection] = useState<Set<string>>(new Set());
+  const [importStatus, setImportStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [dBusy, setDBusy] = useState(false);
   const [dStatus, setDStatus] = useState<{ ok: boolean; message: string } | null>(null);
   // P1 §3.1: the server the dialog just created — retry-discovery targets
@@ -77,6 +83,45 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
       .then((r) => setDProfiles(r.profiles))
       .catch(() => setDProfiles([]));
   }, []);
+
+  const loadInstalled = async () => {
+    setImportBusy(true);
+    setImportStatus(null);
+    try {
+      const r = await api.listInstalledMcp();
+      setInstalledServers(r.discovered);
+      setImportLoaded(true);
+    } catch (err) {
+      setImportStatus({ ok: false, message: `Scan failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const submitImport = async () => {
+    setImportBusy(true);
+    setImportStatus(null);
+    const names = [...importSelection];
+    try {
+      const r = await api.importInstalledMcp(names);
+      const okCount = r.results.filter((x) => x.ok).length;
+      const failLines = r.results.filter((x) => !x.ok).map((x) => `${x.name}: ${x.error}`);
+      await loadMcp();
+      if (okCount > 0) setExpandedId(String(r.results.find((x) => x.ok)?.serverId ?? ""));
+      setImportStatus({
+        ok: failLines.length === 0,
+        message:
+          failLines.length === 0
+            ? `Imported ${okCount} server${okCount === 1 ? "" : "s"} — approve the tools the model may use.`
+            : `Imported ${okCount}. Failed: ${failLines.join("; ")}`,
+      });
+      setImportSelection(new Set());
+    } catch (err) {
+      setImportStatus({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setImportBusy(false);
+    }
+  };
 
   const suggest = (url: string) => {
     try {
@@ -204,9 +249,22 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
           MCP servers extend Noesis with external tools. Mention one in the composer with @ to use it for a turn.
           Tools are denied by default until explicitly approved.
         </p>
-        <button className="btn primary" style={{ flexShrink: 0 }} onClick={openDialog} data-testid="add-mcp">
-          ＋ Add MCP
-        </button>
+        <span style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+          <button
+            className="btn ghost"
+            style={{ flexShrink: 0 }}
+            onClick={() => {
+              setImportPanelOpen((v) => !v);
+              if (!importLoaded && !importBusy) void loadInstalled();
+            }}
+            data-testid="import-installed-mcp"
+          >
+            Import installed…
+          </button>
+          <button className="btn primary" style={{ flexShrink: 0 }} onClick={openDialog} data-testid="add-mcp">
+            ＋ Add MCP
+          </button>
+        </span>
       </div>
 
       {dialogOpen && (
@@ -303,9 +361,81 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
         </div>
       )}
 
-      {mcpServers.length === 0 && !dialogOpen && (
+      {importPanelOpen && (
+        <div className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12, marginBottom: 8 }}>
+          <strong style={{ display: "block", marginBottom: 4 }}>Import installed MCP servers</strong>
+          <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "4px 0 8px" }}>
+            Detected from local MCP configurations on this machine (Claude Desktop, Claude Code, Codex, OpenCode, .mcp.json).
+            Each import registers with <strong>zero approved tools</strong> — approve individual tools after connecting.
+            Referenced environment values resolve server-side and never leave the server.
+          </p>
+          {installedServers.length === 0 && !importLoaded && (
+            <button className="btn ghost" disabled={importBusy} onClick={() => void loadInstalled()}>
+              {importBusy ? "Scanning…" : "Scan this machine"}
+            </button>
+          )}
+          {importLoaded && installedServers.length === 0 && (
+            <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              No installed MCP configurations found in the known locations.
+            </p>
+          )}
+          {installedServers.length > 0 && (
+            <>
+              {installedServers.map((d) => {
+                const checked = importSelection.has(d.name);
+                const alreadyHere = mcpServers.some((s) => String(s.name) === d.name);
+                return (
+                  <label key={d.name + d.source} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, padding: "3px 0", opacity: alreadyHere ? 0.55 : 1 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={alreadyHere || importBusy}
+                      onChange={(e) =>
+                        setImportSelection((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(d.name);
+                          else next.delete(d.name);
+                          return next;
+                        })
+                      }
+                    />
+                    <span>
+                      <strong>{d.name}</strong>
+                      <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>
+                        {d.transport === "stdio" ? `${d.command} (+${d.argsCount} args)` : "remote"}
+                        {d.envKeys.length > 0 ? ` · env: ${d.envKeys.join(", ")}` : ""}
+                        {d.source !== "" ? ` · via ${d.source}` : ""}
+                      </span>
+                      {alreadyHere && <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>(already registered)</span>}
+                    </span>
+                  </label>
+                );
+              })}
+              <div className="permission-dialog-actions" style={{ marginTop: 8 }}>
+                <button
+                  className="btn primary"
+                  disabled={importBusy || importSelection.size === 0}
+                  onClick={() => void submitImport()}
+                >
+                  {importBusy ? "Importing…" : `Import ${importSelection.size} server${importSelection.size === 1 ? "" : "s"}`}
+                </button>
+                <button className="btn ghost" disabled={importBusy} onClick={() => setImportPanelOpen(false)}>
+                  Close
+                </button>
+              </div>
+            </>
+          )}
+          {importStatus && (
+            <div className={importStatus.ok ? "fallback-notice" : "error-banner"} role={importStatus.ok ? "status" : "alert"} style={{ marginTop: 8 }}>
+              <span>{importStatus.message}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {mcpServers.length === 0 && !dialogOpen && !importPanelOpen && (
         <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
-          No MCP servers yet. Click ＋ Add MCP to connect one — then type @ in any chat to use it.
+          No MCP servers yet. Click ＋ Add MCP to connect one, or scan this machine for existing MCP configurations — then type @ in any chat to use it.
         </p>
       )}
 

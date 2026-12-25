@@ -432,6 +432,8 @@ export const api = {
   revokeGrant: (id: string) => request<{ ok: boolean }>(`/grants/${encodeURIComponent(id)}`, { method: "DELETE" }),
   addMcpServer: (body: Record<string, unknown>) => request<{ server: Record<string, unknown> }>("/mcp/servers", { method: "POST", body: JSON.stringify(body) }),
   discoverMcp: (id: string) => request<{ discovery: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}/discover`, { method: "POST" }),
+  listInstalledMcp: () => request<{ discovered: Array<{ source: string; configPath: string; name: string; transport: "stdio" | "http"; command?: string; argsCount: number; url?: string; envKeys: string[] }> }>("/mcp/discover-installed"),
+  importInstalledMcp: (names: string[]) => request<{ results: Array<{ name: string; ok: boolean; serverId?: string; tools?: number; error?: string }> }>("/mcp/import-installed", { method: "POST", body: JSON.stringify({ names }) }),
   updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean; mentionAlias?: string | null }) =>
     request<{ server: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}`, {
       method: "PATCH",

@@ -132,3 +132,27 @@ export function discoverInstalledMcpServers(home: string = homedir()): Discovere
   }
   return out;
 }
+
+/** Resolve a discovered entry's referenced env values from the SOURCE config
+ * (server-side only — values must never reach the client). Absent source
+ * values fall back to the host process env; unresolved keys are omitted. */
+export function resolveDiscoveredEnv(entry: DiscoveredMcpServer): Record<string, string> {
+  const env: Record<string, string> = {};
+  const parsed = readJsonFile(entry.configPath);
+  const container =
+    parsed != null && typeof parsed === "object"
+      ? ((parsed as Record<string, unknown>)[entry.source === "opencode" ? "mcp" : "mcpServers"] as
+          | Record<string, unknown>
+          | undefined)
+      : undefined;
+  const raw =
+    container != null && typeof container[entry.name] === "object" && container[entry.name] !== null
+      ? ((container[entry.name] as Record<string, unknown>)["env"] as Record<string, unknown> | undefined)
+      : undefined;
+  for (const key of entry.envKeys) {
+    const fromSource = raw != null && typeof raw[key] === "string" ? (raw[key] as string) : undefined;
+    const value = fromSource ?? process.env[key];
+    if (value != null) env[key] = value;
+  }
+  return env;
+}
