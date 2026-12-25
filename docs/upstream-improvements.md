@@ -44,15 +44,11 @@ in this file has been sent upstream; the owner chooses what to share.
 
 ### Playground loses final Responses tool arguments (HI candidate)
 
-- Where — HI Playground `apps/frontend/src/app/dashboard/(console)/playground/api.ts`
-  (tool-delta merger) and `page.tsx` (stream consumer) at HI `502f3939`.
-- Observation — a compatible Responses stream may deliver the complete
-  argument string on `response.output_item.done` with no preceding
-  `response.function_call_arguments.delta` fragments. The Playground parser
-  extracts name and call id from the finished item but discards its
-  arguments, so a final-only call renders with empty arguments. (Source
-  inspection + Noesis-side synthetic reproduction; not live-reproduced
-  against HI.)
+- Where — HI Playground `apps/frontend/src/app/dashboard/(console)/playground/page.tsx`
+  (stream consumer) and `api.ts` (`parseStreamEvent`); the tool-delta merger
+  lives in `page.tsx` (`applyToolDeltas`) at the reviewed revision. Baseline
+  reproduced on current `origin/dev` `9b86ebedb`; fixes verified on the
+  rebased contribution branch (see below).
 - Noesis resolution (this repository) — `ToolCallAccumulator` treats the done
   item's arguments as the complete value when no fragments arrived, and never
   appends the final value on top of accumulated fragments. Added conflict
@@ -78,7 +74,13 @@ in this file has been sent upstream; the owner chooses what to share.
   incomplete fragment prefix that matches the final value must be completed
   by it, not rejected; (c) diagnostics must carry identifiers and lengths
   only, never raw argument values.
-- Upstream status — open candidate for a focused issue (no PR without
-  invitation per HI CONTRIBUTING). Related HI issues #1504 (requested vs
-  served identity) and #2108 (effort mapping) are separate concerns; this
-  candidate does not claim to address either.
+- Upstream status — FILED: `HarvardMadSys/hybridInference#2533` (2026-12-24).
+  Repair branch `bamn/fix/responses-final-arguments` (single commit
+  `9111a0ebf` on `origin/dev` `d869bafac`): conflict calls are visible and
+  non-executable/non-replayable, key-order-independent JSON equality,
+  corrupted-suffix rejection, `response.function_call_arguments.done`
+  handled, late deltas cannot unfreeze a conflicted call. Patch ready in
+  `~/Noesis-Reviews/HI-Upstream-Dec25/PR_READY/`; PR held pending
+  maintainer reply, per HI CONTRIBUTING. Related HI issues #1504
+  (requested vs served identity) and #2108 (effort mapping) are separate
+  concerns; this candidate does not claim to address either.

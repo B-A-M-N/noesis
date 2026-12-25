@@ -326,6 +326,56 @@ describe("Responses tool-call identity correlation", () => {
     const seen = await streamChunks([added, frag, badDone]);
     expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
   });
+
+  it("emits accumulated fragments when output_item.done omits arguments", async () => {
+    // A gateway that streams fragments and omits the arguments field on the
+    // terminal item previously had its call silently dropped.
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag1 = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":' });
+    const frag2 = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup" } });
+    const seen = await streamChunks([added, frag1, frag2, done]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toEqual([{ kind: "tool_call_end", callId: "call_A" }]);
+  });
+
+  it("function_call_arguments.done is an authoritative snapshot; duplicate terminal stays exactly-once", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const doneArgs = JSON.stringify({ type: "response.function_call_arguments.done", item_id: "item_A", output_index: 0, arguments: '{"q":"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup" } });
+    const seen = await streamChunks([added, doneArgs, done]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toHaveLength(1);
+  });
+
+  it("rejects a corrupted snapshot that extends valid streamed JSON", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":"blue"}' });
+    const badDone = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}extra' } });
+    const seen = await streamChunks([added, frag, badDone]);
+    expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
+  });
+
+  it("empty item_id correlates by output_index and stays exactly-once", async () => {
+    // A gateway that keys by output_index only (no item ids).
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 2, item: { type: "function_call", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag1 = JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 2, delta: '{"q":' });
+    const frag2 = JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 2, delta: '"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 2, item: { type: "function_call", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } });
+    const doneRepeat = JSON.stringify({ type: "response.output_item.done", output_index: 2, item: { type: "function_call", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } });
+    const seen = await streamChunks([added, frag1, frag2, done, doneRepeat]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toHaveLength(1);
+  });
 });
 
 describe("Chat Completions interleaved tool-call assembly", () => {

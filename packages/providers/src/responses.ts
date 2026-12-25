@@ -237,7 +237,27 @@ export class ResponsesAdapter extends BaseAdapter {
         // accumulator remaps them to the provider call_id.
         const delta = o["delta"];
         if (typeof delta !== "string") return [];
-        accumulator.addArguments(String(o["item_id"] ?? ""), delta, String(o["item_id"] ?? ""));
+        const outputIndex = typeof o["output_index"] === "number" ? String(o["output_index"]) : undefined;
+        accumulator.addArguments(String(o["item_id"] ?? ""), delta, outputIndex);
+        return accumulator.drain();
+      }
+      case "response.function_call_arguments.done": {
+        // Some gateways emit this as the authoritative snapshot and omit
+        // `arguments` on the later output_item.done. Reconcile the same way:
+        // equal or prefix-extension snapshots are accepted, contradictions
+        // reject the item.
+        if (!accumulator) return [];
+        const args = o["arguments"];
+        if (typeof args !== "string") return [];
+        const itemId = String(o["item_id"] ?? "");
+        const callId = typeof o["call_id"] === "string" ? o["call_id"] : "";
+        const outputIndex = typeof o["output_index"] === "number" ? String(o["output_index"]) : undefined;
+        const outcome = accumulator.completeItem(itemId, callId, args, outputIndex);
+        if (!outcome.ok) {
+          console.error(
+            `[noesis-provider] rejected tool call from provider stream: ${accumulator.describeRejection(outcome.rejection)}`,
+          );
+        }
         return accumulator.drain();
       }
       case "response.output_item.added": {
@@ -248,7 +268,8 @@ export class ResponsesAdapter extends BaseAdapter {
           if (!accumulator) {
             return [ { kind: "tool_call_delta", callId, name: typeof item["name"] === "string" ? item["name"] : null, argumentsDelta: "" } ];
           }
-          accumulator.registerItem(itemId, callId, typeof item["name"] === "string" ? item["name"] : null);
+          const addedIndex = typeof o["output_index"] === "number" ? String(o["output_index"]) : undefined;
+          accumulator.registerItem(itemId, callId, typeof item["name"] === "string" ? item["name"] : null, addedIndex);
           return accumulator.drain();
         }
         return [];
@@ -261,7 +282,8 @@ export class ResponsesAdapter extends BaseAdapter {
           if (!accumulator) return [ { kind: "tool_call_end", callId } ];
           // Completed arguments are the complete value; never append a
           // duplicate full value on top of the fragments.
-          const outcome = accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null);
+          const outputIndex = typeof o["output_index"] === "number" ? String(o["output_index"]) : undefined;
+          const outcome = accumulator.completeItem(itemId, callId, typeof item["arguments"] === "string" ? item["arguments"] : null, outputIndex);
           // A done item that contradicts the buffered identity or arguments
           // is a provider protocol violation for THAT item: the call is
           // rejected (never emitted, so it can never reach MCP execution),
@@ -427,23 +449,29 @@ interface ToolCallEntry {
   name: string | null;
   args: string;
   completeArgs: string | null;
+  /** A terminal event for this item arrived (even without arguments). */
+  done: boolean;
 }
 
 export class ToolCallAccumulator {
   private items = new Map<string, ToolCallEntry>();
   private byItem = new Map<string, string>(); // item id -> internal key
+  private byOutputIndex = new Map<string, string>(); // output index -> internal key
   private nextKey = 0;
   /** Item ids that completed under a contradiction: never emitted, never rebuilt. */
   private rejectedItems = new Set<string>();
   /** Item ids that already emitted their exactly-once normalized chunks. */
   private emittedItems = new Set<string>();
 
-  private keyFor(itemId: string, callId: string | null): string {
+  private keyFor(itemId: string, callId: string | null, outputIndex?: string): string {
     // A rejected item id is terminal: no later fragment or completion may
     // rebuild buffered state for it (zero tool events for the rest of the
-    // response).
+    // response). Items without an item id fence by their output index.
     if (itemId && this.rejectedItems.has(itemId)) {
       return `rejected:${itemId}`;
+    }
+    if (!itemId && outputIndex && this.rejectedItems.has(`idx:${outputIndex}`)) {
+      return `rejected:idx:${outputIndex}`;
     }
     if (callId) {
       // Any earlier buffered fragments under this item id rejoin here.
@@ -466,15 +494,23 @@ export class ToolCallAccumulator {
       const existing = this.byItem.get(itemId);
       if (existing != null) return existing;
     }
+    // Gateways that omit item_id key fragments by output_index; without
+    // this fallback every delta allocates a fresh orphan entry and loses
+    // duplicate/rejection fencing.
+    if (!itemId && outputIndex) {
+      const existingByIndex = this.byOutputIndex.get(outputIndex);
+      if (existingByIndex != null) return existingByIndex;
+    }
     const key = `k${this.nextKey++}`;
-    if (!this.items.has(key)) this.items.set(key, { itemId, callId, name: null, args: "", completeArgs: null });
+    if (!this.items.has(key)) this.items.set(key, { itemId, callId, name: null, args: "", completeArgs: null, done: false });
     if (itemId) this.byItem.set(itemId, key);
+    else if (outputIndex) this.byOutputIndex.set(outputIndex, key);
     return key;
   }
 
   /** An added item: fixes the item id to call id mapping and name. */
-  registerItem(itemId: string, callId: string, name: string | null): void {
-    const key = this.keyFor(itemId, callId || null);
+  registerItem(itemId: string, callId: string, name: string | null, outputIndex?: string): void {
+    const key = this.keyFor(itemId, callId || null, outputIndex);
     const entry = this.items.get(key);
     if (entry) {
       if (entry.callId == null) entry.callId = callId || null;
@@ -483,8 +519,8 @@ export class ToolCallAccumulator {
   }
 
   /** Argument fragments. Identity may be item id before call id is known. */
-  addArguments(itemId: string, delta: string, _outputIndex?: string): void {
-    const key = this.keyFor(itemId, null);
+  addArguments(itemId: string, delta: string, outputIndex?: string): void {
+    const key = this.keyFor(itemId, null, outputIndex);
     const entry = this.items.get(key);
     if (entry) entry.args += delta;
   }
@@ -502,18 +538,19 @@ export class ToolCallAccumulator {
    * event for the same item id. Diagnostic outcomes carry identifiers and
    * lengths only; raw argument values are never interpolated into messages.
    */
-  completeItem(itemId: string, callId: string, completeArgs: string | null): CompleteOutcome {
-    if (itemId && (this.rejectedItems.has(itemId) || this.emittedItems.has(itemId))) {
+  completeItem(itemId: string, callId: string, completeArgs: string | null, outputIndex?: string): CompleteOutcome {
+    const fenceKey = itemId || (outputIndex ? `idx:${outputIndex}` : "");
+    if (fenceKey && (this.rejectedItems.has(fenceKey) || this.emittedItems.has(fenceKey))) {
       // Terminal for this item already: repeats and late fragments change nothing.
       return { ok: true, duplicate: true };
     }
-    const key = this.keyFor(itemId, callId || null);
+    const key = this.keyFor(itemId, callId || null, outputIndex);
     const entry = this.items.get(key);
     if (!entry) return { ok: true, duplicate: false };
     // Identity conflict: the same item id cannot complete under a different
     // call id. Reject the item rather than silently re-keying the call.
     if (entry.callId != null && callId && entry.callId !== callId) {
-      this.rejectItem(itemId, key, { kind: "identity_conflict", itemId: itemId || "(no id)", beganCallId: entry.callId, completedCallId: callId });
+      this.rejectItem(itemId, key, { kind: "identity_conflict", itemId: itemId || "(no id)", beganCallId: entry.callId, completedCallId: callId }, outputIndex);
       return { ok: false, rejection: { kind: "identity_conflict", itemId: itemId || "(no id)", beganCallId: entry.callId, completedCallId: callId } };
     }
     if (entry.callId == null) entry.callId = callId || null;
@@ -532,18 +569,23 @@ export class ToolCallAccumulator {
           streamedLength: entry.args.length,
           completedLength: completeArgs.length,
         };
-        this.rejectItem(itemId, key, rejection);
+        this.rejectItem(itemId, key, rejection, outputIndex);
         return { ok: false, rejection };
       }
     }
     if (completeArgs != null) entry.completeArgs = completeArgs;
+    // A terminal event may omit `arguments` entirely after fragments were
+    // streamed: the item is still done, and drain must emit the fragments.
+    entry.done = true;
     return { ok: true, duplicate: false };
   }
 
-  private rejectItem(itemId: string, key: string, _rejection: ToolCallRejection): void {
-    this.rejectedItems.add(itemId);
+  private rejectItem(itemId: string, key: string, _rejection: ToolCallRejection, outputIndex?: string): void {
+    const fenceKey = itemId || (outputIndex ? `idx:${outputIndex}` : "");
+    if (fenceKey) this.rejectedItems.add(fenceKey);
     this.items.delete(key);
-    this.byItem.delete(itemId);
+    if (itemId) this.byItem.delete(itemId);
+    else if (outputIndex) this.byOutputIndex.delete(outputIndex);
   }
 
   /** Safe one-line log description; identifiers and sizes only, no values. */
@@ -566,11 +608,18 @@ export class ToolCallAccumulator {
     const out: StreamChunk[] = [];
     for (const [key, entry] of this.items) {
       if (entry.callId == null) continue; // identity not yet resolved: buffer
-      if (entry.completeArgs == null) continue; // not done: buffer
+      if (!entry.done) continue; // no terminal event yet: buffer
       if (entry.itemId && this.emittedItems.has(entry.itemId)) continue;
       out.push({ kind: "tool_call_delta", callId: entry.callId, name: entry.name, argumentsDelta: entry.completeArgs ?? entry.args });
       out.push({ kind: "tool_call_end", callId: entry.callId });
       if (entry.itemId) this.emittedItems.add(entry.itemId);
+      else if (entry.done) {
+        // Items without an item id fence by their output index so a repeat
+        // terminal event cannot emit twice.
+        for (const [index, mapped] of this.byOutputIndex) {
+          if (mapped === key) this.emittedItems.add(`idx:${index}`);
+        }
+      }
       this.items.delete(key);
     }
     return out;
@@ -584,6 +633,20 @@ export class ToolCallAccumulator {
  * conflict, handled by the caller.
  */
 function isPrefixOf(fragment: string, final: string): boolean {
+  // Only an independently INVALID fragment may be completed by the final
+  // value, and the final value must itself be valid JSON — a corrupted
+  // suffix over already-valid streamed JSON is a conflict, not a completion.
+  try {
+    JSON.parse(fragment);
+    return false;
+  } catch {
+    /* expected for a truncated fragment */
+  }
+  try {
+    JSON.parse(final);
+  } catch {
+    return false;
+  }
   if (final.startsWith(fragment)) return true;
   // Incomplete JSON can exceed the literal prefix only when the final value
   // would complete it; a simple cheap structural guard: strip a trailing
