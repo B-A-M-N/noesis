@@ -336,15 +336,19 @@ export default function App() {
         lazyChatRef.current = null;
         const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
         const resolvedProjectId = res.chat.projectId ?? null;
-        const branchChanged =
-          stateRef.current.activeChatId !== chatId ||
-          (resolvedBranch != null && stateRef.current.activeBranchId !== resolvedBranch);
-        // A branch's recorded model resets the picker only for a pick made
-        // BEFORE this load began. A pick made while the load was in flight is
-        // the user's current intent — never clobber it (the background load
-        // resolving late must not revert a selection made after page load).
+        const chatChanged = stateRef.current.activeChatId !== chatId;
+        // A branch's recorded model resets the picker ONLY when navigating
+        // into a DIFFERENT chat: the branch's own model is per-branch truth
+        // for a conversation the user is opening fresh. A branch change
+        // WITHIN the chat the user is working in (retry, edit, fork, or the
+        // run-completion refresh landing on a new branch) must never discard
+        // their current selection — wiping it there silently reverted the
+        // picker to the old provider on the very next turn.
+        // A pick made while the load was in flight is likewise the user's
+        // current intent — never clobber it (the background load resolving
+        // late must not revert a selection made after page load).
         const hadPickAtLoadStart = pickAtStartRef.current;
-        if (branchChanged && res.branchModelRefId && hadPickAtLoadStart) clearDeliberateModel();
+        if (chatChanged && res.branchModelRefId && hadPickAtLoadStart) clearDeliberateModel();
         // Track the authoritative head for submissions (§search-send): the
         // branch's real head from THIS read, independent of the visible page.
         headRef.current = { branchId: resolvedBranch, headMessageId: res.headMessageId ?? null };

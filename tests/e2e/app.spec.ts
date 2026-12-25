@@ -736,9 +736,14 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
     await page.getByRole("button", { name: "Add connection" }).click();
     id = (await (await created).json()).connection.id;
     const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "LongCat" }) });
+    // Connection creation now auto-discovers (first /models request), so the
+    // explicit button click is the second listing.
     await row.getByRole("button", { name: "Test & discover models" }).click();
     await expect(row.getByRole("option", { name: model })).toBeAttached();
-    expect(requests).toEqual([["/openai/v1/models", "Bearer fixture-only", ""]]);
+    expect(requests).toEqual([
+      ["/openai/v1/models", "Bearer fixture-only", ""],
+      ["/openai/v1/models", "Bearer fixture-only", ""],
+    ]);
     const saved = page.waitForResponse(r => r.url().endsWith("/connections/" + id + "/models"));
     await row.getByRole("combobox").selectOption(model);
     expect((await saved).ok()).toBe(true);
@@ -752,9 +757,10 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
     await input.fill("Test LongCat");
     await input.press("Enter");
     await expect(page.getByText("LongCat fixture reply", { exact: true })).toBeVisible();
-    expect(requests).toHaveLength(2);
-    expect(requests[1]?.slice(0, 2)).toEqual(["/openai/v1/responses", "Bearer fixture-only"]);
-    expect(JSON.parse(requests[1]![2])).toMatchObject({ model, stream: true });
+    // 2 discovery listings + 1 Responses inference call.
+    expect(requests).toHaveLength(3);
+    expect(requests[2]?.slice(0, 2)).toEqual(["/openai/v1/responses", "Bearer fixture-only"]);
+    expect(JSON.parse(requests[2]![2])).toMatchObject({ model, stream: true });
   } finally {
     if (id) await page.request.delete("/api/v1/connections/" + id);
     server.closeAllConnections();
@@ -824,5 +830,67 @@ test("Add connection form stays accessible with a large model catalog (N)", asyn
     if (id) await page.request.delete("/api/v1/connections/" + id);
     server.closeAllConnections();
     server.close();
+  }
+});
+
+test("provider switching: picker pick drives the per-turn destination across turns", async ({ page }) => {
+  await bootstrapIfNeeded(page);
+  await expect(page.locator("h1")).toContainText("What are you working on?");
+  // Two providers, each the default of its own connection: the exact
+  // multi-provider shape where the picker used to snap back.
+  const http = await import("node:http");
+  const makeProvider = (reply: string) =>
+    http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (obj: unknown) => "data: " + JSON.stringify(obj) + "\n\n";
+        res.write(chunk({ choices: [{ index: 0, delta: { role: "assistant", content: reply } }] }));
+        res.write(chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+        res.end("data: [DONE]\n\n");
+      });
+    });
+  const p1 = makeProvider("FIRST reply");
+  const p2 = makeProvider("SECOND reply");
+  const port1 = await new Promise<number>((r) => p1.listen(0, "127.0.0.1", () => r((p1.address() as { port: number }).port)));
+  const port2 = await new Promise<number>((r) => p2.listen(0, "127.0.0.1", () => r((p2.address() as { port: number }).port)));
+  const stamp = process.pid + "-" + Date.now();
+  const m1 = `switch-a-${stamp}`;
+  const m2 = `switch-b-${stamp}`;
+  let closed = false;
+  const closeAll = () => {
+    if (closed) return;
+    closed = true;
+    for (const s of [p1, p2]) { s.closeAllConnections?.(); s.close(); }
+  };
+  try {
+    await page.request.post("/api/v1/connections", { data: { name: `switch-a-${stamp}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port1}/v1`, modelIds: [m1], defaultModelId: m1 } });
+    await page.request.post("/api/v1/connections", { data: { name: `switch-b-${stamp}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port2}/v1`, modelIds: [m2], defaultModelId: m2 } });
+    await page.reload();
+    await openSidebarIfNeeded(page);
+    const picker = page.locator("select.model-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 });
+    // Deliberately pick provider B (NOT the first/default connection).
+    await picker.selectOption({ label: (await picker.locator("option", { hasText: m2 }).first().textContent())!.trim() });
+    await expect(picker).toHaveValue(/.*/, { timeout: 5_000 });
+    const pickedLabel = await picker.locator("option:checked").first().textContent();
+    expect(pickedLabel ?? "").toContain(m2);
+    // Start a chat on provider B.
+    await page.getByRole("button", { name: "+ New chat" }).click();
+    const input = page.locator("textarea[aria-label='Message input']");
+    await expect(input).toBeEnabled({ timeout: 10_000 });
+    await input.fill("turn one");
+    await input.press("Enter");
+    await expect(page.locator("article.message", { hasText: "SECOND reply" }).first()).toBeVisible({ timeout: 30_000 });
+    // THE CAPABILITY: after the completed turn the picker still shows
+    // provider B, and a follow-up turn goes to it (second reply).
+    const finalLabel = await picker.locator("option:checked").first().textContent();
+    expect(finalLabel ?? "").toContain(m2);
+    await input.fill("turn two");
+    await input.press("Enter");
+    await expect(page.locator("article.message", { hasText: "SECOND reply" }).nth(1)).toBeVisible({ timeout: 30_000 });
+  } finally {
+    closeAll();
   }
 });
