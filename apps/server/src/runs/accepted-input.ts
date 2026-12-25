@@ -132,7 +132,10 @@ const TurnJob = z.object({
   expectedHeadMessageId: z.string().nullable().optional(),
   // Operation identity for replay/digest decisions (explicit op + edit origin).
   editMessageId: z.string().nullable().optional(),
-  effortSelection: z.unknown(),
+  // Optional: the executor resolves reasoning per turn when the job omits
+  // it (automations enqueue builds exactly such a job — the schedule may
+  // outlive a model swap, so no wire parameter is frozen).
+  effortSelection: z.unknown().optional(),
   detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]),
   writeFormat: z.string().nullable().optional(),
   temperature: z.number().nullable().optional(),

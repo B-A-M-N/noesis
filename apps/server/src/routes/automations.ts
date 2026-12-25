@@ -5,7 +5,8 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { ServerContext } from "../context.js";
-import { badRequest, notFound, validate } from "./http.js";
+import { badRequest, conflict, notFound, validate } from "./http.js";
+import { newId } from "@noesis/sources/util";
 import {
   createSchedule,
   getSchedule,
@@ -27,13 +28,15 @@ const ScheduleCreate = z.object({
   overlapPolicy: z.enum(["skip", "allow"]).optional(),
   maxDurationMs: z.number().int().positive().nullable().optional(),
   chatId: z.string().min(1).nullable().optional(),
-  /** Frozen turn input executed per occurrence: prompt, model binding and
-   * authorization boundaries are captured here at creation time. */
+  /** Frozen turn input executed per occurrence. Destination binding: the
+   * composer's model ref (models.id) is REQUIRED and resolved to
+   * (connectionId, modelId) at creation — a schedule with no destination
+   * can never execute, so creation refuses one. */
   frozenInput: z.object({
     text: z.string().min(1).max(100_000),
+    modelRefId: z.string().min(1),
     detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).optional(),
     workScope: z.enum(["chat", "investigate", "review", "write"]).optional(),
-    effort: z.string().max(20).optional(),
   }),
   maxModelCalls: z.number().int().positive().nullable().optional(),
   maxCostAmount: z.number().int().nonnegative().nullable().optional(),
@@ -52,12 +55,35 @@ const ScheduleUpdate = z.object({
   frozenInput: z
     .object({
       text: z.string().min(1).max(100_000),
+      modelRefId: z.string().min(1).optional(),
       detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).optional(),
       workScope: z.enum(["chat", "investigate", "review", "write"]).optional(),
-      effort: z.string().max(20).optional(),
     })
     .optional(),
+  maxModelCalls: z.number().int().positive().nullable().optional(),
 });
+
+/** The schedule's configuration record (the `scheduled_jobs` config column).
+ * This is the schedule's authored CONFIGURATION — prompt text, destination,
+ * scope — not a run's accepted-input record; the §A single-decode rule for
+ * run rows does not govern it. */
+interface ScheduleConfig {
+  text?: string;
+  connectionId?: string;
+  modelId?: string;
+  detail?: string;
+  workScope?: string;
+}
+
+function scheduleConfig(job: { config_json: string }): ScheduleConfig {
+  try {
+    const raw = JSON.parse(job.config_json) as unknown;
+    if (raw != null && typeof raw === "object" && !Array.isArray(raw)) return raw as ScheduleConfig;
+    return {};
+  } catch {
+    return {};
+  }
+}
 
 /** Public view: no frozen input internals (can embed source refs and ids
  * the UI has no need to see back). */
@@ -96,6 +122,16 @@ export function registerAutomationRoutes(
   app.post("/api/v1/automations", async (request, reply) => {
     const body = validate(ScheduleCreate, request.body, reply);
     if (!body) return;
+    // Destination resolution at acceptance (§A contract): the composer's
+    // model ref maps to (connectionId, modelId); the connection must be
+    // live. Refusing here is the honest failure — a schedule that cannot
+    // execute must never register.
+    const modelRow = ctx.db
+      .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+      .get(body.frozenInput.modelRefId) as { connection_id: string; model_id: string } | undefined;
+    if (!modelRow) return badRequest(reply, "Unknown model; pick a model from Connections");
+    const connection = ctx.db.prepare("SELECT enabled FROM connections WHERE id = ?").get(modelRow.connection_id) as { enabled: number } | undefined;
+    if (!connection || connection.enabled === 0) return badRequest(reply, "That model's connection is disabled; enable it in Connections first");
     const result = createSchedule({ db: ctx.db }, {
       userId: currentUser(request),
       name: body.name,
@@ -106,7 +142,13 @@ export function registerAutomationRoutes(
       overlapPolicy: body.overlapPolicy,
       maxDurationMs: body.maxDurationMs ?? null,
       chatId: body.chatId ?? null,
-      frozenInput: body.frozenInput,
+      frozenInput: {
+        text: body.frozenInput.text,
+        connectionId: modelRow.connection_id,
+        modelId: modelRow.model_id,
+        detail: body.frozenInput.detail,
+        workScope: body.frozenInput.workScope,
+      },
       maxModelCalls: body.maxModelCalls ?? null,
       maxCostAmount: body.maxCostAmount ?? null,
       maxCostCurrency: body.maxCostCurrency ?? null,
@@ -142,6 +184,54 @@ export function registerAutomationRoutes(
     const userId = currentUser(request);
     if (!deleteSchedule({ db: ctx.db }, id, userId)) return notFound(reply, "Schedule not found");
     return { ok: true };
+  });
+
+  app.get("/api/v1/automations/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const existing = getSchedule({ db: ctx.db }, id);
+    if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
+    // Editable view: includes the configuration the UI needs to prefill an
+    // edit form (destination binding resolved back to a model ref).
+    // NOTE: this parses scheduled_jobs.frozen_input_json — the schedule's
+    // CONFIGURATION, not a run's accepted-input record (same distinction
+    // the boundary test's worker exception documents).
+    const config = scheduleConfig({ config_json: existing.frozen_input_json });
+    const modelRef = existing.chat_id == null && config.connectionId && config.modelId
+      ? ctx.db.prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?").get(config.connectionId, config.modelId) as { id: string } | undefined
+      : undefined;
+    return {
+      schedule: {
+        ...publicJob(existing),
+        config: {
+          text: config.text,
+          workScope: config.workScope ?? "chat",
+          detail: config.detail ?? "adaptive",
+          modelRefId: modelRef?.id ?? null,
+        },
+      },
+    };
+  });
+
+  /** Run Now: claim a synthetic occurrence and enqueue it immediately,
+   * bypassing the cron window. Same enqueue path as scheduled claims. */
+  app.post("/api/v1/automations/:id/run", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const existing = getSchedule({ db: ctx.db }, id);
+    if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
+    if (existing.overlap_policy === "skip") {
+      const active = ctx.db
+        .prepare("SELECT 1 FROM scheduled_job_runs WHERE schedule_id = ? AND state IN ('claimed','queued','running') LIMIT 1")
+        .get(id);
+      if (active) return conflict(reply, "A run for this automation is already in flight");
+    }
+    const occurrence = new Date();
+    const claimed = ctx.db
+      .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, claimed_at, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)")
+      .run(newId("sjr"), id, occurrence.toISOString(), new Date().toISOString(), new Date().toISOString());
+    if (!claimed.changes) return conflict(reply, "Occurrence already claimed");
+    return reply.code(202).send({ ok: true, scheduledFor: occurrence.toISOString(), workerWillEnqueue: true });
   });
 
   app.get("/api/v1/automations/:id/history", async (request, reply) => {

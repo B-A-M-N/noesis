@@ -66,16 +66,27 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
   const [timezone, setTimezone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const [prompt, setPrompt] = useState("");
   const [maxModelCalls, setMaxModelCalls] = useState("10");
-  const [maxCost, setMaxCost] = useState("");
-  const [currency, setCurrency] = useState("USD");
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "allow">("skip");
+  // Destination binding (REQUIRED — a schedule without a model can never
+  // execute; enforced in the form before submit).
+  const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
+  const [modelRefId, setModelRefId] = useState("");
 
   const load = async () => {
     const seq = ++loadSeq.current;
     try {
-      const res = await api.listAutomations();
+      const [res, catalog] = await Promise.all([
+        api.listAutomations(),
+        api.listModels().catch(() => ({ models: [] as Array<Record<string, unknown>> })),
+      ]);
       if (seq !== loadSeq.current) return;
       setSchedules(res.schedules as unknown as Schedule[]);
+      const rows = (catalog.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string }>;
+      setModels(
+        rows
+          .filter((m) => m.id && m.connection_id && m.model_id)
+          .map((m) => ({ id: m.id!, label: `${m.model_id}` })),
+      );
       onError(null);
     } catch {
       if (seq !== loadSeq.current) return;
@@ -116,11 +127,9 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
         name: name.trim(),
         cron,
         timezone,
-        frozenInput: { text: prompt.trim(), workScope: "chat" },
+        frozenInput: { text: prompt.trim(), workScope: "chat", connectionId: null, modelId: null, modelRefId },
         overlapPolicy,
         maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
-        maxCostAmount: maxCost.trim() === "" ? null : Number(maxCost),
-        maxCostCurrency: maxCost.trim() === "" ? null : currency.toUpperCase(),
       });
       setMessage("Automation created.");
       setCreating(false);
@@ -195,18 +204,18 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
               <label>Timezone
                 <input value={timezone} onChange={(e) => setTimezone(e.target.value)} style={{ width: "100%" }} />
               </label>
+              <label htmlFor="automation-model">Model (required)
+                <select id="automation-model" value={modelRefId} onChange={(e) => setModelRefId(e.target.value)} style={{ width: "100%" }}>
+                  <option value="">Choose a model…</option>
+                  {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                </select>
+              </label>
               <label htmlFor="automation-prompt">Prompt (executed each occurrence)
                 <textarea id="automation-prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} maxLength={100_000} style={{ width: "100%" }} placeholder="Summarize new commits and flag risky changes…" />
               </label>
               <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
                 <label>Max model calls
                   <input type="number" min={1} value={maxModelCalls} onChange={(e) => setMaxModelCalls(e.target.value)} style={{ width: 90 }} />
-                </label>
-                <label>Max cost (subunits)
-                  <input type="number" min={0} value={maxCost} onChange={(e) => setMaxCost(e.target.value)} style={{ width: 110 }} placeholder="none" />
-                </label>
-                <label>Currency
-                  <input value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} maxLength={3} style={{ width: 56 }} />
                 </label>
                 <label>Overlap
                   <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "allow")}>
@@ -215,8 +224,12 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
                   </select>
                 </label>
               </div>
+              <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Spending is bounded by the owner-wide daily/weekly/monthly caps (Usage tab). Per-schedule monetary
+                budgets are a roadmap item — the fields are stored but not yet enforced, so they are not shown.
+              </p>
               <div>
-                <button type="button" className="primary" onClick={() => void create()} disabled={busy || name.trim() === "" || prompt.trim() === "" || (preset === "" && customCron.trim() === "")}>
+                <button type="button" className="primary" onClick={() => void create()} disabled={busy || name.trim() === "" || prompt.trim() === "" || modelRefId === "" || (preset === "" && customCron.trim() === "")}>
                   {busy ? "Creating…" : "Create automation"}
                 </button>
               </div>

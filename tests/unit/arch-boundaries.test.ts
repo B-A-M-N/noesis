@@ -304,6 +304,7 @@ describe("architecture boundaries (§2.3)", () => {
       "apps/server/src/runs/dispatch-attempt.ts", // stream transport
       "apps/server/src/runs/execute-image.ts", // image transport
       "apps/server/src/runs/execute-turn.ts", // adapter selection + child config resolution (no direct .stream)
+      "apps/server/src/runs/investigation.ts", // routed-stage adapter selection (no direct .stream; dispatch goes through prepared-request)
       "apps/server/src/routes/connections.ts", // connection test/diagnostics transport (operator action)
     ];
     for (const file of collectSourceFiles(join(ROOT, "apps", "server", "src"), [])) {
@@ -707,6 +708,11 @@ export async function rogue(db, conn) {
       join(ROOT, "apps/server/src/conversations/compare.ts"),
       join(ROOT, "apps/server/src/conversations/continue.ts"),
       join(ROOT, "apps/server/src/conversations/regenerate.ts"),
+      // Automations enqueue: parses the SCHEDULE's configuration (not a
+      // run's accepted-input record) and immediately re-wraps it through
+      // buildAcceptedInput, so the run it creates still carries the proper
+      // versioned job. The run engine decodes it via the single decoder.
+      join(ROOT, "apps/server/src/worker.ts"),
     ]);
     for (const file of collectSourceFiles(join(ROOT, "apps/server/src"))) {
       if (ALLOWED.has(file)) continue;

@@ -2,10 +2,10 @@ import type { ServerContext } from "./context.js";
 import { Repository } from "./db/repository.js";
 import { executeClaimedRun } from "./runs/execute-turn.js";
 import { executeImageRun } from "./runs/execute-image.js";
-import { readAcceptedOperation } from "./runs/accepted-input.js";
+import { readAcceptedOperation, buildAcceptedInput } from "./runs/accepted-input.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
 import { ToolResultCache } from "./runs/tool-cache.js";
-import { tickScheduler, markOccurrenceQueued, markOccurrenceFinished, staleClaims } from "./automations/scheduler.js";
+import { tickScheduler, markOccurrenceQueued, markOccurrenceFinished, staleClaims, type ScheduledJobRow, getSchedule } from "./automations/scheduler.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_MS = 500;
@@ -90,6 +90,75 @@ export class RunWorker {
     }
   }
 
+  /** Enqueue ONE occurrence as a normal durable run. Shared by scheduled
+   * claims and operator Run-Now claims. The schedule's frozen_input_json is
+   * its CONFIGURATION (prompt + destination authored at creation), not a
+   * run's accepted-input record — it is parsed once here and re-wrapped
+   * through buildAcceptedInput, producing the proper versioned job the run
+   * engine decodes via the single decoder. Destination acceptance resolves
+   * the CURRENT connection revision in this call — the same trust anchor a
+   * composer turn receives; a missing/disabled destination fails the
+   * occurrence with a typed error instead of enqueueing a doomed run. */
+  private enqueueOccurrenceRun(store: { db: import("better-sqlite3").Database }, job: ScheduledJobRow, occurrence: Date): void {
+    const repo = new Repository(this.ctx.db);
+    const config = JSON.parse(job.frozen_input_json) as Record<string, unknown>;
+    const destConnectionId = (config["connectionId"] as string | null) ?? null;
+    const destModelId = (config["modelId"] as string | null) ?? null;
+    let revision: number | null = null;
+    if (destConnectionId) {
+      const conn = repo.catalog.getConnection(destConnectionId) as Record<string, unknown> | null;
+      if (!conn || conn["enabled"] === 0) throw new Error("scheduled destination connection is missing or disabled");
+      revision = repo.catalog.getConnectionRevision(destConnectionId) ?? null;
+      if (revision == null) throw new Error("scheduled destination has no connection revision");
+    }
+    const frozen = buildAcceptedInput({
+      operation: "turn",
+      payload: {
+        connectionId: destConnectionId ?? undefined,
+        modelId: destModelId ?? undefined,
+        connectionConfigRevision: revision,
+        workScope: ((config["workScope"] as string) ?? "chat"),
+        text: ((config["text"] as string) ?? ""),
+        detail: ((config["detail"] as string) ?? "adaptive"),
+        // NO frozen effortSelection: the executor resolves reasoning per
+        // turn via resolveModelEffort against CURRENT model capabilities
+        // (the schedule may outlive a model swap; a frozen wire parameter
+        // could become invalid). Same lifecycle as the composer's Auto.
+        liveTools: true,
+        acceptedTools: [],
+        acceptedToolBindings: [],
+      },
+    });
+    // A chat-bound schedule continues its chat; otherwise each occurrence
+    // creates its own conversation (self-contained reports).
+    let chatId = job.chat_id;
+    let branchId: string;
+    if (chatId) {
+      const chat = repo.conversations.getChat(chatId);
+      if (!chat) throw new Error("scheduled chat " + chatId + " no longer exists");
+      branchId = chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id ?? repo.conversations.createBranch(chatId, null, null).id;
+    } else {
+      const created = repo.conversations.createChat("Scheduled: " + job.name, null);
+      chatId = created.id;
+      branchId = created.active_branch_id!;
+    }
+    const run = repo.runs.createRun({
+      chatId,
+      branchId,
+      parentMessageId: null,
+      workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
+      connectionId: (frozen["connectionId"] as string | null) ?? null,
+      modelId: (frozen["modelId"] as string | null) ?? null,
+      frozenInput: frozen,
+      budget: {
+        maxModelCalls: job.max_model_calls ?? 10,
+        maxToolReads: 20,
+        maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
+      },
+    });
+    markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);
+  }
+
   /** Automations pass: claim due scheduled occurrences and enqueue each as
    * a normal durable run on the existing engine. Runs execute with the
    * schedule's frozen input and budget; the run engine owns leases,
@@ -107,45 +176,37 @@ export class RunWorker {
     }
     for (const { job, occurrence } of claims) {
       try {
-        const repo = new Repository(this.ctx.db);
-        const frozen = JSON.parse(job.frozen_input_json) as Record<string, unknown>;
-        // A chat-bound schedule continues its chat; otherwise each
-        // occurrence creates its own conversation (self-contained reports).
-        let chatId = job.chat_id;
-        let branchId: string;
-        if (chatId) {
-          const chat = repo.conversations.getChat(chatId);
-          if (!chat) throw new Error(`scheduled chat ${chatId} no longer exists`);
-          branchId = chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id ?? repo.conversations.createBranch(chatId, null, null).id;
-        } else {
-          const created = repo.conversations.createChat(`Scheduled: ${job.name}`, null);
-          chatId = created.id;
-          branchId = created.active_branch_id!;
-        }
-        const run = repo.runs.createRun({
-          chatId,
-          branchId,
-          parentMessageId: null,
-          workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
-          connectionId: (frozen["connectionId"] as string | null) ?? null,
-          modelId: (frozen["modelId"] as string | null) ?? null,
-          frozenInput: frozen,
-          budget: {
-            maxModelCalls: job.max_model_calls ?? 10,
-            maxToolReads: 20,
-            maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
-          },
-        });
-        markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);
+        this.enqueueOccurrenceRun(store, job, occurrence);
       } catch (err) {
         console.error("[noesis-worker] automation enqueue error:", safeProviderError(err));
         markOccurrenceFinished(store, job.id, occurrence.toISOString(), "failed", safeProviderError(err));
       }
     }
+    // Run-Now pickup: operator-triggered claims (POST /automations/:id/run)
+    // are inserted directly in 'claimed' state without going through the
+    // cron window — pick them up here and enqueue through the same path.
+    const manual = store.db
+      .prepare(
+        `SELECT r.schedule_id, r.scheduled_for FROM scheduled_job_runs r
+         JOIN scheduled_jobs j ON j.id = r.schedule_id
+         WHERE r.state = 'claimed' AND r.run_id IS NULL AND j.enabled = 1
+         ORDER BY r.claimed_at ASC LIMIT 8`,
+      )
+      .all() as Array<{ schedule_id: string; scheduled_for: string }>;
+    for (const m of manual) {
+      const job = getSchedule(store, m.schedule_id);
+      if (!job) continue;
+      try {
+        this.enqueueOccurrenceRun(store, job, new Date(m.scheduled_for));
+      } catch (err) {
+        console.error("[noesis-worker] manual enqueue error:", safeProviderError(err));
+        markOccurrenceFinished(store, job.id, m.scheduled_for, "failed", safeProviderError(err));
+      }
+    }
     // Crash recovery: claims older than 10 minutes with no finished run get
     // marked failed (the run engine's own fencing governs the original run;
-    // this repairs only the scheduler's history). A future requeue policy
-    // can pick these up; honest failure beats a silent zombie claim.
+    // this repairs only the scheduler's history). Honest failure beats a
+    // silent zombie claim.
     for (const stale of staleClaims(store, 10 * 60_000, new Date(this.now()))) {
       markOccurrenceFinished(store, stale.schedule_id, stale.scheduled_for, "failed", "worker restart left the occurrence unresolved");
     }
@@ -349,6 +410,26 @@ export class RunWorker {
       clearInterval(renewTimer);
       this.activeRuns.delete(runId);
       if (trace) console.log(`[worker-trace] done ${runId} after ${Date.now() - t0}ms`);
+      // Automations: mark the owning occurrence terminal from the run's
+      // final state, so schedule history reflects what actually happened.
+      try {
+        const store = { db: this.ctx.db };
+        const occ = this.ctx.db
+          .prepare("SELECT schedule_id, scheduled_for FROM scheduled_job_runs WHERE run_id = ? AND state = 'queued' ORDER BY claimed_at DESC LIMIT 1")
+          .get(runId) as { schedule_id: string; scheduled_for: string } | undefined;
+        if (occ) {
+          const final = this.ctx.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null };
+          markOccurrenceFinished(
+            store,
+            occ.schedule_id,
+            occ.scheduled_for,
+            final.state === "completed" ? "completed" : final.state === "cancelled" ? "cancelled" : "failed",
+            final.state === "completed" ? undefined : final.error ?? `run ended ${final.state}`,
+          );
+        }
+      } catch (err) {
+        console.error("[noesis-worker] occurrence finalize error:", safeProviderError(err));
+      }
     }
   }
 }

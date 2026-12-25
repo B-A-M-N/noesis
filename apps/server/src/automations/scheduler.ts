@@ -168,12 +168,19 @@ export function updateSchedule(
   if (patch.timezone !== undefined) { sets.push("timezone = ?"); values.push(patch.timezone); }
   if (patch.startAt !== undefined) { sets.push("start_at = ?"); values.push(patch.startAt); }
   if (patch.expireAt !== undefined) { sets.push("expire_at = ?"); values.push(patch.expireAt); }
+  const reEnabling = patch.enabled === true && existing.enabled !== 1;
   if (patch.enabled !== undefined) { sets.push("enabled = ?"); values.push(patch.enabled ? 1 : 0); }
   if (patch.overlapPolicy !== undefined) { sets.push("overlap_policy = ?"); values.push(patch.overlapPolicy); }
   if (patch.maxDurationMs !== undefined) { sets.push("max_duration_ms = ?"); values.push(patch.maxDurationMs); }
   if (patch.frozenInput !== undefined) { sets.push("frozen_input_json = ?"); values.push(JSON.stringify(patch.frozenInput)); }
-  if (patch.cron !== undefined || patch.timezone !== undefined) {
-    const next = nextOccurrence(cron, timezone, new Date());
+  // Recompute the pointer whenever the recurrence OR the eligibility window
+  // moves. Re-enabling after a long pause MUST recompute: the stored
+  // next_run_at is long past, and keeping it would burst-catch-up up to
+  // MAX_CATCH_UP runs immediately. Resuming means "start firing from the
+  // next occurrence", not "replay the pause".
+  if (patch.cron !== undefined || patch.timezone !== undefined || patch.startAt !== undefined || reEnabling) {
+    const notBefore = reEnabling && patch.startAt === undefined ? new Date() : patch.startAt ? new Date(patch.startAt) : new Date();
+    const next = nextOccurrence(cron, timezone, notBefore);
     if (next) { sets.push("next_run_at = ?"); values.push(next.toISOString()); }
   }
   sets.push("updated_at = ?");
@@ -216,49 +223,46 @@ export function tickScheduler(store: AutomationsStore, now: Date): Array<{ job: 
       store.db.prepare("UPDATE scheduled_jobs SET enabled = 0, updated_at = ? WHERE id = ?").run(now.toISOString(), job.id);
       continue;
     }
-    // The claim window starts at the schedule's OWN next_run_at pointer —
-    // creation already computed the first eligible occurrence (respecting
-    // startAt). Falling back to start_at (never epoch) when the pointer is
-    // missing: a schedule must never enumerate occurrences from 1970.
-    const windowStart = job.last_run_at
-      ? new Date(job.last_run_at)
-      : job.next_run_at
-        ? new Date(job.next_run_at)
-        : job.start_at
-          ? new Date(job.start_at)
-          : now;
-    const lastRun = windowStart;
-    if (lastRun > now) continue;
+    // The claim window: next_run_at is the SOLE pointer. It is set at
+    // creation (respecting startAt) and advanced only when an occurrence
+    // is claimed or skipped — an idle tick never writes. last_run_at is
+    // bookkeeping of the last CLAIM, never a window boundary.
+    const windowStart = job.next_run_at
+      ? new Date(job.next_run_at)
+      : job.start_at
+        ? new Date(job.start_at)
+        : now;
+    if (windowStart > now) continue;
 
-    // Enumerate what should have fired since the window start, up to now.
-    // The window is INCLUSIVE of next_run_at (that occurrence is the one
-    // due), so the exclusive lower bound starts 1ms earlier.
-    const due = occurrencesBetween(job.cron, job.timezone, new Date(lastRun.getTime() - 1), now)
+    // Due occurrences: inclusive of windowStart (that IS the due one) —
+    // exclusive lower bound 1ms earlier.
+    const due = occurrencesBetween(job.cron, job.timezone, new Date(windowStart.getTime() - 1), now)
       .filter((d) => d.getTime() <= now.getTime());
-    // The canonical "next" pointer: everything in (lastRun, now] plus the
-    // first occurrence after now. occurrencesBetween covers the past; compute
-    // the future one directly.
-    const next = nextOccurrence(job.cron, job.timezone, now);
-    let lastProcessed = lastRun;
     const past = due.slice(0, MAX_CATCH_UP);
+    let lastClaimed: Date | null = null;
     for (const occurrence of past) {
       const claim = claimOccurrence(store, job, occurrence, now);
-      if (claim) claims.push({ job, occurrence });
-      lastProcessed = occurrence;
+      if (claim) {
+        claims.push({ job, occurrence });
+        lastClaimed = occurrence;
+      }
     }
     const missed = due.length - past.length;
     if (missed > 0) {
       // Mark the overflow honestly: bounded catch-up skipped these.
       store.db
         .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
-        .run(newId("sjr"), job.id, new Date(Math.min(lastProcessed.getTime() + 1, now.getTime())).toISOString(), `catch-up bound: ${missed} occurrence(s) skipped`, now.toISOString());
+        .run(newId("sjr"), job.id, new Date(now.getTime()).toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
     }
-    store.db
-      .prepare("UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?")
-      .run(next?.toISOString() ?? null, now.toISOString(), now.toISOString(), job.id);
-    if (past.length === 0 && next) {
-      // Nothing due this tick; just keep the preview pointer fresh.
-      void lastProcessed;
+    if (past.length > 0 || missed > 0) {
+      // Something happened this tick: advance the pointer past the last
+      // due occurrence and record the claim bookkeeping. Idle ticks (and
+      // their 2 writes/sec per schedule) are gone.
+      const advanceFrom = lastClaimed ?? due[due.length - 1]!;
+      const next = nextOccurrence(job.cron, job.timezone, advanceFrom);
+      store.db
+        .prepare("UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?")
+        .run(next?.toISOString() ?? null, advanceFrom.toISOString(), now.toISOString(), job.id);
     }
   }
   return claims;

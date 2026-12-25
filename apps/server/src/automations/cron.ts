@@ -37,12 +37,26 @@ const FIELD_BOUNDS = [
 
 const MINUTE_SCAN_CAP = 60 * 24 * 366 * 2; // ~2 years of minutes
 
-/** Parse a 5-field cron expression; throws with a precise message on any
- * malformed field so bad schedules fail at creation, not at run time. */
+/** Common aliases accepted for operator convenience. */
+const ALIASES: Record<string, string> = {
+  "@hourly": "0 * * * *",
+  "@daily": "0 0 * * *",
+  "@midnight": "0 0 * * *",
+  "@weekly": "0 0 * * 0",
+  "@monthly": "0 0 1 * *",
+  "@yearly": "0 0 1 1 *",
+  "@annually": "0 0 1 1 *",
+};
+
+/** Parse a 5-field cron expression (or @alias); throws with a precise
+ * message on any malformed field so bad schedules fail at creation, not at
+ * run time. Day-of-week accepts 0-7 (7 = Sunday, normalized to 0) and
+ * name ranges like MON-FRI. */
 export function parseCron(expr: string): CronFields {
-  const parts = expr.trim().split(/\s+/);
+  const aliased = ALIASES[expr.trim().toLowerCase()] ?? expr;
+  const parts = aliased.trim().split(/\s+/);
   if (parts.length !== 5) {
-    throw new Error("Cron expression must have exactly 5 fields: minute hour day-of-month month day-of-week");
+    throw new Error("Cron expression must have exactly 5 fields: minute hour day-of-month month day-of-week (or an @alias)");
   }
   const [minutes, hours, daysOfMonth, months, daysOfWeek] = parts;
   return {
@@ -66,14 +80,26 @@ function parseField(field: string, bounds: { min: number; max: number }): Set<nu
     if (rangePart === "*") {
       min = bounds.min;
       max = bounds.max;
+    } else if (/^[A-Za-z]{3}(-[A-Za-z]{3})?$/.test(rangePart) && bounds.max === 6) {
+      // Day-of-week names (MON, MON-FRI). en-US short names. MUST be tested
+      // before the generic numeric-dash branch, which would reject them.
+      const names = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+      const [aRaw, bRaw] = rangePart.split("-");
+      const a = names.indexOf((aRaw ?? "").toUpperCase());
+      if (a < 0) throw new Error("Unknown day-of-week name: " + part);
+      min = a;
+      max = bRaw !== undefined ? names.indexOf(bRaw.toUpperCase()) : a;
+      if (max < 0) throw new Error("Unknown day-of-week name: " + part);
     } else if (rangePart.includes("-")) {
       const [a, b] = rangePart.split("-").map(Number);
       if (!Number.isInteger(a) || !Number.isInteger(b)) throw new Error("Cron range endpoints must be integers: " + part);
       min = a!;
       max = b!;
     } else {
-      const v = Number(rangePart);
+      let v = Number(rangePart);
       if (!Number.isInteger(v)) throw new Error("Cron value must be an integer: " + part);
+      // DOW 7 = Sunday (standard cron extra); normalize to 0.
+      if (bounds.max === 6 && v === 7) v = 0;
       min = v;
       max = stepPart !== undefined ? bounds.max : v;
     }
@@ -118,12 +144,16 @@ function localParts(instant: Date, fmt: Intl.DateTimeFormat): LocalParts {
 
 function matchesCron(fields: CronFields, p: LocalParts): boolean {
   if (!fields.minutes.has(p.minute) || !fields.hours.has(p.hour) || !fields.months.has(p.month)) return false;
-  if (!fields.daysOfWeek.has(p.weekday)) return false;
-  // Standard cron: when both DOM and DOW are restricted, either matches.
+  // Standard cron DOM/DOW semantics: unrestricted fields always pass; when
+  // BOTH are restricted, a match on EITHER day field counts (the union).
+  // The DOW membership test happens only inside this decision — testing it
+  // earlier (as a hard gate) breaks `0 9 15 * 1` (9:00 on the 15th OR
+  // Mondays) by requiring the weekday even when the DOM matches.
   const domAll = fields.daysOfMonth.size === 31;
   const dowAll = fields.daysOfWeek.size === 7;
-  if (domAll) return true;
+  if (domAll && dowAll) return true;
   if (dowAll) return fields.daysOfMonth.has(p.day);
+  if (domAll) return fields.daysOfWeek.has(p.weekday);
   return fields.daysOfMonth.has(p.day) || fields.daysOfWeek.has(p.weekday);
 }
 
