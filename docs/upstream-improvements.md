@@ -76,10 +76,13 @@ in this file has been sent upstream; the owner chooses what to share.
   only, never raw argument values.
 - Upstream status — FILED: `HarvardMadSys/hybridInference#2533` (2026-12-24).
   Repair branch `bamn/fix/responses-final-arguments` (single commit
-  `9111a0ebf` on `origin/dev` `d869bafac`): conflict calls are visible and
-  non-executable/non-replayable, key-order-independent JSON equality,
+  `5b1997ad2` on `origin/dev` `91f17cb1a`): conflict calls are visible and
+  non-executable/non-replayable (Run/Retry/Continue-with-results all gated,
+  replay history excluded), key-order-independent JSON equality,
   corrupted-suffix rejection, `response.function_call_arguments.done`
-  handled, late deltas cannot unfreeze a conflicted call. Patch ready in
+  handled, accepted snapshots freeze against late appends
+  (`argumentsFinalized`), and a component test pins the conflicted UI
+  (error banner, no action buttons). Patch ready in
   `~/Noesis-Reviews/HI-Upstream-Dec25/PR_READY/`; PR held pending
   maintainer reply, per HI CONTRIBUTING. Related HI issues #1504
   (requested vs served identity) and #2108 (effort mapping) are separate
