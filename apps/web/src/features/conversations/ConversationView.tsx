@@ -12,6 +12,7 @@ import { RidgeIllustration } from "../../components/RidgeIllustration.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
 import { DocumentPanel } from "../../components/DocumentPanel.js";
 import { LayoutMenu } from "../../workspace/LayoutMenu.js";
+import { CompactionDialog } from "./CompactionDialog.js";
 import { WorkspaceDivider } from "../../workspace/WorkspaceDivider.js";
 import { HeaderOverflow } from "../../workspace/HeaderOverflow.js";
 import type { LayoutPrefs } from "../../workspace/layoutPrefs.js";
@@ -326,6 +327,8 @@ export function ConversationView({
   }, [layoutMenuOpen, onLayoutMenuToggle]);
   const spacing = layoutPrefs.spacing;
   const [showImageHistory, setShowImageHistory] = useState(false);
+  const [showCompaction, setShowCompaction] = useState(false);
+  const [contextRefreshSignal, setContextRefreshSignal] = useState(0);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -464,6 +467,28 @@ export function ConversationView({
         >
           Docs
         </button>
+        {/* Compaction: preview + apply an operator-authored history summary.
+            Only meaningful with an active chat — hidden on the empty-state
+            screen where there is no history to compact. */}
+        <div style={{ position: "relative", display: activeChatId ? undefined : "none" }}>
+          <button
+            className="btn ghost"
+            style={{ fontSize: 12, padding: "4px 8px" }}
+            onClick={() => setShowCompaction((v) => !v)}
+            aria-expanded={showCompaction}
+            aria-haspopup="dialog"
+            aria-label="Compact conversation"
+          >
+            Compact
+          </button>
+          {showCompaction && activeChatId && (
+            <CompactionDialog
+              chatId={activeChatId}
+              onClose={() => setShowCompaction(false)}
+              onApplied={() => setContextRefreshSignal((n) => n + 1)}
+            />
+          )}
+        </div>
         {/* §4: compact Layout control near Docs/Context in the header. */}
         <button
           className="btn ghost layout-toggle-btn"

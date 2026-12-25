@@ -527,6 +527,13 @@ export const api = {
     request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
   previewContext: (chatId: string, body: Record<string, unknown>) =>
     request<{ preview: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context/preview`, { method: "POST", body: JSON.stringify(body) }),
+  compactPreview: (chatId: string, body?: { contextTokens?: number }) =>
+    request<{ compactionNeeded: boolean; candidateMessageIds: string[]; estimatedTokens: number }>(`/chats/${encodeURIComponent(chatId)}/compact`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  compactApply: (chatId: string, body: { summaryText: string; coversThroughMessageId: string }) =>
+    request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/compact/apply`, { method: "POST", body: JSON.stringify(body) }),
 
   listPromptPresets: () => request<{ presets: Array<{ id: string; name: string; content: string }> }>("/prompt-presets"),
   createPromptPreset: (name: string, content: string) =>
