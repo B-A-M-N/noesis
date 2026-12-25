@@ -255,6 +255,56 @@ export function registerSettingsRoutes(
     };
   });
 
+  // Liability resolution (audit P1: stuck spend holds). An unresolved hold
+  // from a crashed attempt permanently eats cap headroom; the operator can
+  // now resolve one explicitly. AUDITED: the resolution records WHO and WHY
+  // in the ledger reason, and only moves hold/uncertain rows — settled and
+  // refunded history is untouchable. `resolution` chooses the disposition:
+  // "reconciled" (the attempt's real usage is known/knowable; the hold's
+  // reserved amounts become the settled record) or "written_off" (no
+  // reliable usage; the reservation is released with zero cost). Both keep
+  // the row and its provenance — nothing is deleted.
+  app.post("/api/v1/usage/liabilities/:attemptId/resolve", async (request, reply) => {
+    const { attemptId } = request.params as { attemptId: string };
+    const body = validate(z.object({ resolution: z.enum(["reconciled", "written_off"]), note: z.string().max(500).optional() }), request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const row = ctx.db
+      .prepare("SELECT state, reserved_cost_amount, reserved_cost_currency, reserved_total_tokens FROM usage_ledger WHERE attempt_id = ? AND user_id = ?")
+      .get(attemptId, userId) as { state: string; reserved_cost_amount: number | null; reserved_cost_currency: string | null; reserved_total_tokens: number | null } | undefined;
+    if (!row) return notFound(reply, "No outstanding liability for this attempt");
+    if (row.state !== "hold" && row.state !== "uncertain") {
+      return badRequest(reply, `Attempt liability is already resolved (state: ${row.state})`);
+    }
+    const now = new Date().toISOString();
+    if (body.resolution === "reconciled") {
+      ctx.db
+        .prepare(
+          `UPDATE usage_ledger SET state = 'settled',
+             settled_total_tokens = COALESCE(reserved_total_tokens, 0),
+             settled_cost_amount = COALESCE(reserved_cost_amount, 0),
+             cost_amount = COALESCE(cost_amount, reserved_cost_amount),
+             cost_currency = COALESCE(cost_currency, reserved_cost_currency),
+             resolved_at = ?,
+             reason = COALESCE(reason, '') || ' | operator reconciled' || COALESCE(' (' || ? || ')', '')
+           WHERE attempt_id = ? AND user_id = ? AND state IN ('hold', 'uncertain')`,
+        )
+        .run(now, body.note ?? null, attemptId, userId);
+    } else {
+      ctx.db
+        .prepare(
+          `UPDATE usage_ledger SET state = 'settled',
+             settled_total_tokens = 0,
+             settled_cost_amount = 0,
+             resolved_at = ?,
+             reason = COALESCE(reason, '') || ' | operator wrote off' || COALESCE(' (' || ? || ')', '')
+           WHERE attempt_id = ? AND user_id = ? AND state IN ('hold', 'uncertain')`,
+        )
+        .run(now, body.note ?? null, attemptId, userId);
+    }
+    return { ok: true, attemptId, resolution: body.resolution };
+  });
+
   // Grant listing: filtered + paginated (P0 review §1.4) — never all
   // historical rows on each chat change. Effective permissions are the
   // ACTIVE rows (revoked_at IS NULL) ordered most-recent first; `limit`

@@ -152,6 +152,16 @@ export function Usage() {
     return () => { active = false; };
   }, [reload]);
 
+  const resolve = async (attemptId: string, resolution: "reconciled" | "written_off") => {
+    try {
+      await api.resolveLiability(attemptId, { resolution });
+      setData(null);
+      setReload((n) => n + 1);
+    } catch {
+      setFailed(true);
+    }
+  };
+
   const usage = data?.usage;
   const pending = data?.unresolvedLiabilities;
   return (
@@ -173,6 +183,44 @@ export function Usage() {
             </div>
           ))}
           {usage.unpricedCount > 0 && <div>Unpriced calls excluded from totals: {usage.unpricedCount}</div>}
+          {data.spendCaps && (
+            <div style={{ marginTop: 8 }}>
+              <h3>Spend caps (enforced windows)</h3>
+              {(["daily", "weekly", "monthly"] as const).map((w) => {
+                const cap = data.spendCaps?.[w];
+                if (!cap) return null;
+                const pct = cap.cap > 0 ? Math.min(100, Math.round((cap.used / cap.cap) * 100)) : 100;
+                return (
+                  <div key={w} style={{ marginBottom: 4 }}>
+                    <span style={{ textTransform: "capitalize" }}>{w}</span>: {cap.used.toLocaleString()} / {cap.cap.toLocaleString()} {data.spendCaps?.currency ?? ""} subunits ({pct}%)
+                  </div>
+                );
+              })}
+              {!data.spendCaps.daily && !data.spendCaps.weekly && !data.spendCaps.monthly && <div style={{ fontSize: 12, color: "var(--text-muted)" }}>No caps configured.</div>}
+            </div>
+          )}
+          {(data.byModel?.length ?? 0) > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <h3>By model (24h)</h3>
+              {data.byModel!.map((row) => (
+                <div key={row.key ?? "unknown"} style={{ fontSize: 13 }}>
+                  {row.key ?? "unattributed"}: in {row.inputTokens.toLocaleString()}, out {row.outputTokens.toLocaleString()}, cached {row.cachedInputTokens.toLocaleString()}
+                  {row.costAmount != null && <> · {row.costAmount} {row.costCurrency} subunits</>}
+                </div>
+              ))}
+            </div>
+          )}
+          {(data.byConnection?.length ?? 0) > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <h3>By connection (24h)</h3>
+              {data.byConnection!.map((row) => (
+                <div key={row.key ?? "unknown"} style={{ fontSize: 13 }}>
+                  {row.key ?? "unattributed"}: in {row.inputTokens.toLocaleString()}, out {row.outputTokens.toLocaleString()}, cached {row.cachedInputTokens.toLocaleString()}
+                  {row.costAmount != null && <> · {row.costAmount} {row.costCurrency} subunits</>}
+                </div>
+              ))}
+            </div>
+          )}
           <h3>Outstanding reservations · all dates</h3>
           <p>Reservations can affect spending limits. A reservation is not a final charge.</p>
           {!pending && <p>Reservation data unavailable.</p>}
@@ -188,6 +236,12 @@ export function Usage() {
               <div>Reason: {item.reason ?? "Pending"}</div>
               <div>Reserved tokens: {item.reservedTotalTokens ?? "unknown"}</div>
               <div>Price version: {item.reservedPriceVersion ?? "unknown"}</div>
+              {/* Audited owner resolution: frees cap headroom; the ledger row
+                  keeps its provenance with the decision recorded in reason. */}
+              <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                <button type="button" onClick={() => void resolve(item.attemptId, "reconciled")}>Reconcile</button>
+                <button type="button" onClick={() => void resolve(item.attemptId, "written_off")}>Write off</button>
+              </div>
             </details>
           ))}
         </div>

@@ -33,6 +33,16 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
   const [choice, setChoice] = useState<string>(""); // editable value ("")
   const [saving, setSaving] = useState(false);
   const loadSeq = useRef(0);
+  // Remaining owner-wide settings (audit P1: exposed here instead of placebo
+  // — each control drives the real PUT /settings field).
+  const [personalInstructions, setPersonalInstructions] = useState("");
+  const [piSaved, setPiSaved] = useState("");
+  const [defaultDetail, setDefaultDetail] = useState("adaptive");
+  const [detailSaved, setDetailSaved] = useState("adaptive");
+  const [sendOnEnter, setSendOnEnter] = useState(true);
+  const [enterSaved, setEnterSaved] = useState(true);
+  const [usageCap, setUsageCap] = useState("");
+  const [capSaved, setCapSaved] = useState("");
 
   const load = async () => {
     const seq = ++loadSeq.current;
@@ -43,6 +53,18 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
       const value = typeof raw === "string" && EFFORT_OPTIONS.some((o) => o.value === raw) ? raw : "";
       setSaved(value);
       setChoice(value);
+      // The other owner-wide fields (real backend contract, audit P1).
+      setPersonalInstructions(typeof res.settings?.["personalInstructions"] === "string" ? (res.settings["personalInstructions"] as string) : "");
+      setPiSaved(typeof res.settings?.["personalInstructions"] === "string" ? (res.settings["personalInstructions"] as string) : "");
+      const detailRaw = res.settings?.["defaultDetail"];
+      const detail = detailRaw === "brief" || detailRaw === "standard" || detailRaw === "comprehensive" ? detailRaw : "adaptive";
+      setDefaultDetail(detail);
+      setDetailSaved(detail);
+      setSendOnEnter(res.settings?.["sendOnEnter"] !== false);
+      setEnterSaved(res.settings?.["sendOnEnter"] !== false);
+      const capRaw = res.settings?.["usageCapTokensPerDay"];
+      setUsageCap(typeof capRaw === "number" ? String(capRaw) : "");
+      setCapSaved(typeof capRaw === "number" ? String(capRaw) : "");
       setLoaded(true);
       onError(null);
     } catch {
@@ -58,6 +80,23 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
   }, []);
 
   const dirty = choice !== saved;
+
+  /** Save one owner-wide field (or a small patch); refresh saved mirrors
+   * from the response-less PUT by re-reading settings. */
+  const saveField = async (patch: Record<string, unknown>) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await api.updateSettings(patch);
+      await load();
+      onError(null);
+      onSettingsChanged?.();
+    } catch {
+      onError("Saving the setting failed. Your previous value is still active — retry.");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const save = async (next: string) => {
     if (saving) return;
@@ -121,6 +160,73 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
             </button>
           </div>
           {!dirty && saved !== "" && <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--muted, #9a9a9a)" }}>Saved: {saved}</p>}
+          {saving && <p style={{ margin: "8px 0 0", fontSize: 12 }} role="status">Saving…</p>}
+
+          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Response detail</h2>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>Default response length for plain sends (adaptive lets the model decide).</p>
+          <select
+            aria-label="Default response detail"
+            value={defaultDetail}
+            onChange={(e) => setDefaultDetail(e.target.value)}
+            disabled={saving}
+            style={{ minWidth: 160 }}
+          >
+            <option value="adaptive">Adaptive</option>
+            <option value="brief">Brief</option>
+            <option value="standard">Standard</option>
+            <option value="comprehensive">Comprehensive</option>
+          </select>{" "}
+          <button className="btn primary" onClick={() => void saveField({ defaultDetail })} disabled={saving || defaultDetail === detailSaved}>
+            Save detail
+          </button>
+
+          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Composer</h2>
+          <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={sendOnEnter}
+              onChange={(e) => setSendOnEnter(e.target.checked)}
+            />
+            Enter submits the message
+          </label>{" "}
+          <button className="btn primary" onClick={() => void saveField({ sendOnEnter })} disabled={saving || sendOnEnter === enterSaved}>
+            Save composer
+          </button>
+
+          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Daily token cap</h2>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+            Owner-wide daily input-token cap enforced from UTC midnight. Empty = no cap.
+          </p>
+          <input
+            type="number"
+            min={0}
+            aria-label="Daily token cap"
+            placeholder="no cap"
+            value={usageCap}
+            onChange={(e) => setUsageCap(e.target.value)}
+            style={{ width: 160, marginRight: 8 }}
+          />
+          <button className="btn primary" onClick={() => void saveField({ usageCapTokensPerDay: usageCap.trim() === "" ? null : Number(usageCap) })} disabled={saving || usageCap === capSaved}>
+            Save cap
+          </button>
+
+          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Personal instructions</h2>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+            Owner-wide instructions appended to every conversation (≤50k chars).
+          </p>
+          <textarea
+            aria-label="Personal instructions"
+            value={personalInstructions}
+            onChange={(e) => setPersonalInstructions(e.target.value)}
+            rows={4}
+            maxLength={50_000}
+            style={{ width: "100%" }}
+          />
+          <div style={{ marginTop: 8 }}>
+            <button className="btn primary" onClick={() => void saveField({ personalInstructions })} disabled={saving || personalInstructions === piSaved}>
+              Save instructions
+            </button>
+          </div>
           {saving && <p style={{ margin: "8px 0 0", fontSize: 12 }} role="status">Saving…</p>}
         </>
       )}

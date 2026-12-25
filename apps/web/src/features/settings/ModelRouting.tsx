@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 
-/** The routable responsibilities (mirrors the backend's
- * ROUTING_RESPONSIBILITIES enum) with operator-facing labels. */
+/** Routable responsibilities with operator-facing labels. WIRED lists the
+ * ones the runtime actually consumes today (investigation stages, audit
+ * P1); the rest are stored but inert — shown disabled with a note rather
+ * than as a placebo selector. */
 const RESPONSIBILITIES = [
-  { key: "title", label: "Chat title generation" },
-  { key: "summarization", label: "Summarization" },
-  { key: "fileClassification", label: "File classification" },
-  { key: "evidenceExtraction", label: "Evidence extraction" },
-  { key: "reasoning", label: "Reasoning support" },
-  { key: "architecturalReview", label: "Architectural review stage" },
-  { key: "finalSynthesis", label: "Final synthesis stage" },
+  { key: "title", label: "Chat title generation", wired: false },
+  { key: "summarization", label: "Summarization", wired: false },
+  { key: "fileClassification", label: "File classification", wired: false },
+  { key: "evidenceExtraction", label: "Evidence extraction", wired: false },
+  { key: "reasoning", label: "Reasoning support", wired: false },
+  { key: "architecturalReview", label: "Architectural review stage", wired: true },
+  { key: "finalSynthesis", label: "Final synthesis stage", wired: true },
 ] as const;
 
 type ResponsibilityKey = (typeof RESPONSIBILITIES)[number]["key"];
@@ -106,10 +108,11 @@ export function ModelRouting({ onError, onSettingsChanged }: { onError: (msg: st
         const value = entry ? `${entry.connectionId}::${entry.modelId}` : "";
         return (
           <div className="field" key={r.key} style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <label style={{ flex: 1 }} htmlFor={`route-${r.key}`}>{r.label}</label>
+            <label style={{ flex: 1 }} htmlFor={`route-${r.key}`}>{r.label}{!r.wired && <span style={{ fontSize: 11, color: "var(--text-muted)" }}> (not yet enforced at runtime)</span>}</label>
             <select
               id={`route-${r.key}`}
               value={value}
+              disabled={!r.wired}
               onChange={(e) =>
                 setDraft((d) => {
                   const next = { ...d };

@@ -19,6 +19,14 @@ export interface UsageResponse {
     reservedTotalTokens: number | null;
     recordedAt: string;
   }>;
+  byModel?: Array<{ key: string | null; inputTokens: number; outputTokens: number; cachedInputTokens: number; costAmount: number | null; costCurrency: string | null }>;
+  byConnection?: Array<{ key: string | null; inputTokens: number; outputTokens: number; cachedInputTokens: number; costAmount: number | null; costCurrency: string | null }>;
+  spendCaps?: {
+    currency: string | null;
+    daily: { cap: number; used: number } | null;
+    weekly: { cap: number; used: number } | null;
+    monthly: { cap: number; used: number } | null;
+  } | null;
 }
 
 const BASE = "/api/v1";
@@ -527,6 +535,8 @@ export const api = {
     request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
   previewContext: (chatId: string, body: Record<string, unknown>) =>
     request<{ preview: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context/preview`, { method: "POST", body: JSON.stringify(body) }),
+  resolveLiability: (attemptId: string, body: { resolution: "reconciled" | "written_off"; note?: string }) =>
+    request<{ ok: boolean }>(`/usage/liabilities/${encodeURIComponent(attemptId)}/resolve`, { method: "POST", body: JSON.stringify(body) }),
   listAutomations: () => request<{ schedules: Array<Record<string, unknown>> }>("/automations"),
   createAutomation: (body: Record<string, unknown>) =>
     request<{ schedule: Record<string, unknown> }>("/automations", { method: "POST", body: JSON.stringify(body) }),
