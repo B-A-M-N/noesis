@@ -527,6 +527,15 @@ export const api = {
     request<{ breakdown: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
   previewContext: (chatId: string, body: Record<string, unknown>) =>
     request<{ preview: Record<string, unknown> }>(`/chats/${encodeURIComponent(chatId)}/context/preview`, { method: "POST", body: JSON.stringify(body) }),
+  listAutomations: () => request<{ schedules: Array<Record<string, unknown>> }>("/automations"),
+  createAutomation: (body: Record<string, unknown>) =>
+    request<{ schedule: Record<string, unknown> }>("/automations", { method: "POST", body: JSON.stringify(body) }),
+  updateAutomation: (id: string, patch: Record<string, unknown>) =>
+    request<{ schedule: Record<string, unknown> }>(`/automations/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteAutomation: (id: string) =>
+    request<{ ok: boolean }>(`/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  automationHistory: (id: string) =>
+    request<{ runs: Array<Record<string, unknown>> }>(`/automations/${encodeURIComponent(id)}/history`),
   compactPreview: (chatId: string, body?: { contextTokens?: number }) =>
     request<{ compactionNeeded: boolean; candidateMessageIds: string[]; estimatedTokens: number }>(`/chats/${encodeURIComponent(chatId)}/compact`, {
       method: "POST",

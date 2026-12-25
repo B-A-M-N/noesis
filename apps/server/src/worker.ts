@@ -5,6 +5,7 @@ import { executeImageRun } from "./runs/execute-image.js";
 import { readAcceptedOperation } from "./runs/accepted-input.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
 import { ToolResultCache } from "./runs/tool-cache.js";
+import { tickScheduler, markOccurrenceQueued, markOccurrenceFinished, staleClaims } from "./automations/scheduler.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_MS = 500;
@@ -89,6 +90,67 @@ export class RunWorker {
     }
   }
 
+  /** Automations pass: claim due scheduled occurrences and enqueue each as
+   * a normal durable run on the existing engine. Runs execute with the
+   * schedule's frozen input and budget; the run engine owns leases,
+   * recovery and cancellation, so scheduling adds no execution authority
+   * of its own and no shell-out. Failures are logged, never fatal to the
+   * poll loop; the occurrence row records the error for history. */
+  private tickAutomations(): void {
+    const store = { db: this.ctx.db };
+    let claims;
+    try {
+      claims = tickScheduler(store, new Date(this.now()));
+    } catch (err) {
+      console.error("[noesis-worker] automations tick error:", safeProviderError(err));
+      return;
+    }
+    for (const { job, occurrence } of claims) {
+      try {
+        const repo = new Repository(this.ctx.db);
+        const frozen = JSON.parse(job.frozen_input_json) as Record<string, unknown>;
+        // A chat-bound schedule continues its chat; otherwise each
+        // occurrence creates its own conversation (self-contained reports).
+        let chatId = job.chat_id;
+        let branchId: string;
+        if (chatId) {
+          const chat = repo.conversations.getChat(chatId);
+          if (!chat) throw new Error(`scheduled chat ${chatId} no longer exists`);
+          branchId = chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id ?? repo.conversations.createBranch(chatId, null, null).id;
+        } else {
+          const created = repo.conversations.createChat(`Scheduled: ${job.name}`, null);
+          chatId = created.id;
+          branchId = created.active_branch_id!;
+        }
+        const run = repo.runs.createRun({
+          chatId,
+          branchId,
+          parentMessageId: null,
+          workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
+          connectionId: (frozen["connectionId"] as string | null) ?? null,
+          modelId: (frozen["modelId"] as string | null) ?? null,
+          frozenInput: frozen,
+          budget: {
+            maxModelCalls: job.max_model_calls ?? 10,
+            maxToolReads: 20,
+            maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
+          },
+        });
+        markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);
+      } catch (err) {
+        console.error("[noesis-worker] automation enqueue error:", safeProviderError(err));
+        markOccurrenceFinished(store, job.id, occurrence.toISOString(), "failed", safeProviderError(err));
+      }
+    }
+    // Crash recovery: claims older than 10 minutes with no finished run get
+    // marked failed (the run engine's own fencing governs the original run;
+    // this repairs only the scheduler's history). A future requeue policy
+    // can pick these up; honest failure beats a silent zombie claim.
+    for (const stale of staleClaims(store, 10 * 60_000, new Date(this.now()))) {
+      markOccurrenceFinished(store, stale.schedule_id, stale.scheduled_for, "failed", "worker restart left the occurrence unresolved");
+    }
+  }
+
   /** Abort an in-flight root or child run. Returns false when not active on this worker. */
   abortRun(runId: string): boolean {
     const controller = this.activeRuns.get(runId);
@@ -107,6 +169,7 @@ export class RunWorker {
     if (!this.running) return;
     try {
       this.recoverExpired();
+      this.tickAutomations();
       const capacity = Math.max(0, this.maxActiveRuns - this.activeTasks.size);
       if (capacity > 0) {
         const repo = new Repository(this.ctx.db);

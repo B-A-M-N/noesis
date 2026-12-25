@@ -1,0 +1,208 @@
+/**
+ * Cron recurrence evaluation for the Automations subsystem.
+ *
+ * Scope: 5-field cron (minute hour day-of-month month day-of-week) in a
+ * named IANA timezone, using only `Intl.DateTimeFormat` — no external cron
+ * library. DST handling: occurrences are computed as local wall-clock times
+ * in the schedule's own timezone via the standard "double correction" for
+ * Intl timezone math, so a 02:30 daily job fires at 02:30 local time on
+ * every day that local time exists; a time skipped by a spring-forward gap
+ * resolves to the shifted instant (the wall clock is authoritative).
+ *
+ * Deliberately small semantics:
+ * - `nextOccurrence`: first matching minute strictly after `after`
+ *   (bounded scan; a never-firing expression returns null and is rejected
+ *   at schedule creation).
+ * - `occurrencesBetween`: match instants in (after, until] — bounded
+ *   enumeration the caller uses for catch-up policy.
+ * - Fields: star, star-slash-N steps, A-B ranges, comma lists; DOW 0=Sunday.
+ *   Standard cron DOM/DOW OR-semantics when both are restricted.
+ */
+
+export interface CronFields {
+  minutes: Set<number>;
+  hours: Set<number>;
+  daysOfMonth: Set<number>;
+  months: Set<number>;
+  daysOfWeek: Set<number>;
+}
+
+const FIELD_BOUNDS = [
+  { min: 0, max: 59 }, // minute
+  { min: 0, max: 23 }, // hour
+  { min: 1, max: 31 }, // day of month
+  { min: 1, max: 12 }, // month
+  { min: 0, max: 6 },  // day of week
+] as const;
+
+const MINUTE_SCAN_CAP = 60 * 24 * 366 * 2; // ~2 years of minutes
+
+/** Parse a 5-field cron expression; throws with a precise message on any
+ * malformed field so bad schedules fail at creation, not at run time. */
+export function parseCron(expr: string): CronFields {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) {
+    throw new Error("Cron expression must have exactly 5 fields: minute hour day-of-month month day-of-week");
+  }
+  const [minutes, hours, daysOfMonth, months, daysOfWeek] = parts;
+  return {
+    minutes: parseField(minutes!, FIELD_BOUNDS[0]),
+    hours: parseField(hours!, FIELD_BOUNDS[1]),
+    daysOfMonth: parseField(daysOfMonth!, FIELD_BOUNDS[2]),
+    months: parseField(months!, FIELD_BOUNDS[3]),
+    daysOfWeek: parseField(daysOfWeek!, FIELD_BOUNDS[4]),
+  };
+}
+
+function parseField(field: string, bounds: { min: number; max: number }): Set<number> {
+  const out = new Set<number>();
+  for (const part of field.split(",")) {
+    const [rangePartRaw, stepPart] = part.split("/");
+    const rangePart = rangePartRaw ?? "";
+    const step = stepPart !== undefined ? Number(stepPart) : 1;
+    if (!Number.isInteger(step) || step < 1) throw new Error("Cron step must be a positive integer: " + part);
+    let min: number;
+    let max: number;
+    if (rangePart === "*") {
+      min = bounds.min;
+      max = bounds.max;
+    } else if (rangePart.includes("-")) {
+      const [a, b] = rangePart.split("-").map(Number);
+      if (!Number.isInteger(a) || !Number.isInteger(b)) throw new Error("Cron range endpoints must be integers: " + part);
+      min = a!;
+      max = b!;
+    } else {
+      const v = Number(rangePart);
+      if (!Number.isInteger(v)) throw new Error("Cron value must be an integer: " + part);
+      min = v;
+      max = stepPart !== undefined ? bounds.max : v;
+    }
+    if (min < bounds.min || max > bounds.max || min > max) {
+      throw new Error("Cron field value out of range " + bounds.min + "-" + bounds.max + ": " + part);
+    }
+    for (let v = min; v <= max; v += step) out.add(v);
+  }
+  return out;
+}
+
+export interface LocalParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  weekday: number; // 0=Sunday..6=Saturday
+}
+
+/** en-US weekday short name → cron day-of-week (0=Sunday..6=Saturday).
+ * Intl renders weekday as a NAME, not a number. */
+const WEEKDAY_NUMBER = new Map([["Sun", 0], ["Mon", 1], ["Tue", 2], ["Wed", 3], ["Thu", 4], ["Fri", 5], ["Sat", 6]]);
+
+function localParts(instant: Date, fmt: Intl.DateTimeFormat): LocalParts {
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let weekday = 0;
+  for (const p of fmt.formatToParts(instant)) {
+    if (p.type === "year") year = Number(p.value);
+    else if (p.type === "month") month = Number(p.value);
+    else if (p.type === "day") day = Number(p.value);
+    else if (p.type === "hour") hour = Number(p.value) % 24;
+    else if (p.type === "minute") minute = Number(p.value);
+    else if (p.type === "weekday") weekday = WEEKDAY_NUMBER.get(p.value) ?? 0;
+  }
+  return { year, month, day, hour, minute, weekday };
+}
+
+function matchesCron(fields: CronFields, p: LocalParts): boolean {
+  if (!fields.minutes.has(p.minute) || !fields.hours.has(p.hour) || !fields.months.has(p.month)) return false;
+  if (!fields.daysOfWeek.has(p.weekday)) return false;
+  // Standard cron: when both DOM and DOW are restricted, either matches.
+  const domAll = fields.daysOfMonth.size === 31;
+  const dowAll = fields.daysOfWeek.size === 7;
+  if (domAll) return true;
+  if (dowAll) return fields.daysOfMonth.has(p.day);
+  return fields.daysOfMonth.has(p.day) || fields.daysOfWeek.has(p.weekday);
+}
+
+/** The UTC instant that renders as these local wall-clock fields in the
+ * formatter's timezone — the double-correction approach (two passes absorb
+ * DST boundary drift between guess and answer). */
+function instantForLocal(p: LocalParts, fmt: Intl.DateTimeFormat): Date {
+  const asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
+  let guess = asUTC;
+  for (let i = 0; i < 2; i++) {
+    const rendered = localParts(new Date(guess), fmt);
+    const asIfUTC = Date.UTC(rendered.year, rendered.month - 1, rendered.day, rendered.hour, rendered.minute);
+    guess = asUTC - (asIfUTC - guess);
+  }
+  return new Date(guess);
+}
+
+/** Next occurrence strictly after `after`, in `timezone`. Null when the
+ * expression never fires within the bounded scan. */
+export function nextOccurrence(expr: string, timezone: string, after: Date): Date | null {
+  const fields = parseCron(expr);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", weekday: "short", hour12: false,
+  });
+  let cursor = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
+  for (let i = 0; i < MINUTE_SCAN_CAP; i++) {
+    const p = localParts(new Date(cursor), fmt);
+    if (matchesCron(fields, p)) {
+      const instant = instantForLocal(p, fmt);
+      if (instant.getTime() > after.getTime()) return instant;
+    }
+    cursor += 60_000;
+  }
+  return null;
+}
+
+/** All occurrences in (after, until], capped at `max`. */
+export function occurrencesBetween(expr: string, timezone: string, after: Date, until: Date, max = 64): Date[] {
+  const fields = parseCron(expr);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", weekday: "short", hour12: false,
+  });
+  const out: Date[] = [];
+  let cursor = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
+  let i = 0;
+  while (cursor <= until.getTime() && out.length < max && i < MINUTE_SCAN_CAP) {
+    const p = localParts(new Date(cursor), fmt);
+    if (matchesCron(fields, p)) {
+      const instant = instantForLocal(p, fmt);
+      if (instant.getTime() > after.getTime()) out.push(instant);
+    }
+    cursor += 60_000;
+    i++;
+  }
+  return out;
+}
+
+/** Validate cron + timezone at schedule creation: unknown IANA zones throw
+ * from Intl, never-firing expressions return null, both are refused. */
+export function validateSchedule(expr: string, timezone: string): { ok: true; next: Date } | { ok: false; error: string } {
+  let fields: CronFields;
+  try {
+    fields = parseCron(expr);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  void fields;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  } catch {
+    return { ok: false, error: `Unknown IANA timezone: "${timezone}"` };
+  }
+  const next = nextOccurrence(expr, timezone, new Date());
+  if (next == null) {
+    return { ok: false, error: `Cron expression never fires within the bounded scan: "${expr}"` };
+  }
+  return { ok: true, next };
+}

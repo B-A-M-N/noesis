@@ -6,6 +6,7 @@ import { Memory } from "./Memory.js";
 import { MCP } from "./MCP.js";
 import { Usage } from "./Usage.js";
 import { ModelRouting } from "./ModelRouting.js";
+import { Automations } from "./Automations.js";
 
 interface SettingsPanelProps {
   onClose: () => void;
@@ -17,7 +18,7 @@ interface SettingsPanelProps {
   autoOpenMcpDialog?: boolean;
 }
 
-type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "routing" | "usage";
+type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "routing" | "automations" | "usage";
 
 /**
  * Dialog shell composing the five independent settings tabs.
@@ -64,7 +65,7 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, ini
         </div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
-          {(["general", "connections", "subagents", "memory", "mcp", "routing", "usage"] as Tab[]).map((t) => (
+          {(["general", "connections", "subagents", "memory", "mcp", "routing", "automations", "usage"] as Tab[]).map((t) => (
             <button
               key={t}
               className={`btn ${tab === t ? "primary" : "ghost"}`}
@@ -82,7 +83,9 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, ini
                         ? "MCP"
                         : t === "routing"
                           ? "Routing"
-                          : "Usage"}
+                          : t === "automations"
+                            ? "Automations"
+                            : "Usage"}
             </button>
           ))}
         </div>
@@ -106,6 +109,9 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, ini
         </div>
         <div hidden={tab !== "routing"}>
           <ModelRouting onError={handleError} onSettingsChanged={onSettingsChanged} />
+        </div>
+        <div hidden={tab !== "automations"}>
+          <Automations onError={handleError} />
         </div>
         <div hidden={tab !== "usage"}>
           <Usage />

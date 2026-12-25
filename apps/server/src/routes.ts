@@ -12,6 +12,7 @@ import { registerRunRoutes } from "./routes/runs.js";
 import { registerConnectionRoutes } from "./routes/connections.js";
 import { registerSourcesAndMcpRoutes } from "./routes/sources-mcp.js";
 import { registerMcpRoutes } from "./routes/mcp-servers.js";
+import { registerAutomationRoutes } from "./routes/automations.js";
 import { registerDocumentRoutes } from "./routes/documents.js";
 import { registerDecisionRoutes } from "./routes/decisions.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
@@ -60,6 +61,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerConnectionRoutes(app, ctx, repo);
   registerSourcesAndMcpRoutes(app, ctx);
   registerMcpRoutes(app, ctx);
+  registerAutomationRoutes(app, ctx, currentUser);
   registerDocumentRoutes(app, ctx);
   registerDecisionRoutes(app, ctx, currentUser);
   registerProjectAndMemoryRoutes(app, ctx, repo);

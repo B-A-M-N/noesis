@@ -1,0 +1,262 @@
+import { useEffect, useRef, useState } from "react";
+import { api } from "../../api.js";
+
+/** Public schedule shape (mirrors the backend's publicJob view). */
+interface Schedule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  cron: string;
+  timezone: string;
+  startAt: string | null;
+  expireAt: string | null;
+  overlapPolicy: string;
+  maxDurationMs: number | null;
+  chatId: string | null;
+  maxModelCalls: number | null;
+  maxCostAmount: number | null;
+  maxCostCurrency: string | null;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+}
+
+interface OccurrenceRun {
+  id: string;
+  scheduledFor: string;
+  state: string;
+  runId: string | null;
+  error: string | null;
+}
+
+const CRON_PRESETS = [
+  { label: "Every 15 minutes", value: "*/15 * * * *" },
+  { label: "Hourly", value: "0 * * * *" },
+  { label: "Daily at 09:00", value: "0 9 * * *" },
+  { label: "Weekly (Monday 09:00)", value: "0 9 * * 1" },
+  { label: "Custom…", value: "" },
+] as const;
+
+function formatWhen(iso: string | null): string {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  } catch {
+    return iso;
+  }
+}
+
+/** Settings → Automations: a first-class workspace for recurring AI tasks.
+ * Create (prompt + cron + timezone + budgets), enable/disable/pause, run
+ * history per schedule. Execution limits mirror the backend: per-occurrence
+ * model-call and cost budgets; no shell execution exists anywhere in this
+ * path. */
+export function Automations({ onError }: { onError: (msg: string | null) => void }) {
+  const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  const [historyFor, setHistoryFor] = useState<string | null>(null);
+  const [history, setHistory] = useState<OccurrenceRun[] | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const loadSeq = useRef(0);
+
+  // Create form state.
+  const [name, setName] = useState("");
+  const [preset, setPreset] = useState<string>("0 9 * * *");
+  const [customCron, setCustomCron] = useState("");
+  const [timezone, setTimezone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const [prompt, setPrompt] = useState("");
+  const [maxModelCalls, setMaxModelCalls] = useState("10");
+  const [maxCost, setMaxCost] = useState("");
+  const [currency, setCurrency] = useState("USD");
+  const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "allow">("skip");
+
+  const load = async () => {
+    const seq = ++loadSeq.current;
+    try {
+      const res = await api.listAutomations();
+      if (seq !== loadSeq.current) return;
+      setSchedules(res.schedules as unknown as Schedule[]);
+      onError(null);
+    } catch {
+      if (seq !== loadSeq.current) return;
+      onError("Could not load automations. Check your connection and retry.");
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const setError = (msg: string) => setMessage(msg);
+
+  const loadHistory = async (id: string) => {
+    if (historyFor === id) {
+      setHistoryFor(null);
+      setHistory(null);
+      return;
+    }
+    setHistoryFor(id);
+    setHistory(null);
+    try {
+      const res = await api.automationHistory(id);
+      setHistory(res.runs as unknown as OccurrenceRun[]);
+    } catch {
+      setError("Could not load run history.");
+    }
+  };
+
+
+  const create = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const cron = preset === "" ? customCron.trim() : preset;
+      await api.createAutomation({
+        name: name.trim(),
+        cron,
+        timezone,
+        frozenInput: { text: prompt.trim(), workScope: "chat" },
+        overlapPolicy,
+        maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
+        maxCostAmount: maxCost.trim() === "" ? null : Number(maxCost),
+        maxCostCurrency: maxCost.trim() === "" ? null : currency.toUpperCase(),
+      });
+      setMessage("Automation created.");
+      setCreating(false);
+      setName("");
+      setPrompt("");
+      await load();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "";
+      setError(detail.includes("Cron") || detail.includes("timezone") ? detail : "Could not create the automation. Check your connection and retry.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = async (s: Schedule) => {
+    setBusy(true);
+    try {
+      await api.updateAutomation(s.id, { enabled: !s.enabled });
+      await load();
+    } catch {
+      setError("Could not update the automation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (s: Schedule) => {
+    setBusy(true);
+    try {
+      await api.deleteAutomation(s.id);
+      await load();
+    } catch {
+      setError("Could not delete the automation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <h3>Automations</h3>
+      <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
+        Recurring AI tasks on a cron schedule. Each run executes as a normal durable run with the budgets you set —
+        model-call cap, cost cap, wall-clock cap — and never touches the shell. Missed occurrences during downtime are
+        caught up (bounded) and any beyond the bound are recorded honestly as skipped.
+      </p>
+      {message && <p role={message.includes("Could not") ? "alert" : "status"} style={{ fontSize: 13 }}>{message}</p>}
+      {schedules === null ? (
+        <p role="status">Loading…</p>
+      ) : (
+        <>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+            <button type="button" className="primary" onClick={() => setCreating((v) => !v)}>
+              {creating ? "Cancel" : "New automation"}
+            </button>
+          </div>
+          {creating && (
+            <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 12, marginBottom: 12, display: "grid", gap: 8 }}>
+              <label htmlFor="automation-name">Name
+                <input id="automation-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={200} style={{ width: "100%" }} placeholder="Weekly repo review" />
+              </label>
+              <label>Schedule
+                <select value={preset} onChange={(e) => setPreset(e.target.value)} style={{ width: "100%" }}>
+                  {CRON_PRESETS.map((p) => <option key={p.label} value={p.value}>{p.label}</option>)}
+                </select>
+              </label>
+              {preset === "" && (
+                <label>Cron expression (minute hour day month weekday)
+                  <input value={customCron} onChange={(e) => setCustomCron(e.target.value)} placeholder="30 2 * * *" style={{ width: "100%" }} />
+                </label>
+              )}
+              <label>Timezone
+                <input value={timezone} onChange={(e) => setTimezone(e.target.value)} style={{ width: "100%" }} />
+              </label>
+              <label htmlFor="automation-prompt">Prompt (executed each occurrence)
+                <textarea id="automation-prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} maxLength={100_000} style={{ width: "100%" }} placeholder="Summarize new commits and flag risky changes…" />
+              </label>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                <label>Max model calls
+                  <input type="number" min={1} value={maxModelCalls} onChange={(e) => setMaxModelCalls(e.target.value)} style={{ width: 90 }} />
+                </label>
+                <label>Max cost (subunits)
+                  <input type="number" min={0} value={maxCost} onChange={(e) => setMaxCost(e.target.value)} style={{ width: 110 }} placeholder="none" />
+                </label>
+                <label>Currency
+                  <input value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} maxLength={3} style={{ width: 56 }} />
+                </label>
+                <label>Overlap
+                  <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "allow")}>
+                    <option value="skip">Skip if previous still running</option>
+                    <option value="allow">Allow overlapping runs</option>
+                  </select>
+                </label>
+              </div>
+              <div>
+                <button type="button" className="primary" onClick={() => void create()} disabled={busy || name.trim() === "" || prompt.trim() === "" || (preset === "" && customCron.trim() === "")}>
+                  {busy ? "Creating…" : "Create automation"}
+                </button>
+              </div>
+            </div>
+          )}
+          {schedules.length === 0 && !creating && <p>No automations yet. Create one to run a prompt on a schedule.</p>}
+          {schedules.map((s) => (
+            <div key={s.id} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 10, marginBottom: 8 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <strong>{s.name}</strong>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{s.cron} · {s.timezone}</span>
+                <span style={{ fontSize: 12, color: s.enabled ? "var(--success, green)" : "var(--text-muted)" }}>{s.enabled ? "enabled" : "paused"}</span>
+                <div style={{ flex: 1 }} />
+                <button type="button" onClick={() => void toggle(s)} disabled={busy} aria-label={`${s.enabled ? "Pause" : "Resume"} ${s.name}`}>{s.enabled ? "Pause" : "Resume"}</button>
+                <button type="button" onClick={() => void loadHistory(s.id)} aria-label={`${historyFor === s.id ? "Hide history" : "History"} ${s.name}`}>{historyFor === s.id ? "Hide history" : "History"}</button>
+                <button type="button" onClick={() => void remove(s)} disabled={busy} aria-label={`Delete ${s.name}`}>Delete</button>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+                Next: {formatWhen(s.nextRunAt)} · Last: {formatWhen(s.lastRunAt)}
+                {s.maxModelCalls != null && <> · ≤{s.maxModelCalls} calls</>}
+                {s.maxCostAmount != null && <> · ≤{s.maxCostAmount} {s.maxCostCurrency} subunits</>}
+                {s.expireAt && <> · expires {formatWhen(s.expireAt)}</>}
+              </div>
+              {historyFor === s.id && (
+                <div style={{ marginTop: 6, fontSize: 12 }}>
+                  {history === null && <p role="status">Loading history…</p>}
+                  {history?.length === 0 && <p>No occurrences yet.</p>}
+                  {history?.map((h) => (
+                    <div key={h.id} style={{ display: "flex", gap: 8 }}>
+                      <span>{formatWhen(h.scheduledFor)}</span>
+                      <span style={{ color: h.state === "completed" ? "var(--success, green)" : h.state === "missed" || h.state === "failed" ? "var(--warning, orange)" : "inherit" }}>{h.state}</span>
+                      {h.error && <span title={h.error}>{h.error.slice(0, 60)}</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}

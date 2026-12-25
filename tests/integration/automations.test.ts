@@ -1,0 +1,136 @@
+import { describe, it, expect } from "vitest";
+import Database from "better-sqlite3";
+import { MIGRATIONS, SCHEMA_VERSION } from "../../apps/server/src/db/schema.js";
+import {
+  createSchedule,
+  getSchedule,
+  updateSchedule,
+  deleteSchedule,
+  listJobsFor,
+  listRunHistory,
+  tickScheduler,
+  markOccurrenceQueued,
+  markOccurrenceFinished,
+  staleClaims,
+} from "../../apps/server/src/automations/scheduler.js";
+import { nextOccurrence, validateSchedule } from "../../apps/server/src/automations/cron.js";
+
+/**
+ * Automations subsystem regressions: persistence, atomic claiming, DST-safe
+ * recurrence, missed-run honesty, overlap policy, recovery, and CRUD
+ * authorization. All synthetic fixtures — no live inference (an occurrence
+ * claim only enqueues through the worker path covered in worker tests).
+ */
+describe("automations scheduler", () => {
+  const freshStore = () => {
+    const db = new Database(":memory:");
+    for (const m of MIGRATIONS) m.up(db);
+    return { db };
+  };
+
+  it("migrates to v30 with scheduled job tables", () => {
+    const { db } = freshStore();
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(30);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_jobs'").get()).toBeTruthy();
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_job_runs'").get()).toBeTruthy();
+  });
+
+  it("creates a schedule with computed next run and refuses invalid input", () => {
+    const store = freshStore();
+    const ok = createSchedule(store, { userId: "u1", name: "n", cron: "*/5 * * * *", timezone: "UTC", frozenInput: { text: "x" } });
+    expect(ok.ok).toBe(true);
+    expect(getSchedule(store, (ok as { job: { id: string } }).job.id)?.next_run_at).toBeTruthy();
+    expect(createSchedule(store, { userId: "u1", name: "n", cron: "99 * * * *", timezone: "UTC", frozenInput: { text: "x" } }).ok).toBe(false);
+    expect(createSchedule(store, { userId: "u1", name: "n", cron: "* * * * *", timezone: "Not/AZone", frozenInput: { text: "x" } }).ok).toBe(false);
+    expect(createSchedule(store, { userId: "u1", name: "n", cron: "0 2 31 2 *", timezone: "UTC", frozenInput: { text: "x" } }).ok).toBe(false);
+  });
+
+  it("claims due occurrences exactly once across concurrent ticks", () => {
+    const store = freshStore();
+    const created = createSchedule(store, { userId: "u1", name: "m", cron: "* * * * *", timezone: "UTC", frozenInput: { text: "x" } });
+    expect(created.ok).toBe(true);
+    const job = (created as { job: { id: string } }).job;
+    // Simulate a minute elapsing past the first occurrence.
+    const next = nextOccurrence("* * * * *", "UTC", new Date());
+    const after = new Date(next!.getTime() + 1_000);
+    const store2 = { db: store.db }; // second "worker" on the same DB
+    const a = tickScheduler(store, after);
+    const b = tickScheduler(store2, after);
+    expect(a.length).toBe(1);
+    expect(b.length).toBe(0);
+    void job;
+  });
+
+  it("overlap policy skip refuses concurrent claims; allow permits them", () => {
+    // startAt pins first eligibility one minute out; the first occurrence
+    // lands ~startAt+60s, so +130s guarantees it is due in both stores.
+    const startAt = new Date(Date.now() + 60_000).toISOString();
+    const skipStore = freshStore();
+    createSchedule(skipStore, { userId: "u1", name: "s", cron: "* * * * *", timezone: "UTC", overlapPolicy: "skip", startAt, frozenInput: { text: "x" } });
+    // Before start: nothing claims.
+    expect(tickScheduler(skipStore, new Date(Date.now() + 5_000)).length).toBe(0);
+    // First eligible occurrence claims exactly once.
+    const t1 = new Date(Date.now() + 130_000);
+    expect(tickScheduler(skipStore, t1).length).toBe(1);
+    // Same occurrence cannot re-claim, and overlap=skip refuses while the
+    // previous run is still active.
+    expect(tickScheduler(skipStore, new Date(t1.getTime() + 500)).length).toBe(0);
+
+    const allowStore = freshStore();
+    createSchedule(allowStore, { userId: "u1", name: "a", cron: "* * * * *", timezone: "UTC", overlapPolicy: "allow", startAt, frozenInput: { text: "x" } });
+    expect(tickScheduler(allowStore, t1).length).toBe(1);
+    // allow: the next minute claims even though the first run never finished.
+    expect(tickScheduler(allowStore, new Date(t1.getTime() + 65_000)).length).toBe(1);
+  });
+
+  it("DST-safe: 02:30 daily in America/New_York resolves to correct UTC offsets across a transition", () => {
+    // EST (UTC-5): 02:30 = 07:30Z. After the 2027-03-14 spring-forward, EDT (UTC-4): 02:30 = 06:30Z.
+    const before = nextOccurrence("30 2 * * *", "America/New_York", new Date("2027-03-12T12:00:00Z"));
+    expect(before?.toISOString()).toBe("2027-03-13T07:30:00.000Z");
+    const after = nextOccurrence("30 2 * * *", "America/New_York", new Date("2027-03-14T12:00:00Z"));
+    expect(after?.toISOString()).toBe("2027-03-15T06:30:00.000Z");
+  });
+
+  it("expired schedules disable themselves; CRUD is owner-scoped", () => {
+    const store = freshStore();
+    const exp = createSchedule(store, { userId: "u1", name: "e", cron: "* * * * *", timezone: "UTC", expireAt: new Date(Date.now() - 1_000).toISOString(), frozenInput: { text: "x" } });
+    tickScheduler(store, new Date());
+    expect(getSchedule(store, (exp as { job: { id: string } }).job.id)?.enabled).toBe(0);
+
+    const job = createSchedule(store, { userId: "u1", name: "n", cron: "0 9 * * 1", timezone: "UTC", frozenInput: { text: "x" } });
+    const jobId = (job as { job: { id: string } }).job.id;
+    expect(updateSchedule(store, jobId, "u1", { cron: "0 10 * * 1" }).ok).toBe(true);
+    expect(getSchedule(store, jobId)?.cron).toBe("0 10 * * 1");
+    // Wrong user cannot update or delete.
+    expect(updateSchedule(store, jobId, "u2", { name: "stolen" }).ok).toBe(false);
+    expect(deleteSchedule(store, jobId, "u2")).toBe(false);
+    expect(deleteSchedule(store, jobId, "u1")).toBe(true);
+    // The expired job belongs to u1 but was disabled by its own expiry.
+    expect(listJobsFor(store, "u1").every((j) => j.enabled === 0)).toBe(true);
+  });
+
+  it("records occurrence lifecycle and surfaces stale claims for recovery", () => {
+    const store = freshStore();
+    const created = createSchedule(store, { userId: "u1", name: "m", cron: "* * * * *", timezone: "UTC", frozenInput: { text: "x" } });
+    const jobId = (created as { job: { id: string } }).job.id;
+    const t = new Date(Date.now() + 61_000);
+    tickScheduler(store, t);
+    const history = listRunHistory(store, jobId);
+    expect(history.length).toBeGreaterThan(0);
+    const claim = history.find((h) => h.state === "claimed")!;
+    markOccurrenceQueued(store, claim.schedule_id, claim.scheduled_for, "run_1");
+    markOccurrenceFinished(store, claim.schedule_id, claim.scheduled_for, "completed");
+    expect(listRunHistory(store, jobId).find((h) => h.scheduled_for === claim.scheduled_for)?.state).toBe("completed");
+    // Age the claim and expect the reaper to list it.
+    store.db.prepare("UPDATE scheduled_job_runs SET state='claimed', claimed_at=? WHERE schedule_id=? AND scheduled_for=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), claim.schedule_id, claim.scheduled_for);
+    expect(staleClaims(store, 60_000, new Date()).length).toBe(1);
+  });
+
+  it("validateSchedule exposes precise errors and next-run preview", () => {
+    const ok = validateSchedule("*/10 * * * *", "Europe/Berlin");
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.next.getTime()).toBeGreaterThan(Date.now());
+    expect(validateSchedule("* * * *", "UTC").ok).toBe(false);
+  });
+});

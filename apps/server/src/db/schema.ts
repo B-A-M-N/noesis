@@ -1224,6 +1224,55 @@ export const MIGRATIONS: Migration[] = [
       )`);
     },
   },
+  {
+    // v30 (automations): first-class user schedules over the durable run
+    // engine. `scheduled_jobs` holds the definition (recurrence, timezone,
+    // execution config, authorization limits, next-run bookkeeping);
+    // `scheduled_job_runs` holds one row per occurrence keyed by the unique
+    // (schedule_id, scheduled_for) identity — atomic claiming inserts that
+    // row, so two competing workers can never both execute one occurrence,
+    // and crash recovery is "the occurrence row exists but has no finished
+    // run": the reaper re-queues it.
+    version: 30,
+    up: (db) => {
+      db.exec(`CREATE TABLE IF NOT EXISTS scheduled_jobs (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        cron TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        start_at TEXT,
+        expire_at TEXT,
+        overlap_policy TEXT NOT NULL DEFAULT 'skip',
+        max_duration_ms INTEGER,
+        chat_id TEXT,
+        frozen_input_json TEXT NOT NULL,
+        max_model_calls INTEGER,
+        max_cost_amount INTEGER,
+        max_cost_currency TEXT,
+        next_run_at TEXT,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS scheduled_job_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        scheduled_for TEXT NOT NULL,
+        claimed_at TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        state TEXT NOT NULL DEFAULT 'claimed',
+        run_id TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(schedule_id, scheduled_for)
+      )`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_schedule ON scheduled_job_runs(schedule_id, scheduled_for)`);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

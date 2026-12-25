@@ -1,0 +1,326 @@
+/**
+ * Automations scheduler (P1 product gap): user-configurable recurring runs
+ * over the durable run engine.
+ *
+ * Architecture:
+ * - `scheduled_jobs` holds definitions; `scheduled_job_runs` holds one row
+ *   per occurrence keyed by UNIQUE(schedule_id, scheduled_for). Claiming an
+ *   occurrence IS inserting that row inside a transaction — two competing
+ *   workers can never both run one occurrence, across processes or after a
+ *   crash.
+ * - Missed-run policy: catch-up is bounded (`maxCatchUp` occurrences per
+ *   tick); anything older is marked `missed` so history is honest.
+ * - Overlap policy: `skip` (default) refuses a new occurrence while the
+ *   previous one's run is still active; `allow` queues regardless.
+ * - Execution: an occurrence claim enqueues a normal Noesis run (the
+ *   schedule's frozen input + budget) on the existing worker; the durable
+ *   engine owns leases, recovery, and cancellation. No shell execution.
+ */
+import { nextOccurrence, occurrencesBetween, validateSchedule, parseCron } from "./cron.js";
+import { newId } from "@noesis/sources/util";
+
+export interface ScheduledJobRow {
+  id: string;
+  user_id: string;
+  name: string;
+  enabled: number;
+  cron: string;
+  timezone: string;
+  start_at: string | null;
+  expire_at: string | null;
+  overlap_policy: string;
+  max_duration_ms: number | null;
+  chat_id: string | null;
+  frozen_input_json: string;
+  max_model_calls: number | null;
+  max_cost_amount: number | null;
+  max_cost_currency: string | null;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduledJobRunRow {
+  id: string;
+  schedule_id: string;
+  scheduled_for: string;
+  claimed_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  state: string;
+  run_id: string | null;
+  error: string | null;
+  created_at: string;
+}
+
+export interface AutomationsStore {
+  db: import("better-sqlite3").Database;
+}
+
+const MAX_CATCH_UP = 4;
+
+/** Create a schedule; validates cron + timezone and computes the first
+ * occurrence. Returns the row or an explicit error — bad input never
+ * half-registers. */
+export function createSchedule(
+  store: AutomationsStore,
+  input: {
+    userId: string;
+    name: string;
+    cron: string;
+    timezone: string;
+    startAt?: string | null;
+    expireAt?: string | null;
+    overlapPolicy?: "skip" | "allow";
+    maxDurationMs?: number | null;
+    chatId?: string | null;
+    frozenInput: Record<string, unknown>;
+    maxModelCalls?: number | null;
+    maxCostAmount?: number | null;
+    maxCostCurrency?: string | null;
+  },
+): { ok: true; job: ScheduledJobRow } | { ok: false; error: string } {
+  const check = validateSchedule(input.cron, input.timezone);
+  if (!check.ok) return { ok: false, error: check.error };
+  // The first occurrence must respect startAt: an occurrence before the
+  // schedule's own start is not eligible (the next-run preview and the
+  // claim window must agree).
+  const firstAfter = input.startAt ? new Date(input.startAt) : new Date();
+  const first = nextOccurrence(input.cron, input.timezone, firstAfter);
+  if (!first) return { ok: false, error: `Cron expression never fires after startAt: "${input.cron}"` };
+  if (input.overlapPolicy !== undefined && input.overlapPolicy !== "skip" && input.overlapPolicy !== "allow") {
+    return { ok: false, error: `overlapPolicy must be "skip" or "allow"` };
+  }
+  const now = new Date();
+  const id = newId("sched");
+  store.db
+    .prepare(
+      `INSERT INTO scheduled_jobs (id, user_id, name, enabled, cron, timezone, start_at, expire_at, overlap_policy, max_duration_ms, chat_id, frozen_input_json, max_model_calls, max_cost_amount, max_cost_currency, next_run_at, last_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    )
+    .run(
+      id,
+      input.userId,
+      input.name,
+      input.cron,
+      input.timezone,
+      input.startAt ?? null,
+      input.expireAt ?? null,
+      input.overlapPolicy ?? "skip",
+      input.maxDurationMs ?? null,
+      input.chatId ?? null,
+      JSON.stringify(input.frozenInput),
+      input.maxModelCalls ?? null,
+      input.maxCostAmount ?? null,
+      input.maxCostCurrency ?? null,
+      first.toISOString(),
+      now.toISOString(),
+      now.toISOString(),
+    );
+  return { ok: true, job: getSchedule(store, id)! };
+}
+
+export function getSchedule(store: AutomationsStore, id: string): ScheduledJobRow | undefined {
+  return store.db.prepare("SELECT * FROM scheduled_jobs WHERE id = ?").get(id) as ScheduledJobRow | undefined;
+}
+
+export function listJobsFor(store: AutomationsStore, userId: string): ScheduledJobRow[] {
+  return store.db
+    .prepare("SELECT * FROM scheduled_jobs WHERE user_id = ? ORDER BY created_at DESC")
+    .all(userId) as ScheduledJobRow[];
+}
+
+export function listAllJobs(store: AutomationsStore): ScheduledJobRow[] {
+  return store.db.prepare("SELECT * FROM scheduled_jobs ORDER BY created_at DESC").all() as ScheduledJobRow[];
+}
+
+/** Update mutable fields; recomputes next_run_at when cron/timezone/start
+ * changed. Undefined fields are untouched. */
+export function updateSchedule(
+  store: AutomationsStore,
+  id: string,
+  userId: string,
+  patch: {
+    name?: string;
+    cron?: string;
+    timezone?: string;
+    startAt?: string | null;
+    expireAt?: string | null;
+    enabled?: boolean;
+    overlapPolicy?: "skip" | "allow";
+    maxDurationMs?: number | null;
+    frozenInput?: Record<string, unknown>;
+  },
+): { ok: true } | { ok: false; error: string } {
+  const existing = getSchedule(store, id);
+  if (!existing || existing.user_id !== userId) return { ok: false, error: "Schedule not found" };
+  const cron = patch.cron ?? existing.cron;
+  const timezone = patch.timezone ?? existing.timezone;
+  if (patch.cron !== undefined || patch.timezone !== undefined) {
+    const check = validateSchedule(cron, timezone);
+    if (!check.ok) return { ok: false, error: check.error };
+  }
+  const sets: string[] = [];
+  const values: Array<string | number | null> = [];
+  if (patch.name !== undefined) { sets.push("name = ?"); values.push(patch.name); }
+  if (patch.cron !== undefined) { sets.push("cron = ?"); values.push(patch.cron); }
+  if (patch.timezone !== undefined) { sets.push("timezone = ?"); values.push(patch.timezone); }
+  if (patch.startAt !== undefined) { sets.push("start_at = ?"); values.push(patch.startAt); }
+  if (patch.expireAt !== undefined) { sets.push("expire_at = ?"); values.push(patch.expireAt); }
+  if (patch.enabled !== undefined) { sets.push("enabled = ?"); values.push(patch.enabled ? 1 : 0); }
+  if (patch.overlapPolicy !== undefined) { sets.push("overlap_policy = ?"); values.push(patch.overlapPolicy); }
+  if (patch.maxDurationMs !== undefined) { sets.push("max_duration_ms = ?"); values.push(patch.maxDurationMs); }
+  if (patch.frozenInput !== undefined) { sets.push("frozen_input_json = ?"); values.push(JSON.stringify(patch.frozenInput)); }
+  if (patch.cron !== undefined || patch.timezone !== undefined) {
+    const next = nextOccurrence(cron, timezone, new Date());
+    if (next) { sets.push("next_run_at = ?"); values.push(next.toISOString()); }
+  }
+  sets.push("updated_at = ?");
+  values.push(new Date().toISOString());
+  values.push(id);
+  store.db.prepare(`UPDATE scheduled_jobs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+  return { ok: true };
+}
+
+export function deleteSchedule(store: AutomationsStore, id: string, userId: string): boolean {
+  const existing = getSchedule(store, id);
+  if (!existing || existing.user_id !== userId) return false;
+  const tx = store.db.transaction(() => {
+    store.db.prepare("DELETE FROM scheduled_job_runs WHERE schedule_id = ?").run(id);
+    store.db.prepare("DELETE FROM scheduled_jobs WHERE id = ?").run(id);
+  });
+  tx();
+  return true;
+}
+
+export function listRunHistory(store: AutomationsStore, scheduleId: string, limit = 50): ScheduledJobRunRow[] {
+  return store.db
+    .prepare("SELECT * FROM scheduled_job_runs WHERE schedule_id = ? ORDER BY scheduled_for DESC LIMIT ?")
+    .all(scheduleId, limit) as ScheduledJobRunRow[];
+}
+
+/**
+ * The scheduler tick: find due jobs, claim occurrences atomically, mark
+ * misses, and return the claims for the caller to enqueue as runs. One tick
+ * is transactional per job — a claim is the INSERT of the occurrence row,
+ * so concurrent ticks (or a second worker process) cannot double-run.
+ */
+export function tickScheduler(store: AutomationsStore, now: Date): Array<{ job: ScheduledJobRow; occurrence: Date }> {
+  const claims: Array<{ job: ScheduledJobRow; occurrence: Date }> = [];
+  const jobs = store.db.prepare("SELECT * FROM scheduled_jobs WHERE enabled = 1").all() as ScheduledJobRow[];
+  for (const job of jobs) {
+    // Start/expire window: an expired job disables itself; a not-yet-started
+    // job is skipped (its next_run_at is refreshed past its start).
+    if (job.expire_at && new Date(job.expire_at) <= now) {
+      store.db.prepare("UPDATE scheduled_jobs SET enabled = 0, updated_at = ? WHERE id = ?").run(now.toISOString(), job.id);
+      continue;
+    }
+    // The claim window starts at the schedule's OWN next_run_at pointer —
+    // creation already computed the first eligible occurrence (respecting
+    // startAt). Falling back to start_at (never epoch) when the pointer is
+    // missing: a schedule must never enumerate occurrences from 1970.
+    const windowStart = job.last_run_at
+      ? new Date(job.last_run_at)
+      : job.next_run_at
+        ? new Date(job.next_run_at)
+        : job.start_at
+          ? new Date(job.start_at)
+          : now;
+    const lastRun = windowStart;
+    if (lastRun > now) continue;
+
+    // Enumerate what should have fired since the window start, up to now.
+    // The window is INCLUSIVE of next_run_at (that occurrence is the one
+    // due), so the exclusive lower bound starts 1ms earlier.
+    const due = occurrencesBetween(job.cron, job.timezone, new Date(lastRun.getTime() - 1), now)
+      .filter((d) => d.getTime() <= now.getTime());
+    // The canonical "next" pointer: everything in (lastRun, now] plus the
+    // first occurrence after now. occurrencesBetween covers the past; compute
+    // the future one directly.
+    const next = nextOccurrence(job.cron, job.timezone, now);
+    let lastProcessed = lastRun;
+    const past = due.slice(0, MAX_CATCH_UP);
+    for (const occurrence of past) {
+      const claim = claimOccurrence(store, job, occurrence, now);
+      if (claim) claims.push({ job, occurrence });
+      lastProcessed = occurrence;
+    }
+    const missed = due.length - past.length;
+    if (missed > 0) {
+      // Mark the overflow honestly: bounded catch-up skipped these.
+      store.db
+        .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
+        .run(newId("sjr"), job.id, new Date(Math.min(lastProcessed.getTime() + 1, now.getTime())).toISOString(), `catch-up bound: ${missed} occurrence(s) skipped`, now.toISOString());
+    }
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?")
+      .run(next?.toISOString() ?? null, now.toISOString(), now.toISOString(), job.id);
+    if (past.length === 0 && next) {
+      // Nothing due this tick; just keep the preview pointer fresh.
+      void lastProcessed;
+    }
+  }
+  return claims;
+}
+
+/** Atomically claim one occurrence: the INSERT is the claim. A duplicate
+ * (schedule_id, scheduled_for) UNIQUE violation means another worker got
+ * it — returns false. Overlap policy refuses a claim when the previous
+ * occurrence's run is still active. */
+function claimOccurrence(store: AutomationsStore, job: ScheduledJobRow, occurrence: Date, now: Date): boolean {
+  if (job.overlap_policy !== "allow") {
+    const active = store.db
+      .prepare(
+        "SELECT 1 FROM scheduled_job_runs WHERE schedule_id = ? AND state IN ('claimed','queued','running') ORDER BY scheduled_for DESC LIMIT 1",
+      )
+      .get(job.id);
+    if (active) return false;
+  }
+  try {
+    const tx = store.db.transaction(() => {
+      store.db
+        .prepare(
+          "INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, claimed_at, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)",
+        )
+        .run(newId("sjr"), job.id, occurrence.toISOString(), now.toISOString(), now.toISOString());
+    });
+    tx();
+    return true;
+  } catch {
+    return false; // UNIQUE violation: already claimed
+  }
+}
+
+/** Record that a claimed occurrence's run was enqueued (durable run id). */
+export function markOccurrenceQueued(store: AutomationsStore, scheduleId: string, scheduledFor: string, runId: string): void {
+  store.db
+    .prepare("UPDATE scheduled_job_runs SET state = 'queued', run_id = ? WHERE schedule_id = ? AND scheduled_for = ?")
+    .run(runId, scheduleId, scheduledFor);
+}
+
+/** Record terminal state for an occurrence's run. */
+export function markOccurrenceFinished(store: AutomationsStore, scheduleId: string, scheduledFor: string, state: "completed" | "failed" | "cancelled", error?: string): void {
+  store.db
+    .prepare("UPDATE scheduled_job_runs SET state = ?, finished_at = ?, error = ? WHERE schedule_id = ? AND scheduled_for = ?")
+    .run(state, new Date().toISOString(), error ?? null, scheduleId, scheduledFor);
+}
+
+/** Crash recovery: occurrences claimed/queued but with no finished run and
+ * whose claim is older than the staleness bound are re-listed for requeue.
+ * The run engine's own fencing decides whether the original run is still
+ * alive; this only repairs the scheduler's bookkeeping. */
+export function staleClaims(store: AutomationsStore, olderThanMs: number, now: Date): ScheduledJobRunRow[] {
+  const cutoff = new Date(now.getTime() - olderThanMs).toISOString();
+  return store.db
+    .prepare(
+      "SELECT * FROM scheduled_job_runs WHERE state IN ('claimed','queued') AND claimed_at < ? ORDER BY claimed_at ASC LIMIT 64",
+    )
+    .all(cutoff) as ScheduledJobRunRow[];
+}
+
+/** Ensure cron parses (creation-time validation already ran; this guards
+ * programmatic updates). */
+export function assertCronParses(expr: string): void {
+  parseCron(expr);
+}
