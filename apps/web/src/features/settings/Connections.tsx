@@ -89,6 +89,28 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
       chooseProvider("custom");
       await load();
       onModelsChanged?.();
+      // Discover immediately so the composer picker lists everything the key
+      // can reach, not just the manually entered model. Listing result merges
+      // into the catalog server-side; failures surface in the existing
+      // test-result line without blocking the connection itself.
+      const created = await api.listConnections();
+      const match = (created.connections as Array<Record<string, unknown>>).find(
+        (c) => c.name === connName && c.base_url === connUrl,
+      );
+      if (match?.id) {
+        try {
+          const res = await api.testConnection({ connectionId: match.id, discloseBillable: false });
+          setTestResult(
+            res.ok
+              ? `Connection OK. ${res.models?.length ?? 0} models discovered and added to the picker.`
+              : `Saved, but model discovery failed: ${res.error}`,
+          );
+          await load();
+          onModelsChanged?.();
+        } catch (discErr) {
+          setTestResult(`Saved, but model discovery failed: ${String(discErr)}`);
+        }
+      }
     } catch (err) {
       onError(String(err));
     }
