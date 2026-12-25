@@ -17,6 +17,31 @@ test("automations workspace creates, pauses, and deletes a schedule", async ({ p
   }
   await page.locator("h1:has-text('What are you working on?')").waitFor({ state: "visible", timeout: 10_000 });
 
+  // The create form REQUIRES a destination model; provision a loopback
+  // provider when this run hasn't already (unique per PID so parallel
+  // suites and retries never collide).
+  const modelId = `e2e-auto-${process.pid}-${Date.now()}`;
+  const existingModels = await page.request.get("/api/v1/models");
+  const haveModel = ((await existingModels.json()) as { models: Array<{ id?: string; model_id?: string }> }).models?.some(
+    (m) => m.model_id === modelId,
+  );
+  if (!haveModel) {
+    const http = await import("node:http");
+    const provider = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    });
+    await new Promise<void>((r) => provider.listen(0, "127.0.0.1", r));
+    const port = (provider.address() as { port: number }).port;
+    const conn = await page.request.post("/api/v1/connections", {
+      data: { name: `e2e-auto-provider-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId },
+    });
+    if (!conn.ok()) throw new Error(`provider registration failed: ${conn.status()}`);
+  }
+  await page.reload();
+  await page.locator("h1:has-text('What are you working on?')").waitFor({ state: "visible", timeout: 10_000 });
+  await openSidebarIfNeeded(page);
+
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: "Automations" }).click();
 
@@ -31,6 +56,12 @@ test("automations workspace creates, pauses, and deletes a schedule", async ({ p
   await page.getByRole("button", { name: "New automation" }).click();
   const pane = page;
   await page.locator("#automation-name").fill("e2e daily check");
+  // Destination is REQUIRED now (a schedule without a model can never
+  // execute — submit is disabled until one is picked). The provider and
+  // model were provisioned by the suite's stub; pick its first option.
+  await page.locator("#automation-model").waitFor({ state: "visible", timeout: 10_000 });
+  await page.locator("#automation-model").locator("option").nth(1).waitFor({ state: "attached", timeout: 10_000 });
+  await page.locator("#automation-model").selectOption({ index: 1 });
   await page.locator("#automation-prompt").fill("Say hi on schedule");
   await pane.getByRole("button", { name: "Create automation" }).click();
   await expect(page.getByText("Automation created.")).toBeVisible();

@@ -56,8 +56,10 @@ export function MessageView({
   const [compareRightId, setCompareRightId] = useState("");
   const [compareBusy, setCompareBusy] = useState(false);
 
-  const distinctCompareConns = compareModels ? new Set(compareModels.map((m) => m.connection_id)).size : 0;
-  const canCompare = message.role === "user" && Boolean(onCompare) && distinctCompareConns >= 2;
+  // Compare requires two MODELS, not two connections (audit correction):
+  // single-gateway users (OpenRouter, Ollama, one aggregator) must be able
+  // to compare two models on the same connection.
+  const canCompare = message.role === "user" && Boolean(onCompare) && (compareModels?.length ?? 0) >= 2;
 
   const outcome =
     message.status === "complete"
@@ -110,9 +112,39 @@ export function MessageView({
         <div className="message-identity">
           <NoesisMark size={19} />
           <span>Noesis</span>
+          {/* Mixed-model threads: name the model that wrote THIS reply so
+              the transcript is self-describing without expanding Run details
+              on every message (audit P1). Streaming replies have no model
+              yet and render nothing extra. */}
+          {settings?.model && !isStreaming && (
+            <span className="message-model-badge" style={{ fontSize: 11, color: "var(--text-muted, #9a9a9a)", marginLeft: 6 }}>
+              {settings.model}
+            </span>
+          )}
         </div>
       )}
       <div className="message-content">
+        {/* Sent attachments (audit P1): chips on the USER message so a thread
+            keeps showing what was sent, even when the frozen input is long
+            gone from view. */}
+        {message.role === "user" && (settings as { attachments?: Array<{ filename: string; attachmentId: string }> | null } | null)?.attachments?.length ? (
+          <div className="message-attachments" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+            {(settings as { attachments: Array<{ filename: string; attachmentId: string }> }).attachments.map((a) => (
+              <span
+                key={a.attachmentId}
+                style={{
+                  fontSize: 11,
+                  padding: "2px 8px",
+                  borderRadius: 10,
+                  border: "1px solid var(--border, #ddd)",
+                  color: "var(--text-muted, #9a9a9a)",
+                }}
+              >
+                📎 {a.filename}
+              </span>
+            ))}
+          </div>
+        ) : null}
         {editing ? (
           <div>
             <textarea
@@ -147,6 +179,22 @@ export function MessageView({
             {message.status === "failed" && <span className="partial-badge">failed</span>}
           </>
         )}
+        {/* Evidence citations (§4): the server resolves claim→evidence per
+            message; rendering them here closes the loop — the data was
+            already computed and shipped on every message DTO (audit P1). */}
+        {!editing && message.citations?.length ? (
+          <div className="message-citations" style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted, #9a9a9a)" }}>
+            <strong style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4 }}>Citations</strong>
+            <ol style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+              {message.citations.map((c) => (
+                <li key={c.evidenceId} style={{ marginBottom: 3 }}>
+                  <code style={{ fontSize: 11 }}>{c.locator}</code>
+                  {c.excerpt && <div style={{ marginTop: 1, fontStyle: "italic" }}>{c.excerpt}</div>}
+                </li>
+              ))}
+            </ol>
+          </div>
+        ) : null}
       </div>
       {hasDetails && (
         <div className="message-details">
@@ -184,14 +232,16 @@ export function MessageView({
             aria-label="Compare two models"
             onClick={() => {
               if (!comparing && compareModels && compareModels.length >= 2) {
+                // Default the pair to the first two DISTINCT MODELS (same
+                // connection is fine now); the selects allow any change.
                 const first = compareModels[0]!;
-                const second = compareModels.find((m) => m.connection_id !== first.connection_id) ?? compareModels[1]!;
+                const second = compareModels.find((m) => m.id !== first.id) ?? compareModels[1]!;
                 setCompareLeftId(first.id);
                 setCompareRightId(second.id);
               }
               setComparing((v) => !v);
             }}
-            title="Compare two models on separate connections"
+            title="Compare two models"
           >
             ⇄
           </button>
@@ -242,7 +292,9 @@ export function MessageView({
       </div>
       {comparing && compareModels && onCompare && (() => {
         const leftOpt = compareModels.find((m) => m.id === compareLeftId) ?? compareModels[0];
-        const rightCandidates = compareModels.filter((m) => !leftOpt || m.connection_id !== leftOpt.connection_id);
+        // Right candidates: any OTHER MODEL — same connection allowed
+        // (single-gateway compare), only the identical model excluded.
+        const rightCandidates = compareModels.filter((m) => m.id !== leftOpt?.id);
         const rightOpt = rightCandidates.find((m) => m.id === compareRightId) ?? rightCandidates[0];
         return (
           <div
@@ -259,7 +311,7 @@ export function MessageView({
             aria-label="Compare two models panel"
           >
             <div style={{ color: "var(--text-muted)" }}>
-              Dispatches two isolated sibling runs (one per connection) from this turn:
+              Dispatches two isolated sibling runs from this turn (same connection is fine):
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <label>

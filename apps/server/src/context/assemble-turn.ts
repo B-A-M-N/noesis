@@ -41,6 +41,9 @@ export interface AssembleTurnInput {
   /** For unsent preview: the current branch head message ID to include as the last history message. */
   includeHeadMessageId?: string | null;
   text: string;
+  /** For dispatch: the executing run's own ID, excluded from the
+   * prior-dispatch lookup (a run must not count as its own predecessor). */
+  runIdHint?: string | null;
   sourceRefs?: FrozenSourceRef[];
   /** Legacy parallel arrays — converted only when unambiguous. */
   sourceScopeIds?: string[];
@@ -111,8 +114,10 @@ export function resolveFrozenSourceRefs(
     // Legacy record with no frozen versions: look up each source's version individually.
     const refs: FrozenSourceRef[] = [];
     for (const sourceId of scopeIds) {
+      // rowid tiebreaker (P1-3): two ingests can share an observed_at
+      // millisecond; rowid is monotonic so "latest" is deterministic.
       const row = db
-        .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1")
+        .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1")
         .get(sourceId) as { id: string } | undefined;
       if (!row) {
         throw new Error(`Source ${sourceId} has no available snapshot version`);
@@ -366,12 +371,28 @@ export function assembleTurnContext(
         `Frozen source version ${ref.versionId} for ${ref.sourceId} is unavailable; the run cannot proceed with silently different content`,
       );
     }
+    // P1-3 incremental analysis: "unchanged since last analysis" requires
+    // an earlier COMPLETED run on THIS branch to have actually dispatched
+    // this exact source version — not a coincidental content match in
+    // history text. The prior turn's user message must still be retained
+    // in the assembled history window; if budget or compaction dropped it,
+    // the model no longer has the material and the full file re-ships.
+    const priorDispatch = db
+      .prepare(
+        `SELECT id, parent_message_id FROM runs
+         WHERE branch_id = ? AND id != ? AND state IN ('completed','partial')
+           AND frozen_input_json LIKE ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(input.branchId, input.runIdHint ?? "", `%${ref.versionId}%`) as
+      | { id: string; parent_message_id: string | null }
+      | undefined;
+    const priorTurnRetained =
+      priorDispatch?.parent_message_id != null &&
+      history.some((h) => h.messageId === priorDispatch.parent_message_id);
     for (const file of snap.files) {
       if (file.excluded) continue;
-      // Incremental analysis: when the same content already appears in the
-      // assembled history for this turn, replace it with a marker instead of
-      // paying to re-include identical bytes.
-      if (history.some((h) => h.content === file.content)) {
+      if (priorTurnRetained) {
         sourceBlocks.push(`--- ${file.path} ---\n# unchanged since last analysis (hash ${file.hash.slice(0, 8)})`);
         continue;
       }

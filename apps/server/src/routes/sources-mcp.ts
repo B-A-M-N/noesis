@@ -3,6 +3,7 @@ import { CreateSourceRequest, RefreshSourceRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import { persistSource, persistSnapshot, listScopedSources } from "../db/source-store.js";
+import { changedSourceFiles } from "../sources/diff.js";
 import { decodeAndValidateImage, MAX_IMAGE_BYTES } from "../storage/images.js";
 import { extractPdfPages, looksLikePdf, type PdfExtractionResult } from "@noesis/sources";
 import { validate, badRequest, notFound, unprocessable } from "./http.js";
@@ -304,6 +305,12 @@ export function registerSourcesAndMcpRoutes(
       const after = await sources.refresh(id, undefined, body.text ?? undefined, body.revision ?? null);
       persistSnapshot(ctx.db, ctx.blobs, after);
       const changed = !before || before.contentHash !== after.contentHash;
+      // P1-3: per-file change reporting — which paths actually differ from
+      // the previous snapshot. Empty on the first ingest (everything is new,
+      // not "changed") or when nothing differed.
+      const changedFiles = before
+        ? changedSourceFiles(ctx.db, id, after.files.map((f) => ({ path: f.path, hash: f.hash })), ctx.blobs)
+        : [];
       const versions = ctx.db
         .prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at")
         .all(id) as Array<Record<string, unknown>>;
@@ -313,6 +320,7 @@ export function registerSourcesAndMcpRoutes(
         contentChanged: changed,
         previousHash: before?.contentHash ?? null,
         newHash: after.contentHash,
+        changedFiles,
       };
     } catch (err) {
       return unprocessable(reply, `Refresh failed: ${String(err)}`);

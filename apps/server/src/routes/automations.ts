@@ -17,7 +17,8 @@ import {
   type ScheduledJobRow,
 } from "../automations/scheduler.js";
 
-const CronSchema = z.string().min(9).max(100);
+// @daily is 6 chars — min(9) rejected every alias (P0-4c).
+const CronSchema = z.string().min(6).max(100);
 
 const ScheduleCreate = z.object({
   name: z.string().min(1).max(200),
@@ -130,8 +131,18 @@ export function registerAutomationRoutes(
       .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
       .get(body.frozenInput.modelRefId) as { connection_id: string; model_id: string } | undefined;
     if (!modelRow) return badRequest(reply, "Unknown model; pick a model from Connections");
-    const connection = ctx.db.prepare("SELECT enabled FROM connections WHERE id = ?").get(modelRow.connection_id) as { enabled: number } | undefined;
+    const connection = ctx.db
+      .prepare("SELECT enabled, owner_user_id FROM connections WHERE id = ?")
+      .get(modelRow.connection_id) as { enabled: number; owner_user_id: string | null } | undefined;
     if (!connection || connection.enabled === 0) return badRequest(reply, "That model's connection is disabled; enable it in Connections first");
+    // Owner scoping (P0-4): a connection owned by another operator is as
+    // invisible as a missing one — never admit its existence.
+    if (connection.owner_user_id != null && connection.owner_user_id !== currentUser(request)) {
+      return badRequest(reply, "Unknown model; pick a model from Connections");
+    }
+    if (body.startAt && body.expireAt && new Date(body.startAt) >= new Date(body.expireAt)) {
+      return badRequest(reply, "startAt must be before expireAt");
+    }
     const result = createSchedule({ db: ctx.db }, {
       userId: currentUser(request),
       name: body.name,
@@ -164,6 +175,39 @@ export function registerAutomationRoutes(
     const userId = currentUser(request);
     const existing = getSchedule({ db: ctx.db }, id);
     if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
+    // P0-4a: PATCH must MERGE the config, never overwrite it — a naive
+    // `frozenInput: body.frozenInput` wiped the stored connectionId/modelId
+    // (body carries only modelRefId), leaving an unexecutable schedule.
+    // A supplied modelRefId is resolved against the live catalog with owner
+    // scoping; omitted fields keep their stored values.
+    let nextFrozenInput: Record<string, unknown> | undefined;
+    if (body.frozenInput !== undefined) {
+      const current = scheduleConfig({ config_json: existing.frozen_input_json });
+      nextFrozenInput = {
+        text: body.frozenInput.text ?? current.text ?? "",
+        detail: body.frozenInput.detail ?? current.detail,
+        workScope: body.frozenInput.workScope ?? current.workScope,
+      };
+      if (body.frozenInput.modelRefId) {
+        const modelRow = ctx.db
+          .prepare("SELECT connection_id, model_id FROM models WHERE id = ?")
+          .get(body.frozenInput.modelRefId) as { connection_id: string; model_id: string } | undefined;
+        if (!modelRow) return badRequest(reply, "Unknown model; pick a model from Connections");
+        const connection = ctx.db
+          .prepare("SELECT enabled, owner_user_id FROM connections WHERE id = ?")
+          .get(modelRow.connection_id) as { enabled: number; owner_user_id: string | null } | undefined;
+        if (!connection || connection.enabled === 0) return badRequest(reply, "That model's connection is disabled; enable it in Connections first");
+        if (connection.owner_user_id != null && connection.owner_user_id !== userId) {
+          return badRequest(reply, "Unknown model; pick a model from Connections");
+        }
+        nextFrozenInput.connectionId = modelRow.connection_id;
+        nextFrozenInput.modelId = modelRow.model_id;
+      } else {
+        // Preserve the stored destination when no new model is chosen.
+        if (current.connectionId) nextFrozenInput.connectionId = current.connectionId;
+        if (current.modelId) nextFrozenInput.modelId = current.modelId;
+      }
+    }
     const result = updateSchedule({ db: ctx.db }, id, userId, {
       name: body.name,
       cron: body.cron,
@@ -173,7 +217,8 @@ export function registerAutomationRoutes(
       enabled: body.enabled,
       overlapPolicy: body.overlapPolicy,
       maxDurationMs: body.maxDurationMs,
-      frozenInput: body.frozenInput,
+      maxModelCalls: body.maxModelCalls,
+      frozenInput: nextFrozenInput,
     });
     if (!result.ok) return badRequest(reply, result.error);
     return { schedule: publicJob(getSchedule({ db: ctx.db }, id)!) };

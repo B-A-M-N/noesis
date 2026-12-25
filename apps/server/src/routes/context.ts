@@ -147,21 +147,22 @@ export function registerContextRoutes(
           effectiveOutputReserve: assembled.effectiveOutputReserve,
           sourceTruncations: assembled.sourceTruncations,
           attachmentWarnings: assembled.attachmentWarnings,
-          // Pre-flight cost estimate (cost workstream §5): token estimate ×
-          // stored pricing for the destination model, input + output reserve.
-          // null when no pricing is configured — the UI shows "unknown".
-          estimatedCost: (() => {
-            if (!connectionId || !modelId) return null;
-            const modelRow = ctx.db
-              .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
-              .get(connectionId, modelId) as { pricing_json: string | null } | undefined;
-            const computed = computeCost(parsePricing(modelRow?.pricing_json), {
-              inputTokens: assembled.report.tokenEstimate,
-              outputTokens: assembled.effectiveOutputReserve,
-            });
-            return computed ? { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion } : null;
-          })(),
         },
+        // Pre-flight cost estimate (cost workstream §5): token estimate ×
+        // stored pricing for the destination model, input + output reserve.
+        // null when no pricing is configured — the UI shows "unknown".
+        // Sibling of the report (P1-1): the UI reads it at the top level.
+        estimatedCost: (() => {
+          if (!connectionId || !modelId) return null;
+          const modelRow = ctx.db
+            .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+            .get(connectionId, modelId) as { pricing_json: string | null } | undefined;
+          const computed = computeCost(parsePricing(modelRow?.pricing_json), {
+            inputTokens: assembled.report.tokenEstimate,
+            outputTokens: assembled.effectiveOutputReserve,
+          });
+          return computed ? { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion } : null;
+        })(),
       };
     } catch (err) {
       return unprocessable(reply, String(err));
@@ -172,11 +173,16 @@ export function registerContextRoutes(
   // messages would a summary need to cover?
   app.post("/api/v1/chats/:id/compact", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const body = request.body as { contextTokens?: number; maxSummaryChars?: number } | null;
+    const body = request.body as { contextTokens?: number; maxSummaryChars?: number; branchId?: string } | null;
     const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branchId = chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
-    if (!branchId) return notFound(reply, "No branch");
+    // P1-3: an explicit branchId targets THAT branch — the active-branch
+    // default compacts the wrong side when the caller previews a non-active
+    // branch. The branch must belong to this chat.
+    const branchId = body?.branchId
+      ? (repo.conversations.getBranch(body.branchId)?.chat_id === id ? body.branchId : null)
+      : (chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id);
+    if (!branchId) return notFound(reply, body?.branchId ? "Branch not found in this chat" : "No branch");
     const branch = repo.conversations.getBranch(branchId);
     if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found");
     try {
@@ -238,8 +244,10 @@ export function registerContextRoutes(
     if (!body) return;
     const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const branchId = chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id;
-    if (!branchId) return notFound(reply, "No branch");
+    const branchId = body.branchId
+      ? (repo.conversations.getBranch(body.branchId)?.chat_id === id ? body.branchId : null)
+      : (chat.active_branch_id ?? repo.conversations.listBranches(id)[0]?.id);
+    if (!branchId) return notFound(reply, body.branchId ? "Branch not found in this chat" : "No branch");
     const coversThrough = body.coversThroughMessageId;
     if (!coversThrough) return unprocessable(reply, "coversThroughMessageId is required");
     const message = ctx.db

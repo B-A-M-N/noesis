@@ -6,7 +6,7 @@ import type { FastifyInstance } from "fastify";
 import { McpAddServerRequest, McpToolCallRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
-import { loadMcpLaunchProfiles } from "../config.js";
+import { loadMcpLaunchProfiles, hashMcpLaunchProfile } from "../config.js";
 import { discoverInstalledMcpServers, resolveDiscoveredEnv } from "../mcp/discover-installed.js";
 import type { FastifyRequest } from "fastify";
 
@@ -189,9 +189,12 @@ export function registerMcpRoutes(
         let launch: { command: string; args: string[]; env?: Record<string, string> } | null = null;
         if (transport === "stdio") {
           launchProfileId = `imported-${entry.source}-${entry.name}`.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
-          const profile = { id: launchProfileId, command: entry.command!, args: entry.args ?? [], env: resolveDiscoveredEnv(entry) };
+          const profile = { id: launchProfileId, command: entry.command!, args: entry.args ?? [], cwd: null as string | null, env: resolveDiscoveredEnv(entry) };
           launch = { command: profile.command, args: profile.args, env: Object.keys(profile.env).length > 0 ? profile.env : undefined };
-          launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, env: profile.env })).digest("hex");
+          // Canonical hash helper (P0-3): the previous inline hash omitted
+          // cwd, so startup hydration (which hashes cwd: null) always
+          // mismatched and auto-disabled every imported stdio server.
+          launchProfileHash = hashMcpLaunchProfile(profile);
           const idx = profiles.findIndex((p) => p["id"] === launchProfileId);
           if (idx >= 0) profiles[idx] = profile;
           else profiles.push(profile);
@@ -276,7 +279,7 @@ export function registerMcpRoutes(
       launch = { command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? undefined };
       launchProfileEnv = profile.env ?? null;
       launchProfileId = body.profileId;
-      launchProfileHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
+      launchProfileHash = hashMcpLaunchProfile(profile);
     }
     // §5 / P1 mention alias: explicit choice wins; otherwise a UNIQUE
     // derived alias is allocated up front (retrying with suffixes) and the
@@ -320,6 +323,47 @@ export function registerMcpRoutes(
     return reply.code(201).send({
       server: publicServerView(id, body.name, body.transport, false, body.approvedToolNames ?? []),
     });
+  });
+
+  // P1-2: server deletion. The import flow tells operators to "delete it
+  // first to re-import" — with no route to do so, that instruction dead-ended.
+  // Transaction revokes ALL grants bound to the server (standing and
+  // turn-scoped) so no orphaned authorization survives the deletion; the
+  // registry unregister and client disconnect happen outside the write tx.
+  app.delete("/api/v1/mcp/servers/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const cfg = mcp.getConfig(id);
+    const dbRow = ctx.db.prepare("SELECT id, launch_profile_id FROM mcpservers WHERE id = ?").get(id) as
+      | { id: string; launch_profile_id: string | null }
+      | undefined;
+    if (!cfg || !dbRow) return notFound(reply, "MCP server not found");
+    const revokeTx = ctx.db.transaction(() => {
+      ctx.db.prepare("UPDATE grants SET revoked_at = ? WHERE subject_kind = 'mcp_server' AND subject_id = ? AND revoked_at IS NULL").run(new Date().toISOString(), id);
+      ctx.db.prepare("DELETE FROM mcpservers WHERE id = ?").run(id);
+    });
+    revokeTx();
+    await mcp.disconnect(id).catch(() => {});
+    mcp.unregisterConfig(id);
+    // Remove an orphaned imported profile when nothing references it.
+    if (dbRow.launch_profile_id?.startsWith("imported-")) {
+      const profilesPath = join(ctx.dataDir, "mcp-launch-profiles.json");
+      if (existsSync(profilesPath)) {
+        try {
+          const profiles = JSON.parse(readFileSync(profilesPath, "utf8")) as Array<Record<string, unknown>>;
+          const referenced = ctx.db
+            .prepare("SELECT COUNT(*) AS n FROM mcpservers WHERE launch_profile_id = ?")
+            .get(dbRow.launch_profile_id) as { n: number };
+          if (referenced.n === 0) {
+            const filtered = profiles.filter((p) => p["id"] !== dbRow.launch_profile_id);
+            writeFileSync(profilesPath, JSON.stringify(filtered, null, 2) + "\n", { mode: 0o600 });
+            ctx.launchProfiles = loadMcpLaunchProfiles(ctx.dataDir);
+          }
+        } catch {
+          // profile cleanup is best-effort; the row is already gone
+        }
+      }
+    }
+    return { ok: true };
   });
 
   app.patch("/api/v1/mcp/servers/:id", async (request, reply) => {

@@ -155,6 +155,9 @@ export function Usage() {
   const resolve = async (attemptId: string, resolution: "reconciled" | "written_off") => {
     try {
       await api.resolveLiability(attemptId, { resolution });
+      // Successful resolution refreshes the list AND clears any prior load
+      // error — a retry that works must not keep the stale failure banner.
+      setFailed(false);
       setData(null);
       setReload((n) => n + 1);
     } catch {
@@ -183,6 +186,14 @@ export function Usage() {
             </div>
           ))}
           {usage.unpricedCount > 0 && <div>Unpriced calls excluded from totals: {usage.unpricedCount}</div>}
+          {data.cache && (
+            <div style={{ marginTop: 6, fontSize: 13 }}>
+              <div>Cached input tokens: <strong>{data.cache.cachedInputTokens.toLocaleString()}</strong></div>
+              <div>Cache write tokens: <strong>{data.cache.cacheWriteInputTokens.toLocaleString()}</strong></div>
+              <div>Reasoning tokens: <strong>{data.cache.reasoningTokens.toLocaleString()}</strong></div>
+              {data.cache.cacheHitPercent != null && <div>Cache hit rate: <strong>{data.cache.cacheHitPercent}%</strong> ({data.cache.telemetryCoverage.withTelemetry}/{data.cache.telemetryCoverage.total} rows with telemetry)</div>}
+            </div>
+          )}
           {data.spendCaps && (
             <div style={{ marginTop: 8 }}>
               <h3>Spend caps (enforced windows)</h3>

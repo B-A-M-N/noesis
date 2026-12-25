@@ -242,7 +242,7 @@ export async function executeClaimedRun(
     | { routing_json: string | null }
     | undefined)?.routing_json ?? null;
   const routeFor = (responsibility: RoutingResponsibility): { connectionId: string; modelId: string; source: "responsibility" | "default" } =>
-    routeModelForResponsibility(deps.db, routingJson, responsibility, { connectionId: connectionId!, modelId });
+    routeModelForResponsibility(deps.db, routingJson, responsibility, { connectionId: connectionId!, modelId, userId });
 
   // Delegate non-chat scopes to the persisted investigation pipeline.
   if (workScope !== "chat") {
@@ -297,6 +297,7 @@ export async function executeClaimedRun(
         chatId: run.chat_id,
         branchId: run.branch_id,
         parentMessageId: run.parent_message_id,
+        runIdHint: run.id,
         text: "",
         sourceRefs: frozenSourceRefs,
         sourceScopeIds: frozen.sourceScopeIds,
@@ -339,6 +340,7 @@ export async function executeClaimedRun(
         chatId: run.chat_id,
         branchId: run.branch_id,
         parentMessageId: run.parent_message_id,
+        runIdHint: run.id,
         text: frozen.text ?? "",
         sourceRefs: frozenSourceRefs,
         sourceScopeIds: frozen.sourceScopeIds,

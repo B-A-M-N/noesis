@@ -800,7 +800,15 @@ export async function acceptTurn(
     expectedHeadMessageId: expectedHead,
     editFrom,
     text: body.text,
-    settings: { effort: body.effort ?? null, detail: effectiveDetail, workScope: body.workScope },
+    // Attachments ride the USER message settings so the transcript shows
+    // what was sent (chips with filenames) even after the run frozen input
+    // is no longer visible (audit P1: sent attachments disappear).
+    settings: {
+      effort: body.effort ?? null,
+      detail: effectiveDetail,
+      workScope: body.workScope,
+      attachments: effectiveAttachmentRefs.map((a) => ({ filename: a.filename, attachmentId: a.attachmentId })),
+    },
     run: {
       workScope: body.workScope,
       connectionId,

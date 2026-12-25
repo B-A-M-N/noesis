@@ -150,6 +150,7 @@ export function updateSchedule(
     enabled?: boolean;
     overlapPolicy?: "skip" | "allow";
     maxDurationMs?: number | null;
+    maxModelCalls?: number | null;
     frozenInput?: Record<string, unknown>;
   },
 ): { ok: true } | { ok: false; error: string } {
@@ -172,6 +173,7 @@ export function updateSchedule(
   if (patch.enabled !== undefined) { sets.push("enabled = ?"); values.push(patch.enabled ? 1 : 0); }
   if (patch.overlapPolicy !== undefined) { sets.push("overlap_policy = ?"); values.push(patch.overlapPolicy); }
   if (patch.maxDurationMs !== undefined) { sets.push("max_duration_ms = ?"); values.push(patch.maxDurationMs); }
+  if (patch.maxModelCalls !== undefined) { sets.push("max_model_calls = ?"); values.push(patch.maxModelCalls); }
   if (patch.frozenInput !== undefined) { sets.push("frozen_input_json = ?"); values.push(JSON.stringify(patch.frozenInput)); }
   // Recompute the pointer whenever the recurrence OR the eligibility window
   // moves. Re-enabling after a long pause MUST recompute: the stored
@@ -316,9 +318,20 @@ export function markOccurrenceFinished(store: AutomationsStore, scheduleId: stri
  * alive; this only repairs the scheduler's bookkeeping. */
 export function staleClaims(store: AutomationsStore, olderThanMs: number, now: Date): ScheduledJobRunRow[] {
   const cutoff = new Date(now.getTime() - olderThanMs).toISOString();
+  // P0-4: a 'queued' occurrence backed by a STILL-RUNNING durable run is
+  // NOT stale — the run may legitimately take longer than the reaper bound.
+  // Only fail it when there is no run at all, or the linked run is already
+  // terminal. 'claimed' (never enqueued) stays stale by claim age alone.
   return store.db
     .prepare(
-      "SELECT * FROM scheduled_job_runs WHERE state IN ('claimed','queued') AND claimed_at < ? ORDER BY claimed_at ASC LIMIT 64",
+      `SELECT r.* FROM scheduled_job_runs r
+       WHERE r.state IN ('claimed','queued') AND r.claimed_at < ?
+       AND (
+         r.run_id IS NULL
+         OR NOT EXISTS (SELECT 1 FROM runs ru WHERE ru.id = r.run_id)
+         OR EXISTS (SELECT 1 FROM runs ru WHERE ru.id = r.run_id AND ru.state IN ('completed','partial','failed','cancelled'))
+       )
+       ORDER BY r.claimed_at ASC LIMIT 64`,
     )
     .all(cutoff) as ScheduledJobRunRow[];
 }

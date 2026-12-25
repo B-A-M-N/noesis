@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runMigrations, openDatabase } from "./db/schema.js";
-import { loadConfig, resolveMasterKey, resolveWebRoot, loadMcpLaunchProfiles, type ServerConfig } from "./config.js";
+import { loadConfig, resolveMasterKey, resolveWebRoot, loadMcpLaunchProfiles, hashMcpLaunchProfile, type ServerConfig } from "./config.js";
 import { BlobStore } from "./storage/blobs.js";
 import { SecretVault } from "./storage/vault.js";
 import { SourceService, McpClientManager } from "@noesis/sources";
@@ -258,7 +258,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
           if (!profile) {
             profileMismatch = true; // profile removed by the operator
           } else {
-            const currentHash = createHash("sha256").update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd, env: profile.env ?? {} })).digest("hex");
+            const currentHash = hashMcpLaunchProfile(profile);
             if (row.launch_profile_hash && currentHash !== row.launch_profile_hash) {
               profileMismatch = true; // definition changed since approval
             }

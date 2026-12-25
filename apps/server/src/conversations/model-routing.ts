@@ -54,14 +54,32 @@ export function routeModelForResponsibility(
   db: Database.Database,
   routingJson: string | null | undefined,
   responsibility: RoutingResponsibility,
-  fallback: { connectionId: string; modelId: string },
+  fallback: { connectionId: string; modelId: string; userId?: string | null },
 ): RoutedModelRef {
   const config = parseRoutingConfig(routingJson);
   const entry = config.responsibilities?.[responsibility];
   if (entry?.connectionId && entry?.modelId) {
-    const live = db
-      .prepare("SELECT 1 FROM models WHERE connection_id = ? AND model_id = ?")
-      .get(entry.connectionId, entry.modelId);
+    // Liveness includes the CONNECTION being enabled and owner-scoped
+    // (P0-5): a disabled or foreign-owned destination must fall back
+    // entirely, never send this turn's modelId over someone else's
+    // connection or a dead one.
+    // When no userId is supplied (direct resolver calls, single-operator
+    // setups) owner scoping is not applied — the check only filters when
+    // an owning identity is actually known.
+    const live = fallback.userId == null
+      ? db
+          .prepare(
+            `SELECT 1 FROM models m JOIN connections c ON c.id = m.connection_id
+             WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0`,
+          )
+          .get(entry.connectionId, entry.modelId)
+      : db
+          .prepare(
+            `SELECT 1 FROM models m JOIN connections c ON c.id = m.connection_id
+             WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0
+               AND (c.owner_user_id IS NULL OR c.owner_user_id = ?)`,
+          )
+          .get(entry.connectionId, entry.modelId, fallback.userId);
     if (live) {
       return { connectionId: entry.connectionId, modelId: entry.modelId, source: "responsibility" };
     }

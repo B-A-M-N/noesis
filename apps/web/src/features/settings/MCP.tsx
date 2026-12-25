@@ -229,6 +229,23 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
     }
   };
 
+  // P1-2: real removal — the file header has always promised "remove" and
+  // import-installed tells operators to delete before re-importing. The
+  // confirm guards against losing tool grants by a stray click.
+  const deleteMcpServer = async (serverId: string) => {
+    if (!window.confirm("Remove this MCP server? Its tool grants are revoked and registered tools disappear.")) return;
+    setBusyId(serverId);
+    onError(null);
+    try {
+      await api.deleteMcpServer(serverId);
+      await loadMcp();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const renameAlias = async (serverId: string, alias: string | null) => {
     setBusyId(serverId);
     onError(null);
@@ -472,6 +489,9 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                 </button>
                 <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void toggleMcpDisabled(sid, !disabled)}>
                   {disabled ? "Enable" : "Disable"}
+                </button>
+                <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px", color: "var(--error, #c33)" }} disabled={isBusy} onClick={() => void deleteMcpServer(sid)}>
+                  Remove
                 </button>
               </div>
             </div>

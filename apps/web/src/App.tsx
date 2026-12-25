@@ -259,8 +259,6 @@ export default function App() {
     loadModelPicker,
     getDeliberateModelId,
   } = useModelPicker(activeProjectDefaultModelRefId, state.activeBranchModelRefId);
-  /** Explicit-pick state at the moment a chat load began (see loadChat). */
-  const pickAtStartRef = useRef(false);
 
   const {
     pickerFiles,
@@ -315,9 +313,6 @@ export default function App() {
       // H: a load NOT preceded by composer-owned creation is a navigation to
       // an EXISTING chat — the fresh-screen draft must not leak into it.
       if (!composerOwnedChatRef.current) composerOwnedChatRef.current = false;
-      // Whether the user had an explicit model pick when this load began: a
-      // pick made DURING the load is newer intent than the branch default.
-      pickAtStartRef.current = Boolean(getDeliberateModelId());
       // §2: navigation (the caller's `begin()`) and loading are separate. A
       // user-intent load carries the originating token and must re-verify it
       // after every await before touching visible state. A lower-level load
@@ -337,18 +332,23 @@ export default function App() {
         const resolvedBranch = res.activeBranchId ?? res.branches[0]?.id ?? null;
         const resolvedProjectId = res.chat.projectId ?? null;
         const chatChanged = stateRef.current.activeChatId !== chatId;
-        // A branch's recorded model resets the picker ONLY when navigating
-        // into a DIFFERENT chat: the branch's own model is per-branch truth
-        // for a conversation the user is opening fresh. A branch change
-        // WITHIN the chat the user is working in (retry, edit, fork, or the
-        // run-completion refresh landing on a new branch) must never discard
-        // their current selection — wiping it there silently reverted the
-        // picker to the old provider on the very next turn.
-        // A pick made while the load was in flight is likewise the user's
-        // current intent — never clobber it (the background load resolving
-        // late must not revert a selection made after page load).
-        const hadPickAtLoadStart = pickAtStartRef.current;
-        if (chatChanged && res.branchModelRefId && hadPickAtLoadStart) clearDeliberateModel();
+        const branchChanged = stateRef.current.activeBranchId !== (res.activeBranchId ?? res.branches[0]?.id ?? null);
+        // Model-precedence reset (§6.1). The picker is cleared only when a
+        // RECORDED branch model exists to take over — clearing without one
+        // made the picker fall back to the connection's first enabled model
+        // (often a stale catalog row whose provider is gone), silently
+        // sending the turn to the wrong destination.
+        // 1. Different CHAT with a recorded branch model: the branch's
+        //    model is per-branch truth for a conversation opened fresh.
+        // 2. Different BRANCH in the same chat: each branch records its
+        //    own model; switching branches must follow it.
+        // 3. Same chat+branch, or no recorded model (brand-new chat):
+        //    keep the user's current selection — there is nothing to
+        //    restore it to, and a deliberate pick is still the newest
+        //    intent.
+        if (res.branchModelRefId && (chatChanged || branchChanged)) {
+          clearDeliberateModel();
+        }
         // Track the authoritative head for submissions (§search-send): the
         // branch's real head from THIS read, independent of the visible page.
         headRef.current = { branchId: resolvedBranch, headMessageId: res.headMessageId ?? null };
@@ -569,13 +569,19 @@ export default function App() {
         if (!nav.isCurrent(token)) return;
         await refreshChats();
         if (!nav.isCurrent(token)) return;
+        // A NEW chat has no branch history — no branchModelRefId will ever
+        // clear a deliberate pick from the previous conversation. But
+        // clearing here unconditionally also killed a pick the user made
+        // for THIS new conversation (the picker selection in the composer
+        // precedes the first send). The project default still applies via
+        // precedence when nothing is picked; keep the user's pick.
         await loadChat(res.chat.id, undefined, true, token);
       } catch (err) {
         if (!nav.isCurrent(token)) return;
         setState((s) => ({ ...s, error: toConversationError(err, "new_chat") }));
       }
     },
-    [nav, refreshChats, loadChat],
+    [nav, refreshChats, loadChat, clearDeliberateModel],
   );
 
   const handleDeleteChat = useCallback(

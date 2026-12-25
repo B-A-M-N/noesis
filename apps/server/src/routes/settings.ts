@@ -227,9 +227,16 @@ export function registerSettingsRoutes(
     // Spending caps as configured, with window consumption for each.
     const settingsRow = ctx.db.prepare("SELECT spend_cap_daily_amount, spend_cap_weekly_amount, spend_cap_monthly_amount, spend_cap_currency FROM settings WHERE user_id = ?").get(userId) as
       | { spend_cap_daily_amount: number | null; spend_cap_weekly_amount: number | null; spend_cap_monthly_amount: number | null; spend_cap_currency: string | null } | undefined;
-    const costSince = (iso: string) => {
+    // Caps are single-currency (the settings row enforces one shared
+    // currency), so `used` is the NUMERIC subunit sum for that currency —
+    // the UI divides it and formats; returning the raw costByCurrency array
+    // produced "[object Object]" and NaN% in the dashboard (P0-2).
+    const capCurrency = settingsRow?.spend_cap_currency ?? null;
+    const costSince = (iso: string): number => {
+      if (!capCurrency) return 0;
       const r = repo.usage.sumUsage(userId, iso);
-      return r.costByCurrency;
+      const hit = (r.costByCurrency ?? []).find((c) => c.currency === capCurrency);
+      return hit?.amount ?? 0;
     };
     return {
       usage: repo.usage.sumUsage(userId, since),

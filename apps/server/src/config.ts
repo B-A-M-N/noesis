@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -23,6 +24,22 @@ export interface McpLaunchProfile {
   args: string[];
   cwd: string | null;
   env: Record<string, string>;
+}
+
+/** THE canonical launch-profile fingerprint (P0-3): every hashing site —
+ * import-installed, manual registration, and startup hydration — must call
+ * this, or a field mismatch (e.g. one site omitting `cwd`) silently
+ * auto-disables every imported stdio server on restart. Shape includes cwd
+ * explicitly as null so `JSON.stringify` key order and presence agree. */
+export function hashMcpLaunchProfile(profile: {
+  command: string;
+  args: string[];
+  cwd?: string | null;
+  env?: Record<string, string> | null;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ command: profile.command, args: profile.args, cwd: profile.cwd ?? null, env: profile.env ?? {} }))
+    .digest("hex");
 }
 
 /** Load operator launch profiles from the data dir; empty when the file is absent. */

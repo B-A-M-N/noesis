@@ -101,7 +101,7 @@ describe("source file dedup and incremental analysis", () => {
     expect(changed).toEqual(["new.ts"]);
   });
 
-  it("marks identical in-history source content as unchanged instead of re-including it", async () => {
+  it("marks source content unchanged when a prior completed run dispatched it and its user turn is retained", async () => {
     const chat = repo.conversations.createChat("dedup", null);
     const branchId = repo.conversations.listBranches(chat.id)[0]!.id;
     const fileContent = "function analyzed() { return 'FILECONTENT_MARKER'; }";
@@ -116,22 +116,71 @@ describe("source file dedup and incremental analysis", () => {
     });
     repo.conversations.setBranchHead(branchId, user.id);
 
-    const snap = await handles.sources.ingest({
-      sourceId: await createTextSource("dedup-source", fileContent),
-      text: fileContent,
-    });
+    const dedupSourceId = await createTextSource("dedup-source", fileContent);
+    const snap = await handles.sources.ingest({ sourceId: dedupSourceId, text: fileContent });
+    // createTextSource already ingested once; re-ingesting snapshots the
+    // same content again. Version IDs differ per snapshot, so pin the run
+    // fixture to the LATEST version — the same resolution the legacy
+    // scope-lookup path performs at assemble time.
+    const latestVersion = handles.db
+      .prepare("SELECT id FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1")
+      .get(dedupSourceId) as { id: string };
+    snap.versionId = latestVersion.id;
+
+    // P1-3 honest semantics: the marker requires a PRIOR COMPLETED run on
+    // this branch that actually dispatched this source version, and whose
+    // user turn is still retained in the assembled history window. A
+    // coincidental content match in history text no longer counts.
+    const runId = `run_dedup_${Date.now()}`;
+    // Dispatch stores the RESOLVED (sourceId, versionId) pairs in
+    // frozen_input_json (submit-turn.ts); the lookup matches on versionId.
+    handles.db
+      .prepare(
+        `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, budget_json, frozen_input_json, consumed_json, created_at)
+         VALUES (?, ?, ?, ?, 'completed', 1, 'chat', '{}', ?, '{}', ?)`,
+      )
+      .run(
+        runId,
+        chat.id,
+        branchId,
+        user.id,
+        JSON.stringify({ sourceRefs: [{ sourceId: snap.sourceId, versionId: snap.versionId }] }),
+        new Date().toISOString(),
+      );
 
     const assembled = assembleTurnContext(
       { db: handles.db, sources: handles.sources, blobs: handles.blobs },
       { chatId: chat.id, branchId, includeHeadMessageId: user.id, text: "what changed?", sourceScopeIds: [snap.sourceId], userId: null },
     );
-    // The "Attached source material:" user turn must carry the marker, not
-    // the file bytes (the history user turn legitimately holds the text).
     const sourceTurn = assembled.messages
       .filter((m) => m.role === "user")
       .map((m) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join(" "))
       .find((t) => t.startsWith("Attached source material:"));
     expect(sourceTurn).toContain("# unchanged since last analysis (hash ");
     expect(sourceTurn).not.toContain("FILECONTENT_MARKER");
+
+    // Same fixture WITHOUT the prior dispatch: full content re-ships (the
+    // old content-equality shortcut no longer suppresses bytes).
+    const chat2 = repo.conversations.createChat("dedup2", null);
+    const branch2 = repo.conversations.listBranches(chat2.id)[0]!.id;
+    const user2 = repo.conversations.appendMessage({
+      chatId: chat2.id,
+      branchId: branch2,
+      parentMessageId: null,
+      role: "user",
+      content: fileContent,
+      status: "complete",
+    });
+    repo.conversations.setBranchHead(branch2, user2.id);
+    const assembled2 = assembleTurnContext(
+      { db: handles.db, sources: handles.sources, blobs: handles.blobs },
+      { chatId: chat2.id, branchId: branch2, includeHeadMessageId: user2.id, text: "what changed?", sourceScopeIds: [snap.sourceId], userId: null },
+    );
+    const sourceTurn2 = assembled2.messages
+      .filter((m) => m.role === "user")
+      .map((m) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join(" "))
+      .find((t) => t.startsWith("Attached source material:"));
+    expect(sourceTurn2).toContain("FILECONTENT_MARKER");
+    expect(sourceTurn2).not.toContain("# unchanged since last analysis");
   });
 });

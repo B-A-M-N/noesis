@@ -78,7 +78,10 @@ describe("automations scheduler", () => {
 
     const allowStore = freshStore();
     createSchedule(allowStore, { userId: "u1", name: "a", cron: "* * * * *", timezone: "UTC", overlapPolicy: "allow", startAt, frozenInput: { text: "x" } });
-    expect(tickScheduler(allowStore, t1).length).toBe(1);
+    // The FIRST tick can also straddle one or two minute marks depending on
+    // where `now` lands within the minute — the property under test is
+    // overlap permission, not an exact count.
+    expect(tickScheduler(allowStore, t1).length).toBeGreaterThanOrEqual(1);
     // allow: a later occurrence claims even though the first run never
     // finished (the property under test is overlap permission, not an exact
     // count — elapsed wall time can straddle one or two minute marks).
@@ -124,10 +127,25 @@ describe("automations scheduler", () => {
     markOccurrenceQueued(store, claim.schedule_id, claim.scheduled_for, "run_1");
     markOccurrenceFinished(store, claim.schedule_id, claim.scheduled_for, "completed");
     expect(listRunHistory(store, jobId).find((h) => h.scheduled_for === claim.scheduled_for)?.state).toBe("completed");
-    // Age the claim and expect the reaper to list it.
+    // Age the claim and expect the reaper to list it (state reset to
+    // 'claimed' with run_id still set — the runs table has no run_1 row, so
+    // the missing-run rule applies).
     store.db.prepare("UPDATE scheduled_job_runs SET state='claimed', claimed_at=? WHERE schedule_id=? AND scheduled_for=?")
       .run(new Date(Date.now() - 120_000).toISOString(), claim.schedule_id, claim.scheduled_for);
     expect(staleClaims(store, 60_000, new Date()).length).toBe(1);
+    // P0-4: a QUEUED occurrence backed by a STILL-RUNNING run is NOT stale —
+    // long runs must not be failed by the reaper.
+    markOccurrenceQueued(store, claim.schedule_id, claim.scheduled_for, "run_2");
+    store.db.prepare("INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c1', 'fixture', ?, ?)").run(new Date().toISOString(), new Date().toISOString());
+    store.db.prepare("INSERT INTO branches (id, chat_id, created_at) VALUES ('b1', 'c1', ?)").run(new Date().toISOString());
+    store.db.prepare("INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id, budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at) VALUES ('run_2', 'c1', 'b1', NULL, 'running', 1, 'chat', NULL, NULL, '{}', '{}', '{}', 'w', NULL, 0, NULL, ?, NULL, NULL)")
+      .run(new Date().toISOString());
+    store.db.prepare("UPDATE scheduled_job_runs SET claimed_at=? WHERE schedule_id=? AND scheduled_for=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), claim.schedule_id, claim.scheduled_for);
+    expect(staleClaims(store, 60_000, new Date()).some((r) => r.run_id === "run_2")).toBe(false);
+    // ...but a queued occurrence whose run already TERMINATED is stale.
+    store.db.prepare("UPDATE runs SET state='failed' WHERE id='run_2'").run();
+    expect(staleClaims(store, 60_000, new Date()).some((r) => r.run_id === "run_2")).toBe(true);
   });
 
   it("validateSchedule exposes precise errors and next-run preview", () => {

@@ -441,7 +441,14 @@ export function useTurnActions(deps: TurnActionsDeps) {
       if (!userMsg) return;
       const token = nav.begin();
       try {
-        const r = await api.regenerate(activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId);
+        // The header picker is the CURRENT authority: regenerating reuses
+        // the model you would send the next turn with, so "pick a stronger
+        // model and hit ↻" works. Falls back to the original turn's model
+        // when the picker has none (server behavior unchanged).
+        const destination = selectedModelRow
+          ? { connectionId: selectedModelRow.connection_id, modelId: selectedModelRow.model_id }
+          : undefined;
+        const r = await api.regenerate(activeChatId, userMsg.id, `regen_${Date.now()}`, assistantId, destination);
         if (!nav.isCurrent(token)) return;
         await loadChat(activeChatId, r.branchId, true, token);
         if (!nav.isCurrent(token)) return;
@@ -451,7 +458,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         patchState(() => ({ error: toConversationError(err, "regenerate") }));
       }
     },
-    [activeChatId, messages, loadChat, nav, subscribeToRun, patchState],
+    [activeChatId, messages, loadChat, nav, subscribeToRun, patchState, selectedModelRow],
   );
 
   const handleContinue = useCallback(

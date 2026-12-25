@@ -7,7 +7,7 @@ import { api } from "../../api.js";
  * the operator (no hidden inference call): the preview shows the candidate
  * prefix and its estimated size; the operator writes the summary that
  * stands in for it. */
-export function CompactionDialog({ chatId, onClose, onApplied }: { chatId: string; onClose: () => void; onApplied?: () => void }) {
+export function CompactionDialog({ chatId, branchId, onClose, onApplied }: { chatId: string; branchId: string | null; onClose: () => void; onApplied?: () => void }) {
   const [preview, setPreview] = useState<{ compactionNeeded: boolean; candidateMessageIds: string[]; estimatedTokens: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -19,7 +19,7 @@ export function CompactionDialog({ chatId, onClose, onApplied }: { chatId: strin
     setLoading(true);
     setError(null);
     try {
-      const res = await api.compactPreview(chatId);
+      const res = await api.compactPreview(chatId, branchId ? { branchId } : undefined);
       setPreview(res);
     } catch {
       setError("Could not load the compaction preview. Check your connection and retry.");
@@ -31,7 +31,7 @@ export function CompactionDialog({ chatId, onClose, onApplied }: { chatId: strin
   useEffect(() => {
     void loadPreview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [branchId]);
 
   const apply = async () => {
     if (!preview || preview.candidateMessageIds.length === 0 || summaryText.trim() === "") return;
@@ -41,6 +41,7 @@ export function CompactionDialog({ chatId, onClose, onApplied }: { chatId: strin
       await api.compactApply(chatId, {
         summaryText: summaryText.trim(),
         coversThroughMessageId: preview.candidateMessageIds[preview.candidateMessageIds.length - 1]!,
+        ...(branchId ? { branchId } : {}),
       });
       setApplied(true);
       onApplied?.();

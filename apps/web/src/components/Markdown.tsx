@@ -1,14 +1,37 @@
 import { isValidElement, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeHighlight from "rehype-highlight";
+import "katex/dist/katex.min.css";
 
+/** Sanitization contract (README/Spec: "blocks active HTML, remote tracking
+ * images, and unsafe links"): img src is restricted to data: and blob: only.
+ * defaultSchema permits http(s) img[src], so every model-emitted
+ * ![](https://tracker.example/x.png) would fire a live browser request —
+ * a remote-tracker beacon from assistant output. Data URIs stay allowed
+ * (inline diagrams/images models legitimately emit); blob: covers local
+ * previews. http/https/protocol-relative and unknown schemes are dropped
+ * by the sanitizer. */
 const schema = {
   ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    // The protocols map is GLOBAL per attribute, not per tag: replace the
+    // `src` allowlist so images may only carry data:/blob: URIs. <a href>
+    // keeps its own http(s) allowlist — links stay clickable (they open in
+    // a new tab, they do not fetch), only inline image FETCHES are blocked.
+    src: ["data", "blob"],
+  },
   attributes: {
     ...defaultSchema.attributes,
-    code: [...(defaultSchema.attributes?.code ?? []), ["className", /^language-/]],
+    code: [...(defaultSchema.attributes?.code ?? []), ["className", /^(language-|math-inline$|math-display$)/]],
+    // remark-math marks math spans with these classes; KaTeX renders them
+    // AFTER sanitization (order below), so the markers must survive it.
+    span: [...((defaultSchema.attributes?.span ?? []) as Array<unknown>), ["className", /^math-(inline|display)$/]],
+    div: [...((defaultSchema.attributes?.div ?? []) as Array<unknown>), ["className", /^math-(inline|display)$/]],
   },
 };
 
@@ -96,9 +119,16 @@ export function Markdown({ text }: { text: string }) {
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={[remarkGfm, remarkMath]}
       rehypePlugins={[
+        // Order matters (P0-1): SANITIZE FIRST, then KaTeX. Sanitizing after
+        // KaTeX strips every MathML element the schema does not allowlist,
+        // leaving mangled text; sanitizing first removes raw HTML from model
+        // output, then KaTeX renders the surviving math spans itself.
+        // trust:false (KaTeX default) blocks \url/\href/\htmlClass/\htmlStyle
+        // and raw HTML injection; throwOnError keeps malformed TeX inline.
         [rehypeSanitize, schema],
+        [rehypeKatex, { throwOnError: false, trust: false }],
         [rehypeHighlight, { detect: true, ignoreMissing: true }],
       ]}
       components={components}

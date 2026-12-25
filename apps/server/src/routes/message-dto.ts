@@ -64,13 +64,16 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
       )
       .all(messageId) as Array<Record<string, unknown>>;
     if (linked.length > 0) {
+      // Contract shape (Citation): the UI renders these verbatim. Keep the
+      // 120-char preview under `excerpt` with full context deferred.
       return linked.map((r) => ({
         evidenceId: r.evidence_id,
+        label: "evidence",
         statement: r.statement,
         locator: r.locator,
-        excerptPreview: (r.excerpt as string ?? "").slice(0, 120),
         sourceVersionId: r.source_version_id,
-        sourceId: r.source_id,
+        excerpt: (r.excerpt as string ?? "").slice(0, 120),
+        retrievedAt: new Date().toISOString(),
         relation: r.relation,
       }));
     }
@@ -93,11 +96,12 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
       : [];
     return rows.map((r) => ({
       evidenceId: r.evidence_id,
+      label: "evidence",
       statement: r.statement,
       locator: r.locator,
-      excerptPreview: (r.excerpt as string ?? "").slice(0, 120),
       sourceVersionId: r.source_version_id,
-      sourceId: r.source_id,
+      excerpt: (r.excerpt as string ?? "").slice(0, 120),
+      retrievedAt: new Date().toISOString(),
       relation: r.relation,
     }));
   } catch {

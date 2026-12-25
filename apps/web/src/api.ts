@@ -27,6 +27,15 @@ export interface UsageResponse {
     weekly: { cap: number; used: number } | null;
     monthly: { cap: number; used: number } | null;
   } | null;
+  cache?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    cacheWriteInputTokens: number;
+    reasoningTokens: number;
+    cacheHitPercent: number | null;
+    telemetryCoverage: { withTelemetry: number; total: number };
+  };
 }
 
 const BASE = "/api/v1";
@@ -293,10 +302,21 @@ export const api = {
       body: JSON.stringify({ fromMessageId, idempotencyKey, mode, title }),
     }),
 
-  regenerate: (chatId: string, userMessageId: string, idempotencyKey: string, assistantMessageId?: string) =>
+  regenerate: (
+    chatId: string,
+    userMessageId: string,
+    idempotencyKey: string,
+    assistantMessageId?: string,
+    destination?: { connectionId: string; modelId: string },
+  ) =>
     request<{ runId: string; messageId: string; branchId: string; userMessageId: string }>(`/chats/${encodeURIComponent(chatId)}/regenerate`, {
       method: "POST",
-      body: JSON.stringify({ userMessageId, idempotencyKey, ...(assistantMessageId ? { assistantMessageId } : {}) }),
+      body: JSON.stringify({
+        userMessageId,
+        idempotencyKey,
+        ...(assistantMessageId ? { assistantMessageId } : {}),
+        ...(destination ? { connectionId: destination.connectionId, modelId: destination.modelId } : {}),
+      }),
     }),
 
   compareTurn: (body: Record<string, unknown>) =>
@@ -447,6 +467,7 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+  deleteMcpServer: (id: string) => request<{ ok: boolean }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   getSettings: () => request<{ settings: Record<string, unknown> | null }>("/settings"),
   updateSettings: (patch: Record<string, unknown>) => request<{ ok: boolean }>("/settings", { method: "PUT", body: JSON.stringify(patch) }),
@@ -546,12 +567,12 @@ export const api = {
     request<{ ok: boolean }>(`/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
   automationHistory: (id: string) =>
     request<{ runs: Array<Record<string, unknown>> }>(`/automations/${encodeURIComponent(id)}/history`),
-  compactPreview: (chatId: string, body?: { contextTokens?: number }) =>
+  compactPreview: (chatId: string, body?: { contextTokens?: number; branchId?: string }) =>
     request<{ compactionNeeded: boolean; candidateMessageIds: string[]; estimatedTokens: number }>(`/chats/${encodeURIComponent(chatId)}/compact`, {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),
-  compactApply: (chatId: string, body: { summaryText: string; coversThroughMessageId: string }) =>
+  compactApply: (chatId: string, body: { summaryText: string; coversThroughMessageId: string; branchId?: string }) =>
     request<{ ok: boolean }>(`/chats/${encodeURIComponent(chatId)}/compact/apply`, { method: "POST", body: JSON.stringify(body) }),
 
   listPromptPresets: () => request<{ presets: Array<{ id: string; name: string; content: string }> }>("/prompt-presets"),

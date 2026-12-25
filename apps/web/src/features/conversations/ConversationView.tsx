@@ -484,6 +484,7 @@ export function ConversationView({
           {showCompaction && activeChatId && (
             <CompactionDialog
               chatId={activeChatId}
+              branchId={activeBranchId}
               onClose={() => setShowCompaction(false)}
               onApplied={() => setContextRefreshSignal((n) => n + 1)}
             />

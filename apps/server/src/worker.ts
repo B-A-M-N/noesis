@@ -185,11 +185,14 @@ export class RunWorker {
     // Run-Now pickup: operator-triggered claims (POST /automations/:id/run)
     // are inserted directly in 'claimed' state without going through the
     // cron window — pick them up here and enqueue through the same path.
+    // No `j.enabled = 1` filter (P0-4d): Run-Now on a paused schedule is
+    // standard operator UX — the pause governs the CRON fire, not explicit
+    // manual runs. The route itself gates on enabled state as it chooses.
     const manual = store.db
       .prepare(
         `SELECT r.schedule_id, r.scheduled_for FROM scheduled_job_runs r
          JOIN scheduled_jobs j ON j.id = r.schedule_id
-         WHERE r.state = 'claimed' AND r.run_id IS NULL AND j.enabled = 1
+         WHERE r.state = 'claimed' AND r.run_id IS NULL
          ORDER BY r.claimed_at ASC LIMIT 8`,
       )
       .all() as Array<{ schedule_id: string; scheduled_for: string }>;
@@ -338,6 +341,17 @@ export class RunWorker {
     const repo = new Repository(this.ctx.db);
     const lease = { owner: this.workerId, fencingGeneration };
 
+    // Automations bookkeeping: the run is now actively executing, so its
+    // owning occurrence moves queued → running (P0-4: history must show
+    // the true lifecycle, and stale-claim matching depends on this state).
+    try {
+      this.ctx.db
+        .prepare("UPDATE scheduled_job_runs SET state = 'running', started_at = ? WHERE run_id = ? AND state = 'queued'")
+        .run(new Date(this.now()).toISOString(), runId);
+    } catch {
+      // not an automation run — ignore
+    }
+
     // Periodically renew the lease at 1/3 of leaseMs; abort immediately if lease is lost.
     const renewIntervalMs = Math.max(50, Math.floor(this.leaseMs / 3));
     const renewTimer = setInterval(() => {
@@ -415,7 +429,7 @@ export class RunWorker {
       try {
         const store = { db: this.ctx.db };
         const occ = this.ctx.db
-          .prepare("SELECT schedule_id, scheduled_for FROM scheduled_job_runs WHERE run_id = ? AND state = 'queued' ORDER BY claimed_at DESC LIMIT 1")
+          .prepare("SELECT schedule_id, scheduled_for FROM scheduled_job_runs WHERE run_id = ? AND state IN ('queued', 'running') ORDER BY claimed_at DESC LIMIT 1")
           .get(runId) as { schedule_id: string; scheduled_for: string } | undefined;
         if (occ) {
           const final = this.ctx.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null };

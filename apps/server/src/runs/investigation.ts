@@ -443,8 +443,34 @@ export async function runInvestigation(
     read: () => db.prepare("SELECT * FROM run_control WHERE run_id = ?").get(runId) as
       | { paused: number; next_stage_index: number; active_elapsed_ms: number; command_seq: number; checkpoint_json: string | null }
       | undefined,
+    // P0-6: the checkpoint serializes EVERY intermediate stage output, not
+    // just counters — resuming previously restarted at next_stage_index
+    // with frame/evidence/comparison/critique/synthesis wiped to empty,
+    // so a resumed run re-derived nothing and contradicted its own prior
+    // stages. The fields mirror the loop's mutable state exactly.
     checkpoint: (nextStage: number, activeMs: number) => {
       const consumedNow = JSON.parse(repo.runs.getRun(runId)?.consumed_json ?? "{}") as { modelCalls?: number };
+      const payload = {
+        consumedModelCalls: consumedNow.modelCalls ?? 0,
+        stagesCompleted: nextStage,
+        frameJson,
+        evidenceJson,
+        evidencePackets,
+        remoteReceipts,
+        comparisonJson,
+        critiqueJson,
+        synthesisRaw,
+        editsRaw,
+        inaccessibleSources,
+        coverageLimits,
+        stageWindows,
+        sourceDependent,
+        allProposalsRejected,
+        acceptedEvidenceCount,
+        consecutiveNoProgress,
+        lastEvidenceCount,
+        standingInstructions,
+      };
       db.prepare(
         `INSERT INTO run_control (run_id, paused, next_stage_index, active_elapsed_ms, command_seq, checkpoint_json, updated_at)
          VALUES (?, 1, ?, ?, 0, ?, ?)
@@ -454,11 +480,46 @@ export async function runInvestigation(
         runId,
         nextStage,
         activeMs,
-        JSON.stringify({ consumedModelCalls: consumedNow.modelCalls ?? 0, stagesCompleted: nextStage }),
+        JSON.stringify(payload),
         new Date().toISOString(),
       );
     },
   };
+  // P0-6 resume hydration: restore every checkpointed field before the
+  // loop. Older checkpoints (counters only) hydrate to safe defaults —
+  // identical to the previous behaviour for those rows.
+  {
+    const savedCtrl = runControl.read();
+    if (savedCtrl?.checkpoint_json) {
+      try {
+        const saved = JSON.parse(savedCtrl.checkpoint_json) as Record<string, unknown>;
+        if (typeof saved["frameJson"] === "string") frameJson = saved["frameJson"];
+        if (Array.isArray(saved["evidenceJson"])) evidenceJson = saved["evidenceJson"] as string[];
+        if (Array.isArray(saved["evidencePackets"])) evidencePackets = saved["evidencePackets"] as ValidatedEvidencePacket[];
+        if (Array.isArray(saved["remoteReceipts"])) (remoteReceipts as unknown[]).push(...(saved["remoteReceipts"] as RemoteReceipt[]));
+        if (Array.isArray(saved["inaccessibleSources"])) (inaccessibleSources as unknown[]).push(...(saved["inaccessibleSources"] as string[]));
+        if (Array.isArray(saved["coverageLimits"])) (coverageLimits as unknown[]).push(...(saved["coverageLimits"] as string[]));
+        if (typeof saved["comparisonJson"] === "string") comparisonJson = saved["comparisonJson"];
+        if (typeof saved["critiqueJson"] === "string") critiqueJson = saved["critiqueJson"];
+        if (typeof saved["synthesisRaw"] === "string") synthesisRaw = saved["synthesisRaw"];
+        if (typeof saved["editsRaw"] === "string") editsRaw = saved["editsRaw"];
+        if (typeof saved["sourceDependent"] === "boolean") sourceDependent = saved["sourceDependent"];
+        if (typeof saved["allProposalsRejected"] === "boolean") allProposalsRejected = saved["allProposalsRejected"];
+        if (typeof saved["acceptedEvidenceCount"] === "number") acceptedEvidenceCount = saved["acceptedEvidenceCount"];
+        if (typeof saved["consecutiveNoProgress"] === "number") consecutiveNoProgress = saved["consecutiveNoProgress"];
+        if (typeof saved["lastEvidenceCount"] === "number") lastEvidenceCount = saved["lastEvidenceCount"];
+        if (saved["stageWindows"] != null && typeof saved["stageWindows"] === "object") Object.assign(stageWindows, saved["stageWindows"]);
+        if (Array.isArray(saved["standingInstructions"])) standingInstructions.push(...(saved["standingInstructions"] as string[]));
+      } catch {
+        // Corrupt checkpoint: fall back to the pre-P0-6 behaviour (restart
+        // from next_stage_index with empty state) rather than fail the run.
+      }
+    }
+  }
+  // P0-6 active-time: the wall-clock budget counts ACTIVE time only —
+  // time spent paused must not silently consume the budget. On resume the
+  // stored active_elapsed_ms is added to this executor's own clock.
+  const priorActiveMs = runControl.read()?.active_elapsed_ms ?? 0;
   const startIndex = runControl.read()?.next_stage_index ?? 0;
   for (let stageIdx = startIndex; stageIdx < stages.length; stageIdx++) {
     const stage = stages[stageIdx]!;
@@ -471,7 +532,7 @@ export async function runInvestigation(
     // the previous stage's outputs are durable. Checkpoint first, then flip
     // the run to paused so the UI and the worker stop scheduling.
     if (runControl.read()?.paused) {
-      runControl.checkpoint(stageIdx, Date.now() - startedAt);
+      runControl.checkpoint(stageIdx, priorActiveMs + (Date.now() - startedAt));
       db.prepare(
         `UPDATE runs SET state = 'paused', state_version = state_version + 1, error = NULL,
          lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state IN ('running','queued')`,
@@ -500,7 +561,7 @@ export async function runInvestigation(
       break;
     }
     const consumed = JSON.parse(current.consumed_json) as { modelCalls: number; toolReads: number; activeWallClockMs: number; inputTokens: number; outputTokens: number };
-    const elapsed = Date.now() - startedAt;
+    const elapsed = priorActiveMs + (Date.now() - startedAt);
     // Real open-question accounting (§E): the frame stage's structured
     // output separates user statements, assumptions and hypotheticals; the
     // focused question plus explicit unresolved assumptions are the open
@@ -563,19 +624,34 @@ export async function runInvestigation(
     // adapter); unrouted stages use the turn's accepted destination.
     // A routed connection that is missing or disabled falls back to the
     // turn adapter — routing never blocks a run.
+    // P0-5: routed-stage resolution is ATOMIC — when the routed connection
+    // is missing or disabled, ALL stage parameters fall back together to
+    // the turn's primary values. The previous code mixed the routed
+    // modelId with the PRIMARY connection's adapter, accepted-revision,
+    // effort and context window: a request the destination could not
+    // honour. When routed, the adapter, revision, effort and window are
+    // re-resolved for the ROUTED destination itself.
     const routedStage = stageModel(stage);
-    const stageConnectionId = routedStage?.connectionId ?? connectionId!;
-    const stageModelId = routedStage?.modelId ?? modelId!;
-    const stageAdapter = routedStage
+    const stageConn = routedStage
+      ? (repo.catalog.getConnection(routedStage.connectionId) as Record<string, unknown> | null)
+      : null;
+    const routedActive = routedStage != null && stageConn != null && stageConn["enabled"] !== 0;
+    const stageConnectionId = routedActive ? routedStage!.connectionId : connectionId!;
+    const stageModelId = routedActive ? routedStage!.modelId : modelId!;
+    const stageAdapter = routedActive
       ? (() => {
-          const stageConn = repo.catalog.getConnection(stageConnectionId) as Record<string, unknown> | null;
-          if (!stageConn || stageConn["enabled"] === 0) return adapter;
-          const stageBaseUrl = String(stageConn["base_url"]);
-          const stageKind = stageConn["kind"] as ConnectionKind;
-          const stageApiKey = stageConn["secret_ref"] ? vault.decrypt(String(stageConn["secret_ref"])) : undefined;
+          const stageBaseUrl = String(stageConn!["base_url"]);
+          const stageKind = stageConn!["kind"] as ConnectionKind;
+          const stageApiKey = stageConn!["secret_ref"] ? vault.decrypt(String(stageConn!["secret_ref"])) : undefined;
           return createAdapter(stageKind, { baseUrl: stageBaseUrl, apiKey: stageApiKey }, chatId);
         })()
       : adapter;
+    const stageRevision = routedActive ? repo.catalog.getConnectionRevision(stageConnectionId) : acceptedRevision;
+    const stageWindow = routedActive
+      ? (db.prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?").get(stageConnectionId, stageModelId) as
+          | { context_tokens: number | null }
+          | undefined)?.context_tokens ?? windowTokens
+      : windowTokens;
     const result = await runStage({
       db,
       mcp,
@@ -597,9 +673,9 @@ export async function runInvestigation(
       stage,
       signal,
       lease,
-      acceptedConnectionRevision: acceptedRevision,
+      acceptedConnectionRevision: stageRevision,
       imageParts: stageImageParts,
-      stageWindowTokens: windowTokens,
+      stageWindowTokens: stageWindow,
       resourceDeps,
     });
 

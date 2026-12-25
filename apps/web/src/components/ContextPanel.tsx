@@ -26,10 +26,13 @@ interface PreviewData {
   effectiveOutputReserve: number;
   messages: Array<{ role: string; preview: string }>;
   report?: {
+    /** Server field name (routes/context.ts); estimatedInputTokens kept as a legacy fallback. */
+    tokenEstimate?: number;
     estimatedInputTokens?: number;
     included?: Array<{ kind: string; label: string; tokens?: number }>;
     omitted?: Array<{ kind: string; label: string; reason: string }>;
   };
+  estimatedCost?: { amount: number; currency: string } | null;
   sourceTruncations?: Array<{ sourceId: string; path: string; originalChars: number; keptChars: number }>;
   attachmentWarnings?: Array<{ attachmentId: string; filename: string; reason: string }>;
 }
@@ -86,9 +89,28 @@ export function ContextPanel({
     }
   }, [chatId, branchId, draftText, draftAttachmentIds, imageSelections, pickedSourceIds, modelRefId, effort, detail, workScope]);
 
+  // P1-1: keystroke debounce — the composer's draft fires load() on EVERY
+  // character (each an unthrottled POST /context/preview). 300ms trailing
+  // debounce plus a sequence guard so a stale response can't clobber a
+  // newer preview; branch switches still load immediately below.
+  const debounceTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
-    void load();
+    clearTimeout(debounceTimer.current);
+    // window.setTimeout returns a number in the browser (the DOM lib type
+    // this component compiles against).
+    debounceTimer.current = window.setTimeout(() => {
+      void load();
+    }, 300);
+    return () => clearTimeout(debounceTimer.current);
   }, [load]);
+
+  // Branch switches load immediately — waiting 300ms on navigation reads
+  // as a dead panel.
+  useEffect(() => {
+    clearTimeout(debounceTimer.current);
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branchId]);
 
   const addPin = async () => {
     if (!branchId || !newPin.trim()) return;
@@ -169,10 +191,16 @@ export function ContextPanel({
                 <strong>
                   {preview.modelContextTokens != null ? `${preview.modelContextTokens} tokens` : "unknown"}
                 </strong>
-                {preview.report?.estimatedInputTokens != null && (
+                {(preview.report?.tokenEstimate ?? preview.report?.estimatedInputTokens) != null && (
                   <>
                     {" "}
-                    · Est. input: <strong>{preview.report.estimatedInputTokens}</strong>
+                    · Est. input: <strong>{preview.report?.tokenEstimate ?? preview.report?.estimatedInputTokens}</strong>
+                  </>
+                )}
+                {preview.estimatedCost != null && (
+                  <>
+                    {" "}
+                    · Est. cost: <strong>{preview.estimatedCost.amount} {preview.estimatedCost.currency} subunits</strong>
                   </>
                 )}
               </div>

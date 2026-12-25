@@ -486,5 +486,8 @@ export type CreateSourceRequest = z.infer<typeof CreateSourceRequest>;
 export const CompactionApplyRequest = z.object({
   summaryText: z.string().min(1).max(20_000),
   coversThroughMessageId: ID,
+  /** Target branch; defaults to the chat's active branch. Must belong to
+   * the chat — compaction must not silently land on the wrong side. */
+  branchId: ID.optional(),
 });
 export type CompactionApplyRequest = z.infer<typeof CompactionApplyRequest>;

@@ -109,6 +109,28 @@ export function ComposerControls({
               ))}
             </select>
           </div>
+          {/* Draggable effort bar (§6): a 5-stop range over the discrete
+              ladder — drag OR arrow keys; "Default" sits off the bar because
+              it is the inherit-preference state, not a level. Keep the select
+              alongside for accessibility parity. */}
+          {effort !== "default" && (
+            <div className="popover-row" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                type="range"
+                min={0}
+                max={4}
+                step={1}
+                value={Math.max(0, EFFORT_OPTIONS.slice(1).findIndex((o) => o.value === effort))}
+                onChange={(e) => onEffortChange(EFFORT_OPTIONS.slice(1)[Number(e.target.value)]?.value ?? "medium")}
+                aria-label="Reasoning effort level"
+                aria-valuetext={EFFORT_OPTIONS.slice(1)[Math.max(0, EFFORT_OPTIONS.slice(1).findIndex((o) => o.value === effort))]?.label}
+                style={{ flex: 1, accentColor: "var(--accent, #c0392b)" }}
+              />
+              <span style={{ fontSize: 12, minWidth: 68, textAlign: "right" }}>
+                {EFFORT_OPTIONS.slice(1).find((o) => o.value === effort)?.label ?? "Low"}
+              </span>
+            </div>
+          )}
           <div className="popover-row">
             <span className="popover-label">Response detail</span>
             <select value={detail ?? ""} onChange={(e) => onDetailChange(e.target.value)} aria-label="Response detail">
