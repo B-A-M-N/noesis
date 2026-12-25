@@ -9,6 +9,48 @@ import { conflict, forbidden, unauthorized, validate } from "./http.js";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 
+/** Failed-login policy (auth hardening): persistent per-identity cooldowns.
+ * Escalating windows keep a brute-force loop slow without a permanent lockout
+ * of the sole operator account: N-th consecutive failure cools down for
+ * 2^(N-5) seconds capped at 15 minutes, reset on success. State lives in the
+ * database, so restarts do not reset an attacker's counter. */
+const LOGIN_FAIL_THRESHOLD = 5;
+const LOGIN_COOLDOWN_BASE_MS = 2_000;
+const LOGIN_COOLDOWN_MAX_MS = 15 * 60_000;
+
+function loginIdentity(request: FastifyRequest): string {
+  return request.ip || "unknown";
+}
+
+function loginCooldownFor(failedCount: number): number {
+  if (failedCount < LOGIN_FAIL_THRESHOLD) return 0;
+  const exponent = failedCount - LOGIN_FAIL_THRESHOLD;
+  return Math.min(LOGIN_COOLDOWN_BASE_MS * 2 ** exponent, LOGIN_COOLDOWN_MAX_MS);
+}
+
+function recordLoginFailure(db: import("better-sqlite3").Database, identity: string): void {
+  const row = db.prepare("SELECT failed_count FROM login_throttle WHERE identity = ?").get(identity) as { failed_count: number } | undefined;
+  const failedCount = (row?.failed_count ?? 0) + 1;
+  const cooldownMs = loginCooldownFor(failedCount);
+  const cooldownUntil = cooldownMs > 0 ? new Date(Date.now() + cooldownMs).toISOString() : null;
+  db.prepare(
+    `INSERT INTO login_throttle (identity, failed_count, cooldown_until, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(identity) DO UPDATE SET failed_count = excluded.failed_count, cooldown_until = excluded.cooldown_until, updated_at = excluded.updated_at`,
+  ).run(identity, failedCount, cooldownUntil, new Date().toISOString());
+}
+
+function clearLoginFailures(db: import("better-sqlite3").Database, identity: string): void {
+  db.prepare("DELETE FROM login_throttle WHERE identity = ?").run(identity);
+}
+
+/** Returns milliseconds remaining in an active cooldown, 0 when clear. */
+function activeLoginCooldown(db: import("better-sqlite3").Database, identity: string): number {
+  const row = db.prepare("SELECT cooldown_until FROM login_throttle WHERE identity = ?").get(identity) as { cooldown_until: string | null } | undefined;
+  if (!row?.cooldown_until) return 0;
+  const remaining = new Date(row.cooldown_until).getTime() - Date.now();
+  return remaining > 0 ? remaining : 0;
+}
+
 export function registerAuthRoutes(
   app: FastifyInstance,
   ctx: Pick<ServerContext, "db" | "dataDir">,
@@ -60,11 +102,23 @@ export function registerAuthRoutes(
   app.post("/api/v1/login", async (request, reply) => {
     const body = validate(LoginRequest, request.body, reply);
     if (!body) return;
+    const identity = loginIdentity(request);
+    const cooldownMs = activeLoginCooldown(ctx.db, identity);
+    if (cooldownMs > 0) {
+      return reply.code(429).send({ error: { code: "rate_limited", message: `Too many failed logins; retry in ${Math.ceil(cooldownMs / 1000)}s`, details: { retryAfterSeconds: Math.ceil(cooldownMs / 1000) } } });
+    }
     const user = repo.owner.getPrimaryUser();
     if (!user) return conflict(reply, "Instance not bootstrapped");
     if (!verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt })) {
-      return unauthorized(reply, "Invalid password");
+      recordLoginFailure(ctx.db, identity);
+      // Re-read: a failure that crosses the threshold starts cooling down
+      // immediately, so the next attempt is rejected before any hash work.
+      const remaining = activeLoginCooldown(ctx.db, identity);
+      return remaining > 0
+        ? unauthorized(reply, `Invalid password; locked for ${Math.ceil(remaining / 1000)}s`)
+        : unauthorized(reply, "Invalid password");
     }
+    clearLoginFailures(ctx.db, identity);
     const { token, expiresAt } = createSession(ctx.db, user.id, request.headers["user-agent"] ?? null);
     setSessionCookie(reply, token, expiresAt);
     return { ok: true, userId: user.id };

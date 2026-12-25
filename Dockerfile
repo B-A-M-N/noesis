@@ -27,7 +27,13 @@ RUN pnpm deploy --prod --legacy --filter @noesis/server /deploy/server
 
 # --- Runtime stage ---
 FROM node:22-bookworm-slim AS runtime
-RUN groupadd --gid 1001 noesis && useradd --uid 1001 --gid noesis --create-home --shell /usr/sbin/nologin noesis
+# poppler-utils: PDF extraction shells out to pdfinfo/pdftotext (page-aware
+# extraction + citations). Without it, uploads that work in development
+# fail inside the container at runtime.
+RUN groupadd --gid 1001 noesis && useradd --uid 1001 --gid noesis --create-home --shell /usr/sbin/nologin noesis \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends poppler-utils \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV NODE_ENV=production

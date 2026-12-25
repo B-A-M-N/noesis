@@ -1207,6 +1207,23 @@ export const MIGRATIONS: Migration[] = [
       db.exec("UPDATE usage_ledger SET state='settled' WHERE attempt_id IS NULL AND state='hold' AND reserved_total_tokens IS NULL AND reserved_cost_amount IS NULL");
     },
   },
+  {
+    // v29 (auth hardening): persistent per-identity failed-login tracking so
+    // brute-force protection survives process restarts. Identity is the
+    // source IP when present, else a fixed bucket — the primary user is the
+    // only login target, so a per-identity counter is the meaningful scope.
+    // Cooldown state (failed_count, cooldown_until) is read by /login before
+    // password verification and cleared on success.
+    version: 29,
+    up: (db) => {
+      db.exec(`CREATE TABLE IF NOT EXISTS login_throttle (
+        identity TEXT PRIMARY KEY,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        cooldown_until TEXT,
+        updated_at TEXT NOT NULL
+      )`);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */
