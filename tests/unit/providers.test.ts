@@ -362,6 +362,60 @@ describe("Responses tool-call identity correlation", () => {
     expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
   });
 
+  it("conflicting function_call_arguments.done emits protocol_violation and zero tool chunks", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":"blue"}' });
+    const badDone = JSON.stringify({ type: "response.function_call_arguments.done", item_id: "item_A", output_index: 0, arguments: '{"q":"red"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup" } });
+    const seen = await streamChunks([added, frag, badDone, done]);
+    expect(seen.filter((c) => c.kind === "protocol_violation")).toHaveLength(1);
+    expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
+  });
+
+  it("valid function_call_arguments.done then conflicting output_item.done is caught (no premature seal)", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const okDone = JSON.stringify({ type: "response.function_call_arguments.done", item_id: "item_A", output_index: 0, arguments: '{"q":"blue"}' });
+    const badDone = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"red"}' } });
+    const seen = await streamChunks([added, okDone, badDone]);
+    expect(seen.filter((c) => c.kind === "protocol_violation")).toHaveLength(1);
+    expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
+  });
+
+  it("valid function_call_arguments.done then identity-conflicting output_item.done is caught", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const okDone = JSON.stringify({ type: "response.function_call_arguments.done", item_id: "item_A", output_index: 0, arguments: '{"q":"blue"}' });
+    const badDone = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_B", name: "lookup", arguments: '{"q":"blue"}' } });
+    const seen = await streamChunks([added, okDone, badDone]);
+    expect(seen.filter((c) => c.kind === "protocol_violation")).toHaveLength(1);
+    expect(seen.filter((c) => c.kind.startsWith("tool"))).toHaveLength(0);
+  });
+
+  it("mixed item_id correlation: added with id, delta without, done with id emits once", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag1 = JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 1, delta: '{"q":' });
+    const frag2 = JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 1, delta: '"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } });
+    const seen = await streamChunks([added, frag1, frag2, done]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toHaveLength(1);
+  });
+
+  it("late delta after output_item.done allocates nothing and emits nothing", async () => {
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const frag = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"q":"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } });
+    const late = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"zzz":1}' });
+    const seen = await streamChunks([added, frag, done, late]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+    expect(ends).toHaveLength(1);
+  });
+
   it("empty item_id correlates by output_index and stays exactly-once", async () => {
     // A gateway that keys by output_index only (no item ids).
     const added = JSON.stringify({ type: "response.output_item.added", output_index: 2, item: { type: "function_call", call_id: "call_A", name: "lookup", arguments: "" } });
