@@ -7,8 +7,12 @@ import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
+import type { SecretVault } from "../storage/vault.js";
 import { applicableInstructionParts, selectApplicablePins, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import type { ConnectionKind } from "@noesis/contracts";
+import { createAdapter } from "@noesis/providers";
 import type { LeaseToken } from "./dispatch-attempt.js";
+import type { RoutingResponsibility } from "../conversations/model-routing.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import {
@@ -110,6 +114,12 @@ export interface RunInvestigationParams {
   /** Revision captured at acceptance; threaded to every per-request recheck. */
   acceptedConnectionRevision?: number | null;
   lease?: LeaseToken;
+  /** Responsibility routing resolver (cost workstream §4) from the turn
+   * executor: maps an investigation stage to a configured model when the
+   * owner's routing table names one, falling back to the turn destination. */
+  routeFor?: (responsibility: RoutingResponsibility) => { connectionId: string; modelId: string; source: "responsibility" | "default" };
+  /** Credential decryption for routed-stage adapters. */
+  vault: SecretVault;
 }
 
 /**
@@ -127,6 +137,7 @@ export async function runInvestigation(
   const {
     db, sources, blobs, mcp, runId, chatId, branchId, assistantMessageId,
     userId, connectionId, modelId, adapter, effortSelection, workScope, frozen, signal, lease,
+    routeFor, vault,
   } = params;
   const hasDeadline = params.hasDeadline === true;
   const repo = new Repository(db);
@@ -355,6 +366,26 @@ export async function runInvestigation(
         ? ["frame", "evidence", "comparison", "synthesis", "edits"]
         : ["frame", "checks", "evidence", "comparison", "synthesis"];
 
+  // Stage → routing responsibility (cost workstream §4). Only stages with a
+  // distinct cost/quality profile route; plumbing stages keep the turn's
+  // destination. Review maps critique→architecturalReview; synthesis stages
+  // map to finalSynthesis in every scope.
+  const stageResponsibility = (stage: PromptTemplate["stage"]): RoutingResponsibility | null => {
+    if (stage === "critique") return "architecturalReview";
+    if (stage === "synthesis") return "finalSynthesis";
+    return null;
+  };
+  // Per-stage model override, resolved once per stage inside the loop:
+  // routed stages get their own destination+adapter; null routing entries
+  // fall back to the turn destination (the default `routeFor` behavior).
+  const stageModel = (stage: PromptTemplate["stage"]): { connectionId: string; modelId: string } | null => {
+    if (!routeFor) return null;
+    const responsibility = stageResponsibility(stage);
+    if (!responsibility) return null;
+    const routed = routeFor(responsibility);
+    return routed.source === "responsibility" ? { connectionId: routed.connectionId, modelId: routed.modelId } : null;
+  };
+
   // C2: the connection must remain enabled and unmodified since acceptance —
   // checked before the first stage and again before every subsequent stage,
   // exactly like the execute-turn round loop. A disabled or reconfigured
@@ -526,6 +557,25 @@ export async function runInvestigation(
     const allowToolsOnStage = stage === "frame" || stage === "checks" || stage === "evidence";
     const stageTools = allowToolsOnStage ? turnTools.tools : [];
 
+    // Per-stage routing (cost workstream §4): a routed stage dispatches on
+    // its configured destination with an adapter built for THAT connection
+    // (credential decrypted through the same vault path as the turn's own
+    // adapter); unrouted stages use the turn's accepted destination.
+    // A routed connection that is missing or disabled falls back to the
+    // turn adapter — routing never blocks a run.
+    const routedStage = stageModel(stage);
+    const stageConnectionId = routedStage?.connectionId ?? connectionId!;
+    const stageModelId = routedStage?.modelId ?? modelId!;
+    const stageAdapter = routedStage
+      ? (() => {
+          const stageConn = repo.catalog.getConnection(stageConnectionId) as Record<string, unknown> | null;
+          if (!stageConn || stageConn["enabled"] === 0) return adapter;
+          const stageBaseUrl = String(stageConn["base_url"]);
+          const stageKind = stageConn["kind"] as ConnectionKind;
+          const stageApiKey = stageConn["secret_ref"] ? vault.decrypt(String(stageConn["secret_ref"])) : undefined;
+          return createAdapter(stageKind, { baseUrl: stageBaseUrl, apiKey: stageApiKey }, chatId);
+        })()
+      : adapter;
     const result = await runStage({
       db,
       mcp,
@@ -533,9 +583,9 @@ export async function runInvestigation(
       userId,
       chatId,
       standingInstructions,
-      connectionId,
-      modelId,
-      adapter,
+      connectionId: stageConnectionId,
+      modelId: stageModelId,
+      adapter: stageAdapter,
       effortSelection,
       detail: effectiveDetail,
       maxOutputTokens: stageMaxOutputTokens,

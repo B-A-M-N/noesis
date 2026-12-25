@@ -26,10 +26,12 @@ const SettingsUpdate = z.object({
   spendCapWeekly: SpendCap.nullable().optional(),
   spendCapMonthly: SpendCap.nullable().optional(),
   /** Responsibility→model routing table (cost workstream §4). Entries must
-   * name live catalog models; resolution falls back to the primary model. */
+   * name live catalog models; resolution falls back to the primary model.
+   * Partial tables are the normal case: only the responsibilities the
+   * operator configured appear in the record. */
   modelRouting: z
     .object({
-      responsibilities: z.record(
+      responsibilities: z.partialRecord(
         z.enum(["title", "summarization", "fileClassification", "evidenceExtraction", "reasoning", "architecturalReview", "finalSynthesis"]),
         z.object({ connectionId: z.string().min(1), modelId: z.string().min(1) }),
       ),

@@ -12,6 +12,7 @@ import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } f
 import type { ToolResultCache } from "./tool-cache.js";
 import { cropRegionPng } from "../storage/images.js";
 import type { LeaseToken, AttemptUsage } from "./dispatch-attempt.js";
+import { routeModelForResponsibility, type RoutingResponsibility } from "../conversations/model-routing.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { decodeAcceptedInput, type FrozenChildBinding } from "./accepted-input.js";
 import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
@@ -231,9 +232,23 @@ export async function executeClaimedRun(
       })()
     : signal;
 
+  // Model responsibility routing (cost workstream §4): the routing table
+  // applies ONLY to the subtask responsibilities it names; a composer-pinned
+  // model is an explicit user choice for the TURN itself and is never
+  // overridden. Each routed responsibility re-checks the destination is
+  // live at dispatch time and falls back to the turn's destination when the
+  // configured model was deleted — routing never blocks a run.
+  const routingJson = (deps.db.prepare("SELECT routing_json FROM settings WHERE user_id = ?").get(userId) as
+    | { routing_json: string | null }
+    | undefined)?.routing_json ?? null;
+  const routeFor = (responsibility: RoutingResponsibility): { connectionId: string; modelId: string; source: "responsibility" | "default" } =>
+    routeModelForResponsibility(deps.db, routingJson, responsibility, { connectionId: connectionId!, modelId });
+
   // Delegate non-chat scopes to the persisted investigation pipeline.
   if (workScope !== "chat") {
     await runInvestigation({
+      routeFor,
+      vault: deps.vault,
       db: deps.db,
       sources: deps.sources,
       blobs: deps.blobs,
