@@ -205,7 +205,14 @@ export function registerImageRoutes(
     if (!row || !isAssetAccessible(ctx.db, row.chat_id)) return notFound(reply, "Image revision not found");
     const bytes = ctx.blobs.get(row.blob_ref);
     if (!bytes) return notFound(reply, "Image bytes missing");
-    reply.header("content-type", row.mime_type);
+    // Raster-only inline allowlist (mirrors attachments containment):
+    // image revisions are model-generated but the mime type is stored
+    // metadata — serve anything unexpected as an opaque download.
+    const INLINE_SAFE_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    const safeInline = INLINE_SAFE_MIME.has(String(row.mime_type).toLowerCase());
+    reply.header("content-type", safeInline ? row.mime_type : "application/octet-stream");
+    reply.header("content-disposition", `${safeInline ? "inline" : "attachment"}; filename="image"`);
+    reply.header("content-security-policy", "default-src 'none'; sandbox");
     reply.header("cache-control", "private, max-age=3600");
     reply.header("x-content-type-options", "nosniff");
     return reply.send(Buffer.from(bytes));

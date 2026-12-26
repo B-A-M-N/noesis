@@ -20,6 +20,7 @@ import { createBackup } from "./db/backup-service.js";
 import { RunWorker } from "./worker.js";
 import { ToolResultCache } from "./runs/tool-cache.js";
 import type { ServerContext } from "./context.js";
+import { MAX_UPLOAD_BYTES } from "./upload-limits.js";
 
 export interface ServerHandles {
   app: FastifyInstance;
@@ -366,7 +367,25 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
 
 
   await app.register(cookie);
-  await app.register(multipart, { limits: { fileSize: 25 * 1024 * 1024, files: 10 } });
+  await app.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 10 } });
+  // Baseline security headers on every response. Route handlers that set a
+  // stricter content-security-policy (attachment/image byte routes) win:
+  // onSend only fills the header when the route did not. The CSP allows
+  // exactly what the built SPA loads: own scripts/styles, inline styles
+  // (React style props), self-hosted images and data/blob previews.
+  app.addHook("onSend", async (_request, reply, payload) => {
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("x-frame-options", "DENY");
+    reply.header("referrer-policy", "no-referrer");
+    if (!reply.getHeader("content-security-policy")) {
+      reply.header(
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+      );
+    }
+    return payload;
+  });
+
   await app.register(registerApiRoutes, ctx);
 
   const webRoot = resolveWebRoot(config);

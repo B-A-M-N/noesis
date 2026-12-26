@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { randomBytes } from "node:crypto";
-import { hashPatToken } from "../auth/api-tokens.js";
+import { hashPatToken, resolvePatToken } from "../auth/api-tokens.js";
 import { BootstrapRequest, LoginRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
@@ -67,8 +67,18 @@ export function registerAuthRoutes(
   // awaits before mounting the workspace. Health only reports installation
   // status; this distinguishes checking / signed-out / authenticated so a
   // pending protected response can never render an unauthenticated composer.
+  // Session probe: pre-bootstrap reports "setup" (the route must be exempt
+  // from the auth preHandler or this branch is dead code), then resolves a
+  // Bearer npat_ PAT before the browser cookie — headless clients get a
+  // real probe instead of a 401 signed_out.
   app.get("/api/v1/session", async (request, reply) => {
     if (!repo.owner.isBootstrapped()) return { state: "setup" as const };
+    const authHeader = request.headers["authorization"];
+    if (typeof authHeader === "string" && authHeader.startsWith("Bearer npat_")) {
+      const userId = resolvePatToken(ctx.db, authHeader.slice("Bearer ".length));
+      if (!userId) return reply.code(401).send({ state: "signed_out" as const });
+      return { state: "authenticated" as const, userId };
+    }
     const token = getSessionToken(request);
     const session = token ? resolveSession(ctx.db, token) : null;
     if (!session) return reply.code(401).send({ state: "signed_out" as const });

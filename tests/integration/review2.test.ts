@@ -164,8 +164,8 @@ describe("temporary chat privacy", () => {
   });
 
   it("backup excludes temporary chat rows and their FTS entries", async () => {
-    const backupDir = join(tmp, "backup");
-    await api("operator/backup", { path: backupDir }, "POST");
+    const backupDir = join(tmp, "data", "backups", "backup");
+    await api("operator/backup", { name: "backup" }, "POST");
     const backupResult = bodyOf<{ backup: { ok: boolean; message: string } }>();
     if (!backupResult.backup.ok) throw new Error("backup failed: " + backupResult.backup.message);
     expect(backupResult.backup.ok).toBe(true);

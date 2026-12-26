@@ -180,4 +180,78 @@ describe("automations scheduler", () => {
     if (ok.ok) expect(ok.next.getTime()).toBeGreaterThan(Date.now());
     expect(validateSchedule("* * * *", "UTC").ok).toBe(false);
   });
+
+  it("catch-up overflow: claims at most MAX_CATCH_UP, records ONE missed summary, advances next_run_at past now, re-tick is a no-op", () => {
+    const store = freshStore();
+    const now = new Date("2027-03-01T12:00:00.000Z");
+    // Hourly schedule created with next_run_at TEN HOURS in the past
+    // (simulated downtime) — 10 overdue occurrences.
+    const created = createSchedule(store, { userId: "u1", name: "overflow", cron: "0 * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!created.ok) throw new Error("create failed");
+    const jobId = (created as { job: { id: string } }).job.id;
+    const tenHoursAgo = new Date(now.getTime() - 10 * 3_600_000);
+    store.db.prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?").run(tenHoursAgo.toISOString(), jobId);
+
+    const claims1 = tickScheduler(store, now);
+    expect(claims1.length).toBe(4); // MAX_CATCH_UP (overlap=allow)
+    const job1 = getSchedule(store, jobId)!;
+    // Pointer advanced STRICTLY past now — the old lastClaimed-based
+    // advance left it at t+1h (still overdue), wedging the tick forever.
+    expect(new Date(job1.next_run_at!).getTime()).toBeGreaterThan(now.getTime());
+    // Exactly ONE missed summary for the interval (the old code re-INSERTed
+    // the same scheduled_for on every tick and threw on UNIQUE).
+    const missedRows = store.db
+      .prepare("SELECT COUNT(*) AS n FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'missed'")
+      .get(jobId) as { n: number };
+    expect(missedRows.n).toBe(1);
+    // last_run_at is the last ACTUAL claim, not a skipped timestamp.
+    expect(new Date(job1.last_run_at!).getTime()).toBeLessThanOrEqual(now.getTime());
+    expect(new Date(job1.last_run_at!).getTime()).toBeGreaterThan(tenHoursAgo.getTime());
+
+    // Second tick with the SAME now: no throw, no duplicate claims.
+    const claims2 = tickScheduler(store, now);
+    expect(claims2.length).toBe(0);
+    const missedRows2 = store.db
+      .prepare("SELECT COUNT(*) AS n FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'missed'")
+      .get(jobId) as { n: number };
+    expect(missedRows2.n).toBe(1);
+  });
+
+  it("catch-up beyond the 64-occurrence enumeration bound still advances the pointer", () => {
+    const store = freshStore();
+    const now = new Date("2027-03-01T12:00:00.000Z");
+    const created = createSchedule(store, { userId: "u1", name: "way-back", cron: "0 * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!created.ok) throw new Error("create failed");
+    // 100 hours of downtime: occurrencesBetween's 64-entry cap truncates
+    // the enumeration, but the pointer must still land past now.
+    const jobId = (created as { job: { id: string } }).job.id;
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+      .run(new Date(now.getTime() - 100 * 3_600_000).toISOString(), jobId);
+    const claims = tickScheduler(store, now);
+    expect(claims.length).toBe(4);
+    const job = getSchedule(store, jobId)!;
+    expect(new Date(job.next_run_at!).getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it("a corrupted schedule does not starve later schedules in the same tick", () => {
+    const store = freshStore();
+    const now = new Date("2027-03-01T12:00:00.000Z");
+    // A schedule whose stored cron is invalid (bypassing creation-time
+    // validation, as a partial migration could leave behind).
+    const corrupt = createSchedule(store, { userId: "u1", name: "bad", cron: "* * * * *", timezone: "UTC", frozenInput: { text: "x" } });
+    if (!corrupt.ok) throw new Error("create failed");
+    const corruptId = (corrupt as { job: { id: string } }).job.id;
+    store.db.prepare("UPDATE scheduled_jobs SET cron = ? WHERE id = ?").run("9999 * * * *", corruptId);
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+      .run(new Date(now.getTime() - 3_600_000).toISOString(), corruptId);
+    const healthy = createSchedule(store, { userId: "u1", name: "good", cron: "* * * * *", timezone: "UTC", frozenInput: { text: "x" } });
+    if (!healthy.ok) throw new Error("create failed");
+    const healthyId = (healthy as { job: { id: string } }).job.id;
+    const claims = tickScheduler(store, now);
+    // The healthy schedule still fired.
+    expect(claims.some((c) => c.job.id === healthyId)).toBe(true);
+    expect(getSchedule(store, healthyId)!.next_run_at).toBeTruthy();
+  });
 });

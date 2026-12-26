@@ -32,7 +32,7 @@ FROM node:22-bookworm-slim AS runtime
 # fail inside the container at runtime.
 RUN groupadd --gid 1001 noesis && useradd --uid 1001 --gid noesis --create-home --shell /usr/sbin/nologin noesis \
   && apt-get update \
-  && apt-get install -y --no-install-recommends poppler-utils \
+  && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

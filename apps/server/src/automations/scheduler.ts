@@ -250,38 +250,54 @@ export function tickScheduler(store: AutomationsStore, now: Date): Array<{ job: 
 
     // Due occurrences: inclusive of windowStart (that IS the due one) —
     // exclusive lower bound 1ms earlier.
-    const due = occurrencesBetween(job.cron, job.timezone, new Date(windowStart.getTime() - 1), now)
-      .filter((d) => d.getTime() <= now.getTime());
-    const past = due.slice(0, MAX_CATCH_UP);
-    let lastClaimed: Date | null = null;
-    for (const occurrence of past) {
-      const claim = claimOccurrence(store, job, occurrence, now);
-      if (claim) {
-        claims.push({ job, occurrence });
-        lastClaimed = occurrence;
-      }
+    // Per-job transaction: claim + missed summary + pointer advance commit
+    // or roll back TOGETHER. Previously the missed summary INSERT threw on
+    // its UNIQUE key AFTER claims had been inserted — escaping the loop,
+    // leaving next_run_at stuck at an overdue instant, and crashing every
+    // 500 ms poll forever while starving every later schedule.
+    const claimed: Array<Date> = [];
+    let missed = 0;
+    try {
+      store.db.transaction(() => {
+        const due = occurrencesBetween(job.cron, job.timezone, new Date(windowStart.getTime() - 1), now)
+          .filter((d) => d.getTime() <= now.getTime());
+        const past = due.slice(0, MAX_CATCH_UP);
+        for (const occurrence of past) {
+          if (claimOccurrence(store, job, occurrence, now)) claimed.push(occurrence);
+        }
+        missed = due.length - past.length;
+        if (missed > 0) {
+          // Overflow summary is IDEMPOTENT (OR IGNORE): a re-tick with the
+          // same overdue window must not throw on the summary row's UNIQUE
+          // key. scheduled_for is the last due occurrence — a distinct key
+          // from any claimed boundary.
+          store.db
+            .prepare("INSERT OR IGNORE INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
+            .run(newId("sjr"), job.id, due[due.length - 1]!.toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
+        }
+        if (past.length > 0 || missed > 0) {
+          // Advance past the ENTIRE evaluated window — not the last claim.
+          // lastClaimed stopped at MAX_CATCH_UP while older occurrences were
+          // still due, wedging next_run_at in the past forever. next_run_at
+          // is also CLAMPED to strictly after now so a second tick with the
+          // same `now` finds nothing due.
+          const next = nextOccurrence(job.cron, job.timezone, now);
+          const nextIso = next && next.getTime() > now.getTime() ? next.toISOString() : new Date(now.getTime() + 60_000).toISOString();
+          // last_run_at: the last ACTUAL claim, or existing bookkeeping —
+          // never a skipped overflow timestamp.
+          const lastRunIso = claimed.length > 0 ? claimed[claimed.length - 1]!.toISOString() : (job.last_run_at ?? null);
+          store.db
+            .prepare("UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = COALESCE(?, last_run_at), updated_at = ? WHERE id = ?")
+            .run(nextIso, lastRunIso, now.toISOString(), job.id);
+        }
+      })();
+    } catch (err) {
+      // One corrupted schedule (bad cron after a partial migration, etc.)
+      // must not starve every later schedule in the loop.
+      console.error(`[automations] schedule ${job.id} tick failed:`, err instanceof Error ? err.message : err);
+      continue;
     }
-    const missed = due.length - past.length;
-    if (missed > 0) {
-      // Mark the overflow honestly: bounded catch-up skipped these. The
-      // summary row uses a DISTINCT scheduled_for key — reusing `now`
-      // collides with a claimed occurrence's UNIQUE(schedule_id,
-      // scheduled_for) when `now` lands exactly on a boundary like
-      // :00.000Z, and the INSERT throws away the whole tick's work.
-      store.db
-        .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
-        .run(newId("sjr"), job.id, due[due.length - 1]!.toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
-    }
-    if (past.length > 0 || missed > 0) {
-      // Something happened this tick: advance the pointer past the last
-      // due occurrence and record the claim bookkeeping. Idle ticks (and
-      // their 2 writes/sec per schedule) are gone.
-      const advanceFrom = lastClaimed ?? due[due.length - 1]!;
-      const next = nextOccurrence(job.cron, job.timezone, advanceFrom);
-      store.db
-        .prepare("UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?")
-        .run(next?.toISOString() ?? null, advanceFrom.toISOString(), now.toISOString(), job.id);
-    }
+    for (const occurrence of claimed) claims.push({ job, occurrence });
   }
   return claims;
 }

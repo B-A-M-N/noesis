@@ -6,6 +6,8 @@ import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
 import { badRequest, notFound, validate } from "./http.js";
+import { resolveBackupDestination } from "../db/backup-service.js";
+import { join } from "node:path";
 import { lookupEffortPreference, writeUserDefaultEffort } from "../conversations/resolve-model-settings.js";
 
 const SpendCap = z.object({
@@ -42,7 +44,7 @@ const SettingsUpdate = z.object({
 
 export function registerSettingsRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "backup" | "restore">,
+  ctx: Pick<ServerContext, "db" | "backup" | "restore" | "dataDir">,
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
 ): void {
@@ -385,10 +387,16 @@ export function registerSettingsRoutes(
     return { ok: true };
   });
 
+  // P0-4: the API accepts a backup NAME, never a filesystem path. The
+  // destination is resolved inside the managed backup root (dataDir/backups
+  // by default) and traversal/symlink escapes refuse — an authenticated
+  // session could previously stage/write arbitrary operator-writable paths.
   app.post("/api/v1/operator/backup", async (request, reply) => {
-    const body = request.body as { path?: string };
-    if (!body.path) return badRequest(reply, "path required");
-    return { backup: await ctx.backup(body.path) };
+    const parsed = validate(z.object({ name: z.string().min(1).max(120) }), request.body, reply);
+    if (!parsed) return;
+    const resolved = resolveBackupDestination(join(ctx.dataDir, "backups"), parsed.name);
+    if (!resolved.ok) return badRequest(reply, resolved.message);
+    return { backup: await ctx.backup(resolved.dir) };
   });
 
   app.post("/api/v1/operator/restore", async (request, reply) => {

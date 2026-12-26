@@ -36,6 +36,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       url === "/api/v1/bootstrap" ||
       url === "/api/v1/login" ||
       url === "/api/v1/logout" ||
+      url === "/api/v1/session" ||
       url === "/api/v1/openapi.json"
     ) return;
     const method = request.method.toUpperCase();

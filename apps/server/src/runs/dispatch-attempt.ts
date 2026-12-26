@@ -339,9 +339,19 @@ export function reserveModelAttempt(
     if (ownerRow && capRow?.cap != null && capRow.cap > 0) {
       const dayStart = new Date(nowMs);
       dayStart.setUTCHours(0, 0, 0, 0);
+      // Reconciled holds keep their tokens enforceable: the hold row itself
+      // carries settled_total_tokens while its input/output stay 0 (the
+      // provider never reported real usage). Normal settlement instead
+      // writes a separate usage row (input/output populated) and zeroes
+      // settled_total_tokens on the hold — the CASE prevents double count.
       const settled = db
         .prepare(
-          `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS n FROM usage_ledger
+          `SELECT COALESCE(SUM(
+             CASE
+               WHEN attempt_id IS NOT NULL AND state = 'settled' THEN COALESCE(settled_total_tokens, 0)
+               ELSE input_tokens + output_tokens
+             END
+           ), 0) AS n FROM usage_ledger
            WHERE user_id = ? AND recorded_at >= ?`,
         )
         .get(ownerRow.id, dayStart.toISOString()) as { n: number };
@@ -354,7 +364,7 @@ export function reserveModelAttempt(
       const inFlightAll = db
         .prepare(
           `SELECT COALESCE(SUM(reserved_total_tokens), 0) AS n FROM usage_ledger
-           WHERE state = 'hold' AND user_id = ?`,
+           WHERE state IN ('hold', 'uncertain') AND user_id = ?`,
         )
         .get(ownerRow.id) as { n: number };
       const projected = settled.n + inFlightAll.n + estIn + allowedOutput;
@@ -568,12 +578,13 @@ export function reserveModelAttempt(
     // a lasting hold when usage never arrives.
     if (ownerRow) {
       db.prepare(
-        `INSERT INTO usage_ledger (id, user_id, attempt_id, reserved_total_tokens, state, recorded_at,
+        `INSERT INTO usage_ledger (id, user_id, run_id, attempt_id, reserved_total_tokens, state, recorded_at,
            reserved_cost_amount, reserved_cost_currency, reserved_price_version, reserved_pricing_json)
-         VALUES (?, ?, ?, ?, 'hold', ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, 'hold', ?, ?, ?, ?, ?)`,
       ).run(
         "ledger-" + attemptId,
         ownerRow.id,
+        rootRunId,
         attemptId,
         estIn + allowedOutput,
         nowIso,
@@ -827,10 +838,20 @@ export function settleAttemptReceipt(
  * silently replayed or refunded.
  */
 export function markAttemptUncertain(db: Database.Database, attemptId: string, error?: string): void {
-  db.prepare(
-    `UPDATE attempts SET state = 'uncertain', outcome_unknown = 1, error = ?
-     WHERE id = ? AND state IN ('reserved', 'dispatched')`,
-  ).run(error ? error.slice(0, 500) : null, attemptId);
+  // ONE transaction: the attempt flip and its ledger hold must move
+  // together — a hold left in 'hold' while the attempt is 'uncertain'
+  // double-counts (both legs of the anti-join) and a ledger left behind
+  // after a crash misstates exposure.
+  const tx = db.transaction(() => {
+    db.prepare(
+      `UPDATE attempts SET state = 'uncertain', outcome_unknown = 1, error = ?
+       WHERE id = ? AND state IN ('reserved', 'dispatched')`,
+    ).run(error ? error.slice(0, 500) : null, attemptId);
+    db.prepare(
+      `UPDATE usage_ledger SET state = 'uncertain' WHERE attempt_id = ? AND state = 'hold'`,
+    ).run(attemptId);
+  });
+  tx();
 }
 
 /**

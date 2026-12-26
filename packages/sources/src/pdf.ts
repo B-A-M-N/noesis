@@ -23,7 +23,11 @@ export const MAX_PDF_PAGES = 200;
 export const MAX_PDF_PAGE_CHARS = 40_000;
 export const MAX_PDF_TOTAL_CHARS = 500_000;
 const PDF_TIMEOUT_MS = 10_000;
-const PDF_MAX_BYTES = 30 * 1024 * 1024;
+// The multipart plugin caps uploads at 25 MiB — a larger extractor limit is
+// dead honesty: files between the two caps can never arrive. One shared
+// ceiling everywhere (main.ts multipart, source route, extractor).
+export const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const PDF_MAX_BYTES = MAX_PDF_BYTES;
 
 export interface PdfPageExtraction {
   page: number;
@@ -57,6 +61,18 @@ function runToolBinary(cmd: string, args: string[], input: Buffer, timeoutMs: nu
     const chunks: Buffer[] = [];
     let err = "";
     let settled = false;
+    // Same memory-budget discipline as runTool (binary flavor): a page
+    // rasterization beyond the cap is killed before it OOMs Node.
+    let totalIn = 0;
+    const overLimit = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        child.kill("SIGKILL");
+        reject(new Error(`${cmd} output exceeded ${MAX_TOOL_BINARY_BYTES} byte budget`));
+      }
+    };
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
@@ -76,8 +92,15 @@ function runToolBinary(cmd: string, args: string[], input: Buffer, timeoutMs: nu
       }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", (d: Buffer) => { chunks.push(d); });
-    child.stderr.on("data", (d: Buffer) => { err += d.toString("utf8"); });
+    child.stdout.on("data", (d: Buffer) => {
+      totalIn += d.length;
+      chunks.push(d);
+      if (totalIn > MAX_TOOL_BINARY_BYTES) overLimit();
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      err += d.toString("utf8");
+      if (err.length > MAX_TOOL_STDERR_BYTES) overLimit();
+    });
     child.on("error", (e) => {
       if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(e); }
     });
@@ -112,6 +135,10 @@ async function ocrPdfPage(buf: Buffer, page: number, signal?: AbortSignal): Prom
   }
 }
 
+const MAX_TOOL_TEXT_BYTES = 4 * 1024 * 1024; // text tools never need more
+const MAX_TOOL_BINARY_BYTES = 32 * 1024 * 1024; // rasterized page PNGs
+const MAX_TOOL_STDERR_BYTES = 64 * 1024;
+
 function runTool(cmd: string, args: string[], input: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve, reject) => {
     let child;
@@ -124,6 +151,26 @@ function runTool(cmd: string, args: string[], input: Buffer, timeoutMs: number, 
     let out = "";
     let err = "";
     let settled = false;
+    // Output BUDGET: a malicious PDF or giant rasterization can pump
+    // unlimited bytes into Node memory before the timeout fires. Kill on
+    // ceiling, exactly like the wall-clock limit.
+    const onOut = (d: Buffer) => {
+      out += d.toString("utf8");
+      if (out.length > MAX_TOOL_TEXT_BYTES) overLimit();
+    };
+    const onErr = (d: Buffer) => {
+      err += d.toString("utf8");
+      if (err.length > MAX_TOOL_STDERR_BYTES) overLimit();
+    };
+    const overLimit = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        child.kill("SIGKILL");
+        reject(new Error(`${cmd} output exceeded ${MAX_TOOL_TEXT_BYTES} byte budget`));
+      }
+    };
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
@@ -140,8 +187,8 @@ function runTool(cmd: string, args: string[], input: Buffer, timeoutMs: number, 
       }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", (d: Buffer) => { out += d.toString("utf8"); });
-    child.stderr.on("data", (d: Buffer) => { err += d.toString("utf8"); });
+    child.stdout.on("data", onOut);
+    child.stderr.on("data", onErr);
     child.on("error", (e) => {
       if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(e); }
     });
@@ -159,7 +206,18 @@ function runTool(cmd: string, args: string[], input: Buffer, timeoutMs: number, 
 }
 
 export function looksLikePdf(bytes: Uint8Array, filename?: string): boolean {
-  return (bytes.length >= 5 && String(bytes.slice(0, 5)) === "%PDF-") || (!!filename && /\.pdf$/i.test(filename));
+  // Magic-byte check MUST read the BYTES: String(Uint8Array) yields
+  // "37,80,68,70,45" (comma-joined decimals), which never equals "%PDF-" —
+  // the old check was permanently false and extensionless PDFs were
+  // indexed as binary UTF-8 garbage.
+  const hasMagic =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d;   // -
+  return hasMagic || (!!filename && /\.pdf$/i.test(filename));
 }
 
 /** Extract page-aware text from PDF bytes. Bounded and cancellable. */
@@ -173,9 +231,25 @@ export async function extractPdfPages(
     return { ok: false, status: "oversized", pages: [], pageCount: 0, extractedChars: 0, issues: [`PDF exceeds ${PDF_MAX_BYTES} bytes`] };
   }
   const buf = Buffer.from(bytes);
-  // pdfinfo: page count + encryption detection. A malformed file exits nonzero.
-  const info = await runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal)
-    .catch(() => runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal));
+  // pdfinfo: page count + encryption detection. A missing binary (ENOENT),
+  // abort or timeout previously retried the SAME command and the second
+  // rejection escaped as an unhandled 500 — every failure path lands in a
+  // controlled malformed result instead.
+  let info: { code: number; out: string; err: string };
+  try {
+    info = await runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal).catch(() =>
+      runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal),
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      status: "malformed",
+      pages: [],
+      pageCount: 0,
+      extractedChars: 0,
+      issues: [`PDF extraction tool (pdfinfo) unavailable or failed: ${String(err).slice(0, 200)}`],
+    };
+  }
   if (info.code !== 0) {
     // poppler reports an encrypted document as an "Incorrect password" /
     // "document is encrypted" command-line error rather than a field.

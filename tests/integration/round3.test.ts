@@ -170,8 +170,8 @@ describe("unified backup service", () => {
     }
 
     // API backup to a fresh directory.
-    const apiBkPath = join(tmpDir, "bk-api");
-    const bk = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ path: apiBkPath }) }));
+    const apiBkPath = join(tmpDir, "data", "backups", "bk-api");
+    const bk = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ name: "bk-api" }) }));
     expect(bk.backup.ok).toBe(true);
 
     // CLI backup to a fresh directory.
@@ -208,13 +208,13 @@ describe("unified backup service", () => {
   });
 
   it("failed backup preserves the previous good backup", async () => {
-    const path = join(tmpDir, "bk-stable");
-    const bk1 = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ path }) }));
+    const path = join(tmpDir, "data", "backups", "bk-stable");
+    const bk1 = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ name: "bk-stable" }) }));
     expect(bk1.backup.ok).toBe(true);
     const manifest1 = readFileSync(join(path, "manifest.json"), "utf8");
     // A failing operation (missing blob) must not touch the published backup.
     handles.db.prepare("UPDATE source_versions SET blob_ref = 'deadbeef' WHERE id = (SELECT id FROM source_versions LIMIT 1)").run();
-    const bk2 = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ path }) }));
+    const bk2 = await json(await api("/api/v1/operator/backup", { method: "POST", body: JSON.stringify({ name: "bk-stable" }) }));
     handles.db.prepare("UPDATE source_versions SET blob_ref = (SELECT blob_ref FROM source_versions WHERE id <> 'deadbeef' AND blob_ref IS NOT NULL LIMIT 1) WHERE blob_ref = 'deadbeef'").run();
     expect(bk2.backup.ok).toBe(false);
     expect(readFileSync(join(path, "manifest.json"), "utf8")).toBe(manifest1);

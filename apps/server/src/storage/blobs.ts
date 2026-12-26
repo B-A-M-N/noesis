@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
 
@@ -11,7 +11,14 @@ export class BlobStore {
     mkdirSync(join(root, "blobs"), { recursive: true });
   }
 
+  // Every hash reaching the store must be a lowercase sha256 hex digest —
+  // join() on attacker-controlled strings is otherwise a path escape.
+  private validateHash(hash: string): void {
+    if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`Invalid blob hash: ${hash.slice(0, 12)}…`);
+  }
+
   private pathFor(hash: string): string {
+    this.validateHash(hash);
     return join(this.root, "blobs", hash.slice(0, 2), hash);
   }
 
@@ -21,9 +28,15 @@ export class BlobStore {
     const path = this.pathFor(hash);
     if (!existsSync(path)) {
       mkdirSync(join(this.root, "blobs", hash.slice(0, 2)), { recursive: true });
-      const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, bytes);
-      renameSync(tmp, path);
+      // Random temp name: PID+ms collided on concurrent same-ms writes.
+      const tmp = `${path}.tmp-${randomBytes(6).toString("hex")}`;
+      try {
+        writeFileSync(tmp, bytes);
+        renameSync(tmp, path);
+      } catch (err) {
+        rmSync(tmp, { force: true });
+        throw err;
+      }
     }
     return hash;
   }

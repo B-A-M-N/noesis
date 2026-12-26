@@ -5,6 +5,7 @@ import type { ServerContext } from "../context.js";
 import { persistSource, persistSnapshot, listScopedSources } from "../db/source-store.js";
 import { changedSourceFiles } from "../sources/diff.js";
 import { decodeAndValidateImage, MAX_IMAGE_BYTES } from "../storage/images.js";
+import { MAX_UPLOAD_BYTES } from "../upload-limits.js";
 import { extractPdfPages, looksLikePdf, type PdfExtractionResult } from "@noesis/sources";
 import { validate, badRequest, notFound, unprocessable } from "./http.js";
 
@@ -46,7 +47,7 @@ export function registerSourcesAndMcpRoutes(
     const isClaimedImage =
       Boolean(data.mimetype && data.mimetype.toLowerCase().startsWith("image/")) ||
       /\.(png|jpe?g|gif|webp|bmp|ico|avif|tiff?)$/i.test(data.filename ?? "");
-    const maxBytes = isClaimedImage ? MAX_IMAGE_BYTES : 30 * 1024 * 1024;
+    const maxBytes = isClaimedImage ? MAX_IMAGE_BYTES : MAX_UPLOAD_BYTES;
     for await (const chunk of data.file) {
       totalBytes += (chunk as Buffer).length;
       if (totalBytes > maxBytes) {
@@ -214,6 +215,11 @@ export function registerSourcesAndMcpRoutes(
     persistSnapshot(ctx.db, ctx.blobs, snapshot);
 
     const attachmentId = newId("att");
+    // blob_ref must address the RAW bytes in the content-addressed store —
+    // snapshot.contentHash is a composite (path:hash) digest that was never
+    // put() into the blob store, so every non-image attachment 404'd on
+    // content retrieval ("Attachment bytes missing").
+    const attachmentBlobRef = ctx.blobs.put(bytes);
     ctx.db
       .prepare(
         "INSERT INTO attachments (id, chat_id, project_id, owner_user_id, branch_id, message_id, filename, mime_type, byte_size, blob_ref, source_id, source_version_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)",
@@ -226,7 +232,7 @@ export function registerSourcesAndMcpRoutes(
         filename,
         data.mimetype ?? null,
         bytes.length,
-        snapshot.contentHash,
+        attachmentBlobRef,
         record.id,
         snapshot.versionId,
         new Date().toISOString(),
@@ -266,7 +272,17 @@ export function registerSourcesAndMcpRoutes(
     if (!row.blob_ref) return notFound(reply, "Attachment content unavailable");
     const bytes = ctx.blobs.get(row.blob_ref);
     if (!bytes) return notFound(reply, "Attachment bytes missing");
-    reply.header("content-type", row.mime_type ?? "application/octet-stream");
+    // Stored-XSS containment: only VERIFIED raster image types render
+    // inline. text/html, application/xhtml+xml, image/svg+xml (scriptable)
+    // and everything else are served as opaque downloads — the browser
+    // never executes attacker-supplied markup in this origin even though
+    // the bytes carry the operator's session cookie on same-origin fetch.
+    const INLINE_SAFE_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    const safeInline = row.mime_type != null && INLINE_SAFE_MIME.has(row.mime_type.toLowerCase());
+    const safeName = row.filename.replace(/[^\w. -]+/g, "_").slice(0, 120) || "attachment";
+    reply.header("content-type", safeInline ? row.mime_type! : "application/octet-stream");
+    reply.header("content-disposition", `${safeInline ? "inline" : "attachment"}; filename="${safeName}"`);
+    reply.header("content-security-policy", "default-src 'none'; sandbox");
     reply.header("cache-control", "private, max-age=3600");
     reply.header("x-content-type-options", "nosniff");
     return reply.send(Buffer.from(bytes));

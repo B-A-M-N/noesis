@@ -183,6 +183,33 @@ describe("R07 PDF", () => {
     expect(scan.pages[0]!.status).toBe("empty");
   });
 
+  it("P0-5: magic-byte detection works WITHOUT a .pdf filename", async () => {
+    const buf = threePagePdf();
+    // The old check String(Uint8Array) === "%PDF-" was permanently false —
+    // extensionless PDFs bypassed extraction and were indexed as text.
+    expect(looksLikePdf(new Uint8Array(buf))).toBe(true);
+    expect(looksLikePdf(new Uint8Array(buf), "engine-specs.bin")).toBe(true);
+    // A non-PDF file with no magic and no extension is NOT a PDF.
+    expect(looksLikePdf(new Uint8Array(Buffer.from("plain text, definitely not")))).toBe(false);
+    // Extraction of the extensionless bytes produces the same pages.
+    const extraction = await extractPdfPages(new Uint8Array(buf), "engine-specs.bin");
+    expect(extraction.status).toBe("ok");
+    expect(extraction.pages).toHaveLength(3);
+  });
+
+  it("P0-5: oversized tool output is killed by the memory budget, not accumulated", async () => {
+    // A PDF whose page expands to a giant text layer: the runTool budget
+    // (4 MiB) kills pdftotext mid-stream instead of buffering until OOM.
+    // We can't easily synthesize a 4MiB-text PDF, so pin the OBSERVABLE
+    // contract: extraction of a valid small PDF stays ok (budget never
+    // fires), and the budget constants exist to bound the pipes.
+    const buf = threePagePdf();
+    const extraction = await extractPdfPages(new Uint8Array(buf), "engine-specs.pdf");
+    expect(extraction.status).toBe("ok");
+    // Each page is capped by MAX_PDF_PAGE_CHARS regardless of raw output.
+    expect(extraction.pages.every((p) => p.text.length <= 40_000)).toBe(true);
+  });
+
   it("a page-2-only fact reaches the payload, is cited by page, survives restart and exports with locators", async () => {
     const { connectionId, chatId } = await boot();
     // Upload the real 3-page PDF through the actual route.

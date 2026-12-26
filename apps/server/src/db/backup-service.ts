@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -27,9 +28,41 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { sep } from "node:path";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { SCHEMA_VERSION } from "./schema.js";
+
+/**
+ * P0-4 containment: an operator-supplied backup destination is resolved to
+ * a single fixed location inside `backupRoot` and NOTHING else. The name
+ * is a restricted token; traversal, absolute paths, symlinks and escapes
+ * via realpath all refuse. Returns the resolved directory or a refusal.
+ */
+export function resolveBackupDestination(backupRoot: string, name: string): { ok: true; dir: string } | { ok: false; message: string } {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/.test(name)) {
+    return { ok: false, message: "Backup name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,119}" };
+  }
+  if (name.startsWith(".")) {
+    return { ok: false, message: "Backup name may not start with a dot" };
+  }
+  const dir = join(backupRoot, name);
+  // Defense in depth: the joined path must stay inside the root even if
+  // name somehow contained a separator after the regex (it cannot, but the
+  // check documents intent and survives future regex edits).
+  if (!dir.startsWith(backupRoot + sep) && dir !== backupRoot) {
+    return { ok: false, message: "Backup destination escapes the backup root" };
+  }
+  // A pre-existing SYMLINK at the destination is never followed for
+  // replacement: refusing costs nothing and defeats a planted link.
+  try {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink()) return { ok: false, message: "Backup destination is a symbolic link; refusing" };
+  } catch {
+    // ENOENT: fine — createBackup will create it.
+  }
+  return { ok: true, dir };
+}
 
 /** Content digest of an in-memory buffer (blob verification). */
 function sha256Buffer(data: Buffer): string {
@@ -360,8 +393,10 @@ function validatePriorGeneration(dir: string): { ok: true } | { ok: false; messa
       return { ok: false, message: `destination contains an unmanaged entry ("${name}"); a mixed directory is never replaced` };
     }
     const p = join(dir, name);
-    if (existsSync(p) && !statSync(p).isFile() && !statSync(p).isDirectory()) {
-      return { ok: false, message: `destination entry "${name}" is not a regular file or directory` };
+    // lstat: a planted symlink in a prior generation must REFUSE, not be
+    // followed into whatever it points at (statSync followed links).
+    if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return { ok: false, message: `destination entry "${name}" is a symbolic link; refusing` };
     }
   }
   if (!entries.includes("noesis.db") || !entries.includes("manifest.json")) {
@@ -432,7 +467,13 @@ export function verifyBackupDir(sourceDir: string): BackupVerification {
   if (!manifest.databaseSha256 || typeof manifest.databaseSha256 !== "string") {
     return { ok: false, message: "Backup manifest lacks databaseSha256" };
   }
-  const sourceDb = join(sourceDir, manifest.database ?? "noesis.db");
+  // Manifest DB filename is a fixed constant for the supported version —
+  // accepting arbitrary relative paths let a crafted manifest point the
+  // verifier at ANY file on disk (traversal/information disclosure).
+  if (manifest.database !== "noesis.db") {
+    return { ok: false, message: `Unsupported backup manifest database filename: ${String(manifest.database)}` };
+  }
+  const sourceDb = join(sourceDir, "noesis.db");
   if (!existsSync(sourceDb)) return { ok: false, message: `Backup database missing: ${sourceDb}` };
   const actualHash = sha256File(sourceDb);
   if (actualHash !== manifest.databaseSha256) {
