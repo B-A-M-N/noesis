@@ -27,6 +27,12 @@ export function mapEffortToWire(
 
   if (capability.kind === "enum") {
     const levels = capability.levels;
+    // "off" maps to the wire value "none" — parity with
+    // packages/runtime/src/wire.ts (the two mappers previously disagreed,
+    // so the same request produced different wire params per adapter).
+    if (requested === "off") {
+      return { wire: { field: "reasoning.effort", value: "none" }, incompatible: null };
+    }
     if (requested === "auto") {
       // Auto resolves elsewhere; no wire commitment here.
       return { wire: null, incompatible: null };
@@ -66,8 +72,11 @@ export function effortCapabilitiesFor(capability: ReasoningCapability): {
 } {
   switch (capability.kind) {
     case "enum":
+      // "off" is only selectable when the model actually declares it — the
+      // unconditional append exposed an option that immediately failed as
+      // incompatible on models whose levels omit it.
       return {
-        selectable: ["auto", ...capability.levels.filter((l) => l !== "off"), "off"],
+        selectable: ["auto", ...capability.levels.filter((l) => l !== "off"), ...capability.levels.includes("off" as Effort) ? (["off"] as EffortRequest[]) : []],
         fixedModel: false,
         native: true,
       };

@@ -25,16 +25,29 @@ function toInputItems(messages: PortableMessage[]): ResponsesInputItem[] {
       items.push({ type: "message", role: "system", content: m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("\n") });
       continue;
     }
+    // Consecutive text/image parts of ONE message form ONE wire message
+    // with [input_text, input_image] content — splitting them into separate
+    // items reordered alternation and broke providers that require content
+    // parts of a message to share an item.
+    const contentParts: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
+    let sawText = 0;
     for (const part of m.parts) {
       if (part.kind === "text") {
-        items.push({ type: "message", role: m.role, content: part.text });
+        sawText += 1;
+        contentParts.push({ type: "input_text", text: part.text });
+      } else if (part.kind === "image") {
+        contentParts.push({ type: "input_image", image_url: `data:${part.mediaType};base64,${part.data}` });
       } else if (part.kind === "tool_call") {
         items.push({ type: "function_call", call_id: part.id, name: part.name, arguments: JSON.stringify(part.arguments) });
       } else if (part.kind === "tool_result") {
         items.push({ type: "function_call_output", call_id: part.callId, output: part.content });
-      } else if (part.kind === "image") {
-        items.push({ type: "message", role: m.role, content: [{ type: "input_image", image_url: `data:${part.mediaType};base64,${part.data}` }] });
       }
+    }
+    if (contentParts.length > 0) {
+      const content = sawText === 1 && contentParts.length === 1 && contentParts[0]!.type === "input_text"
+        ? contentParts[0]!.text // single text part keeps the plain-string shape
+        : contentParts;
+      items.push({ type: "message", role: m.role, content });
     }
   }
   return items;
@@ -48,8 +61,12 @@ function buildBody(request: DispatchRequest, baseUrl: string): Record<string, un
     max_output_tokens: request.maxOutputTokens,
   };
   // Avoid adding optional fields to unverified Responses-compatible gateways.
+  // openai.com joins longcat: the official Responses endpoint accepts the
+  // cache hint, and omitting it there defeats prompt-cache routing for
+  // repeated turns.
   const endpoint = baseUrl.replace(/\/+$/, "");
-  if (request.promptCacheKey && endpoint === "https://api.longcat.chat/openai/v1") {
+  const host = new URL(baseUrl).hostname;
+  if (request.promptCacheKey && (endpoint === "https://api.longcat.chat/openai/v1" || /(^|\.)openai\.com$/.test(host))) {
     body["prompt_cache_key"] = request.promptCacheKey;
   }
   if (request.tools.length > 0) {
@@ -161,7 +178,9 @@ export class ResponsesAdapter extends BaseAdapter {
               result = await reader.read();
             } catch (err) {
               if (signal.aborted) break;
-              yield { kind: "finish", reason: "unknown" };
+              // No synthetic finish before the throw: a terminal event on a
+              // FAILED stream made callers treat the error as a completed
+              // (empty) turn and swallow the ProviderError.
               throw {
                 code: "connection_failed",
                 message: `Stream read failed: ${truncateForLog(String(err))}`,
@@ -594,6 +613,19 @@ export class ToolCallAccumulator {
     const entry = this.items.get(key);
     if (!entry) return { ok: true, duplicate: false };
     if (entry.callId == null) entry.callId = callId || null;
+    // Identity conflict is checked UNCONDITIONALLY — the old gate inside
+    // `completeArgs != null` let `output_item.done` with a contradictory
+    // call id and OMITTED arguments execute the originally-bound call.
+    if (entry.callId != null && callId && entry.callId !== callId) {
+      const conflict: ToolCallRejection = {
+        kind: "identity_conflict",
+        itemId: itemId || "(no id)",
+        beganCallId: entry.callId,
+        completedCallId: callId,
+      };
+      this.rejectItem(itemId, key, conflict, outputIndex);
+      return { ok: false, rejection: conflict };
+    }
     if (completeArgs != null) {
       // A prior `function_call_arguments.done` snapshot counts as a claimed
       // complete value: against it only strict equivalence is acceptable
@@ -720,11 +752,34 @@ function isPrefixOf(fragment: string, final: string): boolean {
     return false;
   }
   if (final.startsWith(fragment)) return true;
-  // Incomplete JSON can exceed the literal prefix only when the final value
-  // would complete it; a simple cheap structural guard: strip a trailing
-  // partial token and compare the remainder. Conservative: anything else is
-  // treated as a conflict.
-  return false;
+  // Gateways routinely reformat the final JSON (streamed fragments carry
+  // `{"a": 1, ` with spaces; the final body is compact `{"a":1,...}`).
+  // Strip INSIGNIFICANT whitespace outside string literals from both sides
+  // and compare again before declaring a conflict.
+  return stripJsonWhitespace(final).startsWith(stripJsonWhitespace(fragment));
+}
+
+/** Remove whitespace outside quoted strings (respecting \" and \\ escapes). */
+function stripJsonWhitespace(s: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (const ch of s) {
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (inString && ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') inString = !inString;
+    if (!inString && (ch === " " || ch === "\t" || ch === "\n" || ch === "\r")) continue;
+    out += ch;
+  }
+  return out;
 }
 
 function emptyIterable(): AsyncIterable<StreamChunk> {
@@ -742,8 +797,17 @@ function mapFinishReason(root: Record<string, unknown>): "stop" | "length" | "to
   if (status === "incomplete") {
     const r = incomplete?.["reason"];
     if (r === "max_output_tokens") return "length";
+    if (r === "content_filter") return "content_filter";
     return "unknown";
   }
-  if (status === "failed") return "content_filter";
+  // An ordinary provider failure is NOT a content filter: mapping it so
+  // surfaced the refusal copy to users on plain server errors.
+  if (status === "failed") return "unknown";
+  // A completed response that emitted function_call items finished with
+  // tool calls, not a plain stop.
+  const output = resp["output"];
+  if (Array.isArray(output) && output.some((i) => (i as Record<string, unknown> | undefined)?.["type"] === "function_call")) {
+    return "tool_calls";
+  }
   return "stop";
 }
