@@ -4,3 +4,4 @@ export * from "./records.js";
 export * from "./api.js";
 export * from "./events.js";
 export * from "./provider.js";
+export * from "./aviarchy.js";

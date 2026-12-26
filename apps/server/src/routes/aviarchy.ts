@@ -13,6 +13,12 @@ import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { WorkScope } from "@noesis/contracts";
+import {
+  AviarchyCreateBindingRequest as CreateBinding,
+  AviarchyProjectRefV4 as ProjectRefV4,
+  AviarchyReconciliationRequest as ReconciliationRequest,
+  AviarchyRunSubmissionRequest as RunSubmissionRequest,
+} from "@noesis/contracts";
 
 function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
@@ -34,20 +40,6 @@ const CreatePrincipal = z.object({
   expiresAt: z.string().datetime().nullable().optional(),
 }).strict();
 
-const ProjectRefV4 = z.string().uuid().refine((value) => value[14] === "4", "aviarchyProjectRef must be UUID v4");
-const CreateBinding = z.object({
-  aviarchyProjectRef: ProjectRefV4,
-  actorRef: z.string().trim().min(1).max(200).nullable().optional(),
-}).strict();
-
-const ReconciliationRequest = z.object({
-  bindingId: z.string().min(1).max(200),
-  executionId: z.string().min(1).max(200).regex(/^[^:]+$/),
-  investigationId: z.string().min(1).max(200).regex(/^[^:]+$/),
-  sequence: z.number().int().positive(),
-  payload: z.record(z.string(), z.unknown()),
-  supersedesReceiptId: z.string().min(1).max(200).optional(),
-}).strict();
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
@@ -115,16 +107,6 @@ function receiptView(row: ReceiptRow): Record<string, unknown> {
  * and a stale connection revision — the same frozen-input discipline the
  * user-facing acceptance path enforces. The run is durable and claimed by
  * the same worker; authority never exceeds the binding. */
-const RunSubmissionRequest = z.object({
-  bindingId: z.string().min(1).max(200),
-  chatId: z.string().min(1).max(200).optional(),
-  objective: z.string().min(1).max(100_000),
-  workScope: z.enum(["investigate", "review", "write"]),
-  detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).default("adaptive"),
-  modelRefId: z.string().min(1).max(200),
-  sourceScopeIds: z.array(z.string().min(1).max(200)).max(50).default([]),
-  idempotencyKey: z.string().min(8).max(200),
-}).strict();
 
 export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources">): void {
   const db = ctx.db;
