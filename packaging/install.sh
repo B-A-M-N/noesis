@@ -18,36 +18,60 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Resolving Node runtime"
-# The systemd unit needs an ABSOLUTE node path: /usr/bin/env node fails on
-# nvm hosts where node only exists in an interactive user's PATH.
-NODE_BIN="$(command -v node)"
+echo "==> Resolving Node runtime and package manager"
+# Elevation sanitizes PATH: an interactive user's nvm/corepack shims are
+# usually GONE under sudo. Resolve both executables explicitly and use the
+# SAME node for build and service — /usr/bin/env node fails on nvm hosts.
+NODE_BIN="$(command -v node || true)"
+PNPM_BIN="$(command -v pnpm || true)"
 if [[ -z "$NODE_BIN" ]]; then
-  echo "node not found on PATH; install Node 22+ first" >&2
+  # Try the invoking user's known locations before failing (SUDO_USER keeps
+  # the caller's identity through sudo).
+  for cand in \
+    "/home/${SUDO_USER:-}/.nvm/versions/node"/*/bin/node \
+    "/usr/local/bin/node" "/usr/bin/node"; do
+    for n in $cand; do [[ -x "$n" ]] && NODE_BIN="$n" && break 2; done
+  done
+fi
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  echo "node not found (PATH + nvm + /usr/local); install Node 22+ first" >&2
   exit 1
 fi
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+NODE_DIR="$(dirname "$NODE_BIN")"
+if [[ -z "$PNPM_BIN" || ! -x "$PNPM_BIN" ]]; then
+  for cand in "/home/${SUDO_USER:-}/.nvm/versions/node"/*/bin/pnpm "/home/${SUDO_USER:-}/.local/bin/pnpm" "$NODE_DIR/pnpm" "$NODE_DIR/corepack"; do
+    for p in $cand; do [[ -x "$p" ]] && PNPM_BIN="$p" && break 2; done
+  done
+fi
+if [[ -z "$PNPM_BIN" || ! -x "$PNPM_BIN" ]]; then
+  echo "pnpm not found (PATH, corepack, nvm); install pnpm first" >&2
+  exit 1
+fi
+NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
 if [[ "$NODE_MAJOR" -lt 22 ]]; then
-  echo "Node 22+ required (found $(node -v))" >&2
+  echo "Node 22+ required (found $("$NODE_BIN" -v))" >&2
   exit 1
 fi
+echo "    node: $NODE_BIN  ·  package manager: $PNPM_BIN"
 
 echo "==> Building production artifacts in a STAGING copy (never as root inside the operator's checkout)"
 STAGING="$(mktemp -d /tmp/noesis-build.XXXXXX)"
+# A failed build must not abandon the staging tree: clean up on any exit.
+cleanup_staging() { rm -rf "$STAGING"; }
+trap cleanup_staging EXIT
 rsync -a --exclude node_modules --exclude .git --exclude data \
   --exclude .noesis --exclude .verify-daily --exclude .verify-refactor \
   --exclude '*.log' --exclude test-results --exclude playwright-report \
   "$SRC"/ "$STAGING"/
 cd "$STAGING"
-pnpm install --frozen-lockfile
-pnpm build
+"$PNPM_BIN" install --frozen-lockfile
+"$PNPM_BIN" build
 
 echo "==> Installing to $OPT"
 mkdir -p "$OPT"
 rsync -a --delete "$STAGING"/ "$OPT"/
-rm -rf "$STAGING"
-cd "$OPT"
-pnpm install --frozen-lockfile --prod
+cd "$OPT" # staging trap on EXIT removes the tree now that artifacts are installed
+"$PNPM_BIN" install --frozen-lockfile --prod
 
 echo "==> Creating system user and data dir"
 id -u noesis &>/dev/null || useradd --system --home "$VAR" --shell /usr/sbin/nologin noesis

@@ -136,6 +136,43 @@ describe("B: branch, fork, regenerate, continue", () => {
     expect(forkAfter.status).toBe(200);
   });
 
+  it("idempotency: identical fork/branch replays; different payload conflicts (409)", async () => {
+    const { chatId } = await setupChatWithTurns();
+    const detail = await json(await api(`/api/v1/chats/${chatId}`));
+    const firstAssistant = detail.messages.find((m: { id: string; role: string }) => m.role === "assistant");
+    const forkBody = { fromMessageId: firstAssistant.id, idempotencyKey: "addb-fork-idem", mode: "fork", title: "Idem fork" };
+    const first = await api(`/api/v1/chats/${chatId}/branches`, { method: "POST", body: JSON.stringify(forkBody) });
+    expect(first.status).toBe(201);
+    // Identical replay: same payload, same key — original response returned.
+    const replay = await api(`/api/v1/chats/${chatId}/branches`, { method: "POST", body: JSON.stringify(forkBody) });
+    expect(replay.status).toBe(201);
+    const firstJson = await json(first);
+    expect(await json(replay)).toEqual(firstJson);
+    // Different payload on the same key (fork mode): a 409 envelope, NOT a
+    // 500 — the tagged-result path must translate the mismatch.
+    const conflicted = await api(`/api/v1/chats/${chatId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({ ...forkBody, title: "Different title" }),
+    });
+    expect(conflicted.status).toBe(409);
+    // Exactly one fork chat was created by key "addb-fork-idem".
+    const forkChats = await json(await api(`/api/v1/chats/${firstJson.chatId}`));
+    expect(forkChats.chat.id).toBe(firstJson.chatId);
+    // Ordinary branch mode: same key + different fromMessage is a 409.
+    const secondUser = detail.messages.find((m: { id: string; role: string }) => m.role === "user");
+    const branchBody = { fromMessageId: firstAssistant.id, idempotencyKey: "addb-branch-idem", mode: "branch" };
+    const branchFirst = await api(`/api/v1/chats/${chatId}/branches`, { method: "POST", body: JSON.stringify(branchBody) });
+    expect(branchFirst.status).toBe(201);
+    const branchReplay = await api(`/api/v1/chats/${chatId}/branches`, { method: "POST", body: JSON.stringify(branchBody) });
+    expect(branchReplay.status).toBe(201);
+    expect(await json(branchReplay)).toEqual(await json(branchFirst));
+    const branchConflict = await api(`/api/v1/chats/${chatId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({ ...branchBody, fromMessageId: secondUser.id }),
+    });
+    expect(branchConflict.status).toBe(409);
+  });
+
   it("regenerate creates a sibling assistant run from the same user turn", async () => {
     const { chatId } = await setupChatWithTurns();
     const detail = await json(await api(`/api/v1/chats/${chatId}`));

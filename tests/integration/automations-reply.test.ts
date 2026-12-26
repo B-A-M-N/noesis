@@ -148,4 +148,25 @@ describe("scheduled occurrence produces a complete transcript turn", () => {
       await worker.stopAndDrain();
     }
   });
+
+  it("rejects a cost cap without a currency and accepts the paired form", async () => {
+    const models = handles.db.prepare("SELECT id FROM models WHERE model_id = 'fixture' LIMIT 1").get() as { id: string };
+    const base = { name: "cap-currency", cron: "0 9 * * *", timezone: "UTC", frozenInput: { text: "t", modelRefId: models.id, workScope: "chat" } };
+    // Amount without currency: the schedule could never dispatch (dispatch
+    // refuses to aggregate unlike values) — refuse at creation instead.
+    const missing = await api("/automations", { ...base, maxCostAmount: 500 });
+    expect(missing.status).toBe(400);
+    const missing2 = await api("/automations", { ...base, maxCostCurrency: "USD" });
+    expect(missing2.status).toBe(400);
+    const ok = await api("/automations", { ...base, maxCostAmount: 500, maxCostCurrency: "USD" });
+    expect(ok.status).toBe(201);
+    const schedule = (await json(ok)).schedule as Record<string, unknown>;
+    expect(schedule.maxCostAmount).toBe(500);
+    expect(schedule.maxCostCurrency).toBe("USD");
+    // Clearing both together is allowed; clearing one is not.
+    const cleared = await api(`/automations/${String(schedule.id)}`, { maxCostAmount: null, maxCostCurrency: null }, "PATCH");
+    expect(cleared.status).toBe(200);
+    const half = await api(`/automations/${String(schedule.id)}`, { maxCostAmount: 10 }, "PATCH");
+    expect(half.status).toBe(400);
+  });
 });

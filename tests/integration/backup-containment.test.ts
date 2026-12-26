@@ -46,6 +46,27 @@ describe("P0-4 backup containment", () => {
     }
   });
 
+  it("a symlinked BACKUP ROOT refuses backup creation without touching the outside target", () => {
+    const outside = mkdtempSync(join(tmpdir(), "noesis-bk-out-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "noesis-bk-root-"));
+    const sentinel = join(outside, "sentinel.txt");
+    writeFileSync(sentinel, "do-not-touch");
+    try {
+      // dataDir/backups is a link to a directory OUTSIDE the intended tree.
+      const backupsRoot = join(dataDir, "backups");
+      symlinkSync(outside, backupsRoot);
+      const resolved = resolveBackupDestination(backupsRoot, "daily-escape");
+      expect(resolved.ok).toBe(false);
+      if (!resolved.ok) expect(resolved.message).toContain("symbolic link");
+      // The outside target is untouched.
+      expect(readFileSync(sentinel, "utf8")).toBe("do-not-touch");
+      expect(existsSync(join(outside, "daily-escape"))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("a symlink inside a prior generation refuses replacement and a failed publish preserves the prior backup", async () => {
     const root = mkdtempSync(join(tmpdir(), "noesis-bk2-"));
     const dataDir = join(root, "data");

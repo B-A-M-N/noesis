@@ -127,7 +127,11 @@ export function importZip(bytes: Uint8Array): SnapshotResult {
           issues.push({ path: name, reason: "file limit reached; archive not fully imported" });
           return false;
         }
-        if (name.endsWith("/") || name.endsWith("\\") || file.originalSize === 0) return false;
+        // Directory entries are skipped; zero-byte REGULAR files are kept —
+        // empty files are legitimate repository content (.gitkeep, empty
+        // module stubs). They count toward the file limit but add zero
+        // expanded bytes.
+        if (name.endsWith("/") || name.endsWith("\\")) return false;
         projectedBytes += file.originalSize;
         fileCount += 1;
         return true;

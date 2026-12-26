@@ -13,7 +13,7 @@ import {
   markOccurrenceFinished,
   staleClaims,
 } from "../../apps/server/src/automations/scheduler.js";
-import { nextOccurrence, parseCron, validateSchedule } from "../../apps/server/src/automations/cron.js";
+import { nextOccurrence, occurrencesBetween, parseCron, validateSchedule } from "../../apps/server/src/automations/cron.js";
 
 /**
  * Automations subsystem regressions: persistence, atomic claiming, DST-safe
@@ -232,6 +232,107 @@ describe("automations scheduler", () => {
     expect(claims.length).toBe(4);
     const job = getSchedule(store, jobId)!;
     expect(new Date(job.next_run_at!).getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it("missed-occurrence accounting is honest across truncation", () => {
+    const store = freshStore();
+    const now = new Date("2027-03-01T12:00:00.000Z");
+    // 100 hours of downtime → 100 hourly occurrences due. Enumeration caps
+    // at 64 (64 enumerated, 4 claimed), so the summary must record a LOWER
+    // BOUND ("at least 60 ... truncated"), never present 60 as the exact
+    // count of the 96 unclaimed occurrences.
+    const created = createSchedule(store, { userId: "u1", name: "honest-missed", cron: "0 * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!created.ok) throw new Error("create failed");
+    const jobId = (created as { job: { id: string } }).job.id;
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+      .run(new Date(now.getTime() - 100 * 3_600_000).toISOString(), jobId);
+    tickScheduler(store, now);
+    const summaries = store.db
+      .prepare("SELECT error FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'missed'")
+      .all(jobId) as Array<{ error: string }>;
+    expect(summaries.length).toBe(1);
+    expect(summaries[0]!.error).toContain("at least 60");
+    expect(summaries[0]!.error).toContain("truncated");
+    // Explicit: a truncated summary is NOT an exact count.
+    expect(summaries[0]!.error).not.toBe("catch-up bound: 60 occurrence(s) skipped");
+
+    // Sub-bound downtime (all occurrences enumerated, no truncation): the
+    // summary is exact and carries no truncation qualifier. Window count is
+    // derived from the enumerator itself, not hardcoded — the inclusive
+    // (windowStart, now] bound depends on where next_run_at lands.
+    const exact = createSchedule(store, { userId: "u1", name: "exact-missed", cron: "0 * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!exact.ok) throw new Error("create failed");
+    const exactId = (exact as { job: { id: string } }).job.id;
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+      .run(new Date(now.getTime() - 10 * 3_600_000).toISOString(), exactId);
+    tickScheduler(store, now);
+    const exactScan = occurrencesBetween("0 * * * *", "UTC", new Date(now.getTime() - 10 * 3_600_000 - 1), now);
+    const expectedMissed = exactScan.occurrences.length - 4;
+    const exactRows = store.db
+      .prepare("SELECT error FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'missed'")
+      .all(exactId) as Array<{ error: string }>;
+    expect(exactRows.length).toBe(1);
+    expect(exactRows[0]!.error).toBe(`catch-up bound: ${expectedMissed} occurrence(s) skipped`);
+    expect(exactScan.truncated).toBe(false);
+
+    // Minutely schedule over the enumeration cap: also truncated + honest.
+    const minutely = createSchedule(store, { userId: "u1", name: "minutely-missed", cron: "* * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!minutely.ok) throw new Error("create failed");
+    const minutelyId = (minutely as { job: { id: string } }).job.id;
+    store.db
+      .prepare("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = ?")
+      .run(new Date(now.getTime() - 200 * 60_000).toISOString(), minutelyId);
+    tickScheduler(store, now);
+    const minutelyRows = store.db
+      .prepare("SELECT error FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'missed'")
+      .all(minutelyId) as Array<{ error: string }>;
+    expect(minutelyRows.length).toBe(1);
+    expect(minutelyRows[0]!.error).toContain("at least 60");
+  });
+
+  it("claimOccurrence: a non-unique database failure does NOT advance next_run_at; a genuine duplicate stays idempotent", () => {
+    const store = freshStore();
+    const now = new Date("2027-03-01T12:00:00.000Z");
+    const created = createSchedule(store, { userId: "u1", name: "dbfail", cron: "0 * * * *", timezone: "UTC", frozenInput: { text: "x" }, overlapPolicy: "allow" });
+    if (!created.ok) throw new Error("create failed");
+    const jobId = (created as { job: { id: string } }).job.id;
+    const before = getSchedule(store, jobId)!.next_run_at;
+    // Simulate a mid-transaction database failure (disk I/O shaped): the
+    // scheduler must abort the schedule's tick instead of treating the
+    // failure as an already-claimed occurrence.
+    const failingDb = new Proxy(store.db, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("INSERT INTO scheduled_job_runs") && sql.includes("'claimed'")) {
+              const e = new Error("disk I/O error") as Error & { code: string };
+              e.code = "SQLITE_IOERR";
+              throw e;
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = target[prop as keyof typeof target];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as unknown as Database.Database;
+    // The per-schedule transaction rolls back and the failure is contained
+    // (logged, not swallowed as "already claimed"): the schedule's pointer
+    // is untouched, so the next tick retries the window — and a sibling
+    // schedule in the same tick still fires.
+    tickScheduler({ db: failingDb }, now);
+    expect(getSchedule(store, jobId)!.next_run_at).toBe(before);
+    // A genuine duplicate stays idempotent: the retry claims the window
+    // forward without throwing and never duplicates a (schedule_id,
+    // scheduled_for) row — each claimed occurrence is distinct.
+    const ok = tickScheduler(store, now);
+    expect(ok.length).toBeGreaterThan(0);
+    const distinct = store.db
+      .prepare("SELECT COUNT(DISTINCT scheduled_for) AS n, COUNT(*) AS total FROM scheduled_job_runs WHERE schedule_id = ? AND state = 'claimed'")
+      .get(jobId) as { n: number; total: number };
+    expect(distinct.n).toBe(distinct.total);
   });
 
   it("a corrupted schedule does not starve later schedules in the same tick", () => {

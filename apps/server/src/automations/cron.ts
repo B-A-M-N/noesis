@@ -217,8 +217,14 @@ export function nextOccurrence(expr: string, timezone: string, after: Date): Dat
   return null;
 }
 
-/** All occurrences in (after, until], capped at `max`. */
-export function occurrencesBetween(expr: string, timezone: string, after: Date, until: Date, max = 64): Date[] {
+/** All occurrences in (after, until], capped at `max`. `truncated` reports
+ * whether the cap (or the scan cap) stopped enumeration BEFORE the window
+ * was exhausted — a caller may not treat a truncated list as complete. */
+export interface OccurrenceScan {
+  occurrences: Date[];
+  truncated: boolean;
+}
+export function occurrencesBetween(expr: string, timezone: string, after: Date, until: Date, max = 64): OccurrenceScan {
   const fields = parseCron(expr);
   const fmt = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
@@ -238,7 +244,11 @@ export function occurrencesBetween(expr: string, timezone: string, after: Date, 
     cursor += 60_000;
     i++;
   }
-  return out;
+  // Truncated when the loop stopped for a bound OTHER than window
+  // exhaustion: either the occurrence cap was hit while instants remained
+  // in the window, or the minute-scan cap cut the walk short.
+  const windowExhausted = cursor > until.getTime();
+  return { occurrences: out, truncated: !windowExhausted };
 }
 
 /** Validate cron + timezone at schedule creation: unknown IANA zones throw

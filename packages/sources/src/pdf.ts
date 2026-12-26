@@ -237,9 +237,10 @@ export async function extractPdfPages(
   // controlled malformed result instead.
   let info: { code: number; out: string; err: string };
   try {
-    info = await runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal).catch(() =>
-      runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal),
-    );
+    // No retry: a missing binary, abort, or timeout will not behave
+    // differently one identical invocation later — retrying only doubled
+    // the latency of an unavoidable failure.
+    info = await runTool("pdfinfo", ["-"], buf, PDF_TIMEOUT_MS, opts.signal);
   } catch (err) {
     return {
       ok: false,
@@ -271,6 +272,7 @@ export async function extractPdfPages(
   const pages: PdfPageExtraction[] = [];
   let extractedChars = 0;
   let truncatedByLimit = false;
+  let ocrReported = false;
   for (let p = 1; p <= pageCount; p++) {
     if (p > maxPages) {
       truncatedByLimit = true;
@@ -325,6 +327,14 @@ export async function extractPdfPages(
         continue;
       }
       pages.push({ page: p, status: "empty", text: "", locator: `${sourceTitle}#page=${p}` });
+      // OCR is optional — but "empty" with NO explanation reads as a broken
+      // PDF. Name the capability gap once so native installs without
+      // tesseract (Docker has it) know the page is scanned text the host
+      // cannot read.
+      if (!ocrReported) {
+        issues.push("scanned page(s) found but OCR is unavailable on this host (install tesseract-ocr); those pages stay empty");
+        ocrReported = true;
+      }
       continue;
     }
     pages.push({ page: p, status: "ok", text, locator: `${sourceTitle}#page=${p}` });

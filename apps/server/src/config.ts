@@ -10,6 +10,7 @@ export interface ServerConfig {
   webRoot: string | null;
   logLevel: string;
   trustProxy: boolean;
+  allowRemoteServicePrincipals: boolean;
 }
 
 /**
@@ -81,12 +82,13 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const webRoot = overrides.webRoot ?? env["NOESIS_WEB_ROOT"] ?? null;
   const logLevel = overrides.logLevel ?? env["NOESIS_LOG_LEVEL"] ?? "info";
   const trustProxy = overrides.trustProxy ?? env["NOESIS_TRUST_PROXY"] === "1";
+  const allowRemoteServicePrincipals = overrides.allowRemoteServicePrincipals ?? env["NOESIS_ALLOW_REMOTE_SERVICE_PRINCIPALS"] === "1";
 
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`NOESIS_PORT must be an integer 0-65535 (0 = random), got ${env["NOESIS_PORT"]}`);
   }
 
-  return { dataDir, host, port, masterKeyPath, webRoot, logLevel, trustProxy };
+  return { dataDir, host, port, masterKeyPath, webRoot, logLevel, trustProxy, allowRemoteServicePrincipals };
 }
 
 /**

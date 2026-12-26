@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { resolvePatToken } from "./auth/api-tokens.js";
+import { resolveServicePrincipal, type AuthenticatedServicePrincipal } from "./auth/service-principals.js";
 import { Repository } from "./db/repository.js";
 import { resolveSession, getSessionToken } from "./auth/sessions.js";
 import type { ServerContext } from "./context.js";
@@ -19,6 +20,7 @@ import { registerDecisionRoutes } from "./routes/decisions.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
 import { registerImageRoutes } from "./routes/images.js";
 import { registerOpenApiRoute } from "./routes/openapi.js";
+import { registerAviarchyRoutes } from "./routes/aviarchy.js";
 export { toMessageDTO, type RawMessageRow } from "./routes/message-dto.js";
 
 function currentUser(request: FastifyRequest): string {
@@ -39,8 +41,13 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
     const url = request.url.split("?")[0] ?? "";
     const method = request.method.toUpperCase();
     const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
-    const hasPat = typeof request.headers["authorization"] === "string" && (request.headers["authorization"] as string).startsWith("Bearer npat_");
-    if (isMutating && !hasPat) {
+    const authHeader = request.headers["authorization"];
+    const hasPat = typeof authHeader === "string" && authHeader.startsWith("Bearer npat_");
+    const hasServicePrincipal = typeof authHeader === "string" && authHeader.startsWith("Bearer nsp_");
+    if (hasServicePrincipal && !url.startsWith("/api/v1/integrations/aviarchy/")) {
+      return forbidden(reply, "Service principals may only access the Aviarchy integration API");
+    }
+    if (isMutating && !hasPat && !hasServicePrincipal) {
       const secFetchSite = request.headers["sec-fetch-site"];
       if (secFetchSite === "cross-site") {
         return forbidden(reply, "Cross-site state-changing request rejected");
@@ -74,11 +81,22 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       url === "/api/v1/session" ||
       url === "/api/v1/openapi.json"
     ) return;
+    if (hasServicePrincipal) {
+      const principal = resolveServicePrincipal(
+        ctx.db,
+        (authHeader as string).slice("Bearer ".length),
+        request.raw.socket.remoteAddress,
+        ctx.allowRemoteServicePrincipals,
+      );
+      if (!principal) return unauthorized(reply, "Invalid, expired, revoked, or non-loopback service principal");
+      (request as FastifyRequest & { servicePrincipal: AuthenticatedServicePrincipal }).servicePrincipal = principal;
+      return;
+    }
+    if (url.startsWith("/api/v1/integrations/aviarchy/")) {
+      return unauthorized(reply, "A service-principal bearer token is required");
+    }
     // Bearer PAT (personal access token): headless scripts and external
-    // orchestrators authenticate with `Authorization: Bearer npat_…`
-    // instead of a browser session cookie. Tokens are stored hashed; the
-    // prefix identifies them without a DB hit.
-    const authHeader = request.headers["authorization"];
+    // orchestrators authenticate with npat credentials, never machine identity.
     if (typeof authHeader === "string" && authHeader.startsWith("Bearer npat_")) {
       const userId = resolvePatToken(ctx.db, authHeader.slice("Bearer ".length));
       if (!userId) return unauthorized(reply, "Invalid or expired API token");
@@ -110,4 +128,5 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerDecisionRoutes(app, ctx, currentUser);
   registerProjectAndMemoryRoutes(app, ctx, repo);
   registerImageRoutes(app, ctx, repo, currentUser);
+  registerAviarchyRoutes(app, ctx);
 }

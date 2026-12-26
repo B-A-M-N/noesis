@@ -46,6 +46,17 @@ export function resolveBackupDestination(backupRoot: string, name: string): { ok
   if (name.startsWith(".")) {
     return { ok: false, message: "Backup name may not start with a dot" };
   }
+  // The ROOT itself must be a real directory, not a symlink: a planted
+  // link at dataDir/backups would redirect every destination outside the
+  // intended tree while the lexical startsWith check still "passes".
+  try {
+    const rootSt = lstatSync(backupRoot);
+    if (rootSt.isSymbolicLink()) return { ok: false, message: "Backup root is a symbolic link; refusing" };
+    if (!rootSt.isDirectory()) return { ok: false, message: "Backup root is not a directory" };
+  } catch {
+    // ENOENT: the root does not exist yet — createBackup's mkdir creates
+    // it. No symlink can exist on a nonexistent path.
+  }
   const dir = join(backupRoot, name);
   // Defense in depth: the joined path must stay inside the root even if
   // name somehow contained a separator after the regex (it cannot, but the

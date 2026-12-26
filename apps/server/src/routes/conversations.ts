@@ -510,11 +510,15 @@ export function registerConversationRoutes(
 
     if (body.mode === "fork") {
       const path = repo.conversations.ancestorPath(sourceBranch.id, body.fromMessageId);
-      const forkTx = ctx.db.transaction(() => {
+      const forkTx = ctx.db.transaction((): { kind: "replay"; payload: unknown } | { kind: "conflict" } | { kind: "created"; payload: unknown } => {
         const existingInTx = repo.owner.findByIdempotency(userId, body.idempotencyKey);
         if (existingInTx) {
-          if (existingInTx.request_digest === digestBody) return { replay: JSON.parse(existingInTx.response_json) as unknown, response: null };
-          throw new Error("conflict: Idempotency key reused with a different payload");
+          if (existingInTx.request_digest === digestBody) return { kind: "replay", payload: JSON.parse(existingInTx.response_json) };
+          // A tagged result, NOT a throw: the conflict is an expected
+          // outcome that must reach the caller as the normal 409 envelope,
+          // not escape as an unhandled 500. The transaction still rolls
+          // back nothing — no writes have happened on this path.
+          return { kind: "conflict" };
         }
         const newChat = repo.conversations.createChat(body.title ?? `${chat.title} (fork)`, null);
         const newBranch = repo.conversations.listBranches(newChat.id)[0]!;
@@ -539,11 +543,12 @@ export function registerConversationRoutes(
         repo.conversations.updateChat(newChat.id, { activeBranchId: newBranch.id });
         const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
         repo.owner.saveIdempotency(userId, body.idempotencyKey, digestBody, response);
-        return { replay: null, response };
+        return { kind: "created", payload: response };
       });
       const outcome = forkTx();
-      if (outcome.replay !== null) return reply.code(201).send(outcome.replay);
-      return reply.code(201).send(outcome.response);
+      if (outcome.kind === "conflict") return conflict(reply, "Idempotency key reused with a different payload");
+      if (outcome.kind === "replay") return reply.code(201).send(outcome.payload);
+      return reply.code(201).send(outcome.payload);
     }
 
     const branchTx = ctx.db.transaction(() => {

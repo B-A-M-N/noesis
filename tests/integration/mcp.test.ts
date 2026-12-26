@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(__dirname, "fixtures", "mcp-stdio-server.mjs");
+const chattyFixturePath = join(__dirname, "fixtures", "mcp-stdio-chatty-server.mjs");
 const httpFixturePath = join(__dirname, "fixtures", "mcp-http-server.mjs");
 
 describe("MCP stdio transport", () => {
@@ -61,6 +62,27 @@ describe("MCP stdio transport", () => {
   it("handles tool errors distinctly", async () => {
     const result = await mcp.callTool("test_stdio", "read_file", { path: "/nonexistent/file" }, { origin: "manual", userId: "test-user" });
     expect(result.isError).toBe(true);
+  });
+
+  it("drains a chatty stderr without blocking the handshake; tail stays bounded", async () => {
+    // A >2 MiB stderr flood before initialization: without an active drain
+    // consumer the child blocks on a full stderr pipe and the connect
+    // times out. The retained diagnostic tail must stay bounded (64 KiB).
+    mcp.registerConfig({
+      id: "chatty_stdio",
+      name: "Chatty Stdio",
+      transport: "stdio",
+      command: process.execPath,
+      args: [chattyFixturePath],
+      approvedToolNames: ["ping"],
+    });
+    const discovery = await mcp.discover("chatty_stdio", true);
+    expect(discovery.tools.map((t) => t.name)).toContain("ping");
+    const tail = mcp.getStderrTail("chatty_stdio");
+    expect(tail.length).toBeGreaterThan(0);
+    expect(tail.length).toBeLessThanOrEqual(64 * 1024 + 2048); // bounded, char-length slack
+    await mcp.disconnect("chatty_stdio");
+    expect(mcp.getStderrTail("chatty_stdio")).toBe("");
   });
 });
 

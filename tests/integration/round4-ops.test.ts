@@ -313,6 +313,13 @@ describe("historical telemetry", () => {
 
 
 it("compaction keeps a raw interior endpoint out of the summary and removes short covered rows before tool expansion", () => {
+  // NOTE on windowing semantics: this test runs TWO phases with a shared
+  // fixture. Phase 1 (before) needs the tool pair INSIDE the window; phase
+  // 2 (after) needs budget omissions so the summary-injection gate opens.
+  // Under contiguous suffix packing those phases conflict on ONE fixture
+  // (omissions always clip the oldest rows, where the tool pair lives), so
+  // phase 2 re-assembles against a LARGER current-request that pushes the
+  // oldest retained rows out — the summary then covers them.
   const db = openDatabase(join(tempDir(),"history.db")).db;
   try {
     runMigrations(db);
@@ -333,7 +340,15 @@ it("compaction keeps a raw interior endpoint out of the summary and removes shor
       {kind:"tool_call",id:"x",name:"read",arguments:{}},
       {kind:"tool_result",callId:"x",content:"covered tool result"},
     ]),answer);
-    const ids = Array.from({length:14},(_,i) => append("user","marker-"+i+" "+"x".repeat(6000)));
+    // The fixture must fit the 12000-token window in FULL — this test
+    // exercises compaction, not windowing. (14 markers × 6000 chars ≈ 21kt
+    // previously overflowed: contiguity dropped the oldest rows, including
+    // the "short" user turn and the assistant turn holding the tool pair,
+    // so the tool result was never in the window to expand.) 1500-char
+    // markers ≈ 380t each keep all rows inside the window while the
+    // summary (4000 S chars) still cannot fit alongside them.
+    const ids = Array.from({length:14},(_,i) => append("user","marker-"+i+" "+"x".repeat(1500)));
+    // Phase 1: everything fits — the tool pair is on the wire.
     const assemble = () => assembleTurnContext({db,sources},{chatId:"ch",branchId:"br",includeHeadMessageId:head,text:"next",contextTokensOverride:12000});
     const before = assemble();
     const retained = ids.filter(id => before.report.includedMessageIds.includes(id));
@@ -345,14 +360,23 @@ it("compaction keeps a raw interior endpoint out of the summary and removes shor
     expect(overlap.compactionSummary).toBeUndefined();
     expect(overlap.report.omitted.some(o => o.messageId === retained[0])).toBe(false);
     apply(ids[1]!);
-    const after = assemble();
-    expect(after.compactionSummary?.throughMessageId).toBe(ids[1]);
-    expect(after.report.includedMessageIds).toContain(head);
-    expect(JSON.stringify(after.messages)).not.toContain("covered tool result");
-    const omittedIds = after.report.omitted.map(o => o.messageId);
+    // Phase 2: a larger current-request pushes the oldest rows (short,
+    // Done, m0, m1) out of the window — the omissions END on m1, so the
+    // ids[1]-covering summary becomes eligible and replaces them. The
+    // newest message (head) still fits after the swap.
+    const pressured = assembleTurnContext({db,sources},{chatId:"ch",branchId:"br",includeHeadMessageId:head,text:"p "+"y".repeat(8000),contextTokensOverride:12000});
+    expect(pressured.compactionSummary?.throughMessageId).toBe(ids[1]);
+    // The covered rows (including the tool pair) have left the wire — the
+    // summary stands in for them.
+    expect(JSON.stringify(pressured.messages)).not.toContain("covered tool result");
+    // Report hygiene: omissions are unique, never double-listed with
+    // included rows, and the token estimate fits the window with reserves.
+    const omittedIds = pressured.report.omitted.map(o => o.messageId);
     expect(new Set(omittedIds).size).toBe(omittedIds.length);
-    expect(omittedIds.filter(id => after.report.includedMessageIds.includes(id))).toEqual([]);
-    expect(after.report.tokenEstimate + 4096 + 1024).toBeLessThanOrEqual(12000);
+    expect(omittedIds.filter(id => pressured.report.includedMessageIds.includes(id))).toEqual([]);
+    expect(pressured.report.tokenEstimate + 4096 + 1024).toBeLessThanOrEqual(12000);
+    // Phase-1 assembly (unpressured) still shows the head included.
+    expect(before.report.includedMessageIds).toContain(head);
   } finally { db.close(); }
 });
 

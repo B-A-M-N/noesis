@@ -70,12 +70,21 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
   const [prompt, setPrompt] = useState("");
   const [maxModelCalls, setMaxModelCalls] = useState("10");
   const [maxCostAmount, setMaxCostAmount] = useState("");
+  // Currency of the cost cap. Empty = no currency — valid only when the cap
+  // itself is empty. Dispatch refuses a cap without one (unlike currencies
+  // cannot be aggregated), so the form derives the default from the selected
+  // model's pricing currency and never silently assumes USD.
+  const [maxCostCurrency, setMaxCostCurrency] = useState("");
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "allow">("skip");
   /** Original workScope of the schedule being edited (form doesn't expose it). */
   const editWorkScopeRef = useRef("chat");
   // Destination binding (REQUIRED — a schedule without a model can never
   // execute; enforced in the form before submit).
   const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
+  /** Pricing currency per model ref (from the catalog's pricing_json), used
+   * to default the cost-cap currency. No pricing = no default; the user
+   * must pick one explicitly — USD is never assumed. */
+  const [modelCurrencies, setModelCurrencies] = useState<Record<string, string>>({});
   const [modelRefId, setModelRefId] = useState("");
 
   const load = async () => {
@@ -87,7 +96,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       ]);
       if (seq !== loadSeq.current) return;
       setSchedules(res.schedules as unknown as Schedule[]);
-      const rows = (catalog.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string; connection_name?: string }>;
+      const rows = (catalog.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string; connection_name?: string; pricing_json?: string | null }>;
       // Label shows the connection too: bare model ids collide across
       // connections (the same model frequently exists on several).
       setModels(
@@ -95,6 +104,21 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
           .filter((m) => m.id && m.connection_id && m.model_id)
           .map((m) => ({ id: m.id!, label: m.connection_name ? `${m.model_id} — ${m.connection_name}` : `${m.model_id}` })),
       );
+      // Derive the cap currency default per model ref from its declared
+      // pricing (never silently assume USD; no pricing = no default).
+      const currencies: Record<string, string> = {};
+      for (const m of rows) {
+        if (!m.id || m.pricing_json == null) continue;
+        try {
+          const parsed = JSON.parse(m.pricing_json) as { currency?: unknown };
+          if (typeof parsed.currency === "string" && /^[A-Za-z]{3}$/.test(parsed.currency)) {
+            currencies[m.id] = parsed.currency.toUpperCase();
+          }
+        } catch {
+          /* unparsable pricing = no default currency for that model */
+        }
+      }
+      setModelCurrencies(currencies);
       onError(null);
     } catch {
       if (seq !== loadSeq.current) return;
@@ -131,6 +155,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     setMessage(null);
     try {
       const cron = preset === "" ? customCron.trim() : preset;
+      if (maxCostAmount.trim() !== "" && maxCostCurrency.trim() === "") {
+        setError("A cost cap needs a currency (the selected model's pricing currency is preselected when known).");
+        setBusy(false);
+        return;
+      }
       await api.createAutomation({
         name: name.trim(),
         cron,
@@ -139,9 +168,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
         overlapPolicy,
         maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
         maxCostAmount: maxCostAmount.trim() === "" ? null : Number(maxCostAmount),
+        maxCostCurrency: maxCostAmount.trim() === "" ? null : maxCostCurrency.trim().toUpperCase(),
       });
       setMessage("Automation created.");
       setMaxCostAmount("");
+      setMaxCostCurrency("");
       setCreating(false);
       setName("");
       setPrompt("");
@@ -167,6 +198,19 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setBusy(false);
     }
   };
+
+  /** Currency options for the cap: the selected model's pricing currency
+   * first (the honest default), then any currency already in use by the
+   * owner's schedules — never an assumed fiat list. */
+  const currencyOptions: string[] = (() => {
+    const set = new Set<string>();
+    const selected = modelCurrencies[modelRefId];
+    if (selected) set.add(selected);
+    for (const s of schedules ?? []) {
+      if (s.maxCostCurrency) set.add(s.maxCostCurrency);
+    }
+    return [...set].sort();
+  })();
 
   const startEdit = async (s: Schedule) => {
     setBusy(true);
@@ -196,6 +240,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setTimezone(s.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
       setMaxModelCalls(s.maxModelCalls != null ? String(s.maxModelCalls) : "");
       setMaxCostAmount(s.maxCostAmount != null ? String(s.maxCostAmount) : "");
+      setMaxCostCurrency(s.maxCostCurrency ?? "");
       setOverlapPolicy((s.overlapPolicy as "skip" | "allow") ?? "skip");
       setEditing(true);
       setCreating(false);
@@ -211,6 +256,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     setBusy(true);
     try {
       const cron = preset === "" ? customCron.trim() : preset;
+      if (maxCostAmount.trim() !== "" && maxCostCurrency.trim() === "") {
+        setError("A cost cap needs a currency; the schedule cannot dispatch without one.");
+        setBusy(false);
+        return;
+      }
       await api.updateAutomation(editingId, {
         name: name.trim(),
         cron,
@@ -218,6 +268,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
         overlapPolicy,
         maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
         maxCostAmount: maxCostAmount.trim() === "" ? null : Number(maxCostAmount),
+        maxCostCurrency: maxCostAmount.trim() === "" ? null : maxCostCurrency.trim().toUpperCase(),
         // Preserve the schedule's original scope — edit changes the prompt/
         // schedule, not the run mode (which the form does not expose).
         frozenInput: { text: prompt.trim(), workScope: editWorkScopeRef.current, connectionId: null, modelId: null, modelRefId },
@@ -308,7 +359,19 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                 <input value={timezone} onChange={(e) => setTimezone(e.target.value)} style={{ width: "100%" }} />
               </label>
               <label htmlFor="automation-model">Model (required)
-                <select id="automation-model" value={modelRefId} onChange={(e) => setModelRefId(e.target.value)} style={{ width: "100%" }}>
+                <select
+                  id="automation-model"
+                  value={modelRefId}
+                  onChange={(e) => {
+                    setModelRefId(e.target.value);
+                    // Default the cap currency from the model's pricing. An
+                    // explicit user choice is never overwritten; clearing the
+                    // cap clears the currency so no stale pair persists.
+                    const next = e.target.value;
+                    if (maxCostCurrency === "" && modelCurrencies[next]) setMaxCostCurrency(modelCurrencies[next]!);
+                  }}
+                  style={{ width: "100%" }}
+                >
                   <option value="">Choose a model…</option>
                   {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -321,7 +384,33 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                   <input type="number" min={1} value={maxModelCalls} onChange={(e) => setMaxModelCalls(e.target.value)} style={{ width: 90 }} />
                 </label>
                 <label>Max cost (subunits)
-                  <input type="number" min={0} value={maxCostAmount} onChange={(e) => setMaxCostAmount(e.target.value)} style={{ width: 110 }} placeholder="no cap" />
+                  <input
+                    type="number"
+                    min={0}
+                    value={maxCostAmount}
+                    onChange={(e) => {
+                      setMaxCostAmount(e.target.value);
+                      // Clearing the cap clears the currency with it: a stale
+                      // currency without an amount must not survive the edit.
+                      if (e.target.value.trim() === "") setMaxCostCurrency("");
+                    }}
+                    style={{ width: 110 }}
+                    placeholder="no cap"
+                  />
+                </label>
+                <label>Cap currency
+                  <select
+                    value={maxCostCurrency}
+                    onChange={(e) => setMaxCostCurrency(e.target.value)}
+                    style={{ width: 90 }}
+                    disabled={maxCostAmount.trim() === ""}
+                  >
+                    <option value="">{maxCostAmount.trim() === "" ? "no cap" : "choose…"}</option>
+                    {maxCostAmount.trim() !== "" && maxCostCurrency.trim() !== "" && !currencyOptions.includes(maxCostCurrency) && (
+                      <option value={maxCostCurrency}>{maxCostCurrency}</option>
+                    )}
+                    {currencyOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
                 </label>
                 <label>Overlap
                   <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "allow")}>

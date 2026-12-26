@@ -381,6 +381,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     db,
     dataDir: config.dataDir,
     trustProxy: config.trustProxy,
+    allowRemoteServicePrincipals: config.allowRemoteServicePrincipals,
     launchProfiles: loadMcpLaunchProfiles(config.dataDir),
     sources,
     mcp,

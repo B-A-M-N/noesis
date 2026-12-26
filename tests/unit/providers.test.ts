@@ -172,6 +172,93 @@ describe("ResponsesAdapter", () => {
     expect(text.join("")).toBe("Hi there");
   });
 
+  it("toInputItems preserves part order around tool calls", async () => {
+    // Regression: R33 grouped consecutive text/image parts but emitted tool
+    // calls immediately, so [text, tool_call, text] reordered to
+    // [function_call, message(text+text)] — losing the boundary and the
+    // order. Each segment must flush before the tool item.
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+      const enc = new TextEncoder();
+      const events = `event: response.completed\ndata: ${JSON.stringify({ response: { status: "completed" } })}\n\n`;
+      return new Response(enc.encode(events).slice().buffer as ArrayBuffer, { status: 200 });
+    }) as unknown as typeof fetch;
+    const adapter = new ResponsesAdapter({ baseUrl: "http://test", fetchImpl });
+    const handle = await adapter.stream(makeRequest({
+      messages: [
+        { role: "assistant", parts: [
+          { kind: "text", text: "TEXT_BEFORE_TOOL" },
+          { kind: "tool_call", id: "call_1", name: "lookup", arguments: { q: "x" } },
+          { kind: "text", text: "TEXT_AFTER_TOOL" },
+        ] },
+      ],
+    }), new AbortController().signal);
+    for await (const _ of handle.chunks) { /* drain */ }
+    const input = capturedBody!["input"] as Array<Record<string, unknown>>;
+    expect(input).toEqual([
+      { type: "message", role: "assistant", content: "TEXT_BEFORE_TOOL" },
+      { type: "function_call", call_id: "call_1", name: "lookup", arguments: "{\"q\":\"x\"}" },
+      { type: "message", role: "assistant", content: "TEXT_AFTER_TOOL" },
+    ]);
+  });
+
+  it("toInputItems keeps [text, image, text] as one ordered message", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+      const enc = new TextEncoder();
+      const events = `event: response.completed\ndata: ${JSON.stringify({ response: { status: "completed" } })}\n\n`;
+      return new Response(enc.encode(events).slice().buffer as ArrayBuffer, { status: 200 });
+    }) as unknown as typeof fetch;
+    const adapter = new ResponsesAdapter({ baseUrl: "http://test", fetchImpl });
+    const handle = await adapter.stream(makeRequest({
+      messages: [
+        { role: "user", parts: [
+          { kind: "text", text: "before" },
+          { kind: "image", mediaType: "image/png", data: "aGk=" },
+          { kind: "text", text: "after" },
+        ] },
+      ],
+    }), new AbortController().signal);
+    for await (const _ of handle.chunks) { /* drain */ }
+    const input = capturedBody!["input"] as Array<Record<string, unknown>>;
+    expect(input).toEqual([
+      { type: "message", role: "user", content: [
+        { type: "input_text", text: "before" },
+        { type: "input_image", image_url: "data:image/png;base64,aGk=" },
+        { type: "input_text", text: "after" },
+      ] },
+    ]);
+  });
+
+  it("toInputItems flushes content before tool results", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(init?.body as string) as Record<string, unknown>;
+      const enc = new TextEncoder();
+      const events = `event: response.completed\ndata: ${JSON.stringify({ response: { status: "completed" } })}\n\n`;
+      return new Response(enc.encode(events).slice().buffer as ArrayBuffer, { status: 200 });
+    }) as unknown as typeof fetch;
+    const adapter = new ResponsesAdapter({ baseUrl: "http://test", fetchImpl });
+    const handle = await adapter.stream(makeRequest({
+      messages: [
+        { role: "assistant", parts: [
+          { kind: "image", mediaType: "image/png", data: "aGk=" },
+          { kind: "tool_result", callId: "call_1", content: "result-body" },
+          { kind: "image", mediaType: "image/png", data: "aGk=" },
+        ] },
+      ],
+    }), new AbortController().signal);
+    for await (const _ of handle.chunks) { /* drain */ }
+    const input = capturedBody!["input"] as Array<Record<string, unknown>>;
+    expect(input).toEqual([
+      { type: "message", role: "assistant", content: [{ type: "input_image", image_url: "data:image/png;base64,aGk=" }] },
+      { type: "function_call_output", call_id: "call_1", output: "result-body" },
+      { type: "message", role: "assistant", content: [{ type: "input_image", image_url: "data:image/png;base64,aGk=" }] },
+    ]);
+  });
+
   it("maps reasoning effort to reasoning field", async () => {
     let capturedBody: Record<string, unknown> | null = null;
     const fetchImpl = (async (_url: string, init?: RequestInit) => {

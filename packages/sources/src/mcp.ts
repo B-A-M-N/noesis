@@ -4,6 +4,29 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { sha256, newId } from "./util.js";
 
+/** Retained stderr diagnostic tail per connection (bytes). Drainage is the
+ * goal — an unread stdio pipe eventually applies backpressure to the child
+ * and blocks protocol handling; the retained tail is a bounded bonus for
+ * failure diagnostics, never a buffer contract. */
+const STDERR_TAIL_BYTES = 64 * 1024;
+
+/** Redact credential material from retained stderr before it is stored or
+ * surfaced: the server's own bearer token, plus obvious key-shaped values
+ * the child may echo. Best effort by design — diagnostics are not a secret
+ * channel, but the operator's token must never land in one. */
+function redactDiagnostics(text: string, config: McpServerConfig): string {
+  let out = text;
+  if (config.bearerToken && config.bearerToken.length >= 8) {
+    out = out.split(config.bearerToken).join("[redacted]");
+  }
+  for (const [key, value] of Object.entries(config.env ?? {})) {
+    if (typeof value === "string" && value.length >= 8) {
+      out = out.split(value).join("[redacted]");
+    }
+  }
+  return out;
+}
+
 export const MAX_TOOL_OUTPUT_BYTES = 256 * 1024;
 export const MAX_TOOL_DURATION_MS = 60_000;
 export const MAX_CONCURRENT_TOOLS = 2;
@@ -62,6 +85,9 @@ export interface McpDiscovery {
  * Server annotations are advisory and never grant authority.
  */
 export class McpClientManager {
+  /** Retained stderr tail per server id, for connection-failure diagnostics.
+   * Bounded at write time; redacted at read time; cleared on disconnect. */
+  private stderrTails = new Map<string, string>();
   private clients = new Map<string, Client>();
   /** Monotonic per-server configuration generation (§review round 3 item 4):
    * bumped on any identity change (endpoint, credential, profile, approval,
@@ -223,6 +249,12 @@ export class McpClientManager {
 
     const client = new Client({ name: "noesis", version: "0.1.0" }, { capabilities: {} });
     let transport: Transport;
+    /** Bounded stderr diagnostic tail (last STDERR_TAIL_BYTES), redacted
+     * before use in error messages; cleared on dispose. */
+    let stderrTail = "";
+    const rememberTail = (): void => {
+      if (stderrTail.length > 0) this.stderrTails.set(id, redactDiagnostics(stderrTail, config));
+    };
     if (config.transport === "stdio") {
       if (!config.command) throw new Error(`MCP server ${config.name} has no command`);
       transport = new StdioClientTransport({
@@ -238,6 +270,30 @@ export class McpClientManager {
         stderr: "pipe",
         maxBufferSize: 10 * 1024 * 1024,
       });
+      // The transport's stderr PassThrough exists only after start(); attach
+      // the drain BEFORE client.connect so a chatty child can never fill the
+      // OS pipe and block on stderr writes while protocol requests wait.
+      // Only a bounded diagnostic tail is retained (see stderrDrain below);
+      // everything else is discarded — retention is not the point, drainage
+      // is. maxBufferSize alone is not a consumer and does not prevent
+      // backpressure.
+      const drainStderr = (): void => {
+        // The SDK types Transport without stderr; the stdio transport
+        // exposes the PassThrough only after start() — runtime-narrowed.
+        const stdio = transport as Transport & { stderr?: { on: (event: "data", listener: (chunk: Buffer | string) => void) => void } | null };
+        stdio.stderr?.on("data", (chunk: Buffer | string) => {
+          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          stderrTail = (stderrTail + text).slice(-STDERR_TAIL_BYTES);
+        });
+      };
+      // The SDK starts the child inside client.connect; hook start so the
+      // listener exists the instant the pipe opens.
+      const originalStart = transport.start.bind(transport);
+      transport.start = async () => {
+        const result = await originalStart();
+        drainStderr();
+        return result;
+      };
     } else {
       if (!config.endpoint) throw new Error(`MCP server ${config.name} has no endpoint`);
       const url = new URL(config.endpoint);
@@ -261,11 +317,13 @@ export class McpClientManager {
       await client.connect(transport);
     } catch (err) {
       clearTimeout(timeout);
+      rememberTail();
       void transport.close().catch(() => {});
       void client.close().catch(() => {});
       throw err;
     }
     clearTimeout(timeout);
+    rememberTail(); // retained diagnostics stay available on a LIVE connection too
     // Post-handshake generation check (§review round 3 item 4): the config
     // changed while the connection was initializing. Close this transport
     // and never cache it — the next authorized call connects with the
@@ -290,6 +348,7 @@ export class McpClientManager {
   }
 
   async disconnect(id: string): Promise<void> {
+    this.stderrTails.delete(id);
     const client = this.clients.get(id);
     if (client) {
       try {
@@ -315,6 +374,12 @@ export class McpClientManager {
     for (const id of Array.from(this.clients.keys())) {
       await this.disconnect(id);
     }
+  }
+
+  /** The bounded, redacted stderr diagnostic tail for a server (empty when
+   * the server never wrote to stderr or is unknown). */
+  getStderrTail(id: string): string {
+    return this.stderrTails.get(id) ?? "";
   }
 
   async discover(id: string, force = false): Promise<McpDiscovery> {

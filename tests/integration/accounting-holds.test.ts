@@ -176,4 +176,46 @@ describe("P0-2 accounting holds", () => {
     expect(counted.n).toBe(600 + 300);
     void owner; void repo;
   });
+
+  it("schedule cost cap: currency mismatch fails closed, matching currency dispatches", () => {
+    const repo = new Repository(handles.db);
+    const userId = (handles.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string }).id;
+    const connId = `conn-cap-${Date.now()}`;
+    handles.db.prepare(
+      `INSERT INTO connections (id, owner_user_id, kind, name, base_url, model_ids_json, config_revision, enabled, created_at, updated_at)
+       VALUES (?, ?, 'chat_completions', 'cap-fixture', 'http://cap-fixture.invalid', '["cap-model"]', 1, 1, ?, ?)`,
+    ).run(connId, userId, new Date().toISOString(), new Date().toISOString());
+    const modelId = `mdl-cap-${Date.now()}`;
+    handles.db.prepare(
+      `INSERT INTO models (id, connection_id, model_id, pricing_json) VALUES (?, ?, 'cap-model', ?)`,
+    ).run(modelId, connId, JSON.stringify({ inputPerMillion: 1000, outputPerMillion: 2000, currency: "EUR", priceVersion: "v1-cap" }));
+
+    const cappedRun = (capCurrency: string | null) => {
+      const chat = repo.conversations.createChat("cap-" + Math.random(), null, { temporary: false });
+      const branch = repo.conversations.listBranches(chat.id)[0]!;
+      return repo.runs.createRun({
+        chatId: chat.id,
+        branchId: branch.id,
+        parentMessageId: null,
+        workScope: "chat",
+        connectionId: connId,
+        modelId: "cap-model",
+        budget: { maxModelCalls: 10, maxToolReads: 0, maxWallClockMs: 60_000, maxCostAmount: 1000, maxCostCurrency: capCurrency } as never,
+        frozenInput: { text: "cap" },
+      });
+    };
+
+    // Matching currency (EUR pricing vs EUR cap): projection (1000 in+out at
+    // EUR rates = 3 subunits... well under 1000) must admit.
+    const okRun = cappedRun("EUR");
+    const ok = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: okRun.id, requestedMaxOutputTokens: 10 });
+    expect(ok.ok).toBe(true);
+
+    // Currency mismatch (USD cap vs EUR pricing): fail closed.
+    const mismatchRun = cappedRun("USD");
+    const mismatch = reserveModelAttempt(handles.db, { resourceDeps: [], executingRunId: mismatchRun.id, requestedMaxOutputTokens: 10 });
+    expect(mismatch.ok).toBe(false);
+    if (!mismatch.ok) expect(mismatch.reason).toBe("spend_cap_exceeded");
+    void userId;
+  });
 });

@@ -9,6 +9,7 @@ export interface ServerContext {
   dataDir: string;
   /** Reverse-proxy trust flag: when set, x-forwarded-host participates in Origin checks. */
   trustProxy: boolean;
+  allowRemoteServicePrincipals: boolean;
   /** Operator-installed MCP stdio launch profiles (launch authority, §F). */
   launchProfiles: McpLaunchProfile[];
   sources: SourceService;

@@ -271,21 +271,27 @@ export function tickScheduler(store: AutomationsStore, now: Date): Array<{ job: 
     let missed = 0;
     try {
       store.db.transaction(() => {
-        const due = occurrencesBetween(job.cron, job.timezone, new Date(windowStart.getTime() - 1), now)
-          .filter((d) => d.getTime() <= now.getTime());
+        const scan = occurrencesBetween(job.cron, job.timezone, new Date(windowStart.getTime() - 1), now);
+        const due = scan.occurrences.filter((d) => d.getTime() <= now.getTime());
         const past = due.slice(0, MAX_CATCH_UP);
         for (const occurrence of past) {
           if (claimOccurrence(store, job, occurrence, now)) claimed.push(occurrence);
         }
+        // A truncated enumeration reports a LOWER BOUND, not an exact count:
+        // the summary text must say so, or a reader would mistake 60 for the
+        // whole overdue window when 96+ were actually skipped.
         missed = due.length - past.length;
         if (missed > 0) {
           // Overflow summary is IDEMPOTENT (OR IGNORE): a re-tick with the
           // same overdue window must not throw on the summary row's UNIQUE
           // key. scheduled_for is the last due occurrence — a distinct key
           // from any claimed boundary.
+          const summary = scan.truncated
+            ? "catch-up bound: at least " + missed + " occurrence(s) skipped (enumeration truncated)"
+            : "catch-up bound: " + missed + " occurrence(s) skipped";
           store.db
             .prepare("INSERT OR IGNORE INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
-            .run(newId("sjr"), job.id, due[due.length - 1]!.toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
+            .run(newId("sjr"), job.id, due[due.length - 1]!.toISOString(), summary, now.toISOString());
         }
         if (past.length > 0 || missed > 0) {
           // Advance past the ENTIRE evaluated window — not the last claim.
@@ -337,9 +343,23 @@ function claimOccurrence(store: AutomationsStore, job: ScheduledJobRow, occurren
     });
     tx();
     return true;
-  } catch {
-    return false; // UNIQUE violation: already claimed
+  } catch (err) {
+    // ONLY a uniqueness conflict means "already claimed". A database-full,
+    // I/O, or foreign-key failure must NOT be mistaken for one: swallowing
+    // it here would let the caller advance next_run_at and silently lose
+    // the occurrence. Rethrow so the enclosing per-schedule transaction
+    // rolls back and the next tick retries the whole schedule.
+    if (isUniqueViolation(err)) return false; // already claimed
+    throw err;
   }
+}
+
+/** SQLite reports constraint violations through code SQLITE_CONSTRAINT
+ * (19) — better-sqlite3 exposes it as err.code. Any other failure is a
+ * real database error, never a duplicate claim. */
+function isUniqueViolation(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code.startsWith("SQLITE_CONSTRAINT");
 }
 
 /** Record that a claimed occurrence's run was enqueued (durable run id). */

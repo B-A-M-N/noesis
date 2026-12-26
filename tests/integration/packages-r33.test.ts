@@ -61,6 +61,26 @@ describe("importZip bounds", () => {
     expect(reasons).toContain("credential");
   });
 
+  it("zero-byte regular files are preserved; directory entries stay excluded", () => {
+    const enc = new TextEncoder();
+    // zipSync emits "dir/" entries for nested paths — plus explicit empty
+    // files at root and depth.
+    const archive = zipSync({
+      ".gitkeep": new Uint8Array(0),
+      "src/empty.ts": new Uint8Array(0),
+      "src/a.ts": enc.encode("export const a = 1;"),
+    });
+    const result = importZip(new Uint8Array(archive));
+    const kept = result.files.filter((f) => !f.excluded);
+    const emptyKept = kept.filter((f) => f.path === ".gitkeep" || f.path === "src/empty.ts");
+    expect(emptyKept.length).toBe(2);
+    for (const f of emptyKept) {
+      expect(f.content).toBe("");
+    }
+    expect(kept.some((f) => f.path === "src/a.ts")).toBe(true);
+    // No issue was recorded for the empty files: they are legitimate content.
+    expect(result.issues.filter((i) => i.path === ".gitkeep" || i.path === "src/empty.ts")).toEqual([]);
+  });
   it("collectZipSymlinks flags S_IFLNK entries from the central directory", () => {
     const header = Buffer.alloc(46);
     header.writeUInt32LE(0x02014b50, 0);

@@ -145,6 +145,17 @@ export function registerAutomationRoutes(
     if (body.startAt && body.expireAt && new Date(body.startAt) >= new Date(body.expireAt)) {
       return badRequest(reply, "startAt must be before expireAt");
     }
+    // A cap must carry its currency: dispatch refuses to aggregate unlike
+    // values, so persisting an amount without one creates a schedule that
+    // can never dispatch. Clearing the cap clears both together.
+    const capAmount = body.maxCostAmount ?? null;
+    const capCurrency = body.maxCostCurrency ?? null;
+    if ((capAmount != null) !== (capCurrency != null)) {
+      return badRequest(reply, "maxCostAmount and maxCostCurrency must be set or cleared together");
+    }
+    if (capCurrency != null && !/^[A-Za-z]{3}$/.test(capCurrency)) {
+      return badRequest(reply, "maxCostCurrency must be a 3-letter currency code");
+    }
     if (body.chatId) {
       // A schedule bound to a chat must reference an existing, non-temporary
       // chat the caller owns — otherwise enqueueOccurrenceRun silently
@@ -191,6 +202,21 @@ export function registerAutomationRoutes(
     const userId = currentUser(request);
     const existing = getSchedule({ db: ctx.db }, id);
     if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
+    // Same amount/currency pairing invariant as POST (undefined = leave
+    // unchanged; clearing one clears both).
+    const patchAmount = body.maxCostAmount;
+    const patchCurrency = body.maxCostCurrency;
+    if (patchAmount !== undefined && patchCurrency !== undefined && (patchAmount != null) !== (patchCurrency != null)) {
+      return badRequest(reply, "maxCostAmount and maxCostCurrency must be set or cleared together");
+    }
+    if (patchCurrency != null && patchCurrency !== null && !/^[A-Za-z]{3}$/.test(patchCurrency)) {
+      return badRequest(reply, "maxCostCurrency must be a 3-letter currency code");
+    }
+    const effectiveAmount = patchAmount === undefined ? existing.max_cost_amount : patchAmount;
+    const effectiveCurrency = patchCurrency === undefined ? existing.max_cost_currency : patchCurrency;
+    if ((effectiveAmount != null) !== (effectiveCurrency != null)) {
+      return badRequest(reply, "Clearing the cost cap also requires clearing maxCostCurrency");
+    }
     // P0-4a: PATCH must MERGE the config, never overwrite it — a naive
     // `frozenInput: body.frozenInput` wiped the stored connectionId/modelId
     // (body carries only modelRefId), leaving an unexecutable schedule.

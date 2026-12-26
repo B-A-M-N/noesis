@@ -31,6 +31,19 @@ function toInputItems(messages: PortableMessage[]): ResponsesInputItem[] {
     // parts of a message to share an item.
     const contentParts: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
     let sawText = 0;
+    // Text/image parts accumulate; tool calls/results flush the pending
+    // segment first so wire order mirrors the original part order — a
+    // message that interleaves prose and tool calls must not have its
+    // prose segments merged or moved after the function items.
+    const flushContent = () => {
+      if (contentParts.length === 0) return;
+      const content = sawText === 1 && contentParts.length === 1 && contentParts[0]!.type === "input_text"
+        ? contentParts[0]!.text // single text part keeps the plain-string shape
+        : contentParts;
+      items.push({ type: "message", role: m.role, content: Array.isArray(content) ? [...content] : content });
+      contentParts.length = 0;
+      sawText = 0;
+    };
     for (const part of m.parts) {
       if (part.kind === "text") {
         sawText += 1;
@@ -38,17 +51,14 @@ function toInputItems(messages: PortableMessage[]): ResponsesInputItem[] {
       } else if (part.kind === "image") {
         contentParts.push({ type: "input_image", image_url: `data:${part.mediaType};base64,${part.data}` });
       } else if (part.kind === "tool_call") {
+        flushContent();
         items.push({ type: "function_call", call_id: part.id, name: part.name, arguments: JSON.stringify(part.arguments) });
       } else if (part.kind === "tool_result") {
+        flushContent();
         items.push({ type: "function_call_output", call_id: part.callId, output: part.content });
       }
     }
-    if (contentParts.length > 0) {
-      const content = sawText === 1 && contentParts.length === 1 && contentParts[0]!.type === "input_text"
-        ? contentParts[0]!.text // single text part keeps the plain-string shape
-        : contentParts;
-      items.push({ type: "message", role: m.role, content });
-    }
+    flushContent();
   }
   return items;
 }
