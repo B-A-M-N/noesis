@@ -12,6 +12,10 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
   const [connections, setConnections] = useState<Array<Record<string, unknown>>>([]);
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
   const [testResult, setTestResult] = useState<string | null>(null);
+  /** Busy state for the Add flow: a double click must not create two connections. */
+  const [adding, setAdding] = useState(false);
+  /** Per-connection in-flight discovery: overlapping /connections/test calls are coalesced away. */
+  const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(new Set());
   const [failedCapRows, setFailedCapRows] = useState<Record<string, string>>({});
   // Busy state for the add-connection flow: disables the button and guards
   // re-entry (see addConnection).
@@ -87,6 +91,9 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
     addingRef.current = true;
     setAdding(true);
     try {
+      // The created id comes straight from the POST response — never
+      // re-listed and matched by (name, base_url), which a duplicate row
+      // or a slow rename could mis-address.
       const created = await api.createConnection({
         name: connName,
         kind: connKind,
@@ -96,14 +103,12 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
         defaultModelId: connModel || null,
         modelIds: connModel ? [connModel] : [],
       });
+      const createdId = String(created.connection?.["id"] ?? "");
       chooseProvider("custom");
       await load();
       onModelsChanged?.();
       // Discover immediately so the composer picker lists everything the key
-      // can reach, not just the manually entered model. The response carries
-      // the created id directly — matching by name+base_url could bind the
-      // discovery call to a pre-existing same-named connection.
-      const createdId = String((created.connection as Record<string, unknown>)?.["id"] ?? "");
+      // can reach, not just the manually entered model.
       if (createdId) {
         try {
           const res = await api.testConnection({ connectionId: createdId, discloseBillable: false });
@@ -137,6 +142,8 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
   };
 
   const testConnection = async (id: string) => {
+    if (testingIds.has(id) || adding) return;
+    setTestingIds((prev) => new Set(prev).add(id));
     try {
       setTestResult(null);
       const res = await api.testConnection({ connectionId: id, discloseBillable: false });
@@ -150,6 +157,12 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
       }
     } catch (err) {
       onError(String(err));
+    } finally {
+      setTestingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -264,7 +277,7 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
               {String(conn["kind"])} · {String(conn["base_url"])}
             </span>
             <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <button className="btn" onClick={() => void testConnection(String(conn["id"]))}>
+              <button className="btn" onClick={() => void testConnection(String(conn["id"]))} disabled={testingIds.has(String(conn["id"])) || adding}>
                 Test & discover models
               </button>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}>
@@ -483,7 +496,7 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
         <input id="conn-model" value={connModel} onChange={(e) => setConnModel(e.target.value)} placeholder="gpt-4o" />
       </div>
       <button className="btn primary" onClick={() => void addConnection()} disabled={adding || (provider?.requiresKey === true && !connKey.trim())}>
-        Add connection
+        {adding ? "Adding…" : "Add connection"}
       </button>
     </div>
   );

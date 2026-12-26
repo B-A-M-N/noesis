@@ -354,12 +354,15 @@ function claimOccurrence(store: AutomationsStore, job: ScheduledJobRow, occurren
   }
 }
 
-/** SQLite reports constraint violations through code SQLITE_CONSTRAINT
- * (19) — better-sqlite3 exposes it as err.code. Any other failure is a
- * real database error, never a duplicate claim. */
+/** Only a UNIQUE/PRIMARY-KEY conflict means "already claimed". SQLite
+ * reports the generic class as SQLITE_CONSTRAINT and the specific source
+ * as an extended code (better-sqlite3 exposes both on err.code). FK,
+ * CHECK, and NOT NULL violations are NOT duplicate claims — they are
+ * real database errors and must propagate. */
+const UNIQUE_EXTENDED_CODES = ["SQLITE_CONSTRAINT_PRIMARYKEY", "SQLITE_CONSTRAINT_UNIQUE"];
 function isUniqueViolation(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === "string" && code.startsWith("SQLITE_CONSTRAINT");
+  return typeof code === "string" && UNIQUE_EXTENDED_CODES.includes(code);
 }
 
 /** Record that a claimed occurrence's run was enqueued (durable run id). */

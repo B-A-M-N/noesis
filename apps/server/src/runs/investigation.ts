@@ -1132,14 +1132,20 @@ export async function runInvestigation(
             "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
           ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, documentFormat, now, now);
           const versionId = newId("dv");
+          // Artifact provenance: the generated revision records the run that
+          // produced it and the binding under which that run executed — a
+          // chat may hold runs under different authorities, so the version,
+          // not the document, is the provenance unit (contract §3).
           db.prepare(
-            "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?)",
+            "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at, origin_run_id, binding_id) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?, ?, ?)",
           ).run(
             versionId,
             pendingDoc!.docId,
             JSON.stringify(pendingDoc!.sections),
             JSON.stringify(pendingDoc!.editRecords),
             now,
+            runId,
+            runRow?.binding_id ?? null,
           );
           // Bind the citation anchor AFTER the version row exists (FK):
           // citations on the producing answer must resolve through THIS

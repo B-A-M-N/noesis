@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { resolvePatToken } from "./auth/api-tokens.js";
-import { resolveBootstrapOwnerId, resolveServicePrincipal, type AuthenticatedServicePrincipal } from "./auth/service-principals.js";
+import { resolveServicePrincipal, type AuthenticatedServicePrincipal } from "./auth/service-principals.js";
 import { Repository } from "./db/repository.js";
 import { resolveSession, getSessionToken } from "./auth/sessions.js";
 import type { ServerContext } from "./context.js";
@@ -82,27 +82,27 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       url === "/api/v1/openapi.json"
     ) return;
     if (hasServicePrincipal) {
-      const forwardedHeaders = ["x-forwarded-for", "forwarded", "x-real-ip"].filter((h) => request.headers[h] !== undefined);
       const principal = resolveServicePrincipal(
         ctx.db,
         (authHeader as string).slice("Bearer ".length),
         {
           remoteAddress: request.raw.socket.remoteAddress,
-          resolvedIp: typeof request.ip === "string" ? request.ip : null,
-          forwardedHeaders,
+          resolvedIp: request.ip,
+          // Forwarded headers do not establish locality: any of these
+          // present without the explicit remote opt-in refuses the pin.
+          forwardedHeaders: [
+            request.headers["x-forwarded-for"]?.toString(),
+            request.headers["forwarded"]?.toString(),
+            request.headers["x-real-ip"]?.toString(),
+          ].filter((value): value is string => value !== undefined),
         },
         ctx.allowRemoteServicePrincipals,
       );
       if (!principal) return unauthorized(reply, "Invalid, expired, revoked, or non-loopback service principal");
       (request as FastifyRequest & { servicePrincipal: AuthenticatedServicePrincipal }).servicePrincipal = principal;
-      // Principal management routes (POST /service-principals, revoke)
-      // are session/PAT-owned but call currentUser() for created_by
-      // attribution. A machine token has no user row; the routes must not
-      // 500 — attribute to the bootstrap owner, the same account runs
-      // submissions use. The lookup lives in the auth module (routes.ts
-      // is registration + preHandler only — no SQL, arch §2.3).
-      const ownerId = resolveBootstrapOwnerId(ctx.db);
-      (request as FastifyRequest & { user: { id: string } }).user = { id: ownerId };
+      // Machine principals NEVER populate request.user (Contract §1.1(1)):
+      // integration paths are 403-guarded before route handlers run, and
+      // principal-management routes are session/PAT-owned.
       return;
     }
     if (url.startsWith("/api/v1/integrations/aviarchy/")) {

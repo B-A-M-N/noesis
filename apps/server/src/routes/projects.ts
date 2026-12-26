@@ -177,7 +177,8 @@ export function registerProjectAndMemoryRoutes(
       ctx.db.prepare("DELETE FROM pins WHERE scope = 'project' AND scope_id = ?").run(id);
       // Binding soft-revocation already ran at the TOP of this transaction
       // (before chat deletion/detachment), where the runs → chats →
-      // project_id join still resolves. Nothing to do here.
+      // project_id join still resolves (Contract §1.1(5)/§6: new work
+      // fail-closed, receipts stay replayable). Nothing to do here.
       ctx.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
     });
     tx();

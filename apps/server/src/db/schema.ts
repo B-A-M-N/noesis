@@ -1390,6 +1390,44 @@ export const MIGRATIONS: Migration[] = [
       db.exec(`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`);
     },
   },
+  {
+    version: 32,
+    up: (db) => {
+      db.exec("CREATE TABLE service_principals (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, token_prefix TEXT NOT NULL, scopes_json TEXT NOT NULL, created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL, created_at TEXT NOT NULL, last_used_at TEXT, expires_at TEXT, revoked_at TEXT)");
+      db.exec("CREATE INDEX idx_service_principals_created_by ON service_principals(created_by_user_id)");
+      db.exec("CREATE TABLE project_bindings (id TEXT PRIMARY KEY, aviarchy_project_ref TEXT NOT NULL, service_principal_id TEXT NOT NULL REFERENCES service_principals(id) ON DELETE RESTRICT, state TEXT NOT NULL CHECK (state IN ('active','revoked')), actor_ref TEXT, created_at TEXT NOT NULL, revoked_at TEXT)");
+      db.exec("CREATE INDEX idx_project_bindings_principal ON project_bindings(service_principal_id, state)");
+      db.exec("CREATE UNIQUE INDEX idx_project_bindings_one_active ON project_bindings(aviarchy_project_ref) WHERE state = 'active'");
+      db.exec("CREATE TRIGGER project_bindings_no_unrevoke BEFORE UPDATE OF state ON project_bindings WHEN OLD.state = 'revoked' AND NEW.state <> 'revoked' BEGIN SELECT RAISE(ABORT, 'project binding revocation is terminal'); END");
+      db.exec("CREATE TRIGGER project_bindings_identity_immutable BEFORE UPDATE OF aviarchy_project_ref,service_principal_id,actor_ref,created_at ON project_bindings BEGIN SELECT RAISE(ABORT, 'project binding identity is immutable'); END");
+    },
+  },
+  {
+    version: 33,
+    up: (db) => {
+      db.exec("CREATE TABLE reconciliation_receipts (id TEXT PRIMARY KEY, receipt_identity TEXT NOT NULL UNIQUE, execution_id TEXT NOT NULL, investigation_id TEXT NOT NULL, receipt_seq INTEGER NOT NULL CHECK (receipt_seq > 0), binding_id TEXT NOT NULL REFERENCES project_bindings(id) ON DELETE RESTRICT, service_principal_id TEXT NOT NULL REFERENCES service_principals(id) ON DELETE RESTRICT, payload_digest TEXT NOT NULL, payload_json TEXT NOT NULL, supersedes_receipt_id TEXT REFERENCES reconciliation_receipts(id) ON DELETE RESTRICT, received_at TEXT NOT NULL, UNIQUE(execution_id, investigation_id, receipt_seq))");
+      db.exec("CREATE INDEX idx_reconciliation_binding ON reconciliation_receipts(binding_id, received_at)");
+      db.exec("CREATE INDEX idx_reconciliation_pair ON reconciliation_receipts(execution_id, investigation_id, receipt_seq)");
+      db.exec("CREATE TRIGGER reconciliation_receipts_no_update BEFORE UPDATE ON reconciliation_receipts BEGIN SELECT RAISE(ABORT, 'reconciliation receipts are append-only'); END");
+      db.exec("CREATE TRIGGER reconciliation_receipts_no_delete BEFORE DELETE ON reconciliation_receipts BEGIN SELECT RAISE(ABORT, 'reconciliation receipts are append-only'); END");
+    },
+  },
+  {
+    version: 34,
+    up: (db) => {
+      db.exec("ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
+      db.exec("CREATE INDEX idx_runs_binding ON runs(binding_id) WHERE binding_id IS NOT NULL");
+    },
+  },
+  {
+    version: 35,
+    up: (db) => {
+      db.exec("ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT");
+      db.exec("ALTER TABLE document_versions ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
+      db.exec("CREATE INDEX idx_document_versions_run ON document_versions(origin_run_id) WHERE origin_run_id IS NOT NULL");
+      db.exec("CREATE INDEX idx_document_versions_binding ON document_versions(binding_id) WHERE binding_id IS NOT NULL");
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

@@ -13,6 +13,9 @@ export interface RunRow {
   work_scope: string;
   connection_id: string | null;
   model_id: string | null;
+  /** Aviarchy project binding (artifact-producing scopes; NULL = legacy or
+   * chat-scope). Provenance authority for generated document versions. */
+  binding_id?: string | null;
   budget_json: string;
   frozen_input_json: string | null;
   consumed_json: string;
@@ -51,17 +54,28 @@ export class RunStore {
     modelId: string | null;
     /** Revision accepted for THIS run's destination (null = legacy row). */
     connectionConfigRevision?: number | null;
+    /** Aviarchy project binding for artifact-producing scopes. Nullable for
+     * legacy rows and chat-scope runs. */
+    bindingId?: string | null;
     budget: Budget;
     frozenInput: unknown;
   }): RunRow {
     const id = newId("run");
     const now = new Date().toISOString();
+    // Provenance guard: a binding is meaningful (and contract-required) for
+    // the artifact-producing scopes; chat scope is Noesis-internal work and
+    // is never binding-scoped. Reject the mismatch at creation instead of
+    // storing authority that dispatch will refuse.
+    const ARTIFACT_SCOPES: Record<string, true> = { investigate: true, review: true, write: true };
+    if (input.bindingId != null && !ARTIFACT_SCOPES[input.workScope]) {
+      throw new Error(`binding_id requires an artifact-producing workScope (investigate|review|write), got '${input.workScope}'`);
+    }
     this.db.prepare(
-      `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id,
+      `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id, binding_id,
         budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, NULL, NULL)`,
+       VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, NULL, NULL)`,
     ).run(
-      id, input.chatId, input.branchId, input.parentMessageId, input.workScope, input.connectionId, input.modelId,
+      id, input.chatId, input.branchId, input.parentMessageId, input.workScope, input.connectionId, input.modelId, input.bindingId ?? null,
       JSON.stringify(input.budget), JSON.stringify(input.frozenInput),
       JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }), now,
     );

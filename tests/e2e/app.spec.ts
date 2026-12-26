@@ -782,8 +782,10 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
     await page.getByRole("button", { name: "Add connection" }).click();
     id = (await (await created).json()).connection.id;
     const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "LongCat" }) });
-    // Creation and explicit discovery may overlap or retry. Assert the
-    // request contract, not an incidental number of identical listings.
+    // The Add flow and the explicit button both discover, but the UI
+    // coalesces per-connection in-flight calls and disables the button
+    // while busy — so a single add produces a BOUNDED number of listings
+    // (1 auto + 1 explicit at most), never an unbounded storm.
     await row.getByRole("button", { name: "Test & discover models" }).click();
     await expect(row.getByRole("option", { name: model })).toBeAttached();
     const modelListings = requests.filter(([url]) => url === "/openai/v1/models");

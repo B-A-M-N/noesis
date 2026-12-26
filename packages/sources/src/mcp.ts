@@ -331,7 +331,6 @@ export class McpClientManager {
     } catch (err) {
       clearTimeout(timeout);
       disposed = true; // late stderr flushes from this dying transport are discarded
-      rememberTail();
       void transport.close().catch(() => {});
       void client.close().catch(() => {});
       throw err;
@@ -368,6 +367,9 @@ export class McpClientManager {
   }
 
   async disconnect(id: string): Promise<void> {
+    // Bump first: closing tears down the stderr pipe and flushes queued
+    // chunks — rememberTail() must see the transport as disposed/stale so
+    // late flushes cannot repopulate the tail after cleanup.
     this.configGenerations.set(id, (this.configGenerations.get(id) ?? 0) + 1);
     this.stderrTails.delete(id);
     const client = this.clients.get(id);

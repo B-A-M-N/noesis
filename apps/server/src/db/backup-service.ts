@@ -203,6 +203,19 @@ export async function sanitizeSnapshot(
       // holds the backup file. Same contract as sessions.
       const hasApiTokens = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'").get();
       if (hasApiTokens) snap.prepare("DELETE FROM api_tokens").run();
+      // Service-principal tokens are machine bearer credentials with the
+      // same leak profile as PATs: the digest must not travel in a backup.
+      // Rows are soft-revoked rather than deleted so FK provenance on
+      // project_bindings and reconciliation_receipts survives
+      // foreign_key_check — matching the api_tokens/sessions contract.
+      const hasServicePrincipals = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'service_principals'").get();
+      if (hasServicePrincipals) {
+        // token_hash is UNIQUE: each revoked row gets its own sentinel so
+        // multiple principals never collide on one value.
+        snap.prepare(
+          "UPDATE service_principals SET token_hash = 'sanitized:' || id, revoked_at = COALESCE(revoked_at, ?)",
+        ).run(new Date().toISOString());
+      }
       const hasSetup = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'setup_state'").get();
       if (hasSetup) snap.prepare("DELETE FROM setup_state WHERE bootstrapped = 0").run();
       snap.prepare("UPDATE connections SET secret_ref = NULL").run();

@@ -85,6 +85,10 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
    * to default the cost-cap currency. No pricing = no default; the user
    * must pick one explicitly — USD is never assumed. */
   const [modelCurrencies, setModelCurrencies] = useState<Record<string, string>>({});
+  /** True while the cap currency was derived from the model's pricing (not
+   * chosen by the user) — such a default is recomputed when the model
+   * changes. An explicit user selection clears it. */
+  const [autoCurrency, setAutoCurrency] = useState(true);
   const [modelRefId, setModelRefId] = useState("");
   /** True while the cap currency was derived from the model's pricing (not
    * chosen by the user and not loaded from a saved schedule) — such a
@@ -210,6 +214,12 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
   /** Currency options for the cap: the selected model's pricing currency
    * first (the honest default), then any currency already in use by the
    * owner's schedules — never an assumed fiat list. */
+  /** A cap needs a currency to dispatch, so the option list can never be
+   * empty while a cap is entered: model pricing currency + currencies in
+   * use by the owner's schedules + the current selection. Only when none
+   * of those exist does the select fall back to a manual entry prompt —
+   * and the form surfaces that the model has unknown pricing instead of
+   * presenting an impossible choice. */
   const currencyOptions: string[] = (() => {
     const set = new Set<string>();
     const selected = modelCurrencies[modelRefId];
@@ -217,6 +227,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     for (const s of schedules ?? []) {
       if (s.maxCostCurrency) set.add(s.maxCostCurrency);
     }
+    if (maxCostCurrency) set.add(maxCostCurrency);
     return [...set].sort();
   })();
 
@@ -452,6 +463,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                       <option value="__manual__">enter code…</option>
                     )}
                   </select>
+                  {maxCostAmount.trim() !== "" && currencyOptions.length === 0 && (
+                    <span style={{ display: "block", fontSize: 12, color: "var(--muted, #888)" }}>
+                      Model has no pricing currency on record — set the model's pricing or enter a 3-letter code manually.
+                    </span>
+                  )}
                 </label>
                 <label>Overlap
                   <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "allow")}>
