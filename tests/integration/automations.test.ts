@@ -379,4 +379,44 @@ describe("cron parser edge cases", () => {
     expect(a!.toISOString()).toBe("2026-11-01T05:30:00.000Z");
     expect(b!.toISOString()).toBe("2026-11-01T06:30:00.000Z");
   });
+
+  it("union expressions with impossible DOM remain valid and scheduleable (R37)", () => {
+    // '0 9 31 * *': the 31st OR any weekday (union) — valid everywhere.
+    expect(validateSchedule("0 9 31 * *", "UTC").ok).toBe(true);
+    // Restricted months with a mix of feasible/infeasible DOMs: the DOW side
+    // keeps the schedule alive even where the DOM never occurs.
+    expect(validateSchedule("0 9 15,31 2 *", "UTC").ok).toBe(true);
+    // Restricted DOW: the union fires on the weekday in every selected month.
+    expect(validateSchedule("0 9 31 2 1", "UTC").ok).toBe(true);
+    // Genuinely never-firing: DOW unrestricted AND no selected month can
+    // contain any selected day-of-month.
+    expect(validateSchedule("0 2 31 2 *", "UTC").ok).toBe(false);
+    expect(validateSchedule("0 0 31 4,6,9,11 *", "UTC").ok).toBe(false);
+  });
+
+  it("non-UTC timezones resolve the next local occurrence, not UTC midnight artifacts (R37)", () => {
+    // Tokyo is UTC+9: 02:00 JST Tuesday = 17:00Z Monday. The UTC-midnight
+    // day-jump previously skipped this entirely (returned null after the
+    // whole scan cap).
+    const tokyo = nextOccurrence("0 2 * * 2", "Asia/Tokyo", new Date("2027-01-04T14:58:00Z"));
+    expect(tokyo!.toISOString()).toBe("2027-01-04T17:00:00.000Z");
+    // UTC+13 (Pacific/Auckland): a UTC-midnight jump lands 13h into the
+    // next local day and skipped its morning hours.
+    const auckland = nextOccurrence("0 9 8 * *", "Pacific/Auckland", new Date("2027-01-06T12:00:00Z"));
+    expect(auckland!.toISOString()).toBe("2027-01-07T20:00:00.000Z"); // Jan 8 09:00 NZDT
+    // UTC-11 (Pago Pago): a UTC-midnight jump re-evaluated the same local
+    // day forever, burning the scan cap (returned null).
+    const pago = nextOccurrence("0 9 8 * *", "Pacific/Pago_Pago", new Date("2027-01-06T12:00:00Z"));
+    expect(pago!.toISOString()).toBe("2027-01-08T20:00:00.000Z"); // Jan 8 09:00 SST
+  });
+
+  it("occurrencesBetween honors DOM/DOW union semantics exactly (R37)", () => {
+    // '0 9 15 * 1': 9:00 on the 15th OR Mondays — both sides must fire.
+    const scan = occurrencesBetween("0 9 15 * 1", "UTC", new Date("2027-01-01T00:00:00Z"), new Date("2027-01-31T00:00:00Z"));
+    const days = scan.occurrences.map((d) => d.getUTCDate());
+    expect(days).toContain(4); // Monday
+    expect(days).toContain(15); // DOM side
+    expect(scan.occurrences.every((d) => d.getUTCHours() === 9)).toBe(true);
+    expect(scan.truncated).toBe(false);
+  });
 });
