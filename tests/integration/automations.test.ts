@@ -106,6 +106,11 @@ describe("automations scheduler", () => {
     // 0 9 * * 7-2 — wraparound Sun-Tue; from Wed Jan 6 first hit Sun Jan 10.
     const wrap = nextOccurrence("0 9 * * 7-2", "UTC", new Date("2027-01-06T12:00:00Z"));
     expect(wrap?.toISOString()).toBe("2027-01-10T09:00:00.000Z");
+    // 0 9 * * 7-7 — a bare 7-7 range is ONLY Sunday; the min-7→0
+    // normalization would otherwise expand it to the whole week.
+    const only7 = nextOccurrence("0 9 * * 7-7", "UTC", new Date("2027-01-06T12:00:00Z"));
+    expect(only7?.toISOString()).toBe("2027-01-10T09:00:00.000Z");
+    expect(nextOccurrence("0 9 * * 7-7", "UTC", new Date("2027-01-10T12:00:00Z"))?.toISOString()).toBe("2027-01-17T09:00:00.000Z");
     // Guard: the pre-fix clamp would land on Monday — proves Sunday added.
     expect(sat!.getUTCDay()).toBe(6); // Saturday, not Monday
   });

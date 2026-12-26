@@ -106,6 +106,12 @@ function parseField(field: string, bounds: { min: number; max: number }): Set<nu
       //   7-2 (Sun-Tue) becomes 0-2 instead of failing "out of range 0-6".
       // - max 7 must ADD Sunday, not clamp: 5-7 = FRI,SAT,SUN (5,6,0) —
       //   setting max = 6 silently dropped Sunday.
+      // - 7-7 is just Sunday: handled before min-normalization, which would
+      //   otherwise turn min into 0 and expand to the whole week.
+      if (bounds.max === 6 && min === 7 && max === 7) {
+        out.add(0);
+        continue;
+      }
       if (bounds.max === 6 && min === 7) min = 0;
       if (bounds.max === 6 && max === 7) {
         if (min < 0 || min > 7) throw new Error("Cron field value out of range 0-7: " + part);

@@ -154,7 +154,7 @@ export class RunWorker {
     // fell back to assistantMessageId = run.id, which matches zero message
     // rows, so the model's reply was never persisted and "Open chat"
     // showed an empty conversation.
-    const run = this.ctx.db.transaction(() => {
+    const createdRun = this.ctx.db.transaction(() => {
       const currentHead = repo.conversations.getBranch(branchId)?.head_message_id ?? null;
       const userMessage = promptText.trim()
         ? repo.conversations.appendMessage({
@@ -201,9 +201,9 @@ export class RunWorker {
       this.ctx.db
         .prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?")
         .run(assistantMessage.id, created.id);
+      markOccurrenceQueued(store, job.id, occurrence.toISOString(), created.id);
       return created;
     })();
-    markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);
   }
 
   /** Automations pass: claim due scheduled occurrences and enqueue each as

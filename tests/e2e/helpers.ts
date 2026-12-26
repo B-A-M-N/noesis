@@ -75,7 +75,15 @@ export async function openSidebarIfNeeded(page: Page): Promise<void> {
     const toggle = page.locator("button[aria-label='Toggle sidebar']");
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.click();
-      await page.waitForTimeout(250);
+      // Wait for the drawer to actually OPEN (the .open class + the settings
+      // control becoming hit-testable) instead of a fixed 250 ms sleep —
+      // under load the drawer transition outlives the sleep and the next
+      // click lands on the backdrop.
+      await page.locator("aside.sidebar.open").waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
+      await page
+        .getByRole("button", { name: "Settings", exact: true })
+        .waitFor({ state: "visible", timeout: 5_000 })
+        .catch(() => {});
     }
   }
 }

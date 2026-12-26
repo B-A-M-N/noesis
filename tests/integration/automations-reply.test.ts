@@ -72,12 +72,13 @@ describe("scheduled occurrence produces a complete transcript turn", () => {
 
   it("occurrence run persists prompt + assistant reply and advances the branch head", { timeout: 120_000 }, async () => {
     const models = handles.db.prepare("SELECT id, connection_id FROM models WHERE model_id = 'fixture' LIMIT 1").get() as { id: string; connection_id: string };
-    // One minute out: the worker's poll claims it inside the test window.
+    // startAt: now — the immediate /run trigger enqueues the occurrence
+    // without waiting ~60s for the minute boundary.
     const created = await api("/automations", {
       name: "reply-persistence",
       cron: "* * * * *",
       timezone: "UTC",
-      startAt: new Date(Date.now() + 2_000).toISOString(),
+      startAt: new Date(Date.now() - 1_000).toISOString(),
       frozenInput: {
         text: "Summarize the schedule",
         modelRefId: models.id,
@@ -86,6 +87,8 @@ describe("scheduled occurrence produces a complete transcript turn", () => {
     });
     expect(created.status).toBe(201);
     const schedule = (await json(created)).schedule as Record<string, unknown>;
+    const now = await api(`/automations/${String(schedule.id)}/run`, {});
+    expect(now.status).toBe(202);
 
     const worker = new RunWorker(
       { db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs },
