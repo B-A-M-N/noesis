@@ -14,13 +14,10 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
   const [testResult, setTestResult] = useState<string | null>(null);
   /** Busy state for the Add flow: a double click must not create two connections. */
   const [adding, setAdding] = useState(false);
+  const addingRef = useRef(false);
   /** Per-connection in-flight discovery: overlapping /connections/test calls are coalesced away. */
   const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(new Set());
   const [failedCapRows, setFailedCapRows] = useState<Record<string, string>>({});
-  // Busy state for the add-connection flow: disables the button and guards
-  // re-entry (see addConnection).
-  const [adding, setAdding] = useState(false);
-  const addingRef = useRef(false);
 
   // Per-row serialized & coalesced capability save queues.
   const desiredCapsRef = useRef(

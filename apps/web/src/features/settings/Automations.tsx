@@ -86,15 +86,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
    * must pick one explicitly — USD is never assumed. */
   const [modelCurrencies, setModelCurrencies] = useState<Record<string, string>>({});
   /** True while the cap currency was derived from the model's pricing (not
-   * chosen by the user) — such a default is recomputed when the model
-   * changes. An explicit user selection clears it. */
-  const [autoCurrency, setAutoCurrency] = useState(true);
-  const [modelRefId, setModelRefId] = useState("");
-  /** True while the cap currency was derived from the model's pricing (not
    * chosen by the user and not loaded from a saved schedule) — such a
    * default is recomputed when the model changes. An explicit user
    * selection or an edit-form prefill clears it. */
   const [autoCurrency, setAutoCurrency] = useState(true);
+  const [modelRefId, setModelRefId] = useState("");
 
   const load = async () => {
     const seq = ++loadSeq.current;
