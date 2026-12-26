@@ -57,6 +57,7 @@ export function registerSettingsRoutes(
       ? {
           personalInstructions: row["personal_instructions"],
           defaultDetail: row["default_detail"],
+          theme: row["theme"] ?? "system",
           sendOnEnter: row["send_on_enter"] === 1 || row["send_on_enter"] === true,
           usageCapTokensPerDay: row["usage_cap_tokens_per_day"],
           spendCapDaily: row["spend_cap_daily_amount"] != null
@@ -165,6 +166,28 @@ export function registerSettingsRoutes(
     fields.push("spend_cap_currency = ?");
     values.push(finalCurrency);
     if (body.modelRouting !== undefined) {
+      // Every configured responsibility must reference a model that exists in
+      // the catalog and belongs to an enabled, owner-scoped connection —
+      // routing a stage to a nonexistent or foreign model would silently
+      // fall back (or, worse, dispatch over another owner's connection).
+      if (body.modelRouting) {
+        const invalid: Array<{ connectionId: string; modelId: string }> = [];
+        for (const responsibility of Object.values(body.modelRouting.responsibilities)) {
+          if (!responsibility) continue;
+          const row = ctx.db
+            .prepare(
+              `SELECT m.model_id FROM models m JOIN connections c ON c.id = m.connection_id
+               WHERE m.connection_id = ? AND m.model_id = ? AND c.enabled != 0
+                 AND (c.owner_user_id IS NULL OR c.owner_user_id = ?)`,
+            )
+            .get(responsibility.connectionId, responsibility.modelId, userId) as { model_id: string } | undefined;
+          if (!row) invalid.push(responsibility);
+        }
+        if (invalid.length > 0) {
+          reply.code(422);
+          return { error: "modelRouting references unknown, disabled, or unauthorized models", details: { entries: invalid } };
+        }
+      }
       fields.push("routing_json = ?");
       values.push(body.modelRouting ? JSON.stringify(body.modelRouting) : null);
     }

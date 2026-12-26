@@ -12,6 +12,8 @@ const EFFORT_OPTIONS = [
   { value: "high", label: "High" },
   { value: "max", label: "Maximum" },
 ];
+/** Explicit levels only — the slider's scale. "Default" is off the bar. */
+const EXPLICIT_EFFORT_OPTIONS = EFFORT_OPTIONS.slice(1);
 
 const DETAIL_OPTIONS = [
   // value "" = untouched: inherits the saved default (§6). Picking Adaptive
@@ -118,16 +120,16 @@ export function ComposerControls({
               <input
                 type="range"
                 min={0}
-                max={4}
+                max={EXPLICIT_EFFORT_OPTIONS.length - 1}
                 step={1}
-                value={Math.max(0, EFFORT_OPTIONS.slice(1).findIndex((o) => o.value === effort))}
-                onChange={(e) => onEffortChange(EFFORT_OPTIONS.slice(1)[Number(e.target.value)]?.value ?? "medium")}
+                value={Math.max(0, EXPLICIT_EFFORT_OPTIONS.findIndex((o) => o.value === effort))}
+                onChange={(e) => onEffortChange(EXPLICIT_EFFORT_OPTIONS[Number(e.target.value)]?.value ?? "medium")}
                 aria-label="Reasoning effort level"
-                aria-valuetext={EFFORT_OPTIONS.slice(1)[Math.max(0, EFFORT_OPTIONS.slice(1).findIndex((o) => o.value === effort))]?.label}
+                aria-valuetext={EXPLICIT_EFFORT_OPTIONS[Math.max(0, EXPLICIT_EFFORT_OPTIONS.findIndex((o) => o.value === effort))]?.label}
                 style={{ flex: 1, accentColor: "var(--accent, #c0392b)" }}
               />
               <span style={{ fontSize: 12, minWidth: 68, textAlign: "right" }}>
-                {EFFORT_OPTIONS.slice(1).find((o) => o.value === effort)?.label ?? "Low"}
+                {EXPLICIT_EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? "Low"}
               </span>
             </div>
           )}

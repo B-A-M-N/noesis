@@ -56,6 +56,7 @@ function safeParseArgs(raw: string): Record<string, unknown> {
   }
 }
 import { renderInvestigationAnswer, formatCoverageSummary } from "./investigation-report.js";
+import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 
 export type { MaterialFile, ValidatedEvidencePacket } from "./evidence-store.js";
 
@@ -470,6 +471,8 @@ export async function runInvestigation(
         consecutiveNoProgress,
         lastEvidenceCount,
         standingInstructions,
+        partial,
+        stopReason,
       };
       db.prepare(
         `INSERT INTO run_control (run_id, paused, next_stage_index, active_elapsed_ms, command_seq, checkpoint_json, updated_at)
@@ -509,7 +512,13 @@ export async function runInvestigation(
         if (typeof saved["consecutiveNoProgress"] === "number") consecutiveNoProgress = saved["consecutiveNoProgress"];
         if (typeof saved["lastEvidenceCount"] === "number") lastEvidenceCount = saved["lastEvidenceCount"];
         if (saved["stageWindows"] != null && typeof saved["stageWindows"] === "object") Object.assign(stageWindows, saved["stageWindows"]);
-        if (Array.isArray(saved["standingInstructions"])) standingInstructions.push(...(saved["standingInstructions"] as string[]));
+        // Replace, not append: the pre-loop population (lines above) already
+        // holds the frozen instructions; appending would double them on every
+        // pause/resume cycle (exponentially on repeated pauses).
+        if (Array.isArray(saved["standingInstructions"]))
+          standingInstructions.splice(0, standingInstructions.length, ...(saved["standingInstructions"] as string[]));
+        if (typeof saved["partial"] === "boolean") partial = saved["partial"];
+        if (typeof saved["stopReason"] === "string") stopReason = saved["stopReason"];
       } catch {
         // Corrupt checkpoint: fall back to the pre-P0-6 behaviour (restart
         // from next_stage_index with empty state) rather than fail the run.
@@ -537,6 +546,7 @@ export async function runInvestigation(
         `UPDATE runs SET state = 'paused', state_version = state_version + 1, error = NULL,
          lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND state IN ('running','queued')`,
       ).run(runId);
+      repo.runs.appendEventAuto(runId, "status", { state: "paused", stateVersion: repo.runs.getRun(runId)?.state_version ?? 1 });
       // The lease is released HERE so the resumed (queued) run is claimable
       // immediately; no further dispatch happens from this executor.
       return { state: "paused", stopReason: "paused at a safe stage boundary; resume continues from its checkpoint", partial: false };
@@ -647,10 +657,30 @@ export async function runInvestigation(
         })()
       : adapter;
     const stageRevision = routedActive ? repo.catalog.getConnectionRevision(stageConnectionId) : acceptedRevision;
+    // The routed destination gets its OWN effort and window, never the
+    // primary turn's: an incompatible wire effort param (e.g. Anthropic
+    // thinking budget sent to a Chat Completions endpoint) or a huge
+    // primary context window inherited by an uncatalogued smaller routed
+    // model would produce requests the destination cannot honour. If the
+    // routed model cannot resolve effort at all, fall back to the primary
+    // selection (routing never blocks a run).
+    let stageEffort = effortSelection;
+    if (routedActive) {
+      const stageEffortRes = resolveModelEffort({
+        db,
+        connectionId: stageConnectionId,
+        modelId: stageModelId,
+        connectionKind: stageConn!["kind"] as ConnectionKind,
+        detail: effectiveDetail,
+        workScope,
+        responseAllowance: stageMaxOutputTokens,
+      });
+      if (stageEffortRes.ok) stageEffort = stageEffortRes.selection;
+    }
     const stageWindow = routedActive
       ? (db.prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?").get(stageConnectionId, stageModelId) as
           | { context_tokens: number | null }
-          | undefined)?.context_tokens ?? windowTokens
+          | undefined)?.context_tokens ?? null
       : windowTokens;
     const result = await runStage({
       db,
@@ -662,7 +692,7 @@ export async function runInvestigation(
       connectionId: stageConnectionId,
       modelId: stageModelId,
       adapter: stageAdapter,
-      effortSelection,
+      effortSelection: stageEffort,
       detail: effectiveDetail,
       maxOutputTokens: stageMaxOutputTokens,
       tools: stageTools,

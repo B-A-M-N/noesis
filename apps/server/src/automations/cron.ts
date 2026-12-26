@@ -90,11 +90,23 @@ function parseField(field: string, bounds: { min: number; max: number }): Set<nu
       min = a;
       max = bRaw !== undefined ? names.indexOf(bRaw.toUpperCase()) : a;
       if (max < 0) throw new Error("Unknown day-of-week name: " + part);
+      // Wraparound DOW ranges (FRI-MON = Fri, Sat, Sun, Mon).
+      if (max < min) {
+        for (let v = min; v <= bounds.max; v += step) out.add(v);
+        for (let v = bounds.min; v <= max; v += step) out.add(v);
+        continue;
+      }
     } else if (rangePart.includes("-")) {
       const [a, b] = rangePart.split("-").map(Number);
       if (!Number.isInteger(a) || !Number.isInteger(b)) throw new Error("Cron range endpoints must be integers: " + part);
       min = a!;
       max = b!;
+      // Standard cron extra: DOW 7 = Sunday. A range endpoint of 7
+      // (e.g. 5-7 = FRI..SUN) normalizes to 0 and wraps.
+      if (bounds.max === 6) {
+        if (min === 7) min = 0;
+        if (max === 7) max = 6;
+      }
     } else {
       let v = Number(rangePart);
       if (!Number.isInteger(v)) throw new Error("Cron value must be an integer: " + part);

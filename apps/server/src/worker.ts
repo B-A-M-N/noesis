@@ -142,10 +142,25 @@ export class RunWorker {
       chatId = created.id;
       branchId = created.active_branch_id!;
     }
+    // The scheduled prompt is a real user message on the branch — otherwise
+    // the transcript shows only an assistant reply with nothing that
+    // prompted it, and the run has no parent to anchor citations or history.
+    const promptText = (config["text"] as string) ?? "";
+    const userMessage = promptText.trim()
+      ? repo.conversations.appendMessage({
+          chatId,
+          branchId,
+          parentMessageId: null,
+          role: "user",
+          content: promptText,
+          status: "complete",
+          settings: { scheduled: true, scheduleId: job.id },
+        })
+      : null;
     const run = repo.runs.createRun({
       chatId,
       branchId,
-      parentMessageId: null,
+      parentMessageId: userMessage?.id ?? null,
       workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
       connectionId: (frozen["connectionId"] as string | null) ?? null,
       modelId: (frozen["modelId"] as string | null) ?? null,

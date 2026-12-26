@@ -54,7 +54,7 @@ export function changedSourceFiles(
 ): string[] {
   const latest = db
     .prepare(
-      "SELECT blob_ref FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC LIMIT 1",
+      "SELECT blob_ref FROM source_versions WHERE source_id = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1",
     )
     .get(sourceId) as LatestVersionRow | undefined;
   if (!latest) return files.map((f) => f.path);

@@ -54,7 +54,7 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
     // answer cites what IT used, whether or not a document was created.
     const linked = db
       .prepare(
-        `SELECT ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id
+        `SELECT ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id, e.retrieved_at
          FROM message_claims mc
          JOIN claims c ON c.id = mc.claim_id
          JOIN claim_evidence ce ON ce.claim_id = c.id
@@ -73,7 +73,7 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
         locator: r.locator,
         sourceVersionId: r.source_version_id,
         excerpt: (r.excerpt as string ?? "").slice(0, 120),
-        retrievedAt: new Date().toISOString(),
+        retrievedAt: (r.retrieved_at as string | null) ?? new Date().toISOString(),
         relation: r.relation,
       }));
     }
@@ -86,7 +86,7 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
       : undefined;
     const rows = versionRow
       ? (db.prepare(
-          `SELECT ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id
+          `SELECT ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id, e.retrieved_at
            FROM dependencies d
            JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
            JOIN claim_evidence ce ON ce.claim_id = c.id
@@ -101,7 +101,7 @@ export function messageCitations(db: CitationDb, messageId: string): Array<Recor
       locator: r.locator,
       sourceVersionId: r.source_version_id,
       excerpt: (r.excerpt as string ?? "").slice(0, 120),
-      retrievedAt: new Date().toISOString(),
+      retrievedAt: (r.retrieved_at as string | null) ?? new Date().toISOString(),
       relation: r.relation,
     }));
   } catch {

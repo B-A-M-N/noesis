@@ -143,6 +143,18 @@ export function registerAutomationRoutes(
     if (body.startAt && body.expireAt && new Date(body.startAt) >= new Date(body.expireAt)) {
       return badRequest(reply, "startAt must be before expireAt");
     }
+    if (body.chatId) {
+      // A schedule bound to a chat must reference an existing, non-temporary
+      // chat the caller owns — otherwise enqueueOccurrenceRun silently
+      // targets nothing.
+      const chat = ctx.db
+        .prepare("SELECT id, temporary, owner_user_id FROM chats WHERE id = ?")
+        .get(body.chatId) as { id: string; temporary: number; owner_user_id: string | null } | undefined;
+      if (!chat || (chat.owner_user_id != null && chat.owner_user_id !== currentUser(request))) {
+        return badRequest(reply, "Unknown chat");
+      }
+      if (chat.temporary) return badRequest(reply, "Cannot bind a schedule to a temporary chat");
+    }
     const result = createSchedule({ db: ctx.db }, {
       userId: currentUser(request),
       name: body.name,
@@ -242,7 +254,7 @@ export function registerAutomationRoutes(
     // CONFIGURATION, not a run's accepted-input record (same distinction
     // the boundary test's worker exception documents).
     const config = scheduleConfig({ config_json: existing.frozen_input_json });
-    const modelRef = existing.chat_id == null && config.connectionId && config.modelId
+    const modelRef = config.connectionId && config.modelId
       ? ctx.db.prepare("SELECT id FROM models WHERE connection_id = ? AND model_id = ?").get(config.connectionId, config.modelId) as { id: string } | undefined
       : undefined;
     return {

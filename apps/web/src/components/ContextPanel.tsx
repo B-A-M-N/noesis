@@ -58,8 +58,10 @@ export function ContextPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
     if (!chatId || !branchId) return;
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -80,12 +82,16 @@ export function ContextPanel({
         }),
         api.listPins("branch", branchId),
       ]);
+      // Sequence guard: a stale response (slower request) must never
+      // clobber a newer preview — last-issued request wins.
+      if (seq !== loadSeq.current) return;
       setPreview(prevRes.preview as unknown as PreviewData);
       setPins(pinRes.pins.map((p) => ({ id: p.id, text: p.text })));
     } catch (err) {
+      if (seq !== loadSeq.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [chatId, branchId, draftText, draftAttachmentIds, imageSelections, pickedSourceIds, modelRefId, effort, detail, workScope]);
 

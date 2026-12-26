@@ -251,10 +251,14 @@ export function tickScheduler(store: AutomationsStore, now: Date): Array<{ job: 
     }
     const missed = due.length - past.length;
     if (missed > 0) {
-      // Mark the overflow honestly: bounded catch-up skipped these.
+      // Mark the overflow honestly: bounded catch-up skipped these. The
+      // summary row uses a DISTINCT scheduled_for key — reusing `now`
+      // collides with a claimed occurrence's UNIQUE(schedule_id,
+      // scheduled_for) when `now` lands exactly on a boundary like
+      // :00.000Z, and the INSERT throws away the whole tick's work.
       store.db
         .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, state, error, created_at) VALUES (?, ?, ?, 'missed', ?, ?)")
-        .run(newId("sjr"), job.id, new Date(now.getTime()).toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
+        .run(newId("sjr"), job.id, due[due.length - 1]!.toISOString(), "catch-up bound: " + missed + " occurrence(s) skipped", now.toISOString());
     }
     if (past.length > 0 || missed > 0) {
       // Something happened this tick: advance the pointer past the last

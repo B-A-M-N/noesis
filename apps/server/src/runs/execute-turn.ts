@@ -217,10 +217,17 @@ export async function executeClaimedRun(
   // probe showed a held first stage running at 1806 ms against a 500 ms
   // budget. Compose the worker cancellation signal with the deadline here so
   // both the chat round loop and every investigation stage abort.
+  // P0-6: the budget counts ACTIVE time. A resumed run has already spent
+  // active_elapsed_ms before the pause, so arm the deadline with the
+  // REMAINING budget, not the full amount again.
+  const priorActiveMs =
+    (deps.db.prepare("SELECT active_elapsed_ms FROM run_control WHERE run_id = ?").get(runId) as
+      | { active_elapsed_ms: number }
+      | undefined)?.active_elapsed_ms ?? 0;
   const deadlineController = new AbortController();
   const deadlineTimer =
     budget.maxWallClockMs > 0
-      ? setTimeout(() => deadlineController.abort(), Math.max(1, budget.maxWallClockMs))
+      ? setTimeout(() => deadlineController.abort(), Math.max(1, budget.maxWallClockMs - priorActiveMs))
       : null;
   deadlineTimer?.unref?.();
   const composedSignal = signal.addEventListener

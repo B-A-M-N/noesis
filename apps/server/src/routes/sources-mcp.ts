@@ -303,14 +303,17 @@ export function registerSourcesAndMcpRoutes(
     const before = sources.latestSnapshot(id);
     try {
       const after = await sources.refresh(id, undefined, body.text ?? undefined, body.revision ?? null);
-      persistSnapshot(ctx.db, ctx.blobs, after);
       const changed = !before || before.contentHash !== after.contentHash;
       // P1-3: per-file change reporting — which paths actually differ from
       // the previous snapshot. Empty on the first ingest (everything is new,
-      // not "changed") or when nothing differed.
+      // not "changed") or when nothing differed. Computed BEFORE persisting
+      // the new snapshot: persistSnapshot inserts `after` into
+      // source_versions, and changedSourceFiles diffs against the latest
+      // stored version — persisting first would diff `after` against itself.
       const changedFiles = before
         ? changedSourceFiles(ctx.db, id, after.files.map((f) => ({ path: f.path, hash: f.hash })), ctx.blobs)
         : [];
+      persistSnapshot(ctx.db, ctx.blobs, after);
       const versions = ctx.db
         .prepare("SELECT id, content_hash, extraction_status, total_bytes, truncated, observed_at FROM source_versions WHERE source_id = ? ORDER BY observed_at")
         .all(id) as Array<Record<string, unknown>>;

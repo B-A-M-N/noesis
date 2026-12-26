@@ -37,6 +37,10 @@ test("automations workspace creates, pauses, and deletes a schedule", async ({ p
       data: { name: `e2e-auto-provider-${modelId}`, kind: "chat_completions", baseUrl: `http://127.0.0.1:${port}/v1`, modelIds: [modelId], defaultModelId: modelId },
     });
     if (!conn.ok()) throw new Error(`provider registration failed: ${conn.status()}`);
+    // The connection row already holds the baseUrl; the stub has no further
+    // job in this test. Close it so the Playwright worker exits cleanly.
+    provider.close();
+    void port;
   }
   await page.reload();
   await page.locator("h1:has-text('What are you working on?')").waitFor({ state: "visible", timeout: 10_000 });

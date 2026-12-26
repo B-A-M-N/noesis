@@ -381,15 +381,37 @@ export function assembleTurnContext(
       .prepare(
         `SELECT id, parent_message_id FROM runs
          WHERE branch_id = ? AND id != ? AND state IN ('completed','partial')
+           AND EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id AND a.state = 'received')
            AND frozen_input_json LIKE ?
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(input.branchId, input.runIdHint ?? "", `%${ref.versionId}%`) as
       | { id: string; parent_message_id: string | null }
       | undefined;
+    // Retention is judged conservatively here (this block runs BEFORE the
+    // budget windowing/compaction pass at the bottom of this function, so
+    // the final included-set is not known yet): the parent must still be in
+    // the candidate history, and no compaction summary may cover it. If a
+    // summary stands in for the parent turn, the model no longer has the
+    // original material and the full file re-ships. Conservative = at worst
+    // redundant bytes, never a silently missing source.
+    const parentCoveredBySummary = priorDispatch?.parent_message_id
+      ? db
+          .prepare(
+            `SELECT 1 FROM chat_summaries
+             WHERE branch_id = ? AND covers_to_message_id IS NOT NULL
+               AND (covers_to_message_id = ? OR covers_to_message_id IN (
+                 SELECT id FROM messages
+                 WHERE branch_id = ? AND created_at <= (SELECT created_at FROM messages WHERE id = ?)
+               ))
+             LIMIT 1`,
+          )
+          .get(input.branchId, priorDispatch.parent_message_id, input.branchId, priorDispatch.parent_message_id)
+      : undefined;
     const priorTurnRetained =
       priorDispatch?.parent_message_id != null &&
-      history.some((h) => h.messageId === priorDispatch.parent_message_id);
+      history.some((h) => h.messageId === priorDispatch.parent_message_id) &&
+      !parentCoveredBySummary;
     for (const file of snap.files) {
       if (file.excluded) continue;
       if (priorTurnRetained) {

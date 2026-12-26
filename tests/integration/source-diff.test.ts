@@ -147,6 +147,15 @@ describe("source file dedup and incremental analysis", () => {
         JSON.stringify({ sourceRefs: [{ sourceId: snap.sourceId, versionId: snap.versionId }] }),
         new Date().toISOString(),
       );
+    // "Dispatched" means a received attempt exists: suppression also fires
+    // when a run settled without any provider round trip (connection
+    // disabled, budget refused) — the model never saw the file then.
+    handles.db
+      .prepare(
+        `INSERT INTO attempts (id, run_id, state, kind, created_at, dispatched_at, received_at)
+         VALUES ('att_dedup_1', ?, 'received', 'model', ?, ?, ?)`,
+      )
+      .run(runId, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
 
     const assembled = assembleTurnContext(
       { db: handles.db, sources: handles.sources, blobs: handles.blobs },

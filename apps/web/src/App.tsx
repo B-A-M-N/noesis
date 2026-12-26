@@ -581,7 +581,7 @@ export default function App() {
         setState((s) => ({ ...s, error: toConversationError(err, "new_chat") }));
       }
     },
-    [nav, refreshChats, loadChat, clearDeliberateModel],
+    [nav, refreshChats, loadChat],
   );
 
   const handleDeleteChat = useCallback(

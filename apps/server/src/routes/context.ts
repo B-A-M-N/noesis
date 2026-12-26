@@ -147,22 +147,21 @@ export function registerContextRoutes(
           effectiveOutputReserve: assembled.effectiveOutputReserve,
           sourceTruncations: assembled.sourceTruncations,
           attachmentWarnings: assembled.attachmentWarnings,
+          // Pre-flight cost estimate (cost workstream §5): token estimate ×
+          // stored pricing for the destination model, input + output reserve.
+          // null when no pricing is configured — the UI shows "unknown".
+          estimatedCost: (() => {
+            if (!connectionId || !modelId) return null;
+            const modelRow = ctx.db
+              .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
+              .get(connectionId, modelId) as { pricing_json: string | null } | undefined;
+            const computed = computeCost(parsePricing(modelRow?.pricing_json), {
+              inputTokens: assembled.report.tokenEstimate,
+              outputTokens: assembled.effectiveOutputReserve,
+            });
+            return computed ? { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion } : null;
+          })(),
         },
-        // Pre-flight cost estimate (cost workstream §5): token estimate ×
-        // stored pricing for the destination model, input + output reserve.
-        // null when no pricing is configured — the UI shows "unknown".
-        // Sibling of the report (P1-1): the UI reads it at the top level.
-        estimatedCost: (() => {
-          if (!connectionId || !modelId) return null;
-          const modelRow = ctx.db
-            .prepare("SELECT pricing_json FROM models WHERE connection_id = ? AND model_id = ?")
-            .get(connectionId, modelId) as { pricing_json: string | null } | undefined;
-          const computed = computeCost(parsePricing(modelRow?.pricing_json), {
-            inputTokens: assembled.report.tokenEstimate,
-            outputTokens: assembled.effectiveOutputReserve,
-          });
-          return computed ? { amount: computed.amount, currency: computed.currency, priceVersion: computed.priceVersion } : null;
-        })(),
       };
     } catch (err) {
       return unprocessable(reply, String(err));

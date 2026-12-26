@@ -35,10 +35,6 @@ export function submitCompareTurn(
     return { ok: false, outcome: "conflict", message: "Idempotency key reused with a different payload" };
   }
 
-  if (body.connectionAId === body.connectionBId) {
-    return { ok: false, outcome: "unprocessable", message: "Compare requires two distinct connections" };
-  }
-
   const connA = repo.catalog.getConnection(body.connectionAId) as Record<string, unknown> | null;
   const connB = repo.catalog.getConnection(body.connectionBId) as Record<string, unknown> | null;
   if (!connA) return { ok: false, outcome: "not_found", message: "Connection A not found" };
@@ -220,6 +216,14 @@ export function submitCompareTurn(
       effortSelection: res.selection,
       resolution: res.resolution,
     });
+  }
+
+  // Same connection is fine as long as the two sides resolve to different
+  // models; comparing a model with itself is meaningless.
+  const sideA = resolvedSides[0]!;
+  const sideB = resolvedSides[1]!;
+  if (sideA.connectionId === sideB.connectionId && sideA.modelId === sideB.modelId) {
+    return { ok: false, outcome: "unprocessable", message: "Compare requires two distinct models" };
   }
 
   const tx = ctx.db.transaction(() => {
