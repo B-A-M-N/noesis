@@ -1,0 +1,298 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { buildServer } from "../../apps/server/src/main.js";
+import type { ServerHandles } from "../../apps/server/src/main.js";
+import {
+  isLoopbackAddress,
+  resolveServicePrincipal,
+} from "../../apps/server/src/auth/service-principals.js";
+
+let handles: ServerHandles;
+let baseUrl = "";
+let cookie = "";
+let tempDir = "";
+
+function setupSecret(): string {
+  return readFileSync(join(tempDir, "data", "setup-secret"), "utf8").trim();
+}
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (init.body != null) headers.set("content-type", "application/json");
+  if (cookie) headers.set("cookie", cookie);
+  return fetch(baseUrl + path, { ...init, headers });
+}
+
+function rememberCookie(response: Response): string {
+  const value = response.headers.get("set-cookie");
+  if (!value) throw new Error("bootstrap did not issue a session cookie");
+  cookie = value.split(";")[0] ?? "";
+  return cookie;
+}
+
+beforeAll(async () => {
+  tempDir = mkdtempSync(join(tmpdir(), "noesis-aviarchy-"));
+  const masterKeyPath = join(tempDir, "master.key");
+  writeFileSync(masterKeyPath, "aviarchy-integration-test-master-key!!");
+  handles = await buildServer({
+    dataDir: join(tempDir, "data"),
+    masterKeyPath,
+    host: "127.0.0.1",
+    port: 0,
+    logLevel: "silent",
+  });
+  await handles.app.listen({ host: "127.0.0.1", port: 0 });
+  const address = handles.app.server.address() as AddressInfo;
+  baseUrl = "http://127.0.0.1:" + address.port;
+
+  const bootstrap = await api("/api/v1/bootstrap", {
+    method: "POST",
+    body: JSON.stringify({ setupSecret: setupSecret(), password: "integration-test-password-123" }),
+  });
+  expect(bootstrap.status).toBe(201);
+  rememberCookie(bootstrap);
+});
+
+afterAll(async () => {
+  await handles?.shutdown();
+  handles?.db.close();
+  if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe("Aviarchy service integration", () => {
+  it("issues a distinct machine principal and keeps access loopback-bound", async () => {
+    const created = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Aviarchy integration test",
+        scopes: [
+          "aviarchy:bindings:write",
+          "aviarchy:runs:submit",
+          "aviarchy:reconciliations:write",
+        ],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const body = await created.json() as { servicePrincipal: { id: string }; token: string };
+    expect(body.token).toMatch(/^nsp_/);
+    const row = handles.db.prepare("SELECT token_hash FROM service_principals WHERE id=?")
+      .get(body.servicePrincipal.id) as { token_hash: string };
+    expect(row.token_hash).toBe(createHash("sha256").update(body.token).digest("hex"));
+    expect(row.token_hash).not.toBe(body.token);
+
+    const locality = (remoteAddress: string | null, forwarded: string | undefined = undefined) => ({
+      remoteAddress,
+      resolvedIp: remoteAddress,
+      forwardedHeaders: forwarded ? [forwarded] : [],
+    });
+    expect(resolveServicePrincipal(handles.db, body.token, locality("127.0.0.1"), false)?.id).toBe(body.servicePrincipal.id);
+    expect(resolveServicePrincipal(handles.db, body.token, locality("::1"), false)?.id).toBe(body.servicePrincipal.id);
+    // IPv4-mapped loopback is accepted; a public peer and any forwarded
+    // header (proxy in the path) are refused.
+    expect(resolveServicePrincipal(handles.db, body.token, locality("::ffff:127.0.0.1"), false)?.id).toBe(body.servicePrincipal.id);
+    expect(resolveServicePrincipal(handles.db, body.token, locality("192.0.2.4"), false)).toBeNull();
+    expect(resolveServicePrincipal(handles.db, body.token, locality("127.0.0.1", "203.0.113.9"), false)).toBeNull();
+    expect(isLoopbackAddress("::ffff:127.0.0.1")).toBe(true);
+
+    const forbiddenUserRoute = await fetch(baseUrl + "/api/v1/projects", {
+      headers: { authorization: "Bearer " + body.token },
+    });
+    expect(forbiddenUserRoute.status).toBe(403);
+  });
+
+  it("binds a project and accepts exactly-next, immutable reconciliation receipts", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Aviarchy receipt principal",
+        scopes: ["aviarchy:bindings:write", "aviarchy:reconciliations:write"],
+      }),
+    });
+    const principalBody = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + principalBody.token };
+    const projectRef = "7dc71a28-c8b1-4fb0-b3b8-7b4c7fd02c3e";
+
+    const bind = () => fetch(baseUrl + "/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ aviarchyProjectRef: projectRef, actorRef: "test-actor" }),
+    });
+    const createdBinding = await bind();
+    expect(createdBinding.status).toBe(201);
+    const createdBody = await createdBinding.json() as { binding: { id: string }; replayed: boolean };
+    expect(createdBody.replayed).toBe(false);
+    const replayBinding = await bind();
+    expect(replayBinding.status).toBe(200);
+    expect((await replayBinding.json() as { replayed: boolean }).replayed).toBe(true);
+
+    const submitReceipt = (sequence: number, payload: Record<string, unknown>) => fetch(baseUrl + "/api/v1/integrations/aviarchy/reconciliations", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        bindingId: createdBody.binding.id,
+        executionId: "execution-1",
+        investigationId: "investigation-1",
+        sequence,
+        payload,
+      }),
+    });
+
+    const gap = await submitReceipt(2, { status: "done" });
+    expect(gap.status).toBe(409);
+    expect(await gap.json()).toMatchObject({ error: { code: "sequence_gap", expectedSequence: 1 } });
+
+    const first = await submitReceipt(1, { status: "done", score: 1 });
+    expect(first.status).toBe(201);
+    const firstBody = await first.json() as { receipt: { id: string; identity: string }; replayed: boolean };
+    expect(firstBody.replayed).toBe(false);
+    expect(firstBody.receipt.identity).toBe("execution-1:investigation-1:1");
+
+    // Correction-chain invariant: a SECOND receipt on the same pair MUST
+    // name the receipt it supersedes — the current latest.
+    const secondWithoutSupersession = await submitReceipt(2, { status: "done", score: 2 });
+    expect(secondWithoutSupersession.status).toBe(409);
+    expect(await secondWithoutSupersession.json()).toMatchObject({ error: { code: "missing_supersession", expectedSequence: 2 } });
+
+    // An active binding is required for the positive supersession case, so
+    // run it through a second pair on the same binding BEFORE revocation.
+    const secondWithSupersession = await fetch(baseUrl + "/api/v1/integrations/aviarchy/reconciliations", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        bindingId: createdBody.binding.id,
+        executionId: "execution-1",
+        investigationId: "investigation-1",
+        sequence: 2,
+        payload: { status: "done", score: 2 },
+        supersedesReceiptId: firstBody.receipt.id,
+      }),
+    });
+    expect(secondWithSupersession.status).toBe(201);
+    const supersedingBody = await secondWithSupersession.json() as { receipt: { id: string } };
+    // …and the supersession reference must be the CURRENT latest: after seq
+    // 2 is accepted, a seq 3 naming the OLD receipt is invalid.
+    const staleSupersession = await fetch(baseUrl + "/api/v1/integrations/aviarchy/reconciliations", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        bindingId: createdBody.binding.id,
+        executionId: "execution-1",
+        investigationId: "investigation-1",
+        sequence: 3,
+        payload: { status: "done", score: 3 },
+        supersedesReceiptId: firstBody.receipt.id,
+      }),
+    });
+    expect(staleSupersession.status).toBe(409);
+    expect(await staleSupersession.json()).toMatchObject({ error: { code: "invalid_supersession" } });
+    expect(supersedingBody.receipt.id).not.toBe(firstBody.receipt.id);
+
+    const revoke = await fetch(baseUrl + "/api/v1/integrations/aviarchy/project-bindings/" + createdBody.binding.id + "/revoke", {
+      method: "POST",
+      headers: auth,
+    });
+    expect(revoke.status).toBe(200);
+    expect(() => handles.db.prepare("UPDATE project_bindings SET state='active' WHERE id=?").run(createdBody.binding.id)).toThrow(/terminal/);
+    expect(() => handles.db.prepare("UPDATE project_bindings SET aviarchy_project_ref='another-project' WHERE id=?").run(createdBody.binding.id)).toThrow(/immutable/);
+
+    const replayAfterRevocation = await submitReceipt(1, { status: "done", score: 1 });
+    expect(replayAfterRevocation.status).toBe(200);
+    expect(await replayAfterRevocation.json()).toMatchObject({
+      replayed: true,
+      receipt: { id: firstBody.receipt.id, identity: firstBody.receipt.identity },
+    });
+
+    // A brand-new receipt on the revoked binding is refused outright —
+    // revocation dominates sequence/supersession accounting (403, not a
+    // 409 shape). Sequence 4 was never accepted, so this is genuinely a
+    // new-identity rejection, not a replay or conflict.
+    const newAfterRevocation = await submitReceipt(4, { status: "updated" });
+    expect(newAfterRevocation.status).toBe(403);
+    expect(await newAfterRevocation.json()).toMatchObject({ error: { code: "binding_inactive" } });
+
+    expect(() => handles.db.prepare("UPDATE reconciliation_receipts SET payload_json='{}' WHERE id=?").run(firstBody.receipt.id)).toThrow(/append-only/);
+    expect(() => handles.db.prepare("DELETE FROM reconciliation_receipts WHERE id=?").run(firstBody.receipt.id)).toThrow(/append-only/);
+  });
+
+  it("submits investigation runs under an active binding and refuses revoked ones", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Aviarchy run submitter",
+        scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit"],
+      }),
+    });
+    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
+
+    const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ aviarchyProjectRef: "2f6c9d31-8b47-4a55-9e02-7c1d3a9b5e10" }),
+    });
+    expect(bind.status).toBe(201);
+    const { binding } = await bind.json() as { binding: { id: string } };
+
+    // Seed a live connection + catalog model for the frozen transport.
+    const connId = "conn_aviarchy_test";
+    handles.db.prepare("INSERT INTO connections (id, name, kind, base_url, enabled, config_revision, created_at, updated_at) VALUES (?, ?, 'responses', 'http://127.0.0.1:0', 1, 1, ?, ?)")
+      .run(connId, "Aviarchy test provider", new Date().toISOString(), new Date().toISOString());
+    const modelRefId = "model_aviarchy_test";
+    handles.db.prepare("INSERT INTO models (id, connection_id, model_id, display_name) VALUES (?, ?, 'test-model', 'Test Model')")
+      .run(modelRefId, connId);
+
+    const submit = (payload: Record<string, unknown>) => api("/api/v1/integrations/aviarchy/runs", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ bindingId: binding.id, objective: "Investigate the retry path", workScope: "investigate", modelRefId, idempotencyKey: "run-submit-key-1", ...payload }),
+    });
+
+    const first = await submit({});
+    expect(first.status).toBe(202);
+    const firstBody = await first.json() as { runId: string; bindingId: string; workScope: string; replayed: boolean };
+    expect(firstBody.replayed).toBe(false);
+    expect(firstBody.bindingId).toBe(binding.id);
+    expect(firstBody.workScope).toBe("investigate");
+    // Provenance: the run row carries the binding; the frozen input pins
+    // the transport revision and the aviarchy authority snapshot.
+    const runRow = handles.db.prepare("SELECT binding_id, work_scope, frozen_input_json FROM runs WHERE id = ?").get(firstBody.runId) as { binding_id: string; work_scope: string; frozen_input_json: string };
+    expect(runRow.binding_id).toBe(binding.id);
+    expect(runRow.work_scope).toBe("investigate");
+    const frozen = JSON.parse(runRow.frozen_input_json) as { connectionConfigRevision?: number; aviarchy?: { bindingId?: string } };
+    expect(frozen.connectionConfigRevision).toBe(1);
+    expect(frozen.aviarchy?.bindingId).toBe(binding.id);
+
+    // Idempotency: the exact retry replays; a different payload with the
+    // same key conflicts — never a second run.
+    const retry = await submit({});
+    expect(retry.status).toBe(202);
+    expect(((await retry.json()) as { replayed: boolean }).replayed).toBe(true);
+    const conflict = await submit({ objective: "Different objective entirely" });
+    expect(conflict.status).toBe(409);
+
+    // A revoked binding refuses new runs outright (403), and the binding
+    // cannot be re-forged by the client.
+    // A bodyless POST must NOT carry the JSON content-type: Fastify answers
+    // FST_ERR_CTP_EMPTY_JSON_BODY (400) for an empty JSON payload.
+    const revoke = await api("/api/v1/integrations/aviarchy/project-bindings/" + binding.id + "/revoke", {
+      method: "POST",
+      headers: { authorization: auth.authorization },
+    });
+    expect(revoke.status).toBe(200);
+    const afterRevoke = await submit({ idempotencyKey: "run-submit-key-2" });
+    expect(afterRevoke.status).toBe(403);
+    expect(await afterRevoke.json()).toMatchObject({ error: { code: "binding_inactive" } });
+
+    // An unknown binding is 404, not silently created.
+    const unknownBinding = await api("/api/v1/integrations/aviarchy/runs", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ bindingId: "bind_does_not_exist", objective: "x", workScope: "investigate", modelRefId, idempotencyKey: "run-submit-key-3" }),
+    });
+    expect(unknownBinding.status).toBe(404);
+  });
+});

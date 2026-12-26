@@ -1,0 +1,418 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import type { ServerContext } from "../context.js";
+import {
+  AVIARCHY_SERVICE_SCOPES,
+  hashServicePrincipalToken,
+  servicePrincipalHasScope,
+  type AuthenticatedServicePrincipal,
+  type AviarchyServiceScope,
+} from "../auth/service-principals.js";
+import { buildAcceptedInput } from "../runs/accepted-input.js";
+import { defaultBudgetFor } from "@noesis/runtime";
+import type { WorkScope } from "@noesis/contracts";
+
+function currentUser(request: FastifyRequest): string {
+  return (request as FastifyRequest & { user: { id: string } }).user.id;
+}
+
+function currentServicePrincipal(request: FastifyRequest): AuthenticatedServicePrincipal | null {
+  return (request as FastifyRequest & { servicePrincipal?: AuthenticatedServicePrincipal }).servicePrincipal ?? null;
+}
+
+function sendError(reply: FastifyReply, status: number, code: string, message: string, extra: Record<string, unknown> = {}) {
+  return reply.code(status).send({ error: { code, message, ...extra } });
+}
+
+const Scope = z.enum(AVIARCHY_SERVICE_SCOPES);
+const CreatePrincipal = z.object({
+  name: z.string().trim().min(1).max(120),
+  scopes: z.array(Scope).min(1).max(AVIARCHY_SERVICE_SCOPES.length)
+    .refine((scopes) => new Set(scopes).size === scopes.length, "scopes must be unique"),
+  expiresAt: z.string().datetime().nullable().optional(),
+}).strict();
+
+const ProjectRefV4 = z.string().uuid().refine((value) => value[14] === "4", "aviarchyProjectRef must be UUID v4");
+const CreateBinding = z.object({
+  aviarchyProjectRef: ProjectRefV4,
+  actorRef: z.string().trim().min(1).max(200).nullable().optional(),
+}).strict();
+
+const ReconciliationRequest = z.object({
+  bindingId: z.string().min(1).max(200),
+  executionId: z.string().min(1).max(200).regex(/^[^:]+$/),
+  investigationId: z.string().min(1).max(200).regex(/^[^:]+$/),
+  sequence: z.number().int().positive(),
+  payload: z.record(z.string(), z.unknown()),
+  supersedesReceiptId: z.string().min(1).max(200).optional(),
+}).strict();
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const record = value as Record<string, unknown>;
+  return "{" + Object.keys(record).sort().map((key) => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";
+}
+
+function receiptDigest(body: z.infer<typeof ReconciliationRequest>): string {
+  return createHash("sha256").update(canonicalJson({
+    bindingId: body.bindingId,
+    executionId: body.executionId,
+    investigationId: body.investigationId,
+    sequence: body.sequence,
+    payload: body.payload,
+    supersedesReceiptId: body.supersedesReceiptId ?? null,
+  })).digest("hex");
+}
+
+function requireScope(request: FastifyRequest, reply: FastifyReply, scope: AviarchyServiceScope): AuthenticatedServicePrincipal | null {
+  const principal = currentServicePrincipal(request);
+  if (!principal) {
+    sendError(reply, 401, "service_principal_required", "A service-principal bearer token is required");
+    return null;
+  }
+  if (!servicePrincipalHasScope(principal, scope)) {
+    sendError(reply, 403, "insufficient_scope", "The service principal lacks " + scope);
+    return null;
+  }
+  return principal;
+}
+
+type ReceiptRow = {
+  id: string;
+  receipt_identity: string;
+  execution_id: string;
+  investigation_id: string;
+  receipt_seq: number;
+  binding_id: string;
+  service_principal_id: string;
+  payload_digest: string;
+  payload_json: string;
+  supersedes_receipt_id: string | null;
+  received_at: string;
+};
+
+function receiptView(row: ReceiptRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    identity: row.receipt_identity,
+    executionId: row.execution_id,
+    investigationId: row.investigation_id,
+    sequence: row.receipt_seq,
+    bindingId: row.binding_id,
+    payloadDigest: row.payload_digest,
+    payload: JSON.parse(row.payload_json) as unknown,
+    supersedesReceiptId: row.supersedes_receipt_id,
+    receivedAt: row.received_at,
+  };
+}
+
+/** Service-side run submission (C5b): Aviarchy submits an investigation run
+ * under an EXISTING, ACTIVE binding it does not mint. The endpoint rejects
+ * a workScope that is not artifact-producing, an unbound or unknown binding,
+ * and a stale connection revision — the same frozen-input discipline the
+ * user-facing acceptance path enforces. The run is durable and claimed by
+ * the same worker; authority never exceeds the binding. */
+const RunSubmissionRequest = z.object({
+  bindingId: z.string().min(1).max(200),
+  chatId: z.string().min(1).max(200).optional(),
+  objective: z.string().min(1).max(100_000),
+  workScope: z.enum(["investigate", "review", "write"]),
+  modelRefId: z.string().min(1).max(200),
+  sourceScopeIds: z.array(z.string().min(1).max(200)).max(50).default([]),
+  idempotencyKey: z.string().min(8).max(200),
+}).strict();
+
+export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerContext, "db" | "enqueueRun">): void {
+  const db = ctx.db;
+
+  // Owner/session-authenticated service-principal management. The credential
+  // is returned once; the database stores only its SHA-256 digest.
+  app.get("/api/v1/service-principals", async () => {
+    const rows = db.prepare(
+      "SELECT id,name,token_prefix,scopes_json,created_at,last_used_at,expires_at,revoked_at FROM service_principals ORDER BY created_at DESC",
+    ).all() as Array<Record<string, unknown>>;
+    return {
+      servicePrincipals: rows.map((row) => ({
+        id: row["id"],
+        name: row["name"],
+        tokenPrefix: row["token_prefix"],
+        scopes: JSON.parse(String(row["scopes_json"])) as string[],
+        createdAt: row["created_at"],
+        lastUsedAt: row["last_used_at"],
+        expiresAt: row["expires_at"],
+        revokedAt: row["revoked_at"],
+      })),
+    };
+  });
+
+  app.post("/api/v1/service-principals", async (request, reply) => {
+    const parsed = CreatePrincipal.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    if (body.expiresAt && Date.parse(body.expiresAt) <= Date.now()) {
+      return sendError(reply, 422, "invalid_expiry", "expiresAt must be in the future");
+    }
+    const id = "sp_" + randomUUID();
+    const token = "nsp_" + randomBytes(32).toString("base64url");
+    const now = new Date().toISOString();
+    db.prepare(
+      "INSERT INTO service_principals (id,name,token_hash,token_prefix,scopes_json,created_by_user_id,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)",
+    ).run(id, body.name, hashServicePrincipalToken(token), token.slice(0, 14), JSON.stringify(body.scopes), currentUser(request), now, body.expiresAt ?? null);
+    return reply.code(201).send({
+      servicePrincipal: { id, name: body.name, scopes: body.scopes, createdAt: now, expiresAt: body.expiresAt ?? null },
+      token,
+      tokenDelivery: "shown-once",
+    });
+  });
+
+  app.post("/api/v1/service-principals/:id/revoke", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const now = new Date().toISOString();
+    const revoke = db.transaction(() => {
+      const exists = db.prepare("SELECT id FROM service_principals WHERE id = ?").get(id);
+      if (!exists) return false;
+      db.prepare("UPDATE service_principals SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?").run(now, id);
+      db.prepare("UPDATE project_bindings SET state='revoked', revoked_at=COALESCE(revoked_at, ?) WHERE service_principal_id=? AND state='active'").run(now, id);
+      return true;
+    });
+    if (!revoke()) return sendError(reply, 404, "not_found", "Service principal not found");
+    return { ok: true, revokedAt: now };
+  });
+
+  app.post("/api/v1/integrations/aviarchy/project-bindings", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:bindings:write");
+    if (!principal) return;
+    const parsed = CreateBinding.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    const now = new Date().toISOString();
+    const result = db.transaction(() => {
+      const active = db.prepare("SELECT * FROM project_bindings WHERE aviarchy_project_ref=? AND state='active'").get(body.aviarchyProjectRef) as Record<string, unknown> | undefined;
+      if (active) {
+        if (active["service_principal_id"] === principal.id) return { kind: "replay" as const, row: active };
+        return { kind: "conflict" as const };
+      }
+      const id = "bind_" + randomUUID();
+      db.prepare("INSERT INTO project_bindings (id,aviarchy_project_ref,service_principal_id,state,actor_ref,created_at,revoked_at) VALUES (?,?,?,'active',?,?,NULL)")
+        .run(id, body.aviarchyProjectRef, principal.id, body.actorRef ?? null, now);
+      return { kind: "created" as const, row: db.prepare("SELECT * FROM project_bindings WHERE id=?").get(id) as Record<string, unknown> };
+    })();
+    if (result.kind === "conflict") return sendError(reply, 409, "active_binding_exists", "An active binding already exists for this Aviarchy project");
+    const row = result.row;
+    return reply.code(result.kind === "created" ? 201 : 200).send({
+      binding: {
+        id: row["id"],
+        aviarchyProjectRef: row["aviarchy_project_ref"],
+        state: row["state"],
+        createdAt: row["created_at"],
+        revokedAt: row["revoked_at"],
+        actorRef: row["actor_ref"],
+      },
+      replayed: result.kind === "replay",
+    });
+  });
+
+  app.get("/api/v1/integrations/aviarchy/project-bindings/:id", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:bindings:write");
+    if (!principal) return;
+    const { id } = request.params as { id: string };
+    const row = db.prepare("SELECT * FROM project_bindings WHERE id=? AND service_principal_id=?").get(id, principal.id) as Record<string, unknown> | undefined;
+    if (!row) return sendError(reply, 404, "not_found", "Project binding not found");
+    return { binding: {
+      id: row["id"], aviarchyProjectRef: row["aviarchy_project_ref"], state: row["state"],
+      createdAt: row["created_at"], revokedAt: row["revoked_at"], actorRef: row["actor_ref"],
+    } };
+  });
+
+  app.post("/api/v1/integrations/aviarchy/project-bindings/:id/revoke", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:bindings:write");
+    if (!principal) return;
+    const { id } = request.params as { id: string };
+    const row = db.prepare("SELECT id,state FROM project_bindings WHERE id=? AND service_principal_id=?").get(id, principal.id) as { id: string; state: string } | undefined;
+    if (!row) return sendError(reply, 404, "not_found", "Project binding not found");
+    const now = new Date().toISOString();
+    if (row.state === "active") {
+      db.prepare("UPDATE project_bindings SET state='revoked',revoked_at=? WHERE id=? AND service_principal_id=? AND state='active'").run(now, id, principal.id);
+    }
+    const updated = db.prepare("SELECT state,revoked_at FROM project_bindings WHERE id=?").get(id) as { state: string; revoked_at: string | null };
+    return { ok: true, state: updated.state, revokedAt: updated.revoked_at };
+  });
+
+  app.post("/api/v1/integrations/aviarchy/reconciliations", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:reconciliations:write");
+    if (!principal) return;
+    const parsed = ReconciliationRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    const payloadJson = canonicalJson(body.payload);
+    if (Buffer.byteLength(payloadJson, "utf8") > 256 * 1024) {
+      return sendError(reply, 413, "payload_too_large", "Reconciliation payload exceeds 256 KiB");
+    }
+    const identity = body.executionId + ":" + body.investigationId + ":" + body.sequence;
+    const digest = receiptDigest(body);
+    const id = "rec_" + randomUUID();
+    const now = new Date().toISOString();
+
+    // Idempotency is deliberately first: accepted replay remains valid after
+    // the binding is revoked, while an unaccepted next receipt does not.
+    const result = db.transaction(() => {
+      const existing = db.prepare("SELECT * FROM reconciliation_receipts WHERE receipt_identity=?").get(identity) as ReceiptRow | undefined;
+      if (existing) {
+        if (existing.payload_digest === digest && existing.binding_id === body.bindingId && existing.service_principal_id === principal.id) {
+          return { kind: "replay" as const, row: existing };
+        }
+        return { kind: "idempotency_conflict" as const };
+      }
+      const binding = db.prepare("SELECT id FROM project_bindings WHERE id=? AND service_principal_id=? AND state='active'").get(body.bindingId, principal.id);
+      if (!binding) return { kind: "binding_inactive" as const };
+      const latest = db.prepare("SELECT id,receipt_seq FROM reconciliation_receipts WHERE execution_id=? AND investigation_id=? ORDER BY receipt_seq DESC LIMIT 1")
+        .get(body.executionId, body.investigationId) as { id: string; receipt_seq: number } | undefined;
+      const expected = (latest?.receipt_seq ?? 0) + 1;
+      // Revocation dominates sequence accounting on the error surface: a
+      // new receipt against a revoked binding is a 403 regardless of
+      // sequence state, because the pair is no longer authorized at all.
+      if (body.sequence > expected) return { kind: "sequence_gap" as const, expected };
+      if (body.sequence < expected) return { kind: "stale_sequence" as const, expected };
+      // The correction-chain invariant is MANDATORY: every receipt after
+      // the first in a pair must name the receipt it supersedes, and that
+      // receipt must be the pair's current latest. A later receipt without
+      // a supersedes reference would leave the freshness projection unable
+      // to distinguish a correction from an independent second result.
+      if (latest && !body.supersedesReceiptId) {
+        return { kind: "missing_supersession" as const, expected };
+      }
+      if (body.supersedesReceiptId && body.supersedesReceiptId !== latest?.id) {
+        return { kind: "invalid_supersession" as const, expected };
+      }
+      db.prepare("INSERT INTO reconciliation_receipts (id,receipt_identity,execution_id,investigation_id,receipt_seq,binding_id,service_principal_id,payload_digest,payload_json,supersedes_receipt_id,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .run(id, identity, body.executionId, body.investigationId, body.sequence, body.bindingId, principal.id, digest, payloadJson, body.supersedesReceiptId ?? null, now);
+      const row = db.prepare("SELECT * FROM reconciliation_receipts WHERE id=?").get(id) as ReceiptRow;
+      return { kind: "created" as const, row };
+    })();
+
+    if (result.kind === "replay") return reply.code(200).send({ receipt: receiptView(result.row), replayed: true });
+    if (result.kind === "idempotency_conflict") return sendError(reply, 409, "idempotency_conflict", "Receipt identity already exists with different content or authority");
+    if (result.kind === "binding_inactive") return sendError(reply, 403, "binding_inactive", "The project binding is inactive or not owned by this service principal");
+    if (result.kind === "sequence_gap") return sendError(reply, 409, "sequence_gap", "The next reconciliation sequence has not been accepted", { expectedSequence: result.expected });
+    if (result.kind === "stale_sequence") return sendError(reply, 409, "stale_sequence", "The reconciliation sequence is older than expected", { expectedSequence: result.expected });
+    if (result.kind === "invalid_supersession") return sendError(reply, 409, "invalid_supersession", "The corrected receipt must supersede the latest receipt for this pair", { expectedSequence: result.expected });
+    if (result.kind === "missing_supersession") return sendError(reply, 409, "missing_supersession", "A receipt after the first for this pair must supersede the latest receipt", { expectedSequence: result.expected });
+    return reply.code(201).send({ receipt: receiptView(result.row), replayed: false });
+  });
+
+  app.post("/api/v1/integrations/aviarchy/runs", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:submit");
+    if (!principal) return;
+    const parsed = RunSubmissionRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+
+    // Idempotency-first (mirrors the turn path): an accepted submission
+    // replays even if the binding was revoked since — the acceptance facts
+    // are durable; a mismatched key is a conflict, never a new run.
+    // Machine principals are not user rows: the run attributes to the
+    // server's owner account (the bootstrap user), with the principal
+    // recorded in the frozen input and message settings for audit.
+    const ownerRow = db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+    const userId: string | undefined = ownerRow?.id;
+    if (!userId) return sendError(reply, 503, "no_owner", "No owner user exists to attribute the submitted run");
+    const requestDigest = createHash("sha256").update(JSON.stringify({ op: "aviarchy_run_submit", body })).digest("hex");
+    const prior = db.prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?").get(userId, body.idempotencyKey) as { request_digest: string; response_json: string } | undefined;
+    if (prior) {
+      if (prior.request_digest === requestDigest) return reply.code(202).send({ replayed: true, run: JSON.parse(prior.response_json) });
+      return sendError(reply, 409, "idempotency_conflict", "Idempotency key reused with a different payload");
+    }
+
+    // Authority: the binding must exist, be ACTIVE, and belong to THIS
+    // principal. The project ref is derived from the binding — a client
+    // never asserts one.
+    const binding = db.prepare("SELECT id, state FROM project_bindings WHERE id = ? AND service_principal_id = ?").get(body.bindingId, principal.id) as { id: string; state: string } | undefined;
+    if (!binding) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    if (binding.state !== "active") return sendError(reply, 403, "binding_inactive", "The referenced binding is revoked; new runs are refused");
+
+    // The model must resolve in the catalog with a live connection; the
+    // frozen revision pins the transport the same way turn acceptance does.
+    const catalogRow = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
+    if (!catalogRow) return sendError(reply, 422, "unknown_model", "modelRefId does not resolve in the catalog", { modelRefId: body.modelRefId });
+    const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
+    if (!connection || connection.enabled === 0) return sendError(reply, 422, "connection_unavailable", "The model's connection is missing or disabled");
+    // The revision is the connection's OWN monotonic config_revision column —
+    // exactly what getConnectionRevision() reads for turn acceptance.
+    const revision = db.prepare("SELECT config_revision AS revision FROM connections WHERE id = ?").get(catalogRow.connection_id) as { revision: number } | undefined;
+    if (!revision) return sendError(reply, 422, "connection_unavailable", "The model's connection has no frozen configuration revision");
+
+    // Target chat: an existing chat owned by the integration, or a new one
+    // (projected under the binding's project ref for traceability).
+    let chatId = body.chatId;
+    if (chatId) {
+      const chat = db.prepare("SELECT id FROM chats WHERE id = ?").get(chatId);
+      if (!chat) return sendError(reply, 404, "chat_not_found", "The referenced chat does not exist");
+    } else {
+      const newChatId = "chat_" + randomUUID();
+      db.prepare("INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)")
+        .run(newChatId, "Aviarchy: " + body.objective.slice(0, 50), new Date().toISOString(), new Date().toISOString());
+      chatId = newChatId;
+    }
+    const branch = db.prepare("SELECT id, head_message_id FROM branches WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; head_message_id: string | null } | undefined
+      ?? (() => {
+        const id = "branch_" + randomUUID();
+        db.prepare("INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)").run(id, chatId, new Date().toISOString());
+        return { id, head_message_id: null as string | null };
+      })();
+
+    const now = new Date().toISOString();
+    const userMessageId = "msg_" + randomUUID();
+    const assistantMessageId = "msg_" + randomUUID();
+    const runId = "run_" + randomUUID();
+    const frozen = buildAcceptedInput({
+      operation: "turn",
+      payload: {
+        text: body.objective,
+        workScope: body.workScope,
+        connectionId: catalogRow.connection_id,
+        modelId: catalogRow.model_id,
+        connectionConfigRevision: revision.revision,
+        sourceScopeIds: body.sourceScopeIds,
+        sourceVersionIds: [],
+        aviarchy: { bindingId: binding.id, principalId: principal.id },
+      },
+    });
+
+    const submit = db.transaction(() => {
+      const head = (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branch.id) as { head_message_id: string | null }).head_message_id;
+      db.prepare("INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at) VALUES (?, ?, ?, ?, 'user', ?, 'complete', ?, NULL, 0, ?)")
+        .run(userMessageId, chatId, branch.id, head, body.objective, JSON.stringify({ aviarchy: { principalId: principal.id, bindingId: binding.id } }), now);
+      db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(userMessageId, branch.id);
+      db.prepare("INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at) VALUES (?, ?, ?, ?, 'assistant', '', 'streaming', ?, NULL, 0, ?)")
+        .run(assistantMessageId, chatId, branch.id, userMessageId, JSON.stringify({ aviarchy: { principalId: principal.id }, workScope: body.workScope }), now);
+      db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(assistantMessageId, branch.id);
+      // `frozen` is the buildAcceptedInput OBJECT; the column stores its
+      // JSON form. Passing the raw object made better-sqlite3 treat the
+      // argument list as object-binding form — "Too few parameter values".
+      db.prepare(
+        "INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, connection_id, model_id, binding_id, budget_json, frozen_input_json, consumed_json, lease_owner, lease_expires_at, fencing_generation, error, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, 'queued', 1, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, NULL, NULL)",
+      ).run(
+        runId, chatId, branch.id, userMessageId, body.workScope, catalogRow.connection_id, catalogRow.model_id, binding.id,
+        JSON.stringify(defaultBudgetFor(body.workScope as WorkScope)), JSON.stringify(frozen),
+        JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }), now,
+      );
+
+      db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessageId, runId);
+      db.prepare("INSERT INTO idempotency (user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?)")
+        .run(userId, body.idempotencyKey, requestDigest, JSON.stringify({ runId, chatId, branchId: branch.id }), now);
+      return { runId, chatId, branchId: branch.id };
+    });
+    const result = submit();
+    ctx.enqueueRun?.(result.runId);
+    return reply.code(202).send({
+      runId: result.runId,
+      chatId: result.chatId,
+      branchId: result.branchId,
+      bindingId: binding.id,
+      workScope: body.workScope,
+      replayed: false,
+    });
+  });
+}
