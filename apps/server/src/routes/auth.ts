@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { randomBytes } from "node:crypto";
 import { hashPatToken, resolvePatToken } from "../auth/api-tokens.js";
+import { timingSafeEqual } from "node:crypto";
 import { BootstrapRequest, LoginRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
@@ -89,16 +90,42 @@ export function registerAuthRoutes(
     if (repo.owner.isBootstrapped()) return conflict(reply, "This instance is already bootstrapped");
     const body = validate(BootstrapRequest, request.body, reply);
     if (!body) return;
+    // Throttle like login: an unthrottled bootstrap endpoint lets an
+    // attacker brute-force the setup secret offline-speed.
+    const identity = loginIdentity(request);
+    const cooldownMs = activeLoginCooldown(ctx.db, identity);
+    if (cooldownMs > 0) {
+      reply.header("retry-after", String(Math.ceil(cooldownMs / 1000)));
+      return reply.code(429).send({ error: { code: "rate_limited", message: `Too many attempts; retry in ${Math.ceil(cooldownMs / 1000)}s`, details: { retryAfterSeconds: Math.ceil(cooldownMs / 1000) } } });
+    }
     const storedHash = repo.owner.getSetupSecretHash();
-    if (storedHash == null || hashSetupSecret(body.setupSecret) !== storedHash) {
+    const suppliedHash = hashSetupSecret(body.setupSecret);
+    if (storedHash == null || suppliedHash.length !== storedHash.length || !timingSafeEqual(Buffer.from(suppliedHash, "hex"), Buffer.from(storedHash, "hex"))) {
+      recordLoginFailure(ctx.db, identity);
       return forbidden(
         reply,
         "Setup secret does not match the one issued at first start (read the value from the setup-secret file in the data directory, never from service logs)",
       );
     }
-    const { hash, salt } = hashPassword(body.password);
-    const userId = repo.owner.createUser(hash, salt);
-    repo.owner.markBootstrapped(storedHash);
+    // Hash (async, off the event loop) BEFORE the transaction, then create
+    // user + flip bootstrapped state atomically: two concurrent bootstraps
+    // raced isBootstrapped() outside any transaction and could both create
+    // users.
+    const { hash, salt } = await hashPassword(body.password);
+    let userId: string;
+    try {
+      userId = ctx.db.transaction(() => {
+        if (repo.owner.isBootstrapped()) throw new Error("already-bootstrapped");
+        const id = repo.owner.createUser(hash, salt);
+        repo.owner.markBootstrapped(storedHash);
+        return id;
+      })();
+    } catch (err) {
+      if (err instanceof Error && err.message === "already-bootstrapped") {
+        return conflict(reply, "This instance is already bootstrapped");
+      }
+      throw err;
+    }
     // The delivered one-time secret is consumed: remove its file so the plain
     // value can never be replayed after bootstrap. Best-effort — the stored
     // hash no longer matches anything once bootstrapped, but deleting the only
@@ -119,11 +146,12 @@ export function registerAuthRoutes(
     const identity = loginIdentity(request);
     const cooldownMs = activeLoginCooldown(ctx.db, identity);
     if (cooldownMs > 0) {
+      reply.header("retry-after", String(Math.ceil(cooldownMs / 1000)));
       return reply.code(429).send({ error: { code: "rate_limited", message: `Too many failed logins; retry in ${Math.ceil(cooldownMs / 1000)}s`, details: { retryAfterSeconds: Math.ceil(cooldownMs / 1000) } } });
     }
     const user = repo.owner.getPrimaryUser();
     if (!user) return conflict(reply, "Instance not bootstrapped");
-    if (!verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt })) {
+    if (!(await verifyPassword(body.password, { hash: user.password_hash, salt: user.password_salt }))) {
       recordLoginFailure(ctx.db, identity);
       // Re-read: a failure that crosses the threshold starts cooling down
       // immediately, so the next attempt is rejected before any hash work.

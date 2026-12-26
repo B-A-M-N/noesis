@@ -46,7 +46,7 @@ export class RunWorker {
   private readonly now: () => number;
 
   constructor(
-    private readonly ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "vault" | "blobs"> & { toolResultCache?: ToolResultCache },
+    private readonly ctx: Pick<ServerContext, "db" | "sources" | "mcp" | "vault" | "blobs"> & { toolResultCache?: ToolResultCache; enqueueRun?: (runId: string) => void },
     options: RunWorkerOptions = {},
   ) {
     this.workerId = options.workerId ?? `worker_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -130,31 +130,30 @@ export class RunWorker {
       },
     });
     // A chat-bound schedule continues its chat; otherwise each occurrence
-    // creates its own conversation (self-contained reports).
+    // creates its own conversation (self-contained reports). Chat/branch
+    // creation happens INSIDE the turn transaction: a crash between
+    // createChat and run creation previously leaked an orphaned
+    // "Scheduled: …" chat with no run pointing at it.
+    //
+    // The scheduled prompt is a real user message anchored at the branch's
+    // current head, plus an assistant placeholder bound to
+    // runs.assistant_message_id BEFORE the worker can claim — without the
+    // placeholder, execute-turn fell back to assistantMessageId = run.id
+    // (zero message rows) and the model's reply was never persisted.
+    const promptText = (config["text"] as string) ?? "";
     let chatId = job.chat_id;
     let branchId: string;
-    if (chatId) {
-      const chat = repo.conversations.getChat(chatId);
-      if (!chat) throw new Error("scheduled chat " + chatId + " no longer exists");
-      branchId = chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id ?? repo.conversations.createBranch(chatId, null, null).id;
-    } else {
-      const created = repo.conversations.createChat("Scheduled: " + job.name, null);
-      chatId = created.id;
-      branchId = created.active_branch_id!;
-    }
-    // The scheduled prompt is a real user message on the branch — otherwise
-    // the transcript shows only an assistant reply with nothing that
-    // prompted it, and the run has no parent to anchor citations or history.
-    const promptText = (config["text"] as string) ?? "";
-    // A chat-bound schedule CONTINUES its conversation: anchor the prompt
-    // at the branch's current head so prior history assembles on the wire
-    // (parentMessageId: null severed the turn and orphaned the transcript).
-    // Atomic turn creation. Previously: no assistant placeholder, no head
-    // advance, and runs.assistant_message_id left NULL — execute-turn then
-    // fell back to assistantMessageId = run.id, which matches zero message
-    // rows, so the model's reply was never persisted and "Open chat"
-    // showed an empty conversation.
-    const createdRun = this.ctx.db.transaction(() => {
+    let enqueueRun: string | null = null;
+    this.ctx.db.transaction(() => {
+      if (chatId) {
+        const chat = repo.conversations.getChat(chatId);
+        if (!chat) throw new Error("scheduled chat " + chatId + " no longer exists");
+        branchId = chat.active_branch_id ?? repo.conversations.listBranches(chatId)[0]?.id ?? repo.conversations.createBranch(chatId, null, null).id;
+      } else {
+        const created = repo.conversations.createChat("Scheduled: " + job.name, null);
+        chatId = created.id;
+        branchId = created.active_branch_id!;
+      }
       const currentHead = repo.conversations.getBranch(branchId)?.head_message_id ?? null;
       const userMessage = promptText.trim()
         ? repo.conversations.appendMessage({
@@ -202,8 +201,13 @@ export class RunWorker {
         .prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?")
         .run(assistantMessage.id, created.id);
       markOccurrenceQueued(store, job.id, occurrence.toISOString(), created.id);
-      return created;
+      enqueueRun = created.id;
     })();
+    // The durable queue polls; no in-process wake is needed, but the call is
+    // kept out of the transaction so a rolled-back turn never enqueues a
+    // phantom run.
+    const wake = this.ctx.enqueueRun;
+    if (enqueueRun && wake) wake(enqueueRun);
   }
 
   /** Automations pass: claim due scheduled occurrences and enqueue each as
@@ -453,10 +457,14 @@ export class RunWorker {
       }
     } catch (err) {
       if (trace) console.log(`[worker-trace] error ${runId} after ${Date.now() - t0}ms: ${err instanceof Error ? err.message : String(err)}`);
-      // Mark any still-dispatched attempt uncertain and finalize cleanly via fenced repo.
+      // Mark any still-dispatched attempt uncertain — but only if THIS lease
+      // still owns the run: after lease expiry another worker owns it, and
+      // an unfenced UPDATE here corrupted the new owner's attempt state.
       const uncertain = this.ctx.db
-        .prepare("SELECT id FROM attempts WHERE run_id = ? AND state IN ('reserved','dispatched') ORDER BY created_at DESC LIMIT 1")
-        .get(runId) as { id: string } | undefined;
+        .prepare(
+          "SELECT a.id FROM attempts a JOIN runs r ON r.id = a.run_id WHERE a.run_id = ? AND a.state IN ('reserved','dispatched') AND r.lease_owner = ? AND r.fencing_generation = ? ORDER BY a.created_at DESC LIMIT 1",
+        )
+        .get(runId, lease.owner, lease.fencingGeneration) as { id: string } | undefined;
       if (uncertain) {
         this.ctx.db.prepare("UPDATE attempts SET state = 'uncertain', outcome_unknown = 1 WHERE id = ?").run(uncertain.id);
       }
@@ -479,14 +487,23 @@ export class RunWorker {
           .prepare("SELECT schedule_id, scheduled_for FROM scheduled_job_runs WHERE run_id = ? AND state IN ('queued', 'running') ORDER BY claimed_at DESC LIMIT 1")
           .get(runId) as { schedule_id: string; scheduled_for: string } | undefined;
         if (occ) {
-          const final = this.ctx.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null };
-          markOccurrenceFinished(
-            store,
-            occ.schedule_id,
-            occ.scheduled_for,
-            final.state === "completed" ? "completed" : final.state === "cancelled" ? "cancelled" : "failed",
-            final.state === "completed" ? undefined : final.error ?? `run ended ${final.state}`,
-          );
+          // Guard: the run can be cascade-deleted mid-flight (chat
+          // deletion); final.state dereference threw a TypeError here.
+          const final = this.ctx.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null } | undefined;
+          if (!final) {
+            markOccurrenceFinished(store, occ.schedule_id, occ.scheduled_for, "failed", "run deleted before completion");
+          } else {
+            // partial is a distinct outcome (degraded-but-real output),
+            // not a generic failure.
+            const occState = final.state === "completed" ? "completed" : final.state === "cancelled" ? "cancelled" : final.state === "partial" ? "partial" : "failed";
+            markOccurrenceFinished(
+              store,
+              occ.schedule_id,
+              occ.scheduled_for,
+              occState,
+              final.state === "completed" ? undefined : final.error ?? `run ended ${final.state}`,
+            );
+          }
         }
       } catch (err) {
         console.error("[noesis-worker] occurrence finalize error:", safeProviderError(err));

@@ -60,7 +60,23 @@ export function setSessionCookie(reply: FastifyReply, token: string, expiresAt: 
 }
 
 export function clearSessionCookie(reply: FastifyReply): void {
-  (reply as FastifyReply & { clearCookie: (name: string, opts: Record<string, unknown>) => void }).clearCookie(COOKIE_NAME, { path: "/" });
+  // Mirror the set flags: some browsers treat a clearing cookie whose
+  // attributes differ from the set cookie as a NEW cookie rather than a
+  // deletion, leaving the session alive.
+  (reply as FastifyReply & { clearCookie: (name: string, opts: Record<string, unknown>) => void }).clearCookie(COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env["NOESIS_SECURE_COOKIES"] === "1",
+    path: "/",
+  });
+}
+
+/** Prune expired/revoked sessions and stale login-throttle rows (called from the 60s maintenance interval). */
+export function pruneSessions(db: Database.Database): void {
+  const now = new Date().toISOString();
+  db.prepare("DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)").run(now, now);
+  db.prepare("DELETE FROM login_throttle WHERE updated_at < ? AND (cooldown_until IS NULL OR cooldown_until < ?)")
+    .run(new Date(Date.now() - 24 * 3600 * 1000).toISOString(), now);
 }
 
 export function getSessionToken(request: FastifyRequest): string | null {

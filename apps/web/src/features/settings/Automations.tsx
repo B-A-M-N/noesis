@@ -69,6 +69,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
   const [timezone, setTimezone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const [prompt, setPrompt] = useState("");
   const [maxModelCalls, setMaxModelCalls] = useState("10");
+  const [maxCostAmount, setMaxCostAmount] = useState("");
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "allow">("skip");
   /** Original workScope of the schedule being edited (form doesn't expose it). */
   const editWorkScopeRef = useRef("chat");
@@ -137,8 +138,10 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
         frozenInput: { text: prompt.trim(), workScope: "chat", connectionId: null, modelId: null, modelRefId },
         overlapPolicy,
         maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
+        maxCostAmount: maxCostAmount.trim() === "" ? null : Number(maxCostAmount),
       });
       setMessage("Automation created.");
+      setMaxCostAmount("");
       setCreating(false);
       setName("");
       setPrompt("");
@@ -192,6 +195,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       }
       setTimezone(s.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
       setMaxModelCalls(s.maxModelCalls != null ? String(s.maxModelCalls) : "");
+      setMaxCostAmount(s.maxCostAmount != null ? String(s.maxCostAmount) : "");
       setOverlapPolicy((s.overlapPolicy as "skip" | "allow") ?? "skip");
       setEditing(true);
       setCreating(false);
@@ -213,6 +217,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
         timezone,
         overlapPolicy,
         maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
+        maxCostAmount: maxCostAmount.trim() === "" ? null : Number(maxCostAmount),
         // Preserve the schedule's original scope — edit changes the prompt/
         // schedule, not the run mode (which the form does not expose).
         frozenInput: { text: prompt.trim(), workScope: editWorkScopeRef.current, connectionId: null, modelId: null, modelRefId },
@@ -315,6 +320,9 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                 <label>Max model calls
                   <input type="number" min={1} value={maxModelCalls} onChange={(e) => setMaxModelCalls(e.target.value)} style={{ width: 90 }} />
                 </label>
+                <label>Max cost (subunits)
+                  <input type="number" min={0} value={maxCostAmount} onChange={(e) => setMaxCostAmount(e.target.value)} style={{ width: 110 }} placeholder="no cap" />
+                </label>
                 <label>Overlap
                   <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "allow")}>
                     <option value="skip">Skip if previous still running</option>
@@ -323,8 +331,8 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                 </label>
               </div>
               <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Spending is bounded by the owner-wide daily/weekly/monthly caps (Usage tab). Per-schedule monetary
-                budgets are a roadmap item — the fields are stored but not yet enforced, so they are not shown.
+                Spending is bounded by the per-schedule monetary cap below (enforced at model dispatch, holds
+                included) and by the owner-wide daily/weekly/monthly caps (Usage tab).
               </p>
               <div>
                 {editing ? (

@@ -13,7 +13,7 @@ import {
   markOccurrenceFinished,
   staleClaims,
 } from "../../apps/server/src/automations/scheduler.js";
-import { nextOccurrence, validateSchedule } from "../../apps/server/src/automations/cron.js";
+import { nextOccurrence, parseCron, validateSchedule } from "../../apps/server/src/automations/cron.js";
 
 /**
  * Automations subsystem regressions: persistence, atomic claiming, DST-safe
@@ -253,5 +253,29 @@ describe("automations scheduler", () => {
     // The healthy schedule still fired.
     expect(claims.some((c) => c.job.id === healthyId)).toBe(true);
     expect(getSchedule(store, healthyId)!.next_run_at).toBeTruthy();
+  });
+});
+
+describe("cron parser edge cases", () => {
+  it("rejects empty field tokens and empty range endpoints instead of parsing them as 0", () => {
+    // Number("") === 0 previously made "1,,* * * * *" and "-5 * * * *" valid.
+    expect(() => parseCron("1,,* * * * *")).toThrow();
+    expect(() => parseCron("-5 * * * *")).toThrow();
+    expect(() => parseCron("1- * * * *")).toThrow();
+    expect(() => parseCron("*/ * * * *")).toThrow();
+    // 7-7 is Sunday-only; 5-7 includes Sunday (0).
+    expect([...parseCron("0 9 * * 7-7").daysOfWeek]).toEqual([0]);
+    expect([...parseCron("0 9 * * 5-7").daysOfWeek].sort((a, b) => a - b)).toEqual([0, 5, 6]);
+    // Numeric DOW wraparound mirrors FRI-MON (Fri, Sat, Sun, Mon).
+    expect([...parseCron("0 9 * * 5-1").daysOfWeek].sort((a, b) => a - b)).toEqual([0, 1, 5, 6]);
+  });
+
+  it("DST fall-back fires at both repeated UTC instants (cursor is the answer)", () => {
+    // America/New_York: 2026-11-01, 01:30 EDT (05:30Z) and 01:30 EST (06:30Z)
+    // are the same wall-clock time twice.
+    const a = nextOccurrence("30 1 * * *", "America/New_York", new Date("2026-11-01T04:00:00.000Z"));
+    const b = nextOccurrence("30 1 * * *", "America/New_York", new Date(a!.getTime() + 60_000));
+    expect(a!.toISOString()).toBe("2026-11-01T05:30:00.000Z");
+    expect(b!.toISOString()).toBe("2026-11-01T06:30:00.000Z");
   });
 });

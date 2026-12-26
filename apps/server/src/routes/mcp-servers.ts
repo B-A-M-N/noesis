@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -23,11 +23,31 @@ const ImportInstalledMcpRequest = z.object({
   names: z.array(z.string().min(1).max(120)).min(1).max(64),
 });
 
+// OAuth endpoints flow into window.open() and anchor hrefs in the web UI —
+// bare z.string().url() accepts javascript: and file:. Restrict to http(s);
+// plain http is allowed only for loopback hosts (local MCP gateways).
+const HttpUrl = z
+  .string()
+  .url()
+  .refine((raw) => {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:") return true;
+      if (u.protocol === "http:") {
+        const h = u.hostname;
+        return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, "must be an http(s) URL (http only for loopback hosts)");
+
 const McpOAuthStartRequest = z.object({
-  authorizationEndpoint: z.string().url(),
-  tokenEndpoint: z.string().url(),
+  authorizationEndpoint: HttpUrl,
+  tokenEndpoint: HttpUrl,
   clientId: z.string().min(1).max(200),
-  redirectUri: z.string().url(),
+  redirectUri: HttpUrl,
   scope: z.string().max(500).optional(),
 });
 
@@ -584,13 +604,23 @@ export function registerMcpRoutes(
     };
     if (meta.status !== "pending") return conflict(reply, "OAuth flow is not pending");
     if (Date.now() > meta.expiresAt) return unprocessable(reply, "OAuth state expired");
-    if (meta.state !== body.state) return unprocessable(reply, "OAuth state mismatch");
+    // timing-safe state comparison. Mismatch rejects without consuming the
+    // pending flow: state is 24 random bytes, brute force is infeasible,
+    // and expiry (checked above) is the real consumption path — wiping on
+    // the first mismatch turned a fat-fingered callback into a dead flow.
+    const stateOk =
+      meta.state.length === body.state.length &&
+      timingSafeEqual(Buffer.from(meta.state), Buffer.from(body.state));
     if (meta.redirectUri !== body.redirectUri) return unprocessable(reply, "OAuth redirect URI mismatch");
+    if (!stateOk) return unprocessable(reply, "OAuth state mismatch");
 
     const verifier = ctx.vault.decrypt(meta.verifierRef);
+    // Bounded exchange: an unbounded fetch held the request (and a warm
+    // client slot) indefinitely against a hung token endpoint.
     const tokenRes = await fetch(meta.tokenEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
+      signal: AbortSignal.timeout(15_000),
       body: new URLSearchParams({
         grant_type: "authorization_code",
         code: body.code,
@@ -642,11 +672,16 @@ export function registerMcpRoutes(
       .prepare("UPDATE mcpservers SET oauth_json = NULL, oauth_secret_ref = NULL, updated_at = ? WHERE id = ?")
       .run(new Date().toISOString(), id);
     if (res.changes === 0) return notFound(reply, "MCP server not found");
-    // Revocation must reach the transport immediately: drop the warm client
-    // so the next call re-reads current (credential-less) state.
+    // Revocation must reach the transport immediately. If the server has a
+    // STATIC bearer credential in the vault, reinstate it as the fallback —
+    // passing undefined here made the in-memory config credential-less while
+    // startup hydration (which reads secret_ref) would resurrect the token
+    // after restart, so revocation behaved differently live vs rebooted.
+    const row = ctx.db.prepare("SELECT secret_ref FROM mcpservers WHERE id = ?").get(id) as { secret_ref?: string | null } | undefined;
+    const staticBearer = row?.secret_ref ? (ctx.vault.decrypt(row.secret_ref) as string) : undefined;
     const cfg = mcp.getConfig(id);
     if (cfg) {
-      mcp.registerConfig({ ...cfg, bearerToken: undefined });
+      mcp.registerConfig({ ...cfg, bearerToken: staticBearer });
       await mcp.disconnect(id).catch(() => {});
     }
     return { ok: true };

@@ -55,14 +55,14 @@ describe("migrations", () => {
 });
 
 describe("repository", () => {
-  it("creates user and verifies password", () => {
-    const { hash, salt } = hashPassword("test-password-123");
+  it("creates user and verifies password", async () => {
+    const { hash, salt } = await hashPassword("test-password-123");
     const userId = repo.owner.createUser(hash, salt);
     expect(userId).toMatch(/^user_/);
     const user = repo.owner.getPrimaryUser();
     expect(user).not.toBeNull();
-    expect(verifyPassword("test-password-123", { hash: user!.password_hash, salt: user!.password_salt })).toBe(true);
-    expect(verifyPassword("wrong", { hash: user!.password_hash, salt: user!.password_salt })).toBe(false);
+    expect(await verifyPassword("test-password-123", { hash: user!.password_hash, salt: user!.password_salt })).toBe(true);
+    expect(await verifyPassword("wrong", { hash: user!.password_hash, salt: user!.password_salt })).toBe(false);
   });
 
   it("creates chat with branch", () => {
@@ -148,8 +148,8 @@ describe("repository", () => {
 });
 
 describe("sessions", () => {
-  it("creates and resolves session", () => {
-    const { hash, salt } = hashPassword("session-test-pw");
+  it("creates and resolves session", async () => {
+    const { hash, salt } = await hashPassword("session-test-pw");
     const userId = repo.owner.createUser(hash, salt);
     const { token } = createSession(db, userId, "test-agent");
     const session = resolveSession(db, token);
@@ -157,8 +157,8 @@ describe("sessions", () => {
     expect(session!.userId).toBe(userId);
   });
 
-  it("revoked session is rejected", () => {
-    const { hash, salt } = hashPassword("revoke-test-pw");
+  it("revoked session is rejected", async () => {
+    const { hash, salt } = await hashPassword("revoke-test-pw");
     const userId = repo.owner.createUser(hash, salt);
     const { token, sessionId } = createSession(db, userId, "test-agent");
     revokeSession(db, sessionId);
@@ -166,8 +166,8 @@ describe("sessions", () => {
     expect(session).toBeNull();
   });
 
-  it("expired session is rejected", () => {
-    const { hash, salt } = hashPassword("expire-test-pw");
+  it("expired session is rejected", async () => {
+    const { hash, salt } = await hashPassword("expire-test-pw");
     const userId = repo.owner.createUser(hash, salt);
     const { token } = createSession(db, userId, "test-agent");
     // Manually expire.

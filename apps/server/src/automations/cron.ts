@@ -71,8 +71,13 @@ export function parseCron(expr: string): CronFields {
 function parseField(field: string, bounds: { min: number; max: number }): Set<number> {
   const out = new Set<number>();
   for (const part of field.split(",")) {
+    // Number("") === 0, so "1,,* * * * *" (empty token) and "-5 * * * *"
+    // (empty range endpoint) silently parsed as 0 — reject up front.
+    if (part.trim() === "") throw new Error("Cron field contains an empty token: '" + field + "'");
     const [rangePartRaw, stepPart] = part.split("/");
     const rangePart = rangePartRaw ?? "";
+    if (rangePart === "" || rangePart === "-" || rangePart.startsWith("-")) throw new Error("Cron field has an empty range endpoint: " + part);
+    if (stepPart === "") throw new Error("Cron step is empty: " + part);
     const step = stepPart !== undefined ? Number(stepPart) : 1;
     if (!Number.isInteger(step) || step < 1) throw new Error("Cron step must be a positive integer: " + part);
     let min: number;
@@ -116,6 +121,12 @@ function parseField(field: string, bounds: { min: number; max: number }): Set<nu
       if (bounds.max === 6 && max === 7) {
         if (min < 0 || min > 7) throw new Error("Cron field value out of range 0-7: " + part);
         for (let v = min; v <= 7; v += step) out.add(v === 7 ? 0 : v);
+        continue;
+      }
+      // Numeric DOW wraparound mirrors the named-day branch: 5-1 = FRI,SAT,SUN,MON.
+      if (bounds.max === 6 && min > max) {
+        for (let v = min; v <= bounds.max; v += step) out.add(v);
+        for (let v = bounds.min; v <= max; v += step) out.add(v);
         continue;
       }
     } else {
@@ -180,20 +191,6 @@ function matchesCron(fields: CronFields, p: LocalParts): boolean {
   return fields.daysOfMonth.has(p.day) || fields.daysOfWeek.has(p.weekday);
 }
 
-/** The UTC instant that renders as these local wall-clock fields in the
- * formatter's timezone — the double-correction approach (two passes absorb
- * DST boundary drift between guess and answer). */
-function instantForLocal(p: LocalParts, fmt: Intl.DateTimeFormat): Date {
-  const asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
-  let guess = asUTC;
-  for (let i = 0; i < 2; i++) {
-    const rendered = localParts(new Date(guess), fmt);
-    const asIfUTC = Date.UTC(rendered.year, rendered.month - 1, rendered.day, rendered.hour, rendered.minute);
-    guess = asUTC - (asIfUTC - guess);
-  }
-  return new Date(guess);
-}
-
 /** Next occurrence strictly after `after`, in `timezone`. Null when the
  * expression never fires within the bounded scan. */
 export function nextOccurrence(expr: string, timezone: string, after: Date): Date | null {
@@ -206,9 +203,14 @@ export function nextOccurrence(expr: string, timezone: string, after: Date): Dat
   let cursor = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
   for (let i = 0; i < MINUTE_SCAN_CAP; i++) {
     const p = localParts(new Date(cursor), fmt);
-    if (matchesCron(fields, p)) {
-      const instant = instantForLocal(p, fmt);
-      if (instant.getTime() > after.getTime()) return instant;
+    if (matchesCron(fields, p) && cursor > after.getTime()) {
+      // The cursor IS the answer: it is the exact UTC minute whose local
+      // wall-clock matched. instantForLocal(p, fmt) re-derived an instant
+      // from wall-clock fields, collapsing a fall-back DST repeated hour
+      // (the same wall-clock time occurring at two distinct UTC instants)
+      // into one timestamp — duplicating or skipping occurrences.
+      // Conventional cron fires at BOTH repeated instants.
+      return new Date(cursor);
     }
     cursor += 60_000;
   }
@@ -228,9 +230,10 @@ export function occurrencesBetween(expr: string, timezone: string, after: Date, 
   let i = 0;
   while (cursor <= until.getTime() && out.length < max && i < MINUTE_SCAN_CAP) {
     const p = localParts(new Date(cursor), fmt);
-    if (matchesCron(fields, p)) {
-      const instant = instantForLocal(p, fmt);
-      if (instant.getTime() > after.getTime()) out.push(instant);
+    if (matchesCron(fields, p) && cursor > after.getTime()) {
+      // See nextOccurrence: the cursor is the matched UTC instant itself;
+      // re-deriving from wall-clock collapsed DST fall-back repeats.
+      out.push(new Date(cursor));
     }
     cursor += 60_000;
     i++;

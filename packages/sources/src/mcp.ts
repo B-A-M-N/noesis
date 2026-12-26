@@ -179,6 +179,11 @@ export class McpClientManager {
   }
 
   unregisterConfig(id: string): void {
+    // Bump the generation BEFORE deleting: a connect() mid-handshake when
+    // the server was deleted saw an unchanged generation, passed stale(),
+    // and re-inserted the deleted server's live client/transport — leaking
+    // stdio child processes and resurrecting a config that no longer exists.
+    this.configGenerations.set(id, (this.configGenerations.get(id) ?? 0) + 1);
     this.configs.delete(id);
     this.discoveryCache.delete(id);
   }
@@ -211,7 +216,10 @@ export class McpClientManager {
     // (endpoint/credential/profile/approval/disabled) moved during the
     // handshake and this connection must never be cached or used.
     const gen = this.configGenerations.get(id) ?? 0;
-    const stale = (): boolean => (this.configGenerations.get(id) ?? 0) !== gen;
+    // A generation bump alone is not enough after unregisterConfig (which
+    // bumps): if a NEW registration reused the id the generation could
+    // theoretically coincide — config existence is part of the fence.
+    const stale = (): boolean => !this.configs.has(id) || (this.configGenerations.get(id) ?? 0) !== gen;
 
     const client = new Client({ name: "noesis", version: "0.1.0" }, { capabilities: {} });
     let transport: Transport;
@@ -224,7 +232,10 @@ export class McpClientManager {
         // Clean baseline plus ONLY the operator profile's bounded additions —
         // never ambient secrets, never model/browser influence.
         env: { ...cleanEnvironment(), ...config.env },
-        stderr: "ignore",
+        // Bounded stderr capture instead of "ignore": a stdio server that
+        // fails at startup used to discard its diagnostics entirely. The
+        // buffer is capped so a chatty child cannot grow memory unbounded.
+        stderr: "pipe",
         maxBufferSize: 10 * 1024 * 1024,
       });
     } else {
@@ -237,7 +248,24 @@ export class McpClientManager {
       });
     }
 
-    await client.connect(transport);
+    // Bounded handshake: a hung HTTP endpoint held one of the two global
+    // tool slots indefinitely, starving every other MCP server. On timeout
+    // the transport is closed so no half-open socket leaks.
+    const CONNECT_TIMEOUT_MS = 15_000;
+    const timeout = setTimeout(() => {
+      void transport.close().catch(() => {});
+      void client.close().catch(() => {});
+    }, CONNECT_TIMEOUT_MS);
+    timeout.unref?.();
+    try {
+      await client.connect(transport);
+    } catch (err) {
+      clearTimeout(timeout);
+      void transport.close().catch(() => {});
+      void client.close().catch(() => {});
+      throw err;
+    }
+    clearTimeout(timeout);
     // Post-handshake generation check (§review round 3 item 4): the config
     // changed while the connection was initializing. Close this transport
     // and never cache it — the next authorized call connects with the
@@ -307,6 +335,10 @@ export class McpClientManager {
 
     const client = await this.connect(id);
     const config = this.configs.get(id)!;
+    // Discovery fence: up to 150 paginated awaits happen below. A disable,
+    // bearer rotation or deletion that lands mid-discovery must not be
+    // overwritten/resurrected by this call's final writes.
+    const gen = this.getServerGeneration(id);
 
     // Follow pagination cursors with cycle & page-count bounds.
     const MAX_PAGES = 50;
@@ -373,6 +405,13 @@ export class McpClientManager {
       };
     });
 
+    // Config changed (or the server was deleted) while discovery ran: drop
+    // the results instead of writing stale approvals back over the newer
+    // configuration.
+    if (!this.configs.has(id) || this.getServerGeneration(id) !== gen) {
+      throw new Error(`MCP server ${config.name} configuration changed during discovery; retry`);
+    }
+
     if (revokedOnSchemaChange.size > 0) {
       this.configs.set(id, { ...config, approvedToolNames: Array.from(approved) });
     }
@@ -428,7 +467,10 @@ export class McpClientManager {
     }
     const { promise, resolve } = Promise.withResolvers<{ granted: boolean }>();
     const entry = { signal, granted: false, release: () => {} };
-    this.callQueue.push(() => {
+    // The named grant function is pushed directly: a second anonymous
+    // closure pushed before it was dead weight (immediately overwritten)
+    // and made the queue's index bookkeeping wrong.
+    const grantFn = () => {
       if (entry.signal?.aborted) {
         // Granted after cancellation: hand the slot straight to the next
         // waiter (or drop it) — never mark this call active.
@@ -439,9 +481,9 @@ export class McpClientManager {
       }
       entry.granted = true;
       this.activeCalls += 1;
-      entry.release = () => {};
       resolve({ granted: true });
-    });
+    };
+    this.callQueue.push(grantFn);
     const onAbort = () => {
       const idx = this.callQueue.indexOf(grantFn);
       if (idx >= 0) {
@@ -450,20 +492,6 @@ export class McpClientManager {
         resolve({ granted: false });
       }
     };
-    const grantFn = () => {
-      if (entry.signal?.aborted) {
-        resolve({ granted: false });
-        const next = this.callQueue.shift();
-        if (next) next();
-        return;
-      }
-      entry.granted = true;
-      this.activeCalls += 1;
-      resolve({ granted: true });
-    };
-    // Replace the pushed closure with the named grant function so the abort
-    // listener can find and remove it.
-    this.callQueue[this.callQueue.length - 1] = grantFn;
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const outcome = await promise;
@@ -539,6 +567,10 @@ export class McpClientManager {
         throw new Error(`Tool ${toolName} on ${liveConfig.name} is no longer approved; re-run discovery and reapprove`);
       }
       signal?.addEventListener("abort", onExternalAbort, { once: true });
+      // An abort landing between acquireSlot() resolving and this listener
+      // attaching never fired the { once: true } listener — the call then
+      // ran uncancelled for up to 60s. Re-check after attaching.
+      if (signal?.aborted) throw new Error("Tool call cancelled");
 
       const client = await this.connect(id);
       // Final per-call authorization: a positive CURRENT grant for THIS exact

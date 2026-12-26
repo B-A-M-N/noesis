@@ -7,6 +7,8 @@ import type { McpLaunchProfile } from "./config.js";
 export interface ServerContext {
   db: Database.Database;
   dataDir: string;
+  /** Reverse-proxy trust flag: when set, x-forwarded-host participates in Origin checks. */
+  trustProxy: boolean;
   /** Operator-installed MCP stdio launch profiles (launch authority, §F). */
   launchProfiles: McpLaunchProfile[];
   sources: SourceService;

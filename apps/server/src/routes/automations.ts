@@ -62,6 +62,8 @@ const ScheduleUpdate = z.object({
     })
     .optional(),
   maxModelCalls: z.number().int().positive().nullable().optional(),
+  maxCostAmount: z.number().int().nonnegative().nullable().optional(),
+  maxCostCurrency: z.string().min(3).max(8).nullable().optional(),
 });
 
 /** The schedule's configuration record (the `scheduled_jobs` config column).
@@ -232,6 +234,8 @@ export function registerAutomationRoutes(
       overlapPolicy: body.overlapPolicy,
       maxDurationMs: body.maxDurationMs,
       maxModelCalls: body.maxModelCalls,
+      maxCostAmount: body.maxCostAmount,
+      maxCostCurrency: body.maxCostCurrency,
       frozenInput: nextFrozenInput,
     });
     if (!result.ok) return badRequest(reply, result.error);
@@ -279,17 +283,29 @@ export function registerAutomationRoutes(
     const userId = currentUser(request);
     const existing = getSchedule({ db: ctx.db }, id);
     if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
-    if (existing.overlap_policy === "skip") {
-      const active = ctx.db
-        .prepare("SELECT 1 FROM scheduled_job_runs WHERE schedule_id = ? AND state IN ('claimed','queued','running') LIMIT 1")
-        .get(id);
-      if (active) return conflict(reply, "A run for this automation is already in flight");
-    }
     const occurrence = new Date();
-    const claimed = ctx.db
-      .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, claimed_at, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)")
-      .run(newId("sjr"), id, occurrence.toISOString(), new Date().toISOString(), new Date().toISOString());
-    if (!claimed.changes) return conflict(reply, "Occurrence already claimed");
+    // Overlap check + claim are one transaction: two same-millisecond
+    // "Run Now" clicks both passed the check outside it and one then died
+    // on the UNIQUE(schedule_id, scheduled_for) constraint as HTTP 500.
+    try {
+      ctx.db.transaction(() => {
+        if (existing.overlap_policy === "skip") {
+          const active = ctx.db
+            .prepare("SELECT 1 FROM scheduled_job_runs WHERE schedule_id = ? AND state IN ('claimed','queued','running') LIMIT 1")
+            .get(id);
+          if (active) throw new Error("conflict: A run for this automation is already in flight");
+        }
+        const claimed = ctx.db
+          .prepare("INSERT INTO scheduled_job_runs (id, schedule_id, scheduled_for, claimed_at, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)")
+          .run(newId("sjr"), id, occurrence.toISOString(), new Date().toISOString(), new Date().toISOString());
+        if (!claimed.changes) throw new Error("conflict: Occurrence already claimed");
+      })();
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("conflict: ")) {
+        return conflict(reply, err.message.slice("conflict: ".length));
+      }
+      throw err;
+    }
     return reply.code(202).send({ ok: true, scheduledFor: occurrence.toISOString(), workerWillEnqueue: true });
   });
 

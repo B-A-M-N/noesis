@@ -151,6 +151,8 @@ export function updateSchedule(
     overlapPolicy?: "skip" | "allow";
     maxDurationMs?: number | null;
     maxModelCalls?: number | null;
+    maxCostAmount?: number | null;
+    maxCostCurrency?: string | null;
     frozenInput?: Record<string, unknown>;
   },
 ): { ok: true } | { ok: false; error: string } {
@@ -161,6 +163,14 @@ export function updateSchedule(
   if (patch.cron !== undefined || patch.timezone !== undefined) {
     const check = validateSchedule(cron, timezone);
     if (!check.ok) return { ok: false, error: check.error };
+  }
+  // Validate the EFFECTIVE window (merged values), not just supplied fields:
+  // startAt=2026-01-01 on an existing expireAt=2025-01-01 silently created
+  // an inverted window.
+  const effStart = patch.startAt !== undefined ? patch.startAt : existing.start_at;
+  const effExpire = patch.expireAt !== undefined ? patch.expireAt : existing.expire_at;
+  if (effStart != null && effExpire != null && new Date(effStart).getTime() >= new Date(effExpire).getTime()) {
+    return { ok: false, error: "startAt must be earlier than expireAt" };
   }
   const sets: string[] = [];
   const values: Array<string | number | null> = [];
@@ -174,6 +184,8 @@ export function updateSchedule(
   if (patch.overlapPolicy !== undefined) { sets.push("overlap_policy = ?"); values.push(patch.overlapPolicy); }
   if (patch.maxDurationMs !== undefined) { sets.push("max_duration_ms = ?"); values.push(patch.maxDurationMs); }
   if (patch.maxModelCalls !== undefined) { sets.push("max_model_calls = ?"); values.push(patch.maxModelCalls); }
+  if (patch.maxCostAmount !== undefined) { sets.push("max_cost_amount = ?"); values.push(patch.maxCostAmount); }
+  if (patch.maxCostCurrency !== undefined) { sets.push("max_cost_currency = ?"); values.push(patch.maxCostCurrency); }
   if (patch.frozenInput !== undefined) { sets.push("frozen_input_json = ?"); values.push(JSON.stringify(patch.frozenInput)); }
   // Recompute the pointer whenever the recurrence OR the eligibility window
   // moves. Re-enabling after a long pause MUST recompute: the stored
@@ -338,7 +350,7 @@ export function markOccurrenceQueued(store: AutomationsStore, scheduleId: string
 }
 
 /** Record terminal state for an occurrence's run. */
-export function markOccurrenceFinished(store: AutomationsStore, scheduleId: string, scheduledFor: string, state: "completed" | "failed" | "cancelled", error?: string): void {
+export function markOccurrenceFinished(store: AutomationsStore, scheduleId: string, scheduledFor: string, state: "completed" | "failed" | "cancelled" | "partial", error?: string): void {
   store.db
     .prepare("UPDATE scheduled_job_runs SET state = ?, finished_at = ?, error = ? WHERE schedule_id = ? AND scheduled_for = ?")
     .run(state, new Date().toISOString(), error ?? null, scheduleId, scheduledFor);

@@ -6,9 +6,11 @@ import cookie from "@fastify/cookie";
 import multipart from "@fastify/multipart";
 import staticPlugin from "@fastify/static";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { runMigrations, openDatabase } from "./db/schema.js";
+import { pruneSessions } from "./auth/sessions.js";
 import { loadConfig, resolveMasterKey, resolveWebRoot, loadMcpLaunchProfiles, hashMcpLaunchProfile, type ServerConfig } from "./config.js";
 import { BlobStore } from "./storage/blobs.js";
 import { SecretVault } from "./storage/vault.js";
@@ -31,6 +33,8 @@ export interface ServerHandles {
   mcp: McpClientManager;
   vault: SecretVault;
   blobs: BlobStore;
+  /** Full graceful teardown (worker drain, MCP disconnect, WAL checkpoint). Idempotent. */
+  shutdown: () => Promise<void>;
 }
 
 export async function buildServer(overrides: Partial<ServerConfig> = {}): Promise<ServerHandles> {
@@ -206,7 +210,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   try {
     const mcpRows = db
       .prepare(
-        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_secret_ref, launch_profile_id, launch_profile_hash FROM mcpservers",
+        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_json, oauth_secret_ref, launch_profile_id, launch_profile_hash FROM mcpservers",
       )
       .all() as Array<{
       id: string;
@@ -220,6 +224,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       approved_tools_json: string | null;
       disabled: number;
       discovery_json: string | null;
+      oauth_json: string | null;
       oauth_secret_ref: string | null;
       launch_profile_id: string | null;
       launch_profile_hash: string | null;
@@ -233,8 +238,60 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       let bearerToken: string | undefined;
       if (row.oauth_secret_ref) {
         try {
-          const oauth = JSON.parse(vault.decrypt(row.oauth_secret_ref)) as { accessToken?: string };
+          const oauth = JSON.parse(vault.decrypt(row.oauth_secret_ref)) as {
+            accessToken?: string;
+            refreshToken?: string | null;
+            expiresAt?: number | null;
+          };
           if (typeof oauth.accessToken === "string" && oauth.accessToken.length > 0) bearerToken = oauth.accessToken;
+          // Pre-connect expiry: tokens are stored with expires_at but were
+          // never refreshed, so OAuth servers permanently broke once the
+          // first access token aged out. Refresh synchronously at startup
+          // (bounded) when the access token is expired/expiring and a
+          // refresh token exists.
+          if (
+            typeof oauth.refreshToken === "string" &&
+            oauth.refreshToken.length > 0 &&
+            typeof oauth.expiresAt === "number" &&
+            Date.now() > oauth.expiresAt - 60_000
+          ) {
+            try {
+              const oauthMeta = row.oauth_json ? (JSON.parse(row.oauth_json) as { tokenEndpoint?: string; clientId?: string }) : null;
+              if (oauthMeta?.tokenEndpoint && oauthMeta.clientId) {
+                const refreshed = await fetch(oauthMeta.tokenEndpoint, {
+                  method: "POST",
+                  headers: { "content-type": "application/x-www-form-urlencoded" },
+                  signal: AbortSignal.timeout(15_000),
+                  body: new URLSearchParams({
+                    grant_type: "refresh_token",
+                    refresh_token: oauth.refreshToken,
+                    client_id: oauthMeta.clientId,
+                  }).toString(),
+                });
+                if (refreshed.ok) {
+                  const next = (await refreshed.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+                  if (typeof next.access_token === "string") {
+                    bearerToken = next.access_token;
+                    const merged = {
+                      accessToken: next.access_token,
+                      refreshToken: next.refresh_token ?? oauth.refreshToken,
+                      expiresAt: next.expires_in ? Date.now() + next.expires_in * 1000 : null,
+                    };
+                    const updated = vault.encrypt(JSON.stringify(merged));
+                    db.prepare("UPDATE mcpservers SET oauth_secret_ref = ?, updated_at = ? WHERE id = ?").run(
+                      updated,
+                      new Date().toISOString(),
+                      row.id,
+                    );
+                  }
+                }
+              }
+            } catch {
+              // refresh failed (offline endpoint, timeout) — fall through to
+              // the possibly-stale access token; connect() will surface the
+              // 401 instead of silently pretending the credential is valid.
+            }
+          }
         } catch {
           // leave undefined if vault key mismatch
         }
@@ -311,6 +368,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     try {
       const repo = new Repository(db);
       repo.conversations.purgeExpiredTemporaryChats(new Date().toISOString());
+      pruneSessions(db);
     } catch {
       // keep running; the interval retries
     }
@@ -322,6 +380,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   const ctx: ServerContext = {
     db,
     dataDir: config.dataDir,
+    trustProxy: config.trustProxy,
     launchProfiles: loadMcpLaunchProfiles(config.dataDir),
     sources,
     mcp,
@@ -414,22 +473,46 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   });
 
   const shutdown = async () => {
+    // Idempotent: every buildServer() instance (tests included) got the
+    // handlers before; double signals re-entered and double-closed the DB.
+    if (shuttingDown) return;
+    shuttingDown = true;
     await worker.stopAndDrain();
     await mcp.disconnectAll();
     await app.close();
+    try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* already closed */ }
     db.close();
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  let shuttingDown = false;
+  app.addHook("onClose", async () => {
+    // MCP stdio children must die with the app even when shutdown runs
+    // through app.close() alone (test servers): they leaked as orphans
+    // whenever only the Fastify lifecycle ran.
+    await mcp.disconnectAll().catch(() => {});
+  });
 
   worker.start();
 
-  return { app, db, config, worker, sources, mcp, vault, blobs };
+  return { app, db, config, worker, sources, mcp, vault, blobs, shutdown };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.url === pathToFileURL(realpathSync(process.argv[1] ?? "")).href) {
   buildServer()
-    .then(({ app, config }) => {
+    .then(({ app, config, shutdown }) => {
+      // Signal handling belongs to the CLI entrypoint, not buildServer():
+      // per-instance handlers leaked on every test server and the raw
+      // string comparison broke on symlinks/spaces in paths.
+      let exiting = false;
+      const exit = (signal: NodeJS.Signals) => {
+        if (exiting) return;
+        exiting = true;
+        console.log(`[noesis] ${signal} received, shutting down`);
+        const force = setTimeout(() => process.exit(1), 10_000);
+        force.unref?.();
+        void shutdown().then(() => process.exit(0));
+      };
+      process.on("SIGINT", () => exit("SIGINT"));
+      process.on("SIGTERM", () => exit("SIGTERM"));
       app.listen({ host: config.host, port: config.port })
         .then((address) => {
           console.log(`[noesis] listening on ${address}`);

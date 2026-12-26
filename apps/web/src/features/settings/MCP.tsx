@@ -600,6 +600,12 @@ function AuthSection({
         redirectUri: oauthCfg.redirectUri,
         scope: oauthCfg.scope || undefined,
       });
+      // Defense in depth: the server schema already restricts to http(s),
+      // but this URL reaches window.open() and an anchor — validate at the
+      // sink so a compromised or proxied response cannot inject javascript:.
+      if (!/^https?:\/\//i.test(res.authorizationUrl)) {
+        throw new Error("Authorization URL must be http(s)");
+      }
       setAuthUrl(res.authorizationUrl);
       setState(res.state);
       window.open(res.authorizationUrl, "_blank", "noopener");

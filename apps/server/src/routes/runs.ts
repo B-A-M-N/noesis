@@ -61,22 +61,23 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   const raw = typeof lastEventIdHeader === "string" ? lastEventIdHeader : lastEventIdQuery;
   const afterSeq = Number.parseInt(raw ?? "0", 10) || 0;
 
-  reply.header("content-type", "text/event-stream; charset=utf-8");
-  reply.header("cache-control", "no-cache");
-  reply.header("connection", "keep-alive");
-  reply.header("x-accel-buffering", "no");
+  // Take over the raw response BEFORE writing headers: without hijack(),
+  // Fastify still considers this reply pending and can try to finalize it
+  // after the handler returns. x-accel-buffering rides in writeHead —
+  // header() values set earlier were discarded by the raw writeHead call.
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
 
   const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
   let cursor = afterSeq;
   let closed = false;
   const close = () => { closed = true; };
   request.raw.on("close", close);
-
-  reply.raw.writeHead(200, {
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-cache",
-    connection: "keep-alive",
-  });
 
   const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
     reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
@@ -115,30 +116,41 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   }
 
   let polls = 0;
-  const timer = setInterval(() => {
-    void (async () => {
-      try {
-        if (closed) { clearInterval(timer); return; }
+  // Serialized polling: overlapping async flush() calls (setInterval with a
+  // long replay in flight) could write the same page twice — sendFrame has
+  // no idempotency once two cursors advance independently. Each next tick
+  // is scheduled only after the previous flush finishes.
+  let timer: NodeJS.Timeout | null = null;
+  const scheduleNext = (): void => {
+    if (closed) return;
+    timer = setTimeout(scheduleTick, 250);
+  };
+  const scheduleTick = async (): Promise<void> => {
+    try {
+      if (closed) return;
+      await flush();
+      if (closed) return;
+      current = runRow();
+      if (!current || TERMINAL_STATES.has(current.state)) {
+        // Final flush catches events appended after the last poll.
         await flush();
-        current = runRow();
-        if (!current || TERMINAL_STATES.has(current.state)) {
-          // Final flush catches events appended after the last poll.
-          await flush();
-          clearInterval(timer);
-          reply.raw.end();
-          return;
-        }
-        polls += 1;
-        if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
-        if (polls > 7200) { clearInterval(timer); reply.raw.end(); }
-      } catch {
-        clearInterval(timer);
         reply.raw.end();
+        return;
       }
-    })();
-  }, 250);
+      polls += 1;
+      if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
+      if (polls > 7200) { reply.raw.end(); return; }
+      scheduleNext();
+    } catch {
+      reply.raw.end();
+    }
+  };
+  void scheduleTick();
 
-  request.raw.on("close", () => clearInterval(timer));
+  request.raw.on("close", () => {
+    closed = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+  });
   return reply;
 });
 

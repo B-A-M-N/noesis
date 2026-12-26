@@ -28,9 +28,44 @@ function currentUser(request: FastifyRequest): string {
 export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext): Promise<void> {
   const repo = new Repository(ctx.db);
 
-  // Shared authentication & CSRF guard across all protected API routes.
+  // Shared authentication & CSRF guard across all API routes. The CSRF
+  // (Origin/Sec-Fetch-Site) check runs BEFORE the public-route exemption:
+  // /login and /logout were previously reachable cross-origin because the
+  // exemption returned early, letting a foreign page log a victim out (or
+  // exhaust their IP's login cooldown). Bearer-PAT requests have no ambient
+  // cookie authority, so CSRF is meaningless for them and they skip the
+  // check explicitly.
   app.addHook("preHandler", async (request, reply) => {
     const url = request.url.split("?")[0] ?? "";
+    const method = request.method.toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const hasPat = typeof request.headers["authorization"] === "string" && (request.headers["authorization"] as string).startsWith("Bearer npat_");
+    if (isMutating && !hasPat) {
+      const secFetchSite = request.headers["sec-fetch-site"];
+      if (secFetchSite === "cross-site") {
+        return forbidden(reply, "Cross-site state-changing request rejected");
+      }
+      const origin = request.headers["origin"];
+      if (typeof origin === "string" && origin.length > 0) {
+        // Behind a TRUSTED proxy the browser speaks to the proxy host; the
+        // forwarded host is the one the Origin was generated against. An
+        // untrusted x-forwarded-host must never win — clients set it freely.
+        const forwardedHost = ctx.trustProxy ? request.headers["x-forwarded-host"] : undefined;
+        const host =
+          (typeof forwardedHost === "string" && forwardedHost.length > 0 ? forwardedHost.split(",")[0]?.trim() : null) ??
+          request.headers["host"];
+        if (typeof host === "string" && host.length > 0) {
+          try {
+            const parsedOrigin = new URL(origin);
+            if (parsedOrigin.host !== host) {
+              return forbidden(reply, "Cross-origin state-changing request rejected");
+            }
+          } catch {
+            return forbidden(reply, "Malformed Origin header");
+          }
+        }
+      }
+    }
     if (
       url === "/api/v1/health" ||
       url === "/api/v1/bootstrap" ||
@@ -39,21 +74,6 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       url === "/api/v1/session" ||
       url === "/api/v1/openapi.json"
     ) return;
-    const method = request.method.toUpperCase();
-    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-      const origin = request.headers["origin"];
-      const host = request.headers["host"];
-      if (typeof origin === "string" && origin.length > 0 && typeof host === "string" && host.length > 0) {
-        try {
-          const parsedOrigin = new URL(origin);
-          if (parsedOrigin.host !== host) {
-            return forbidden(reply, "Cross-origin state-changing request rejected");
-          }
-        } catch {
-          return forbidden(reply, "Malformed Origin header");
-        }
-      }
-    }
     // Bearer PAT (personal access token): headless scripts and external
     // orchestrators authenticate with `Authorization: Bearer npat_…`
     // instead of a browser session cookie. Tokens are stored hashed; the
