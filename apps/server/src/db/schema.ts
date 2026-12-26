@@ -1365,14 +1365,28 @@ export const MIGRATIONS: Migration[] = [
           SELECT RAISE(ABORT, 'reconciliation receipts are append-only');
         END`);
       // Which integration submission produced each run (NULL = human turn).
-      db.exec(`ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id)`);
+      // The synthetic historical layouts (D1) predate even the runs table
+      // having stable columns — guard the ALTER the same way as migration 33.
+      const runsCols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (runsCols.length > 0 && !runsCols.some((c) => c.name === "binding_id")) {
+        db.exec(`ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id)`);
+      }
     },
   },
   {
     // Generated-document provenance: which run produced the version.
     version: 33,
     up: (db) => {
-      db.exec(`ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT`);
+      // Historical producers older than the documents feature never had
+      // document_versions at all (D1 synthetic layouts); the column only
+      // applies where the table exists. Fresh databases created it via the
+      // base DDL, so the guard is a no-op for them.
+      const hasVersions = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'document_versions'",
+      ).get();
+      if (hasVersions) {
+        db.exec(`ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT`);
+      }
       db.exec(`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`);
     },
   },
