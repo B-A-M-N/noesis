@@ -1289,104 +1289,6 @@ export const MIGRATIONS: Migration[] = [
         last_used_at TEXT,
         expires_at TEXT
       )`);
-    },
-  },
-  {
-    // C6 Aviarchy service integration (P2-A/P3-A baseline): machine
-    // principals, project bindings, append-only reconciliation receipts.
-    // Receipts are immutable — supersession is a column, never an UPDATE.
-    version: 32,
-    up: (db) => {
-      db.exec(`CREATE TABLE IF NOT EXISTS service_principals (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        token_hash TEXT NOT NULL UNIQUE,
-        token_prefix TEXT NOT NULL,
-        scopes_json TEXT NOT NULL,
-        created_by_user_id TEXT NOT NULL REFERENCES users(id),
-        created_at TEXT NOT NULL,
-        last_used_at TEXT,
-        expires_at TEXT,
-        revoked_at TEXT
-      )`);
-      db.exec(`CREATE TABLE IF NOT EXISTS project_bindings (
-        id TEXT PRIMARY KEY,
-        aviarchy_project_ref TEXT NOT NULL,
-        service_principal_id TEXT NOT NULL REFERENCES service_principals(id),
-        state TEXT NOT NULL CHECK (state IN ('active','revoked')),
-        actor_ref TEXT,
-        created_at TEXT NOT NULL,
-        revoked_at TEXT,
-        UNIQUE(aviarchy_project_ref)
-      )`);
-      db.exec(`CREATE INDEX IF NOT EXISTS idx_bindings_principal
-        ON project_bindings(service_principal_id, state)`);
-      db.exec(`CREATE TABLE IF NOT EXISTS reconciliation_receipts (
-        id TEXT PRIMARY KEY,
-        receipt_identity TEXT NOT NULL UNIQUE,
-        execution_id TEXT NOT NULL,
-        investigation_id TEXT NOT NULL,
-        receipt_seq INTEGER NOT NULL,
-        binding_id TEXT NOT NULL REFERENCES project_bindings(id),
-        service_principal_id TEXT NOT NULL REFERENCES service_principals(id),
-        payload_digest TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        supersedes_receipt_id TEXT REFERENCES reconciliation_receipts(id),
-        received_at TEXT NOT NULL,
-        UNIQUE(execution_id, investigation_id, receipt_seq)
-      )`);
-      db.exec(`CREATE INDEX IF NOT EXISTS idx_receipts_pair
-        ON reconciliation_receipts(execution_id, investigation_id, receipt_seq)`);
-      // Integrity enforcement the API cannot provide alone: a direct SQL
-      // writer must not resurrect a revoked binding, re-point its project
-      // ref, or rewrite/delete an accepted receipt. Revocation is terminal
-      // and receipts are append-only — enforced at the storage layer.
-      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_bindings_terminal_revocation
-        BEFORE UPDATE ON project_bindings
-        WHEN OLD.state = 'revoked'
-        BEGIN
-          SELECT RAISE(ABORT, 'project binding revocation is terminal; state cannot be reactivated');
-        END`);
-      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_bindings_ref_immutable
-        BEFORE UPDATE OF aviarchy_project_ref ON project_bindings
-        BEGIN
-          SELECT RAISE(ABORT, 'project binding aviarchy_project_ref is immutable');
-        END`);
-      // SQLite has no combined "UPDATE OR DELETE" trigger timing; one
-      // trigger per event enforces the same append-only contract.
-      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_receipts_append_only_update
-        BEFORE UPDATE ON reconciliation_receipts
-        BEGIN
-          SELECT RAISE(ABORT, 'reconciliation receipts are append-only');
-        END`);
-      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_receipts_append_only_delete
-        BEFORE DELETE ON reconciliation_receipts
-        BEGIN
-          SELECT RAISE(ABORT, 'reconciliation receipts are append-only');
-        END`);
-      // Which integration submission produced each run (NULL = human turn).
-      // The synthetic historical layouts (D1) predate even the runs table
-      // having stable columns — guard the ALTER the same way as migration 33.
-      const runsCols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
-      if (runsCols.length > 0 && !runsCols.some((c) => c.name === "binding_id")) {
-        db.exec(`ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id)`);
-      }
-    },
-  },
-  {
-    // Generated-document provenance: which run produced the version.
-    version: 33,
-    up: (db) => {
-      // Historical producers older than the documents feature never had
-      // document_versions at all (D1 synthetic layouts); the column only
-      // applies where the table exists. Fresh databases created it via the
-      // base DDL, so the guard is a no-op for them.
-      const hasVersions = db.prepare(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'document_versions'",
-      ).get();
-      if (hasVersions) {
-        db.exec(`ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT`);
-      }
       db.exec(`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`);
     },
   },
@@ -1415,17 +1317,36 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 34,
     up: (db) => {
-      db.exec("ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
-      db.exec("CREATE INDEX idx_runs_binding ON runs(binding_id) WHERE binding_id IS NOT NULL");
+      // Synthetic historical layouts (D1) may predate the runs table;
+      // guard the ALTER the same way as the other historical-shape guards.
+      const hasRuns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").get();
+      if (hasRuns) {
+        const runsCols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+        if (runsCols.length > 0 && !runsCols.some((c) => c.name === "binding_id")) {
+          db.exec("ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
+        }
+        db.exec("CREATE INDEX IF NOT EXISTS idx_runs_binding ON runs(binding_id) WHERE binding_id IS NOT NULL");
+      }
     },
   },
   {
     version: 35,
     up: (db) => {
-      db.exec("ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT");
-      db.exec("ALTER TABLE document_versions ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
-      db.exec("CREATE INDEX idx_document_versions_run ON document_versions(origin_run_id) WHERE origin_run_id IS NOT NULL");
-      db.exec("CREATE INDEX idx_document_versions_binding ON document_versions(binding_id) WHERE binding_id IS NOT NULL");
+      const hasVersions = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'document_versions'",
+      ).get();
+      if (hasVersions) {
+        const versionCols = db.prepare("PRAGMA table_info(document_versions)").all() as Array<{ name: string }>;
+        const versionColNames = new Set(versionCols.map((c) => c.name));
+        if (!versionColNames.has("origin_run_id")) {
+          db.exec("ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT");
+        }
+        if (!versionColNames.has("binding_id")) {
+          db.exec("ALTER TABLE document_versions ADD COLUMN binding_id TEXT REFERENCES project_bindings(id) ON DELETE RESTRICT");
+        }
+        db.exec("CREATE INDEX IF NOT EXISTS idx_document_versions_run ON document_versions(origin_run_id) WHERE origin_run_id IS NOT NULL");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_document_versions_binding ON document_versions(binding_id) WHERE binding_id IS NOT NULL");
+      }
     },
   },
 ];

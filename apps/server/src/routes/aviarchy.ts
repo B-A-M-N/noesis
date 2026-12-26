@@ -326,56 +326,66 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
     // reason.
     const scopedKey = `sp:${principal.id}:run:${body.idempotencyKey}`;
     const requestDigest = createHash("sha256").update(JSON.stringify({ op: "aviarchy_run_submit", principalId: principal.id, body })).digest("hex");
-    const prior = db.prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?").get(userId, scopedKey) as { request_digest: string; response_json: string } | undefined;
-    if (prior) {
-      if (prior.request_digest === requestDigest) return reply.code(202).send({ ...JSON.parse(prior.response_json), replayed: true });
-      return sendError(reply, 409, "idempotency_conflict", "Idempotency key reused with a different payload");
-    }
+    // The WHOLE acceptance path runs inside ONE transaction: replay/conflict
+    // reads, binding authority, catalog resolution, chat/branch creation,
+    // source freezing, decode validation, and every insert commit or roll
+    // back together. A validation failure can never leave an orphaned chat,
+    // and concurrent duplicate submissions serialize on the idempotency key
+    // (UNIQUE) instead of racing to a 500.
+    const submit = db.transaction((): { status: number; kind: string; payload?: Record<string, unknown>; errorPayload?: { code: string; message: string; details?: Record<string, unknown> } } => {
+      // Idempotency-first (mirrors the turn path): an accepted submission
+      // replays even if the binding was revoked since — the acceptance facts
+      // are durable; a mismatched key is a conflict, never a new run.
+      const prior = db.prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?").get(userId, scopedKey) as { request_digest: string; response_json: string } | undefined;
+      if (prior) {
+        if (prior.request_digest === requestDigest) return { status: 202, kind: "replay", payload: { ...JSON.parse(prior.response_json), replayed: true } };
+        return { status: 409, kind: "idempotency_conflict", errorPayload: { code: "idempotency_conflict", message: "Idempotency key reused with a different payload" } };
+      }
 
-    // Authority: the binding must exist, be ACTIVE, and belong to THIS
-    // principal. The project ref is derived from the binding — a client
-    // never asserts one.
-    const binding = db.prepare("SELECT id, state FROM project_bindings WHERE id = ? AND service_principal_id = ?").get(body.bindingId, principal.id) as { id: string; state: string } | undefined;
-    if (!binding) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
-    if (binding.state !== "active") return sendError(reply, 403, "binding_inactive", "The referenced binding is revoked; new runs are refused");
+      // Authority: the binding must exist, be ACTIVE, and belong to THIS
+      // principal. The project ref is derived from the binding — a client
+      // never asserts one.
+      const binding = db.prepare("SELECT id, state FROM project_bindings WHERE id = ? AND service_principal_id = ?").get(body.bindingId, principal.id) as { id: string; state: string } | undefined;
+      if (!binding) return { status: 404, kind: "binding_not_found", errorPayload: { code: "binding_not_found", message: "The referenced binding does not exist for this service principal" } };
+      if (binding.state !== "active") return { status: 403, kind: "binding_inactive", errorPayload: { code: "binding_inactive", message: "The referenced binding is revoked; new runs are refused" } };
 
-    // The model must resolve in the catalog with a live connection; the
-    // frozen revision pins the transport the same way turn acceptance does.
-    const catalogRow = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
-    if (!catalogRow) return sendError(reply, 422, "unknown_model", "modelRefId does not resolve in the catalog", { modelRefId: body.modelRefId });
-    const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
-    if (!connection || connection.enabled === 0) return sendError(reply, 422, "connection_unavailable", "The model's connection is missing or disabled");
-    // The revision is the connection's OWN monotonic config_revision column —
-    // exactly what getConnectionRevision() reads for turn acceptance.
-    const revision = db.prepare("SELECT config_revision AS revision FROM connections WHERE id = ?").get(catalogRow.connection_id) as { revision: number } | undefined;
-    if (!revision) return sendError(reply, 422, "connection_unavailable", "The model's connection has no frozen configuration revision");
+      // The model must resolve in the catalog with a live connection; the
+      // frozen revision pins the transport the same way turn acceptance does.
+      const catalogRow = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
+      if (!catalogRow) return { status: 422, kind: "unknown_model", errorPayload: { code: "unknown_model", message: "modelRefId does not resolve in the catalog", details: { modelRefId: body.modelRefId } } };
+      const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
+      if (!connection || connection.enabled === 0) return { status: 422, kind: "connection_unavailable", errorPayload: { code: "connection_unavailable", message: "The model's connection is missing or disabled" } };
+      // The revision is the connection's OWN monotonic config_revision column —
+      // exactly what getConnectionRevision() reads for turn acceptance.
+      const revision = db.prepare("SELECT config_revision AS revision FROM connections WHERE id = ?").get(catalogRow.connection_id) as { revision: number } | undefined;
+      if (!revision) return { status: 422, kind: "connection_unavailable", errorPayload: { code: "connection_unavailable", message: "The model's connection has no frozen configuration revision" } };
 
-    // Target chat: an existing chat owned by the integration, or a new one
-    // (projected under the binding's project ref for traceability).
-    let chatId = body.chatId;
-    if (chatId) {
-      const chat = db.prepare("SELECT id FROM chats WHERE id = ?").get(chatId);
-      if (!chat) return sendError(reply, 404, "chat_not_found", "The referenced chat does not exist");
-    } else {
-      const newChatId = "chat_" + randomUUID();
-      db.prepare("INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)")
-        .run(newChatId, "Aviarchy: " + body.objective.slice(0, 50), new Date().toISOString(), new Date().toISOString());
-      chatId = newChatId;
-    }
-    const branch = db.prepare("SELECT id, head_message_id FROM branches WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; head_message_id: string | null } | undefined
-      ?? (() => {
-        const id = "branch_" + randomUUID();
-        db.prepare("INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)").run(id, chatId, new Date().toISOString());
-        return { id, head_message_id: null as string | null };
-      })();
+      // Target chat: an existing chat owned by the integration, or a new one
+      // (projected under the binding's project ref for traceability).
+      let chatId = body.chatId;
+      if (chatId) {
+        const chat = db.prepare("SELECT id FROM chats WHERE id = ?").get(chatId);
+        if (!chat) return { status: 404, kind: "chat_not_found", errorPayload: { code: "chat_not_found", message: "The referenced chat does not exist" } };
+      } else {
+        const newChatId = "chat_" + randomUUID();
+        db.prepare("INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)")
+          .run(newChatId, "Aviarchy: " + body.objective.slice(0, 50), new Date().toISOString(), new Date().toISOString());
+        chatId = newChatId;
+      }
+      const branch = db.prepare("SELECT id, head_message_id FROM branches WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; head_message_id: string | null } | undefined
+        ?? (() => {
+          const id = "branch_" + randomUUID();
+          db.prepare("INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES (?, ?, NULL, NULL, ?)").run(id, chatId, new Date().toISOString());
+          return { id, head_message_id: null as string | null };
+        })();
 
-    // Sources must exist, be in scope for the target chat, and have an
-    // indexed snapshot version BEFORE any mutation — same discipline as
-    // turn acceptance (§1 F).
-    const chatProject = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
-    const sourceRes = resolveFrozenSources(ctx, { chatId, projectId: chatProject?.project_id ?? null, sourceScopeIds: body.sourceScopeIds });
-    if (!sourceRes.ok) return sendError(reply, sourceRes.outcome === "not_found" ? 404 : 422, "invalid_sources", sourceRes.message);
-    const sourceVersionIds = sourceRes.refs.map((r) => r.versionId);
+      // Sources must exist, be in scope for the target chat, and have an
+      // indexed snapshot version BEFORE any mutation — same discipline as
+      // turn acceptance (§1 F).
+      const chatProject = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+      const sourceRes = resolveFrozenSources(ctx, { chatId, projectId: chatProject?.project_id ?? null, sourceScopeIds: body.sourceScopeIds });
+      if (!sourceRes.ok) return { status: sourceRes.outcome === "not_found" ? 404 : 422, kind: "invalid_sources", errorPayload: { code: "invalid_sources", message: sourceRes.message } };
+      const sourceVersionIds = sourceRes.refs.map((r) => r.versionId);
 
     const now = new Date().toISOString();
     const userMessageId = "msg_" + randomUUID();
@@ -399,13 +409,13 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
         aviarchy: { bindingId: binding.id, principalId: principal.id },
       },
     });
-    // Acceptance contract: the frozen job MUST decode as executable before
-    // any row is written — a job the worker would fail at claim time is
-    // rejected here instead (fail-closed at the boundary).
-    const decodeCheck = decodeAcceptedInput(JSON.stringify(frozen));
-    if (!decodeCheck.executable) return sendError(reply, 422, "unacceptable_input", "The constructed job failed acceptance validation", { reason: decodeCheck.reason, message: decodeCheck.message });
+      // Acceptance contract: the frozen job MUST decode as executable before
+      // any row is written — a job the worker would fail at claim time is
+      // rejected here instead (fail-closed at the boundary).
+      const decodeCheck = decodeAcceptedInput(JSON.stringify(frozen));
+      if (!decodeCheck.executable) return { status: 422, kind: "unacceptable_input", errorPayload: { code: "unacceptable_input", message: "The constructed job failed acceptance validation", details: { reason: decodeCheck.reason, message: decodeCheck.message } } };
 
-    const submit = db.transaction(() => {
+      {
       const head = (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branch.id) as { head_message_id: string | null }).head_message_id;
       db.prepare("INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at) VALUES (?, ?, ?, ?, 'user', ?, 'complete', ?, NULL, 0, ?)")
         .run(userMessageId, chatId, branch.id, head, body.objective, JSON.stringify({ aviarchy: { principalId: principal.id, bindingId: binding.id } }), now);
@@ -434,10 +444,17 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
       const publicPayload = { runId, chatId, branchId: branch.id, bindingId: binding.id, workScope: body.workScope };
       db.prepare("INSERT INTO idempotency (id, user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run("idem_" + randomUUID(), userId, scopedKey, requestDigest, JSON.stringify(publicPayload), now);
-      return publicPayload;
+      return { status: 202, kind: "created", payload: { ...publicPayload, replayed: false } };
+      }
     });
     const result = submit();
-    ctx.enqueueRun?.(result.runId);
-    return reply.code(202).send({ ...result, replayed: false });
+    if (result.kind === "created") {
+      ctx.enqueueRun?.(result.payload?.runId as string);
+      return reply.code(result.status).send(result.payload);
+    }
+    if (result.errorPayload) {
+      return sendError(reply, result.status, result.errorPayload.code, result.errorPayload.message, result.errorPayload.details);
+    }
+    return reply.code(result.status).send(result.payload);
   });
 }
