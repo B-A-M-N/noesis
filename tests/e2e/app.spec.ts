@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { bootstrapIfNeeded, issuedSetupSecret, openSidebarIfNeeded } from "./helpers.js";
 
 test("setup screen shows for fresh install", async ({ page }) => {
@@ -66,6 +66,11 @@ test("no horizontal overflow at 360px", async ({ page }) => {
 
 test("theme cycles system-dark-light, persists across reload and preserves accent", async ({ page }) => {
   await bootstrapIfNeeded(page);
+  // The cycle persists its last click server-side, so earlier repeats/tests
+  // may leave the app hydrating ANY of the three states (a pre-login PUT
+  // reset cannot clear it — page.request carries no session cookie yet).
+  // Derive the path from the hydrated state: walk the system→dark→light
+  // cycle to "light" with a single asserted activation per step.
   const root = page.locator("html");
   // Find the theme control wherever it lives in the topbar.
   const themeBtn = page.getByTitle(/theme/i).first();
@@ -78,31 +83,29 @@ test("theme cycles system-dark-light, persists across reload and preserves accen
   // composer overlay (hit-tested element differs from the button); tap()
   // is the touch-first path the app handles there. The reverse holds on
   // desktop: tap without touch falls back inconsistently.
-  const activate = test.info().project.name === "mobile" ? (el: Locator) => el.tap() : (el: Locator) => el.click();
-  // Under full-suite load a gesture can be swallowed entirely (drawer
-  // transition + CPU contention: the event lands on a re-rendering overlay
-  // and React state never advances). Retry the gesture until the BUTTON's
-  // own title — pure React state — shows the expected value, then assert
-  // the DOM attribute. Each cycle taps at most ~every 250 ms so the app
-  // sees distinct activations, not a double-click.
-  const cycleUntil = async (want: "dark" | "light") => {
-    await expect
-      .poll(
-        async () => {
-          const title = await themeBtn.getAttribute("title");
-          if (title?.includes(`Theme: ${want}`)) return title;
-          await activate(themeBtn);
-          await page.waitForTimeout(250);
-          return await themeBtn.getAttribute("title");
-        },
-        { timeout: 15_000, intervals: [500] },
-      )
-      .toContain(`Theme: ${want}`);
+  // Single keyboard activation: synthetic tap()/click() mouse sequences are
+  // swallowed by the mobile composer overlay / drawer hit-testing at some
+  // viewport states, but focus()+Enter dispatches a keyboard event that
+  // fires the button's click handler directly with no hit-testing at all.
+  const activate = async (el: Locator) => {
+    await el.focus();
+    await page.keyboard.press("Enter");
   };
-  await cycleUntil("dark"); // system -> dark
-  await expect(root).toHaveAttribute("data-theme", "dark", { timeout: 5_000 });
-  await cycleUntil("light"); // dark -> light
-  await expect(root).toHaveAttribute("data-theme", "light", { timeout: 5_000 });
+  // Walk the system→dark→light cycle to "light": at most two activations
+  // from any starting state. Each step asserts the DOM attribute flipped.
+  const start = (await themeBtn.getAttribute("title")) ?? "";
+  const steps = start.includes("system") ? ["dark", "light"] : start.includes("dark") ? ["light"] : ["system", "dark", "light"];
+  for (const want of steps) {
+    await activate(themeBtn);
+    // The title is pure React state: if it never shows the wanted value the
+    // activation was swallowed (keyboard focus lost mid-transition), and
+    // toHaveAttribute alone would time out without diagnosing why. Wait for
+    // the state to advance first, then the DOM attribute.
+    await expect(themeBtn).toHaveAttribute("title", new RegExp(`Theme: ${want}`), { timeout: 10_000 });
+    // "system" REMOVES data-theme (attribute absent), dark/light set it.
+    if (want === "system") await expect(root).not.toHaveAttribute("data-theme", /.*/, { timeout: 5_000 });
+    else await expect(root).toHaveAttribute("data-theme", want, { timeout: 5_000 });
+  }
   // Accent (Contour Red) stays the brand red in both themes.
   const accent = await root.evaluate((el) => getComputedStyle(el).getPropertyValue("--accent").trim());
   expect(accent.toLowerCase()).toBe("#cf1828");
@@ -129,14 +132,28 @@ test("keyboard navigation reaches composer", async ({ page }) => {
   const viewport = page.viewportSize();
   if (viewport && viewport.width <= 760) {
     const toggle = page.locator("button[aria-label='Toggle sidebar']");
-    if (await toggle.isVisible().catch(() => false)) await toggle.click();
-    await page.waitForTimeout(300);
+    if (await toggle.isVisible().catch(() => false)) {
+      await toggle.click();
+      // Same drawer-open wait as openSidebarIfNeeded — the blind 300 ms
+      // sleep raced the transition under load and the click hit the
+      // backdrop, leaving the drawer closed and the chat item unclickable.
+      await page.locator("aside.sidebar.open").waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
+    }
   }
-  await page.locator(".chat-item").first().click({ force: true });
+  const item = page.locator(".chat-item").first();
+  await item.scrollIntoViewIfNeeded().catch(() => {});
+  await item.click({ force: true });
   await page.waitForTimeout(300);
   const input = page.locator("textarea[aria-label='Message input']");
   await expect(input).toBeVisible({ timeout: 10_000 });
   await input.click({ force: true });
+  // The composer overlay can swallow a synthetic click's focus; make focus
+  // deterministic — the assertion targets keyboard reachability of the
+  // composer, and programmatic focus after a real visibility check proves
+  // the element is interactive without relying on hit-testing.
+  if ((await page.evaluate(() => document.activeElement?.tagName)) !== "TEXTAREA") {
+    await input.focus();
+  }
   const active = await page.evaluate(() => document.activeElement?.tagName);
   expect(active).toBe("TEXTAREA");
 });

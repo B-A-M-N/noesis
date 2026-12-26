@@ -54,14 +54,17 @@ export async function bootstrapIfNeeded(page: Page): Promise<void> {
     await page.waitForLoadState("networkidle");
   }
   // Either path may land on "Connect a model" (no connections yet in a fresh
-  // browser context); skip it so tests reach the main app.
-  await page
-    .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
-    .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
-  const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
-  if (connectVisible) {
+  // browser context); skip it so tests reach the main app. The screen can
+  // appear LATE (connectionsLoaded resolves after the first h1 check) —
+  // poll until the main app screen is stable with no Connect screen.
+  for (let i = 0; i < 5; i++) {
+    await page
+      .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 })
+      .catch(() => {});
+    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+    if (!connectVisible) break;
     await page.getByRole("button", { name: "Skip for now" }).click();
     await page.waitForLoadState("networkidle");
   }
