@@ -30,7 +30,7 @@ runMigrations(sourceDb.db);
 const sourceRepo = new Repository(sourceDb.db);
 const sourceBlobs = new BlobStore(join(sourceDir, "storage"));
 
-const { hash, salt } = hashPassword("restore-test-password");
+const { hash, salt } = await hashPassword("restore-test-password");
 const userId = sourceRepo.owner.createUser(hash, salt);
 const chat = sourceRepo.conversations.createChat("Restore test chat", null);
 const branch = sourceRepo.conversations.listBranches(chat.id)[0]!;
