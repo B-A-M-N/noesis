@@ -27,6 +27,7 @@ echo "==> Installing to $OPT"
 mkdir -p "$OPT"
 rsync -a --delete \
   --exclude node_modules --exclude .git --exclude data \
+  --exclude .noesis --exclude .verify-daily --exclude .verify-refactor \
   --exclude '*.log' --exclude test-results --exclude playwright-report \
   "$SRC"/ "$OPT"/
 cd "$OPT"
@@ -36,6 +37,16 @@ echo "==> Creating system user and data dir"
 id -u noesis &>/dev/null || useradd --system --home "$VAR" --shell /usr/sbin/nologin noesis
 mkdir -p "$VAR/data"
 chown -R noesis:noesis "$VAR" "$OPT"
+
+echo "==> Master key (only generated on first install)"
+# resolveMasterKey() hard-fails without one; it must live OUTSIDE the data
+# volume by contract (never enters backups). Kept across upgrades.
+test -f /etc/noesis/master.key || (
+  install -d -m 0750 -o root -g noesis /etc/noesis
+  openssl rand -hex 32 > /etc/noesis/master.key
+  chown noesis:noesis /etc/noesis/master.key
+  chmod 0600 /etc/noesis/master.key
+)
 
 echo "==> Installing systemd unit"
 install -m 0644 "$SRC/packaging/systemd/noesis.service" "$UNIT"

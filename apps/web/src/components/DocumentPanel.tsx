@@ -322,16 +322,31 @@ export function DocumentPanel({
                   const render = (secs: DocSection[]) => secs.map((s) => `## ${s.title}\n${s.text}`).join("\n\n");
                   const a = render(JSON.parse(older.sections_json || "[]") as DocSection[]).split("\n");
                   const b = render(JSON.parse(current.sections_json || "[]") as DocSection[]).split("\n");
-                  const setB = new Set(b);
-                  const setA = new Set(a);
-                  const out: Array<{ kind: "add" | "del" | "same"; line: string }> = [];
-                  for (const line of a) {
-                    if (setB.has(line)) out.push({ kind: "same", line });
-                    else out.push({ kind: "del", line });
+                  // Line-level LCS diff: hunks render IN ORDER with
+                  // duplicate/blank lines handled (a Set-based diff groups
+                  // all removals above all additions and collapses repeats).
+                  const n = a.length;
+                  const m = b.length;
+                  // DP table (cap sizes; both sides are already section-
+                  // rendered text, typically well under 1k lines).
+                  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+                  for (let i = n - 1; i >= 0; i--) {
+                    for (let j = m - 1; j >= 0; j--) {
+                      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+                    }
                   }
-                  for (const line of b) if (!setA.has(line)) out.push({ kind: "add", line });
-                  return out.slice(0, 400).map((row, i) => (
-                    <div key={i} style={{ color: row.kind === "add" ? "var(--success, green)" : row.kind === "del" ? "var(--error, red)" : "var(--text-muted)" }}>
+                  const out: Array<{ kind: "add" | "del" | "same"; line: string }> = [];
+                  let i = 0;
+                  let j = 0;
+                  while (i < n && j < m) {
+                    if (a[i] === b[j]) { out.push({ kind: "same", line: a[i]! }); i++; j++; }
+                    else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) { out.push({ kind: "del", line: a[i]! }); i++; }
+                    else { out.push({ kind: "add", line: b[j]! }); j++; }
+                  }
+                  while (i < n) { out.push({ kind: "del", line: a[i]! }); i++; }
+                  while (j < m) { out.push({ kind: "add", line: b[j]! }); j++; }
+                  return out.slice(0, 400).map((row, idx) => (
+                    <div key={idx} style={{ color: row.kind === "add" ? "var(--success, green)" : row.kind === "del" ? "var(--error, red)" : "var(--text-muted)" }}>
                       {row.kind === "add" ? "+ " : row.kind === "del" ? "− " : "  "}{row.line}
                     </div>
                   ));

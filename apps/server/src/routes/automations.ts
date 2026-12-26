@@ -147,12 +147,14 @@ export function registerAutomationRoutes(
       // A schedule bound to a chat must reference an existing, non-temporary
       // chat the caller owns — otherwise enqueueOccurrenceRun silently
       // targets nothing.
+      // `chats` has no owner_user_id column — single-tenant owner model;
+      // chat visibility is enforced by the authenticated session elsewhere.
+      // Referencing the nonexistent column made EVERY chat-bound schedule
+      // creation throw SqliteError (HTTP 500).
       const chat = ctx.db
-        .prepare("SELECT id, temporary, owner_user_id FROM chats WHERE id = ?")
-        .get(body.chatId) as { id: string; temporary: number; owner_user_id: string | null } | undefined;
-      if (!chat || (chat.owner_user_id != null && chat.owner_user_id !== currentUser(request))) {
-        return badRequest(reply, "Unknown chat");
-      }
+        .prepare("SELECT id, temporary FROM chats WHERE id = ?")
+        .get(body.chatId) as { id: string; temporary: number } | undefined;
+      if (!chat) return badRequest(reply, "Unknown chat");
       if (chat.temporary) return badRequest(reply, "Cannot bind a schedule to a temporary chat");
     }
     const result = createSchedule({ db: ctx.db }, {

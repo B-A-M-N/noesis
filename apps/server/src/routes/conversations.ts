@@ -268,6 +268,7 @@ export function registerConversationRoutes(
     // Deleting the head pair would orphan nothing but the context anchor;
     // allowed, with head fixup in the repo method.
     const result = repo.conversations.deleteMessagePair(ctx.db, body.branchId, messageId);
+    if (result.conflict) return conflict(reply, "Cannot delete: branch has an active run or the target is not a user turn");
     if (result.deleted === 0) return notFound(reply, "Message not found on this branch");
     return { ok: true, deleted: result.deleted };
   });
@@ -319,9 +320,15 @@ export function registerConversationRoutes(
     const branches = repo.conversations.listBranches(id);
     // Markdown transcript export (?format=md): readable archive of the
     // active branch. JSON remains the default (lossless re-import).
-    if ((request.query as { format?: string }).format === "md") {
-      const activeBranchId = chat.active_branch_id ?? branches[0]?.id;
-      const path = repo.conversations.ancestorPath(activeBranchId!);
+    if ((request.query as { format?: string; branchId?: string }).format === "md") {
+      // Optional ?branchId= exports the VIEWED branch (not just the active
+      // one); a nonexistent branch for this chat is a 404, not a crash.
+      const requestedBranch = (request.query as { branchId?: string }).branchId;
+      const activeBranchId = requestedBranch
+        ? (branches.some((b) => b.id === requestedBranch) ? requestedBranch : null)
+        : (chat.active_branch_id ?? branches[0]?.id);
+      if (!activeBranchId) return notFound(reply, "No branch to export");
+      const path = repo.conversations.ancestorPath(activeBranchId);
       const safeTitle = chat.title.replace(/[^\w\- ]+/g, "").trim() || "chat";
       const lines: string[] = [`# ${chat.title}`, ""];
       for (const m of path) {

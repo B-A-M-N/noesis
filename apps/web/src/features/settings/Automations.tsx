@@ -70,6 +70,8 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
   const [prompt, setPrompt] = useState("");
   const [maxModelCalls, setMaxModelCalls] = useState("10");
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "allow">("skip");
+  /** Original workScope of the schedule being edited (form doesn't expose it). */
+  const editWorkScopeRef = useRef("chat");
   // Destination binding (REQUIRED — a schedule without a model can never
   // execute; enforced in the form before submit).
   const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
@@ -167,11 +169,25 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     setBusy(true);
     try {
       const res = await api.getAutomation(s.id);
-      const cfg = (res.schedule as { config?: { text?: string; modelRefId?: string | null } }).config ?? {};
+      const cfg = (res.schedule as { config?: { text?: string; modelRefId?: string | null; workScope?: string } }).config ?? {};
+      editWorkScopeRef.current = cfg.workScope ?? "chat";
       setEditingId(s.id);
       setName(s.name);
       setPrompt(cfg.text ?? "");
       setModelRefId(cfg.modelRefId ?? "");
+      // Pre-fill every editable field — an edit form that silently resets
+      // cron/timezone/budget on save is worse than no form.
+      const knownPresets = ["0 9 * * *", "0 * * * *", "0 9 * * 1", "0 9 1 * *"];
+      if (knownPresets.includes(s.cron)) {
+        setPreset(s.cron);
+        setCustomCron("");
+      } else {
+        setPreset("");
+        setCustomCron(s.cron);
+      }
+      setTimezone(s.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+      setMaxModelCalls(s.maxModelCalls != null ? String(s.maxModelCalls) : "");
+      setOverlapPolicy((s.overlapPolicy as "skip" | "allow") ?? "skip");
       setEditing(true);
       setCreating(false);
     } catch {
@@ -185,9 +201,16 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     if (!editingId) return;
     setBusy(true);
     try {
+      const cron = preset === "" ? customCron.trim() : preset;
       await api.updateAutomation(editingId, {
         name: name.trim(),
-        frozenInput: { text: prompt.trim(), workScope: "chat", connectionId: null, modelId: null, modelRefId },
+        cron,
+        timezone,
+        overlapPolicy,
+        maxModelCalls: maxModelCalls.trim() === "" ? null : Number(maxModelCalls),
+        // Preserve the schedule's original scope — edit changes the prompt/
+        // schedule, not the run mode (which the form does not expose).
+        frozenInput: { text: prompt.trim(), workScope: editWorkScopeRef.current, connectionId: null, modelId: null, modelRefId },
       });
       setMessage("Automation updated.");
       setEditing(false);
@@ -209,6 +232,8 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     setName("");
     setPrompt("");
     setModelRefId("");
+    setPreset("0 9 * * *");
+    setCustomCron("");
   };
 
   const toggle = async (s: Schedule) => {
@@ -254,7 +279,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
             </button>
             {editing && <span style={{ fontSize: 13 }}>Editing — change the prompt/name, then Save.</span>}
           </div>
-          {creating && (
+          {(creating || editing) && (
             <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 12, marginBottom: 12, display: "grid", gap: 8 }}>
               <label htmlFor="automation-name">Name
                 <input id="automation-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={200} style={{ width: "100%" }} placeholder="Weekly repo review" />

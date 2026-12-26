@@ -1,6 +1,6 @@
 [Unit]
 Description=Noesis — local-first AI workbench
-Documentation=https://github.com/bamn/Noesis
+Documentation=https://github.com/B-A-M-N/noesis
 After=network-online.target
 Wants=network-online.target
 
@@ -14,6 +14,10 @@ Environment=NOESIS_DATA_DIR=/var/lib/noesis/data
 Environment=NODE_ENV=production
 Environment=NOESIS_HOST=127.0.0.1
 Environment=NOESIS_PORT=8787
+# Master key lives OUTSIDE the data volume by contract (never in backups).
+Environment=NOESIS_MASTER_KEY=/etc/noesis/master.key
+# The unit serves the prebuilt web bundle from the install tree.
+Environment=NOESIS_WEB_ROOT=/opt/noesis/apps/web/dist
 ExecStart=/usr/bin/env node --enable-source-maps /opt/noesis/apps/server/dist/main.js
 Restart=on-failure
 RestartSec=5

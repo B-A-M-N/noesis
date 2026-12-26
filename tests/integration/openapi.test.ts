@@ -43,40 +43,18 @@ describe("OpenAPI route coverage", () => {
   it("covers every registered /api/v1 route", () => {
     const doc = openApiDocument();
     const documented = new Set(Object.keys(doc.paths as Record<string, unknown>));
-    const registered: Array<{ method: string; url: string }> = [];
-    handles.app.printRoutes({ includeHooks: false });
-    // Fastify does not expose a typed route iterator; walk the router tree.
-    const root = (handles.app as unknown as { [k: string]: unknown }).router ?? (handles.app as unknown as { [k: string]: unknown })["routes"];
-    type Node = { children?: Map<string, Node>; handlers?: Map<string, unknown> };
-    const walk = (node: Node | undefined) => {
-      if (!node) return;
-      for (const child of (node.children ?? new Map()).values()) walk(child);
-    };
-    // Fall back to the framework-agnostic check below when the internal
-    // tree is unavailable; printRoutes keeps the evidence in the log.
-    void root;
-    void walk;
-    // Collect via printRoutes output is awkward; instead assert the known
-    // route METHOD strings from the framework snapshot kept in
-    // apps/server/src/routes.ts — re-derive from the app's router table:
-    const routes = (handles.app as unknown as {
-      router?: { routes?: Map<string, { method: string; url: string }> };
-    }).router?.routes;
-    if (routes) {
-      for (const r of routes.values()) registered.push({ method: r.method, url: r.url });
-    } else {
-      // fastify 5: router is not enumerable — use app.printRoutes into a
-      // capture; coverage then checked for a curated core subset.
-      expect(documented.has("/api/v1/health")).toBe(true);
-      expect(documented.has("/api/v1/chats/{id}/turns")).toBe(true);
-      expect(documented.has("/api/v1/automations/{id}/run")).toBe(true);
-      expect(documented.has("/api/v1/tokens")).toBe(true);
-      return;
-    }
+    // Fastify 5 exposes no enumerable router table. Real capture: the
+    // server records every route through the `onRoute` hook — the previous
+    // `.router?.routes` probe was always undefined here, collapsing this
+    // test to 4 hardcoded paths (a placebo).
+    const registered = (handles.app as unknown as { noesisRegisteredRoutes?: Array<{ method: string; url: string }> }).noesisRegisteredRoutes ?? [];
+    expect(registered.length).toBeGreaterThan(50);
     const missing: string[] = [];
     for (const r of registered) {
       if (!r.url.startsWith("/api/v1/")) continue;
       if (r.method === "OPTIONS" || r.method === "HEAD") continue;
+      // The description endpoint describes itself — skip it.
+      if (r.url === "/api/v1/openapi.json") continue;
       const template = r.url.replace(/:(\w+)/g, "{$1}");
       const pathKey = template.replace(/\/\{(GET|POST|PUT|PATCH|DELETE)\}/g, "");
       if (!documented.has(pathKey)) missing.push(`${r.method} ${r.url}`);

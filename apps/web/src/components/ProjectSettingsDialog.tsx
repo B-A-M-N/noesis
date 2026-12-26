@@ -49,7 +49,12 @@ export function ProjectSettingsDialog({
         setName(p.name);
         setIcon(p.icon || "📁");
         setInstructions(p.instructions ?? "");
-        setDefaultModelRefId(p.defaultModelRefId ?? "");
+        // GET /projects/:id returns raw SQL columns (snake_case) — the
+        // camelCase read was always "" so every save wiped the project's
+        // default model.
+        setDefaultModelRefId(
+          String((p as unknown as Record<string, unknown>)["default_model_ref_id"] ?? p.defaultModelRefId ?? ""),
+        );
       } catch {
         if (!cancelled) setError("Could not load the project.");
       }

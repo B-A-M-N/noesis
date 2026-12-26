@@ -148,6 +148,11 @@ export async function sanitizeSnapshot(
     const sanitized = snap.transaction(() => {
       const hasSessions = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
       if (hasSessions) snap.prepare("DELETE FROM sessions").run();
+      // PATs are bearer credentials: a sanitized snapshot that preserved
+      // them would hand every previously issued npat_ token to whoever
+      // holds the backup file. Same contract as sessions.
+      const hasApiTokens = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'").get();
+      if (hasApiTokens) snap.prepare("DELETE FROM api_tokens").run();
       const hasSetup = snap.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'setup_state'").get();
       if (hasSetup) snap.prepare("DELETE FROM setup_state WHERE bootstrapped = 0").run();
       snap.prepare("UPDATE connections SET secret_ref = NULL").run();

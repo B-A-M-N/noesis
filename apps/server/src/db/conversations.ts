@@ -98,9 +98,17 @@ export class ConversationStore {
    * lose their message anchor (assistant_message_id). Deletion rewrites
    * branch parentage: children of the deleted pair re-parent to the pair's
    * parent, so the branch never dangles. */
-  deleteMessagePair(db: Database.Database, branchId: string, userMessageId: string): { deleted: number } {
+  deleteMessagePair(db: Database.Database, branchId: string, userMessageId: string): { deleted: number; conflict?: boolean } {
     const userMsg = this.getMessage(userMessageId);
     if (!userMsg || userMsg.branch_id !== branchId) return { deleted: 0 };
+    if (userMsg.role !== "user") return { deleted: 0, conflict: true };
+    // Deleting under an active run would race the executor (it holds
+    // message ids in memory and writes back after). Refuse; the caller
+    // surfaces 409.
+    const activeRun = this.db
+      .prepare("SELECT id FROM runs WHERE branch_id = ? AND state IN ('queued','running','paused') LIMIT 1")
+      .get(branchId) as { id: string } | undefined;
+    if (activeRun) return { deleted: 0, conflict: true };
     const assistant = this.db
       .prepare("SELECT id FROM messages WHERE parent_message_id = ? AND branch_id = ? AND role = 'assistant' LIMIT 1")
       .get(userMessageId, branchId) as { id: string } | undefined;
@@ -113,16 +121,22 @@ export class ConversationStore {
       db.prepare(`DELETE FROM message_fts WHERE message_id IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM message_claims WHERE message_id IN (${placeholders})`).run(...ids);
       db.prepare(`UPDATE runs SET assistant_message_id = NULL WHERE assistant_message_id IN (${placeholders})`).run(...ids);
+      // Runs anchored to the deleted pair lose their parent anchor; they
+      // stay readable in run history but no longer reference dead rows.
+      db.prepare(`UPDATE runs SET parent_message_id = NULL WHERE parent_message_id IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM messages WHERE id IN (${placeholders})`).run(...ids);
-      // Branch head fixup: if the head was deleted, walk to the new tip.
+      // Branch head fixup: ALWAYS write when the head was deleted —
+      // including NULL when the branch is now empty. Skipping the update
+      // on an empty branch left head_message_id pointing at a deleted
+      // row, breaking ancestry on the next turn.
       const head = this.db
         .prepare(
           `SELECT id FROM messages WHERE branch_id = ? AND id NOT IN (${placeholders})
            ORDER BY created_at DESC LIMIT 1`,
         )
         .get(branchId, ...ids) as { id: string } | undefined;
-      if (head && ids.includes(String(this.getBranch(branchId)?.head_message_id))) {
-        this.db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(head.id, branchId);
+      if (ids.includes(String(this.getBranch(branchId)?.head_message_id))) {
+        this.db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(head?.id ?? null, branchId);
       }
     });
     tx();

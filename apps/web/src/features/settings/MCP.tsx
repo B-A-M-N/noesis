@@ -630,9 +630,10 @@ function AuthSection({
     setBusy(true);
     try {
       await api.clearMcpOAuth(sid);
+      onError(null);
       await onDone();
-    } catch {
-      onError("Could not clear OAuth.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not clear OAuth.");
     } finally {
       setBusy(false);
     }
@@ -653,7 +654,9 @@ function AuthSection({
             type="password"
             value={bearer}
             onChange={(e) => setBearer(e.target.value)}
-            placeholder={transport === "http" ? "New bearer token (blank = keep)" : "Bearer token (HTTP transport)"}
+            /* streamable_http is the real HTTP transport kind; the previous
+               "http" check matched nothing and the hint never showed. */
+            placeholder={transport === "streamable_http" ? "New bearer token (blank = keep)" : "Bearer token (HTTP transport)"}
             aria-label={`New bearer token for ${serverName}`}
             maxLength={4096}
             style={{ flex: 1, fontSize: 12 }}

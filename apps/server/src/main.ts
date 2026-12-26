@@ -355,6 +355,14 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     logger: { level: config.logLevel },
     trustProxy: config.trustProxy,
   });
+  // Route registry for tests/tooling: Fastify 5 has no enumerable router
+  // table, so the openapi coverage test reads this (set by onRoute, which
+  // fires for every route registered AFTER the hook is attached).
+  (app as FastifyInstance & { noesisRegisteredRoutes?: Array<{ method: string; url: string }> }).noesisRegisteredRoutes = [];
+  app.addHook("onRoute", (route) => {
+    const registry = (app as FastifyInstance & { noesisRegisteredRoutes?: Array<{ method: string; url: string }> }).noesisRegisteredRoutes;
+    registry?.push({ method: String(route.method), url: route.url });
+  });
 
 
   await app.register(cookie);

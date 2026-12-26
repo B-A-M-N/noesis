@@ -146,11 +146,15 @@ export class RunWorker {
     // the transcript shows only an assistant reply with nothing that
     // prompted it, and the run has no parent to anchor citations or history.
     const promptText = (config["text"] as string) ?? "";
+    // A chat-bound schedule CONTINUES its conversation: anchor the prompt
+    // at the branch's current head so prior history assembles on the wire
+    // (parentMessageId: null severed the turn and orphaned the transcript).
+    const currentHead = repo.conversations.getBranch(branchId)?.head_message_id ?? null;
     const userMessage = promptText.trim()
       ? repo.conversations.appendMessage({
           chatId,
           branchId,
-          parentMessageId: null,
+          parentMessageId: currentHead,
           role: "user",
           content: promptText,
           status: "complete",

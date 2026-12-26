@@ -66,14 +66,22 @@ test("no horizontal overflow at 360px", async ({ page }) => {
 
 test("theme cycles system-dark-light, persists across reload and preserves accent", async ({ page }) => {
   await bootstrapIfNeeded(page);
+  // Let the owner-settings hydration settle BEFORE the first click: the
+  // ownerTheme transition (null → server value) races an immediate click,
+  // and the click's attribute can be reverted by the late adoption.
+  await page.waitForLoadState("networkidle").catch(() => {});
+  await page.waitForTimeout(300);
   const root = page.locator("html");
   // Find the theme control wherever it lives in the topbar.
   const themeBtn = page.getByTitle(/theme/i).first();
   await themeBtn.waitFor({ state: "visible", timeout: 10_000 });
+  // Mobile drawer transition: the button can detach/reattach mid-mount;
+  // wait until its title reports a settled theme before driving the cycle.
+  await expect(themeBtn).toHaveAttribute("title", /Theme: (system|dark|light)/, { timeout: 10_000 });
   await themeBtn.click(); // system -> dark
-  expect(await root.getAttribute("data-theme")).toBe("dark");
+  await expect(root).toHaveAttribute("data-theme", "dark", { timeout: 5_000 });
   await themeBtn.click(); // dark -> light
-  expect(await root.getAttribute("data-theme")).toBe("light");
+  await expect(root).toHaveAttribute("data-theme", "light", { timeout: 5_000 });
   // Accent (Contour Red) stays the brand red in both themes.
   const accent = await root.evaluate((el) => getComputedStyle(el).getPropertyValue("--accent").trim());
   expect(accent.toLowerCase()).toBe("#cf1828");

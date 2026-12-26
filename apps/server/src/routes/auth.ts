@@ -150,7 +150,17 @@ export function registerAuthRoutes(
   // access. The plaintext secret is returned ONCE at creation — only its
   // SHA-256 persists.
   app.post("/api/v1/tokens", async (request, reply) => {
-    const body = validate(z.object({ name: z.string().min(1).max(200), expiresAt: z.string().nullable().optional() }), request.body ?? {}, reply);
+    const body = validate(
+      z.object({
+        name: z.string().min(1).max(200),
+        // ISO datetime only: a bare z.string() accepted "never", which
+        // sorts after every ISO timestamp in the SQL comparison and never
+        // expired.
+        expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
+      }),
+      request.body ?? {},
+      reply,
+    );
     if (!body) return;
     const userId = currentUser(request);
     const secret = `npat_${randomBytes(24).toString("base64url")}`;

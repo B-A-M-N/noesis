@@ -808,6 +808,14 @@ export async function acceptTurn(
       detail: effectiveDetail,
       workScope: body.workScope,
       attachments: effectiveAttachmentRefs.map((a) => ({ filename: a.filename, attachmentId: a.attachmentId })),
+      // Edit-resend must inherit the turn's scope: without these the
+      // edited turn silently drops images and source scope (audit P1-1).
+      sourceScopeIds: body.sourceScopeIds ?? [],
+      imageSelections: (body.imageSelections ?? []).map((s) => ({
+        selectionId: s.selectionId,
+        revisionId: s.revisionId,
+        delivery: s.delivery,
+      })),
     },
     run: {
       workScope: body.workScope,

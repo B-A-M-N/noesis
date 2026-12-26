@@ -161,8 +161,11 @@ export function Sidebar({
       void api
         .searchFiltered(q, {
           projectId: activeProjectId ?? undefined,
-          from: searchFrom || undefined,
-          to: searchTo || undefined,
+          // <input type="date"> yields YYYY-MM-DD; the contract requires
+          // full ISO timestamps — expand to inclusive UTC day bounds or
+          // every filtered search 400s.
+          from: searchFrom ? `${searchFrom}T00:00:00.000Z` : undefined,
+          to: searchTo ? `${searchTo}T23:59:59.999Z` : undefined,
         })
         .then((res) => {
           if (searchSeq.current === seq) setSearchResults(res.results);

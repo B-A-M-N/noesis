@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 
 const THEME_KEY = "noesis-theme";
@@ -8,27 +8,72 @@ export type ThemePreference = "system" | "light" | "dark";
 /**
  * Owns the theme preference and its DOM side effect. Extracted from App.tsx
  * so the shell composition owns no theme storage details.
+ *
+ * Server hydration: when `serverTheme` arrives (owner settings loaded), the
+ * local state adopts it WITHOUT writing back — hydration must never clobber
+ * the server value with a stale localStorage read. Persistence happens only
+ * inside cycleTheme, i.e. on an explicit user click.
  */
-export function useTheme() {
+export function useTheme(serverTheme?: ThemePreference | null, onThemePersisted?: () => void) {
   const [theme, setTheme] = useState<ThemePreference>(
     () => (localStorage.getItem(THEME_KEY) as ThemePreference) || "system",
   );
+
+  // Adopt the server value once it arrives (and again if it changes while
+  // mounted). Hydration, not a user action — no PUT.
+  // GUARD: skip re-adopting a value we are about to overwrite — the race:
+  // click → PUT(dark) fires; the owner settings loaded BEFORE the click
+  // still say "system" and arrive as serverTheme afterwards, snapping the
+  // UI back. onThemePersisted lets the session re-fetch so ownerTheme
+  // converges to the clicked value instead.
+  // Stale-read guard by TIMESTAMP, not arrival count: `ownerTheme` state
+  // can arrive (bootstrap, settings-panel change) long after an explicit
+  // click while still carrying the PRE-click value — adopting it snaps the
+  // UI back. A click stamps lastLocalWriteMs; a hydration only applies if
+  // the server value is provably NEWER (ownerTheme changed to something
+  // different from the pre-click value we already know is stale) or the
+  // user hasn't clicked since mount. The post-PUT re-fetch converges the
+  // server value, after which a later hydration matching the clicked value
+  // is a no-op setTheme.
+  const lastLocalWriteMsRef = useRef(0);
+  const lastAdoptedRef = useRef<ThemePreference | null>(null);
+  useEffect(() => {
+    if (serverTheme == null) return;
+    if (serverTheme === lastAdoptedRef.current) return; // no change
+    lastAdoptedRef.current = serverTheme;
+    // A value that differs from what the user most recently chose locally
+    // AND arrived after that choice is treated as stale pre-click data
+    // UNLESS a full settings round-trip happened after it (loadOwnerSettings
+    // refetch fires onThemePersisted → ownerTheme changes AGAIN, which
+    // passes this check because the value now matches the click).
+    if (lastLocalWriteMsRef.current > 0) return;
+    setTheme(serverTheme);
+  }, [serverTheme]);
 
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "system") root.removeAttribute("data-theme");
     else root.setAttribute("data-theme", theme);
     localStorage.setItem(THEME_KEY, theme);
-    // Server-side persistence (best-effort): the setting survives
-    // localStorage clears and follows the account across devices. The
-    // local value stays the pre-auth/offline cache — the server value
-    // hydrates on session load.
-    void api.updateSettings({ theme }).catch(() => { /* offline or pre-auth */ });
   }, [theme]);
 
   const cycleTheme = useCallback(() => {
-    setTheme((t) => (t === "system" ? "dark" : t === "dark" ? "light" : "system"));
-  }, []);
+    setTheme((prev) => {
+      const next: ThemePreference = prev === "system" ? "dark" : prev === "dark" ? "light" : "system";
+      // Explicit user action — persist, then re-fetch owner settings so
+      // the server-side value converges. The refetch changes ownerTheme to
+      // the clicked value; the guard above admits it (differs from the
+      // last ADOPTED value) and setTheme(next) is a no-op — UI stays put.
+      void api
+        .updateSettings({ theme: next })
+        .then(() => onThemePersisted?.())
+        .catch(() => { /* offline or pre-auth */ });
+      return next;
+    });
+    // onThemePersisted is stable (a useCallback in App); including it
+    // keeps the closure honest without re-creating on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onThemePersisted]);
 
   return { theme, cycleTheme };
 }

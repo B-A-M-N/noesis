@@ -35,6 +35,7 @@ export interface TurnActionsDeps {
   /** H: set when THIS composer creates a new chat (lazy first send). */
   composerOwnedChatRef: React.MutableRefObject<boolean>;
   getActiveRunId: () => string | null;
+  getStreamingMessageId: () => string | null;
   nav: ConversationNavigation;
   syncUrl: (chatId: string | null, branchId: string | null, projectId: string | null) => void;
   loadChat: (chatId: string, branchId?: string, pushUrl?: boolean, token?: number) => Promise<void>;
@@ -95,6 +96,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
     lazyChatRef,
     composerOwnedChatRef,
     getActiveRunId,
+    getStreamingMessageId,
     nav,
     syncUrl,
     loadChat,
@@ -506,28 +508,46 @@ export function useTurnActions(deps: TurnActionsDeps) {
     if (!activeRunId) return;
     try {
       await api.runAction(activeRunId, { action: "pause", expectedStateVersion: runStateVersion });
-      patchState(() => ({ runState: "paused" }));
+      // Re-sync the version from the run row: the executor flips state
+      // asynchronously; the IMMEDIATE next resume would otherwise send a
+      // stale expectedStateVersion and 409.
+      const res = await api.getRun(activeRunId);
+      patchState(() => ({ runState: "paused", runStateVersion: res.run?.stateVersion ?? runStateVersion }));
     } catch (err) {
-      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "pause_run") }));
+      // ApiError surfaces too — a swallowed 409/422 reads as success.
+      patchState(() => ({ error: toConversationError(err, "pause_run") }));
     }
   }, [activeRunId, runStateVersion, patchState]);
 
   const handleResumeRun = useCallback(async () => {
     if (!activeRunId) return;
     try {
-      await api.runAction(activeRunId, { action: "resume", expectedStateVersion: runStateVersion });
-      patchState(() => ({ runState: "running" }));
+      // Fresh version + reconnect the event stream: a resumed run that
+      // never resubscribes produces no visible output.
+      const current = await api.getRun(activeRunId);
+      await api.runAction(activeRunId, { action: "resume", expectedStateVersion: current.run?.stateVersion ?? runStateVersion });
+      patchState(() => ({ runState: "running", runStateVersion: current.run?.stateVersion ?? runStateVersion }));
+      // Reconnect the event stream to the run's assistant message —
+      // without this a resumed run produces no visible output.
+      const messageId = getStreamingMessageId();
+      if (messageId) subscribeToRun(activeRunId, messageId, current.run?.stateVersion);
     } catch (err) {
-      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "resume_run") }));
+      patchState(() => ({ error: toConversationError(err, "resume_run") }));
     }
-  }, [activeRunId, runStateVersion, patchState]);
+  }, [activeRunId, runStateVersion, patchState, subscribeToRun, getStreamingMessageId]);
 
   const handleSteerRun = useCallback(async (text: string) => {
     if (!activeRunId || !text.trim()) return;
     try {
-      await api.runAction(activeRunId, { action: "steer", text: text.trim(), expectedStateVersion: runStateVersion });
+      // Contract field is steerText (not `text`); the command ID header
+      // deduplicates repeated submissions of the same steering text.
+      await api.runAction(
+        activeRunId,
+        { action: "steer", steerText: text.trim(), expectedStateVersion: runStateVersion },
+        { "x-noesis-command-id": `steer_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` },
+      );
     } catch (err) {
-      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "steer_run") }));
+      patchState(() => ({ error: toConversationError(err, "steer_run") }));
     }
   }, [activeRunId, runStateVersion, patchState]);
 

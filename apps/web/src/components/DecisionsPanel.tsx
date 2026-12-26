@@ -58,11 +58,14 @@ export function DecisionsPanel({ branchId, onClose }: { branchId: string | null;
   };
 
   return (
-    <div style={{ padding: 12, overflowY: "auto", height: "100%" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+    // Same work-pane shell as ContextPanel: --ws-pane-width and the
+    // narrow-viewport overlay rules key off .side-panel.
+    <aside className="side-panel" aria-label="Decisions">
+      <div className="side-panel-header">
         <h3 style={{ margin: 0, flex: 1 }}>Decisions</h3>
         <button type="button" className="icon-btn" onClick={onClose} aria-label="Close decisions panel">✕</button>
       </div>
+      <div className="side-panel-body">
       {!branchId && <p>Open a conversation to view its decision ledger.</p>}
       {branchId && decisions === null && <p role="status">Loading…</p>}
       {branchId && decisions?.length === 0 && <p>No decisions recorded on this branch yet.</p>}
@@ -108,6 +111,7 @@ export function DecisionsPanel({ branchId, onClose }: { branchId: string | null;
         );
       })}
       {error && <div className="error-banner" role="alert">{error}</div>}
-    </div>
+      </div>
+    </aside>
   );
 }

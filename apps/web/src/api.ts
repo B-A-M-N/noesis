@@ -286,7 +286,8 @@ export const api = {
       body: JSON.stringify({ branchId }),
     }),
   refreshSource: (id: string, body?: { text?: string }) =>
-    request<{ changed: boolean; changedFiles: Array<{ path: string; changed: boolean }> }>(`/sources/${encodeURIComponent(id)}/refresh`, {
+    // changedSourceFiles() returns plain path strings.
+    request<{ changed: boolean; changedFiles: string[] }>(`/sources/${encodeURIComponent(id)}/refresh`, {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),
@@ -374,8 +375,8 @@ export const api = {
   siblingBranches: (chatId: string, _branchId: string) => request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}`),
 
   getRun: (runId: string) => request<RunResponse>(`/runs/${encodeURIComponent(runId)}`),
-  runAction: (runId: string, body: Record<string, unknown>) =>
-    request<RunResponse>(`/runs/${encodeURIComponent(runId)}/actions`, { method: "POST", body: JSON.stringify(body) }),
+  runAction: (runId: string, body: Record<string, unknown>, headers?: Record<string, string>) =>
+    request<RunResponse>(`/runs/${encodeURIComponent(runId)}/actions`, { method: "POST", body: JSON.stringify(body), headers }),
 
   listConnections: () => request<ConnectionListResponse>("/connections"),
   createConnection: (body: Record<string, unknown>) => request<{ connection: Record<string, unknown> }>("/connections", { method: "POST", body: JSON.stringify(body) }),

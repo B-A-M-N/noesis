@@ -492,18 +492,24 @@ export function reserveModelAttempt(
             message: `Destination model prices in ${projection.currency} but the schedule cost cap is in ${scheduleCurrency}; unlike currencies cannot be compared`,
           };
         }
+        // Scope BOTH legs to this schedule's run TREE (root + children):
+        // the held query keyed on user_id aggregated every unrelated
+        // in-flight hold of the owner, starving the schedule's cap.
         const scheduleSettled = db
           .prepare(
             `SELECT COALESCE(SUM(cost_amount), 0) AS n FROM usage_ledger
-             WHERE run_id = ? AND cost_currency = ? AND state IS NOT 'hold'`,
+             WHERE (run_id = ? OR run_id IN (SELECT id FROM runs WHERE root_run_id = ?))
+               AND cost_currency = ? AND state IS NOT 'hold'`,
           )
-          .get(rootRunId, scheduleCurrency) as { n: number };
+          .get(rootRunId, rootRunId, scheduleCurrency) as { n: number };
         const scheduleHeld = db
           .prepare(
             `SELECT COALESCE(SUM(reserved_cost_amount), 0) AS n FROM usage_ledger
-             WHERE state IN ('hold','uncertain') AND user_id = ? AND reserved_cost_currency = ?`,
+             WHERE state IN ('hold','uncertain')
+               AND (run_id = ? OR run_id IN (SELECT id FROM runs WHERE root_run_id = ?))
+               AND reserved_cost_currency = ?`,
           )
-          .get(ownerRow.id, scheduleCurrency) as { n: number };
+          .get(rootRunId, rootRunId, scheduleCurrency) as { n: number };
         const remainingSchedule = scheduleCap - scheduleSettled.n - scheduleHeld.n;
         if (projection.amount > remainingSchedule) {
           return {

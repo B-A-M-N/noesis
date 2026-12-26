@@ -227,10 +227,19 @@ export async function extractPdfPages(
       // leaves the page honestly `empty`, never fabricated text.
       const ocr = await ocrPdfPage(buf, p, opts.signal);
       if (ocr != null) {
-        const clipped = ocr.length > MAX_PDF_PAGE_CHARS ? ocr.slice(0, MAX_PDF_PAGE_CHARS) : ocr;
+        // TOTAL budget check before appending: without it the last scanned
+        // page can overshoot MAX_PDF_TOTAL_CHARS by up to one page cap.
+        const remainingTotal = MAX_PDF_TOTAL_CHARS - extractedChars;
+        if (remainingTotal <= 0) {
+          pages.push({ page: p, status: "error", text: "", locator: `${sourceTitle}#page=${p}` });
+          issues.push(`page ${p} OCR dropped: total character budget exhausted`);
+          truncatedByLimit = true;
+          continue;
+        }
+        const clipped = ocr.length > Math.min(MAX_PDF_PAGE_CHARS, remainingTotal) ? ocr.slice(0, Math.min(MAX_PDF_PAGE_CHARS, remainingTotal)) : ocr;
         extractedChars += clipped.length;
         pages.push({ page: p, status: "ok", text: clipped, locator: `${sourceTitle}#page=${p}` });
-        if (ocr.length > MAX_PDF_PAGE_CHARS) issues.push(`page ${p} OCR output truncated at ${MAX_PDF_PAGE_CHARS} chars`);
+        if (clipped.length < ocr.length) issues.push(`page ${p} OCR output truncated at ${clipped.length} chars`);
         continue;
       }
       pages.push({ page: p, status: "empty", text: "", locator: `${sourceTitle}#page=${p}` });

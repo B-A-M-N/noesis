@@ -222,8 +222,6 @@ export default function App() {
     }
   }, []);
 
-  const { theme: localTheme, cycleTheme } = useTheme();
-
   const refreshChats = useCallback(async () => {
     try {
       const [chatRes, projRes] = await Promise.all([api.listChats(), api.listProjects()]);
@@ -239,9 +237,12 @@ export default function App() {
 
   const session = useSession();
   const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, ownerTheme, loadOwnerSettings } = session;
-  // Server theme wins once the owner settings load — localStorage is only
-  // the pre-auth/offline cache. Exposed to the shell as `theme`.
-  const theme = (ownerTheme as ThemePreference | null) ?? localTheme;
+  // Theme: the hook adopts the SERVER value when owner settings load
+  // (hydration, no write-back); localStorage stays the offline cache.
+  // There is no shadowed `ownerTheme ?? localTheme` — that froze the toggle
+  // label because ownerTheme never updates on cycle until reload. Hooks
+  // stay in order: useSession resolves before useTheme here.
+  const { theme, cycleTheme } = useTheme(ownerTheme as ThemePreference | null, loadOwnerSettings);
 
   const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
   const activeProjectDefaultModelRefId =
@@ -558,6 +559,7 @@ export default function App() {
     lazyChatRef,
     composerOwnedChatRef,
     getActiveRunId: useCallback(() => stateRef.current.activeRunId, []),
+    getStreamingMessageId: useCallback(() => stateRef.current.streamingMessageId, []),
     nav,
     syncUrl,
     loadChat,

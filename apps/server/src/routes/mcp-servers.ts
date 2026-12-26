@@ -420,17 +420,24 @@ export function registerMcpRoutes(
     }
     try {
       const tx = ctx.db.transaction(() => {
-        // secret_ref: body.bearerToken undefined = untouched; "" = clear
-        // (NULL); a value = replace. COALESCE would break the clear case.
+        // Dynamic SET list. CRITICAL: better-sqlite3 binds a JS `undefined`
+        // as NULL — a blanket `SET secret_ref = ?` with an untouched
+        // secretRef (undefined) would silently ERASE the stored bearer
+        // credential on every tool-approval or disable toggle. Only include
+        // secret_ref when the caller actually sent bearerToken ("" = clear
+        // to NULL; a value = replace with the encrypted ref).
+        const sets: string[] = ["approved_tools_json = ?", "disabled = ?", "updated_at = ?"];
+        const params: unknown[] = [JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now];
         if (aliasUpdate) {
-          ctx.db
-            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, mention_alias = ?, secret_ref = ? WHERE id = ?`)
-            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextAliasValue, nextSecretRef === undefined ? undefined : nextSecretRef, id);
-        } else {
-          ctx.db
-            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, secret_ref = ? WHERE id = ?`)
-            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextSecretRef === undefined ? undefined : nextSecretRef, id);
+          sets.push("mention_alias = ?");
+          params.push(nextAliasValue);
         }
+        if (body.bearerToken !== undefined) {
+          sets.push("secret_ref = ?");
+          params.push(nextSecretRef);
+        }
+        params.push(id);
+        ctx.db.prepare(`UPDATE mcpservers SET ${sets.join(", ")} WHERE id = ?`).run(...params);
         if (aliasUpdate) {
           const stored = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(id) as { mention_alias: string | null };
           return stored.mention_alias;

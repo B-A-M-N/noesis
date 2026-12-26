@@ -39,8 +39,13 @@ export function Sources({ onError }: { onError: (msg: string | null) => void }) 
     setStatus(null);
     try {
       const res = await api.refreshSource(s.id);
-      const changedCount = res.changedFiles.filter((f) => f.changed).length;
-      setStatus(res.changed ? `Refreshed "${s.title ?? s.id}": ${changedCount} file(s) changed.` : `Refreshed "${s.title ?? s.id}": unchanged.`);
+      // changedFiles is a string[] of changed paths.
+      const changedCount = res.changedFiles.length;
+      setStatus(
+        res.changed
+          ? `Refreshed "${s.title ?? s.id}": ${changedCount} file(s) changed${changedCount > 0 ? ` — ${res.changedFiles.slice(0, 5).join(", ")}${changedCount > 5 ? ", …" : ""}` : ""}.`
+          : `Refreshed "${s.title ?? s.id}": unchanged.`,
+      );
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Refresh failed.");
@@ -77,7 +82,11 @@ export function Sources({ onError }: { onError: (msg: string | null) => void }) 
           <div style={{ flex: 1, minWidth: 200 }}>
             <strong style={{ fontSize: 13 }}>{s.title ?? s.id}</strong>
             <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {s.kind ?? "text"} · uploaded {s.createdAt ? new Date(s.createdAt).toLocaleDateString() : "unknown"}
+              {/* listScopedSources returns snake_case created_at. */}
+              {s.kind ?? "text"} · uploaded {(() => {
+                const raw = (s as unknown as Record<string, unknown>)["created_at"] ?? s.createdAt;
+                return raw ? new Date(String(raw)).toLocaleDateString() : "unknown";
+              })()}
             </div>
           </div>
           <button type="button" onClick={() => void refresh(s)} disabled={busyId === s.id} aria-label={`Refresh ${s.title ?? s.id}`}>
