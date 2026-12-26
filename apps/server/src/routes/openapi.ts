@@ -10,6 +10,9 @@
 import type { FastifyInstance } from "fastify";
 
 const bearer = { bearerAuth: [] };
+// Loopback-pinned service principal token (nsp_…): isolated to the
+// service-principal route prefix; never valid on operator endpoints.
+const servicePrincipalBearer = { servicePrincipalBearer: [] };
 const session = { sessionCookie: [] };
 
 function jsonBody(schema?: Record<string, unknown>) {
@@ -38,6 +41,26 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
     post: { summary: "Create a PAT (secret returned once)", body: {} },
   },
   "/api/v1/tokens/{id}": { delete: { summary: "Revoke a PAT" } },
+  "/api/v1/service-principals": {
+    get: { summary: "List service principals" },
+    post: { summary: "Register a service principal (secret returned once)", body: {} },
+  },
+  "/api/v1/service-principals/{id}/revoke": { post: { summary: "Revoke a service principal", body: {} } },
+  "/api/v1/integrations/aviarchy/project-bindings": {
+    post: { summary: "Bind an Aviarchy project (one active binding per project)", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/project-bindings/{id}": {
+    get: { summary: "Binding status and receipt sequence", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/project-bindings/{id}/revoke": {
+    post: { summary: "Revoke a binding (accepted receipts stay replayable)", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/reconciliations": {
+    post: { summary: "Reconcile an execution receipt (append-only, idempotent)", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/runs": {
+    post: { summary: "Submit an investigation run under an active binding", body: {}, security: [servicePrincipalBearer] },
+  },
   "/api/v1/chats": {
     get: { summary: "List chats (archived filter)" },
     post: { summary: "Create a chat", body: {} },
@@ -217,6 +240,7 @@ export function openApiDocument(): Record<string, unknown> {
       securitySchemes: {
         sessionCookie: { type: "apiKey", in: "cookie", name: "noesis_session" },
         bearerAuth: { type: "http", scheme: "bearer", description: "Personal access token (npat_…)" },
+        servicePrincipalBearer: { type: "http", scheme: "bearer", description: "Loopback-pinned service principal token (nsp_…)" },
       },
       schemas: {
         Error: {

@@ -9,7 +9,8 @@ import {
   type AuthenticatedServicePrincipal,
   type AviarchyServiceScope,
 } from "../auth/service-principals.js";
-import { buildAcceptedInput } from "../runs/accepted-input.js";
+import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
+import { resolveFrozenSources } from "../conversations/submit-turn.js";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { WorkScope } from "@noesis/contracts";
 
@@ -119,12 +120,13 @@ const RunSubmissionRequest = z.object({
   chatId: z.string().min(1).max(200).optional(),
   objective: z.string().min(1).max(100_000),
   workScope: z.enum(["investigate", "review", "write"]),
+  detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).default("adaptive"),
   modelRefId: z.string().min(1).max(200),
   sourceScopeIds: z.array(z.string().min(1).max(200)).max(50).default([]),
   idempotencyKey: z.string().min(8).max(200),
 }).strict();
 
-export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerContext, "db" | "enqueueRun">): void {
+export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources">): void {
   const db = ctx.db;
 
   // Owner/session-authenticated service-principal management. The credential
@@ -318,10 +320,15 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
     const ownerRow = db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
     const userId: string | undefined = ownerRow?.id;
     if (!userId) return sendError(reply, 503, "no_owner", "No owner user exists to attribute the submitted run");
-    const requestDigest = createHash("sha256").update(JSON.stringify({ op: "aviarchy_run_submit", body })).digest("hex");
-    const prior = db.prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?").get(userId, body.idempotencyKey) as { request_digest: string; response_json: string } | undefined;
+    // The idempotency key is namespaced by principal: two service principals
+    // (or a human turn) sharing a raw key must never collide or leak runs
+    // across principals. The digest includes the principal id for the same
+    // reason.
+    const scopedKey = `sp:${principal.id}:run:${body.idempotencyKey}`;
+    const requestDigest = createHash("sha256").update(JSON.stringify({ op: "aviarchy_run_submit", principalId: principal.id, body })).digest("hex");
+    const prior = db.prepare("SELECT request_digest, response_json FROM idempotency WHERE user_id = ? AND key = ?").get(userId, scopedKey) as { request_digest: string; response_json: string } | undefined;
     if (prior) {
-      if (prior.request_digest === requestDigest) return reply.code(202).send({ replayed: true, run: JSON.parse(prior.response_json) });
+      if (prior.request_digest === requestDigest) return reply.code(202).send({ ...JSON.parse(prior.response_json), replayed: true });
       return sendError(reply, 409, "idempotency_conflict", "Idempotency key reused with a different payload");
     }
 
@@ -362,6 +369,14 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
         return { id, head_message_id: null as string | null };
       })();
 
+    // Sources must exist, be in scope for the target chat, and have an
+    // indexed snapshot version BEFORE any mutation — same discipline as
+    // turn acceptance (§1 F).
+    const chatProject = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(chatId) as { project_id: string | null } | undefined;
+    const sourceRes = resolveFrozenSources(ctx, { chatId, projectId: chatProject?.project_id ?? null, sourceScopeIds: body.sourceScopeIds });
+    if (!sourceRes.ok) return sendError(reply, sourceRes.outcome === "not_found" ? 404 : 422, "invalid_sources", sourceRes.message);
+    const sourceVersionIds = sourceRes.refs.map((r) => r.versionId);
+
     const now = new Date().toISOString();
     const userMessageId = "msg_" + randomUUID();
     const assistantMessageId = "msg_" + randomUUID();
@@ -371,23 +386,37 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
       payload: {
         text: body.objective,
         workScope: body.workScope,
+        detail: body.detail,
         connectionId: catalogRow.connection_id,
         modelId: catalogRow.model_id,
         connectionConfigRevision: revision.revision,
         sourceScopeIds: body.sourceScopeIds,
-        sourceVersionIds: [],
+        sourceVersionIds,
+        sourceRefs: sourceRes.refs,
+        liveTools: false,
+        acceptedTools: [],
+        acceptedToolBindings: [],
         aviarchy: { bindingId: binding.id, principalId: principal.id },
       },
     });
+    // Acceptance contract: the frozen job MUST decode as executable before
+    // any row is written — a job the worker would fail at claim time is
+    // rejected here instead (fail-closed at the boundary).
+    const decodeCheck = decodeAcceptedInput(JSON.stringify(frozen));
+    if (!decodeCheck.executable) return sendError(reply, 422, "unacceptable_input", "The constructed job failed acceptance validation", { reason: decodeCheck.reason, message: decodeCheck.message });
 
     const submit = db.transaction(() => {
       const head = (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branch.id) as { head_message_id: string | null }).head_message_id;
       db.prepare("INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at) VALUES (?, ?, ?, ?, 'user', ?, 'complete', ?, NULL, 0, ?)")
         .run(userMessageId, chatId, branch.id, head, body.objective, JSON.stringify({ aviarchy: { principalId: principal.id, bindingId: binding.id } }), now);
+      // Full-text index mirrors the conversations repo contract (search
+      // parity for integration-created turns).
+      db.prepare("INSERT INTO message_fts (message_id, content) VALUES (?, ?)").run(userMessageId, body.objective);
       db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(userMessageId, branch.id);
       db.prepare("INSERT INTO messages (id, chat_id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, context_excluded, created_at) VALUES (?, ?, ?, ?, 'assistant', '', 'streaming', ?, NULL, 0, ?)")
         .run(assistantMessageId, chatId, branch.id, userMessageId, JSON.stringify({ aviarchy: { principalId: principal.id }, workScope: body.workScope }), now);
       db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(assistantMessageId, branch.id);
+      db.prepare("UPDATE chats SET active_branch_id = ?, updated_at = ? WHERE id = ?").run(branch.id, now, chatId);
       // `frozen` is the buildAcceptedInput OBJECT; the column stores its
       // JSON form. Passing the raw object made better-sqlite3 treat the
       // argument list as object-binding form — "Too few parameter values".
@@ -400,19 +429,15 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
       );
 
       db.prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?").run(assistantMessageId, runId);
-      db.prepare("INSERT INTO idempotency (user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?)")
-        .run(userId, body.idempotencyKey, requestDigest, JSON.stringify({ runId, chatId, branchId: branch.id }), now);
-      return { runId, chatId, branchId: branch.id };
+      // The stored payload is the EXACT public response body (minus the
+      // replay flag) so a replay returns an identical shape.
+      const publicPayload = { runId, chatId, branchId: branch.id, bindingId: binding.id, workScope: body.workScope };
+      db.prepare("INSERT INTO idempotency (id, user_id, key, request_digest, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("idem_" + randomUUID(), userId, scopedKey, requestDigest, JSON.stringify(publicPayload), now);
+      return publicPayload;
     });
     const result = submit();
     ctx.enqueueRun?.(result.runId);
-    return reply.code(202).send({
-      runId: result.runId,
-      chatId: result.chatId,
-      branchId: result.branchId,
-      bindingId: binding.id,
-      workScope: body.workScope,
-      replayed: false,
-    });
+    return reply.code(202).send({ ...result, replayed: false });
   });
 }

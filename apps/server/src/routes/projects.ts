@@ -149,6 +149,33 @@ export function registerProjectAndMemoryRoutes(
       }
       ctx.db.prepare("DELETE FROM memories WHERE scope = 'project' AND scope_id = ?").run(id);
       ctx.db.prepare("DELETE FROM pins WHERE scope = 'project' AND scope_id = ?").run(id);
+      // Contract v1.1 §1.1(5)/§6: deleting the Noesis project must fail
+      // NEW Aviarchy work closed without erasing history. Bindings whose
+      // runs (or chats) belong to this project are soft-revoked — new runs
+      // and receipts are refused while accepted receipts stay replayable.
+      // Bindings are never hard-deleted: receipts reference them
+      // (ON DELETE RESTRICT) and binding identity is historical.
+      const hasBindings = ctx.db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_bindings'",
+      ).get();
+      if (hasBindings) {
+        const now = new Date().toISOString();
+        // `runs` carries no project column — the link runs → chats →
+        // project_id. This must run BEFORE the chats are deleted or
+        // detached above (deleteChats=1 removes the rows entirely;
+        // deleteChats=0 NULLs the link), so the runs still resolve.
+        ctx.db.prepare(
+          `UPDATE project_bindings
+           SET state = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+           WHERE state = 'active'
+             AND id IN (
+               SELECT DISTINCT r.binding_id
+               FROM runs r
+               JOIN chats c ON c.id = r.chat_id
+               WHERE c.project_id = ? AND r.binding_id IS NOT NULL
+             )`,
+        ).run(now, id);
+      }
       ctx.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
     });
     tx();

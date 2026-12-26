@@ -182,6 +182,14 @@ export class ConversationStore {
       // ledger carries no message text; only its run linkage disappears when
       // the FK cascade removes the runs. Costs stay attributable to the user.
       this.db.prepare("UPDATE usage_ledger SET run_id = NULL WHERE run_id IN (SELECT id FROM runs WHERE chat_id = ?)").run(id);
+      // Generated documents keep their versions but lose the run FK:
+      // document_versions.origin_run_id is ON DELETE RESTRICT and SQLite
+      // may cascade runs before documents, which would fail the whole
+      // chat delete. Provenance loss is acceptable; deletion refusal is
+      // not (the document itself dies with the chat cascade anyway).
+      this.db
+        .prepare("UPDATE document_versions SET origin_run_id = NULL WHERE document_id IN (SELECT id FROM documents WHERE chat_id = ?)")
+        .run(id);
       this.db.prepare("DELETE FROM chats WHERE id = ?").run(id);
     });
     tx();

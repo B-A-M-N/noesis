@@ -160,6 +160,12 @@ export async function sanitizeSnapshot(
         snap
           .prepare(`DELETE FROM drafts WHERE branch_id IN (SELECT id FROM branches WHERE chat_id IN (${ph}))`)
           .run(...tempChatIds);
+        // document_versions.origin_run_id is ON DELETE RESTRICT — cascade
+        // order can hit runs before documents, so detach provenance first
+        // (live deleteChat parity).
+        snap
+          .prepare(`UPDATE document_versions SET origin_run_id = NULL WHERE document_id IN (SELECT id FROM documents WHERE chat_id IN (${ph}))`)
+          .run(...tempChatIds);
         // Deleting chats cascades branches, messages, runs (with attempts,
         // steps, events), attachments, documents, sources, questions, claims
         // and decisions through their FK chains.

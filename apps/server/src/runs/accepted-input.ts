@@ -137,6 +137,12 @@ const TurnJob = z.object({
   // outlive a model swap, so no wire parameter is frozen).
   effortSelection: z.unknown().optional(),
   detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]),
+  // C6 provenance: the service-principal submission that created this job.
+  // Carried through decode so the executor can attribute the run; stripped
+  // never (it is part of the accepted contract, not an unknown key).
+  aviarchy: z
+    .object({ bindingId: id, principalId: id })
+    .optional(),
   writeFormat: z.string().nullable().optional(),
   temperature: z.number().nullable().optional(),
   topP: z.number().nullable().optional(),
