@@ -13,6 +13,10 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [failedCapRows, setFailedCapRows] = useState<Record<string, string>>({});
+  // Busy state for the add-connection flow: disables the button and guards
+  // re-entry (see addConnection).
+  const [adding, setAdding] = useState(false);
+  const addingRef = useRef(false);
 
   // Per-row serialized & coalesced capability save queues.
   const desiredCapsRef = useRef(
@@ -72,12 +76,18 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
   };
 
   const addConnection = async () => {
+    // Re-entry guard: a rapid double-click (or Enter while the click is
+    // still settling) previously spawned two create + two discovery calls,
+    // one racing against a connection that did not exist yet.
+    if (addingRef.current) return;
     if (!connName || !connUrl) {
       onError("Name and endpoint are required.");
       return;
     }
+    addingRef.current = true;
+    setAdding(true);
     try {
-      await api.createConnection({
+      const created = await api.createConnection({
         name: connName,
         kind: connKind,
         baseUrl: connUrl,
@@ -90,16 +100,13 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
       await load();
       onModelsChanged?.();
       // Discover immediately so the composer picker lists everything the key
-      // can reach, not just the manually entered model. Listing result merges
-      // into the catalog server-side; failures surface in the existing
-      // test-result line without blocking the connection itself.
-      const created = await api.listConnections();
-      const match = (created.connections as Array<Record<string, unknown>>).find(
-        (c) => c.name === connName && c.base_url === connUrl,
-      );
-      if (match?.id) {
+      // can reach, not just the manually entered model. The response carries
+      // the created id directly — matching by name+base_url could bind the
+      // discovery call to a pre-existing same-named connection.
+      const createdId = String((created.connection as Record<string, unknown>)?.["id"] ?? "");
+      if (createdId) {
         try {
-          const res = await api.testConnection({ connectionId: match.id, discloseBillable: false });
+          const res = await api.testConnection({ connectionId: createdId, discloseBillable: false });
           setTestResult(
             res.ok
               ? `Connection OK. ${res.models?.length ?? 0} models discovered and added to the picker.`
@@ -113,6 +120,9 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
       }
     } catch (err) {
       onError(String(err));
+    } finally {
+      addingRef.current = false;
+      setAdding(false);
     }
   };
 
@@ -472,7 +482,7 @@ export function Connections({ onModelsChanged, onError, onModelRowsLoaded }: Con
         <label htmlFor="conn-model">Default model ID (optional)</label>
         <input id="conn-model" value={connModel} onChange={(e) => setConnModel(e.target.value)} placeholder="gpt-4o" />
       </div>
-      <button className="btn primary" onClick={() => void addConnection()} disabled={provider?.requiresKey && !connKey.trim()}>
+      <button className="btn primary" onClick={() => void addConnection()} disabled={adding || (provider?.requiresKey === true && !connKey.trim())}>
         Add connection
       </button>
     </div>

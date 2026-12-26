@@ -252,8 +252,15 @@ export class McpClientManager {
     /** Bounded stderr diagnostic tail (last STDERR_TAIL_BYTES), redacted
      * before use in error messages; cleared on dispose. */
     let stderrTail = "";
+    // THIS connect attempt's disposal state: once the transport is closing
+    // (error path, disconnect, or a superseding generation), its late stderr
+    // flushes must never repopulate or overwrite the map — a dying old
+    // transport and a freshly reconnected server share the id.
+    let disposed = false;
     const rememberTail = (): void => {
-      if (stderrTail.length > 0) this.stderrTails.set(id, redactDiagnostics(stderrTail, config));
+      if (!disposed && !stale() && stderrTail.length > 0) {
+        this.stderrTails.set(id, redactDiagnostics(stderrTail, config));
+      }
     };
     if (config.transport === "stdio") {
       if (!config.command) throw new Error(`MCP server ${config.name} has no command`);
@@ -284,6 +291,12 @@ export class McpClientManager {
         stdio.stderr?.on("data", (chunk: Buffer | string) => {
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
           stderrTail = (stderrTail + text).slice(-STDERR_TAIL_BYTES);
+          // Live diagnostics must be truthful on EVERY chunk, not only at
+          // connect time: a server that starts clean and writes stderr
+          // during tool calls must still surface its tail. Guarded by
+          // disposal + generation so a dying transport's flush can never
+          // overwrite a newer connection's diagnostics.
+          rememberTail();
         });
       };
       // The SDK starts the child inside client.connect; hook start so the
@@ -317,6 +330,7 @@ export class McpClientManager {
       await client.connect(transport);
     } catch (err) {
       clearTimeout(timeout);
+      disposed = true; // late stderr flushes from this dying transport are discarded
       rememberTail();
       void transport.close().catch(() => {});
       void client.close().catch(() => {});
@@ -330,6 +344,7 @@ export class McpClientManager {
     // CURRENT credential/endpoint. The caller's await surfaces a clear
     // stale-connection error rather than silently using old authority.
     if (stale()) {
+      disposed = true;
       void transport.close().catch(() => {});
       void client.close().catch(() => {});
       throw new Error(`MCP server ${config.name} configuration changed while connecting; retry with current configuration`);
@@ -344,10 +359,16 @@ export class McpClientManager {
     }
     this.clients.set(id, client);
     this.transports.set(id, transport);
+    // The disconnect path deletes the tail BEFORE closing; the drain
+    // listener's disposed flag (below) must also flip so close()-flushed
+    // stderr cannot resurrect or overwrite diagnostics for this id.
+    // Wire it through the generation: bumping marks every in-flight
+    // connect for this id as stale, which rememberTail() already honors.
     return client;
   }
 
   async disconnect(id: string): Promise<void> {
+    this.configGenerations.set(id, (this.configGenerations.get(id) ?? 0) + 1);
     this.stderrTails.delete(id);
     const client = this.clients.get(id);
     if (client) {

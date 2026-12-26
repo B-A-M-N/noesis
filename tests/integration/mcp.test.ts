@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { McpClientManager } from "@noesis/sources";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(__dirname, "fixtures", "mcp-stdio-server.mjs");
 const chattyFixturePath = join(__dirname, "fixtures", "mcp-stdio-chatty-server.mjs");
+const lateStderrFixturePath = join(__dirname, "fixtures", "mcp-stdio-late-stderr-server.mjs");
 const httpFixturePath = join(__dirname, "fixtures", "mcp-http-server.mjs");
 
 describe("MCP stdio transport", () => {
@@ -83,6 +84,31 @@ describe("MCP stdio transport", () => {
     expect(tail.length).toBeLessThanOrEqual(64 * 1024 + 2048); // bounded, char-length slack
     await mcp.disconnect("chatty_stdio");
     expect(mcp.getStderrTail("chatty_stdio")).toBe("");
+  });
+
+  it("surfaces runtime stderr from a clean-start server and clears it on disconnect", async () => {
+    // A server that writes ZERO bytes at startup must still have its
+    // mid-call diagnostics visible: the live tail refresh fires on every
+    // chunk, not only at connect time (clean-start servers previously
+    // never entered the tail map at all).
+    mcp.registerConfig({
+      id: "late_stderr_stdio",
+      name: "Late Stderr",
+      transport: "stdio",
+      command: process.execPath,
+      args: [lateStderrFixturePath],
+      approvedToolNames: ["diag"],
+    });
+    expect(mcp.getStderrTail("late_stderr_stdio")).toBe("");
+    await mcp.discover("late_stderr_stdio", true);
+    expect(mcp.getStderrTail("late_stderr_stdio")).toBe(""); // clean start: nothing yet
+    const result = await mcp.callTool("late_stderr_stdio", "diag", {}, { origin: "manual", userId: "test-user" });
+    expect(result.isError ?? false).toBe(false);
+    await vi.waitFor(() => {
+      expect(mcp.getStderrTail("late_stderr_stdio")).toContain("RUNTIME_DIAGNOSTIC_AFTER_CLEAN_START");
+    }, { timeout: 5_000 });
+    await mcp.disconnect("late_stderr_stdio");
+    expect(mcp.getStderrTail("late_stderr_stdio")).toBe("");
   });
 });
 

@@ -86,6 +86,11 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
    * must pick one explicitly — USD is never assumed. */
   const [modelCurrencies, setModelCurrencies] = useState<Record<string, string>>({});
   const [modelRefId, setModelRefId] = useState("");
+  /** True while the cap currency was derived from the model's pricing (not
+   * chosen by the user and not loaded from a saved schedule) — such a
+   * default is recomputed when the model changes. An explicit user
+   * selection or an edit-form prefill clears it. */
+  const [autoCurrency, setAutoCurrency] = useState(true);
 
   const load = async () => {
     const seq = ++loadSeq.current;
@@ -173,6 +178,9 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setMessage("Automation created.");
       setMaxCostAmount("");
       setMaxCostCurrency("");
+      // Reset the provenance flag too: the next form open must start as a
+      // pricing-derived default, not inherit this session's pin.
+      setAutoCurrency(true);
       setCreating(false);
       setName("");
       setPrompt("");
@@ -241,6 +249,10 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setMaxModelCalls(s.maxModelCalls != null ? String(s.maxModelCalls) : "");
       setMaxCostAmount(s.maxCostAmount != null ? String(s.maxCostAmount) : "");
       setMaxCostCurrency(s.maxCostCurrency ?? "");
+      // A saved schedule's currency is an explicit past choice, not a
+      // pricing-derived default: switching models in the edit form must
+      // not overwrite it.
+      setAutoCurrency(s.maxCostCurrency == null);
       setOverlapPolicy((s.overlapPolicy as "skip" | "allow") ?? "skip");
       setEditing(true);
       setCreating(false);
@@ -279,6 +291,9 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setName("");
       setPrompt("");
       setModelRefId("");
+      setMaxCostAmount("");
+      setMaxCostCurrency("");
+      setAutoCurrency(true);
       await load();
     } catch {
       setError("Could not update the automation.");
@@ -293,6 +308,9 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
     setName("");
     setPrompt("");
     setModelRefId("");
+    setMaxCostAmount("");
+    setMaxCostCurrency("");
+    setAutoCurrency(true);
     setPreset("0 9 * * *");
     setCustomCron("");
   };
@@ -364,11 +382,14 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                   value={modelRefId}
                   onChange={(e) => {
                     setModelRefId(e.target.value);
-                    // Default the cap currency from the model's pricing. An
-                    // explicit user choice is never overwritten; clearing the
-                    // cap clears the currency so no stale pair persists.
+                    // The cap currency follows the model's pricing ONLY while
+                    // it is still a pricing-derived default (autoCurrency). A
+                    // saved currency loaded by startEdit or an explicit user
+                    // selection must never be overwritten by a model change.
                     const next = e.target.value;
-                    if (maxCostCurrency === "" && modelCurrencies[next]) setMaxCostCurrency(modelCurrencies[next]!);
+                    if (autoCurrency) {
+                      setMaxCostCurrency(modelCurrencies[next] ?? "");
+                    }
                   }}
                   style={{ width: "100%" }}
                 >
@@ -401,7 +422,21 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                 <label>Cap currency
                   <select
                     value={maxCostCurrency}
-                    onChange={(e) => setMaxCostCurrency(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      // An explicit selection (or a manual entry) is no longer
+                      // a pricing-derived default: model changes must not
+                      // overwrite it.
+                      setAutoCurrency(false);
+                      if (v === "__manual__") {
+                        const code = window.prompt("3-letter ISO 4217 currency code (e.g. USD):");
+                        if (code && /^[A-Za-z]{3}$/.test(code.trim())) {
+                          setMaxCostCurrency(code.trim().toUpperCase());
+                        }
+                        return;
+                      }
+                      setMaxCostCurrency(v);
+                    }}
                     style={{ width: 90 }}
                     disabled={maxCostAmount.trim() === ""}
                   >
@@ -410,6 +445,12 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                       <option value={maxCostCurrency}>{maxCostCurrency}</option>
                     )}
                     {currencyOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+                    {/* Always available while a cap is entered: the model may
+                        have unknown pricing and the user must never be trapped
+                        on another schedule's currency. */}
+                    {maxCostAmount.trim() !== "" && (
+                      <option value="__manual__">enter code…</option>
+                    )}
                   </select>
                 </label>
                 <label>Overlap

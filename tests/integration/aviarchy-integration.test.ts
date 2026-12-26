@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
+import { Repository } from "../../apps/server/src/db/repository.js";
 import {
   isLoopbackAddress,
   resolveServicePrincipal,
@@ -294,5 +295,38 @@ describe("Aviarchy service integration", () => {
       body: JSON.stringify({ bindingId: "bind_does_not_exist", objective: "x", workScope: "investigate", modelRefId, idempotencyKey: "run-submit-key-3" }),
     });
     expect(unknownBinding.status).toBe(404);
+  });
+
+  it("deletes a chat whose document_versions carry provenance (origin_run_id RESTRICT)", async () => {
+    // v33 added document_versions.origin_run_id as ON DELETE RESTRICT.
+    // SQLite may cascade runs before documents, so deleteChat must detach
+    // provenance BEFORE the chat cascade — deletion refusal is worse than
+    // provenance loss (the document dies with the chat cascade anyway).
+    const chatId = "chat_provenance_test";
+    const branchId = "branch_provenance_test";
+    const runId = "run_provenance_test";
+    const docId = "doc_provenance_test";
+    const versionId = "dv_provenance_test";
+    const now = new Date().toISOString();
+    handles.db.exec(`
+      INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES ('${chatId}', NULL, 'Provenance test', '${now}', '${now}');
+      INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES ('${branchId}', '${chatId}', NULL, NULL, '${now}');
+      INSERT INTO runs (id, chat_id, branch_id, state, work_scope, budget_json, consumed_json, fencing_generation, created_at)
+        VALUES ('${runId}', '${chatId}', '${branchId}', 'completed', 'write', '{}', '{}', 0, '${now}');
+      INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at)
+        VALUES ('${docId}', '${chatId}', '${branchId}', 'Provenance doc', 'markdown', 1, '${now}', '${now}');
+      INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at, origin_run_id)
+        VALUES ('${versionId}', '${docId}', 1, 'model', 0, '[]', '[]', 'test', '${now}', '${runId}');
+    `);
+    const before = handles.db.prepare("SELECT origin_run_id FROM document_versions WHERE id = ?").get(versionId) as { origin_run_id: string };
+    expect(before.origin_run_id).toBe(runId);
+
+    // Direct store path (the ONE deletion path shared by route, project
+    // cascade, and TTL expiry).
+    const repo = new Repository(handles.db);
+    expect(() => repo.conversations.deleteChat(chatId)).not.toThrow();
+    expect(handles.db.prepare("SELECT id FROM chats WHERE id = ?").get(chatId)).toBeUndefined();
+    // The RESTRICT FK never fired: the run/document cascade succeeded.
+    expect(handles.db.prepare("SELECT id FROM document_versions WHERE id = ?").get(versionId)).toBeUndefined();
   });
 });

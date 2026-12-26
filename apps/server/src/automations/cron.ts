@@ -59,13 +59,32 @@ export function parseCron(expr: string): CronFields {
     throw new Error("Cron expression must have exactly 5 fields: minute hour day-of-month month day-of-week (or an @alias)");
   }
   const [minutes, hours, daysOfMonth, months, daysOfWeek] = parts;
-  return {
+  const fields: CronFields = {
     minutes: parseField(minutes!, FIELD_BOUNDS[0]),
     hours: parseField(hours!, FIELD_BOUNDS[1]),
     daysOfMonth: parseField(daysOfMonth!, FIELD_BOUNDS[2]),
     months: parseField(months!, FIELD_BOUNDS[3]),
     daysOfWeek: parseField(daysOfWeek!, FIELD_BOUNDS[4]),
   };
+  // Impossible DOM×month combinations are rejected at CREATION, not at run
+  // time: '0 0 31 2 *' can never fire, and every scheduler tick would
+  // otherwise burn a full bounded scan proving it again. DOW is not
+  // considered here — when DOW is unrestricted; a restricted DOW rescues
+  // DOM-infeasible days under standard OR-semantics, so only the
+  // DOW-unrestricted case is infeasible by construction.
+  if (fields.daysOfWeek.size === 7 && fields.daysOfMonth.size < 31) {
+    for (const month of fields.months) {
+      const maxDay = month === 2 ? 29 : [4, 6, 9, 11].includes(month) ? 30 : 31;
+      const domMax = Math.max(...fields.daysOfMonth);
+      if (domMax > maxDay) {
+        throw new Error(
+          `Cron day-of-month ${domMax} never occurs in month ${month} (max ${maxDay}); ` +
+          `the schedule can never fire. Restrict the day-of-month, drop the month restriction, or add a day-of-week restriction.`,
+        );
+      }
+    }
+  }
+  return fields;
 }
 
 function parseField(field: string, bounds: { min: number; max: number }): Set<number> {
@@ -200,9 +219,32 @@ export function nextOccurrence(expr: string, timezone: string, after: Date): Dat
     year: "numeric", month: "numeric", day: "numeric",
     hour: "numeric", minute: "numeric", weekday: "short", hour12: false,
   });
+  const domAll = fields.daysOfMonth.size === 31;
+  const dowAll = fields.daysOfWeek.size === 7;
   let cursor = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
   for (let i = 0; i < MINUTE_SCAN_CAP; i++) {
     const p = localParts(new Date(cursor), fmt);
+    if (!fields.months.has(p.month)) {
+      // Fast-forward: while the local month cannot match, no minute in it
+      // can. Leap to the next UTC midnight (a month lasts ≥28 days, so
+      // this can never skip the entire matching month; re-evaluate there).
+      const midnight = new Date(cursor);
+      midnight.setUTCHours(24, 0, 0, 0);
+      cursor = midnight.getTime();
+      continue;
+    }
+    // Whole-day fast-forward: mirror matchesCron's day semantics. When the
+    // DOM/DOW union cannot rescue this local day, skip its 1,440 minutes
+    // instead of walking them.
+    const domRescues = domAll || fields.daysOfMonth.has(p.day);
+    const dowRescues = dowAll || fields.daysOfWeek.has(p.weekday);
+    const dayCanMatch = (domAll && dowAll) || (dowAll ? domRescues : domAll ? dowRescues : domRescues || dowRescues);
+    if (!dayCanMatch) {
+      const midnight = new Date(cursor);
+      midnight.setUTCHours(24, 0, 0, 0);
+      cursor = midnight.getTime();
+      continue;
+    }
     if (matchesCron(fields, p) && cursor > after.getTime()) {
       // The cursor IS the answer: it is the exact UTC minute whose local
       // wall-clock matched. instantForLocal(p, fmt) re-derived an instant
@@ -224,6 +266,35 @@ export interface OccurrenceScan {
   occurrences: Date[];
   truncated: boolean;
 }
+/** First UTC instant strictly inside the NEXT local month after `instant`
+ * (evaluated in `fmt`'s zone). One leap replaces up to ~31 day-leaps when
+ * the whole month cannot match — the impossible-DOM case ('0 0 31 2 *')
+ * previously burned hundreds of formatToParts calls per tick. Safe even
+ * across zone boundaries: the leap only skips instants whose LOCAL month
+ * is the skipped one, and the month check re-evaluates on arrival. */
+function nextLocalMonthStart(instant: Date, fmt: Intl.DateTimeFormat): number {
+  const parts = fmt.formatToParts(instant);
+  let year = 0;
+  let month = 0;
+  for (const p of parts) {
+    if (p.type === "year") year = Number(p.value);
+    else if (p.type === "month") month = Number(p.value);
+  }
+  // Walk forward day-by-day until the local month changes; at most ~31
+  // cheap Date arithmetic steps, then return that month's first local
+  // midnight (UTC-anchored, refined by the caller's re-check).
+  const probe = new Date(instant.getTime());
+  probe.setUTCHours(24, 0, 0, 0);
+  for (let i = 0; i < 32; i++) {
+    const q = localParts(probe, fmt);
+    if (q.month !== month || q.year !== year) {
+      return probe.getTime() - probe.getUTCHours() * 3_600_000 - probe.getUTCMinutes() * 60_000;
+    }
+    probe.setUTCHours(24, 0, 0, 0);
+  }
+  return probe.getTime();
+}
+
 export function occurrencesBetween(expr: string, timezone: string, after: Date, until: Date, max = 64): OccurrenceScan {
   const fields = parseCron(expr);
   const fmt = new Intl.DateTimeFormat("en-US", {
@@ -236,6 +307,25 @@ export function occurrencesBetween(expr: string, timezone: string, after: Date, 
   let i = 0;
   while (cursor <= until.getTime() && out.length < max && i < MINUTE_SCAN_CAP) {
     const p = localParts(new Date(cursor), fmt);
+    if (!fields.months.has(p.month)) {
+      // Fast-forward a WHOLE MONTH when no minute in it can match — the
+      // impossible-DOM case ('0 0 31 2 *') previously cost one day-leap
+      // (~330/tick) through every non-matching month. Honor the window
+      // bound on the leap.
+      const monthStart = nextLocalMonthStart(new Date(cursor), fmt);
+      if (monthStart > until.getTime()) { cursor = monthStart; break; }
+      cursor = monthStart;
+      continue;
+    }
+    if (!fields.daysOfMonth.has(p.day) && fields.daysOfWeek.size !== 7 && !matchesCron(fields, p)) {
+      // Whole local day cannot match — skip its 1,440 minutes (same rule
+      // as nextOccurrence). Honor the window bound on the leap.
+      const midnight = new Date(cursor);
+      midnight.setUTCHours(24, 0, 0, 0);
+      if (midnight.getTime() > until.getTime()) { cursor = midnight.getTime(); break; }
+      cursor = midnight.getTime();
+      continue;
+    }
     if (matchesCron(fields, p) && cursor > after.getTime()) {
       // See nextOccurrence: the cursor is the matched UTC instant itself;
       // re-deriving from wall-clock collapsed DST fall-back repeats.
@@ -260,11 +350,35 @@ export function validateSchedule(expr: string, timezone: string): { ok: true; ne
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-  void fields;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: timezone });
   } catch {
     return { ok: false, error: `Unknown IANA timezone: "${timezone}"` };
+  }
+  // Impossible-schedule rejection: when BOTH day fields are restricted, the
+  // DOM/DOW union means an occurrence exists only if some selected month
+  // contains a selected day-of-month (or the DOW side can rescue any day).
+  // `0 2 31 2 *` (Feb 31) can never fire anywhere — catching it here keeps
+  // nextOccurrence's 2-year bounded scan off the hot path entirely.
+  const domAll = fields.daysOfMonth.size === 31;
+  const dowAll = fields.daysOfWeek.size === 7;
+  // DOM is day-authoritative when DOW is unrestricted OR restricted (the
+  // union rescues a day only when the DOW side matches, but with DOW=* the
+  // DOM side alone decides). The schedule can never fire when NO selected
+  // month is long enough to contain ANY selected day-of-month.
+  const MAX_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]; // Feb=29: leap years cover the 29th
+  if (!domAll && !dowAll) {
+    const maxDom = Math.max(...fields.daysOfMonth);
+    const domRescuable = [...fields.months].some((m) => MAX_DAYS[m - 1]! >= maxDom);
+    if (!domRescuable) {
+      return { ok: false, error: `Cron expression never fires: no selected month contains day-of-month ${maxDom}: "${expr}"` };
+    }
+  } else if (dowAll && !domAll) {
+    const maxDom = Math.max(...fields.daysOfMonth);
+    const domRescuable = [...fields.months].some((m) => MAX_DAYS[m - 1]! >= maxDom);
+    if (!domRescuable) {
+      return { ok: false, error: `Cron expression never fires: no selected month contains day-of-month ${maxDom}: "${expr}"` };
+    }
   }
   const next = nextOccurrence(expr, timezone, new Date());
   if (next == null) {

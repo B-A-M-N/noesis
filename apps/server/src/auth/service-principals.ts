@@ -75,6 +75,15 @@ export function resolveServicePrincipal(
   return { id: row.id, name: row.name, scopes: scopes as AviarchyServiceScope[] };
 }
 
+/** The bootstrap owner account (first created user). Machine principals
+ * attribute management/submit actions to it — a principal has no user row
+ * of its own. Empty string when no user exists yet (fail-soft; callers
+ * that require an owner check it). */
+export function resolveBootstrapOwnerId(db: DatabaseType.Database): string {
+  const row = db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+  return row?.id ?? "";
+}
+
 export function servicePrincipalHasScope(
   principal: AuthenticatedServicePrincipal,
   required: AviarchyServiceScope,

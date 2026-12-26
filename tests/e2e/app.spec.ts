@@ -787,7 +787,11 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
     await row.getByRole("button", { name: "Test & discover models" }).click();
     await expect(row.getByRole("option", { name: model })).toBeAttached();
     const modelListings = requests.filter(([url]) => url === "/openai/v1/models");
+    // Bounded: the add flow (auto-discovery) plus at most the explicit
+    // "Test & discover" click. Six+ listings would mean duplicate or
+    // racing discovery calls against untracked connections.
     expect(modelListings.length).toBeGreaterThanOrEqual(1);
+    expect(modelListings.length).toBeLessThanOrEqual(2);
     expect(modelListings.every(([, authorization, body]) =>
       authorization === "Bearer fixture-only" && body === ""
     )).toBe(true);
@@ -865,8 +869,11 @@ test("Add connection form stays accessible with a large model catalog (N)", asyn
     await page.fill("#conn-url", "http://127.0.0.1:" + port + "/v1");
     await page.fill("#conn-key", "bulk-key");
     await page.getByRole("button", { name: "Add connection" }).click();
-    await expect(page.locator("strong", { hasText: "bulk-catalog" })).toBeVisible();
-    const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "bulk-catalog" }) });
+    // Both projects share the data dir, so a second project run sees the
+    // first run's identical connection too — scope to THIS run's row (the
+    // one on this run's unique fixture port).
+    const row = page.locator(".field").filter({ has: page.locator("strong", { hasText: "bulk-catalog" }) }).filter({ hasText: port });
+    await expect(row).toBeVisible();
     await row.getByRole("button", { name: "Test & discover models" }).click();
     await expect(row.getByText("Models (300)")).toBeVisible();
     // The Add-connection preset selector must remain visible without

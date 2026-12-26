@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { resolvePatToken } from "./auth/api-tokens.js";
-import { resolveServicePrincipal, type AuthenticatedServicePrincipal } from "./auth/service-principals.js";
+import { resolveBootstrapOwnerId, resolveServicePrincipal, type AuthenticatedServicePrincipal } from "./auth/service-principals.js";
 import { Repository } from "./db/repository.js";
 import { resolveSession, getSessionToken } from "./auth/sessions.js";
 import type { ServerContext } from "./context.js";
@@ -99,9 +99,10 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       // are session/PAT-owned but call currentUser() for created_by
       // attribution. A machine token has no user row; the routes must not
       // 500 — attribute to the bootstrap owner, the same account runs
-      // submissions use.
-      const ownerRow = ctx.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
-      (request as FastifyRequest & { user: { id: string } }).user = { id: ownerRow?.id ?? "" };
+      // submissions use. The lookup lives in the auth module (routes.ts
+      // is registration + preHandler only — no SQL, arch §2.3).
+      const ownerId = resolveBootstrapOwnerId(ctx.db);
+      (request as FastifyRequest & { user: { id: string } }).user = { id: ownerId };
       return;
     }
     if (url.startsWith("/api/v1/integrations/aviarchy/")) {
