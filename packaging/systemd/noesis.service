@@ -18,7 +18,7 @@ Environment=NOESIS_PORT=8787
 Environment=NOESIS_MASTER_KEY=/etc/noesis/master.key
 # The unit serves the prebuilt web bundle from the install tree.
 Environment=NOESIS_WEB_ROOT=/opt/noesis/apps/web/dist
-ExecStart=/usr/bin/env node --enable-source-maps /opt/noesis/apps/server/dist/main.js
+ExecStart=__NODE_BIN__ --enable-source-maps /opt/noesis/apps/server/dist/main.js
 Restart=on-failure
 RestartSec=5
 # Hardening: Noesis needs no privileged operations at runtime.

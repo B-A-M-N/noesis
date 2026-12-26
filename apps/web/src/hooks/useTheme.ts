@@ -72,14 +72,21 @@ export function useTheme(serverTheme?: ThemePreference | null, onThemePersisted?
     // This ref was previously declared but never assigned — the guard was
     // dead and stale settings loads snapped the DOM back over the click
     // (the mobile theme-cycle flake).
-    lastLocalWriteMsRef.current = Date.now();
+    const writeStartedAt = Date.now();
+    lastLocalWriteMsRef.current = writeStartedAt;
     lastAdoptedRef.current = next;
     setTheme(next);
     // Explicit user action — persist, then re-fetch owner settings so the
-    // server-side value converges to the click.
+    // server-side value converges to the click. The latch resets once the
+    // round-trip completes: a PERMANENT latch (the previous behavior)
+    // ignored later theme edits made in Settings → General until reload.
     void api
       .updateSettings({ theme: next })
-      .then(() => onThemePersisted?.())
+      .then(() => {
+        onThemePersisted?.();
+        // Only clear if no newer click landed while this PUT was in flight.
+        if (lastLocalWriteMsRef.current <= writeStartedAt) lastLocalWriteMsRef.current = 0;
+      })
       .catch(() => { /* offline or pre-auth */ });
   }, [onThemePersisted]);
 

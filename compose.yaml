@@ -17,10 +17,11 @@ services:
       NOESIS_LOG_LEVEL: "info"
       # Master key is mounted read-only from outside the data volume.
       # Generate with: openssl rand -hex 32 > noesis-master.key
-      NOESIS_MASTER_KEY: "/run/secrets/noesis-master.key"
+      # (same /run/secrets/noesis-master-key mount name as CI.)
+      NOESIS_MASTER_KEY: "/run/secrets/noesis-master-key"
     volumes:
       - noesis-data:/data
-      - ./noesis-master.key:/run/secrets/noesis-master.key:ro
+      - ./noesis-master.key:/run/secrets/noesis-master-key:ro
     # Optional: mount MCP stdio servers read-only. Example:
     #   - ./mcp-servers:/mcp-servers:ro
     # Do NOT mount the Docker socket or the user's home directory.

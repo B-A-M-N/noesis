@@ -267,9 +267,9 @@ test.describe("D7 two-session journey", () => {
         expect(res.status()).toBe(200);
         const payload = (await res.json()) as { messages: unknown[]; branches: unknown[] };
         expect(payload.messages.length).toBeGreaterThan(0);
-        // Operator backup into an isolated temp area (server-issued policy).
-        const backupDir = mkdtempSync(join(os.tmpdir(), "journey-backup-"));
-        const backup = await ctxA.request.post("/api/v1/operator/backup", { data: { path: backupDir } });
+        // Operator backup via the name-only API (path-based writes were closed
+        // as a P0: destinations resolve under the data dir now).
+        const backup = await ctxA.request.post("/api/v1/operator/backup", { data: { name: "journey-backup" } });
         expect([200, 201]).toContain(backup.status());
       });
 

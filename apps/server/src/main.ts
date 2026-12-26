@@ -439,7 +439,10 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     if (!reply.getHeader("content-security-policy")) {
       reply.header(
         "content-security-policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+        // font-src data: — KaTeX ships its fonts as data: URIs in the built
+        // CSS; without it Chromium logs a console error per font load,
+        // which the e2e console-error guards treat as a page failure.
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
       );
     }
     return payload;

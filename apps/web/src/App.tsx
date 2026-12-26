@@ -48,6 +48,9 @@ interface AppState {
   anchorMessageId: string | null;
   /** Bounded-history backfill (§G): more older ancestors exist; fetchable from oldestMessageId. */
   historyTruncated: boolean;
+  /** Mirrors loadingOlderRef: a ref mutation does not re-render, so the
+   * "Loading older…" indicator never appeared without this. */
+  loadingOlder: boolean;
   oldestMessageId: string | null;
   /** §R10: newest fetched row; the forward-fill cursor for Show newer. */
   newestFetchedId: string | null;
@@ -92,6 +95,7 @@ export default function App() {
     messages: [],
     anchorMessageId: null,
     historyTruncated: false,
+    loadingOlder: false,
     oldestMessageId: null,
     newestFetchedId: null,
     streamingMessageId: null,
@@ -423,6 +427,7 @@ export default function App() {
     const oldest = s.oldestMessageId;
     if (!chatId || !branchId || !oldest || loadingOlderRef.current) return;
     loadingOlderRef.current = true;
+    setState((prev) => (prev.activeChatId === chatId ? { ...prev, loadingOlder: true } : prev));
     try {
       const res = await api.getOlderMessages(chatId, branchId, oldest);
       if (stateRef.current.activeChatId !== chatId || stateRef.current.activeBranchId !== branchId) return;
@@ -441,6 +446,7 @@ export default function App() {
       setState((prev) => (prev.activeChatId === chatId ? { ...prev, error: toConversationError(err, "load_chat") } : prev));
     } finally {
       loadingOlderRef.current = false;
+      setState((prev) => ({ ...prev, loadingOlder: false }));
     }
   }, []);
 
@@ -937,7 +943,7 @@ export default function App() {
           })();
         }}
         historyTruncated={state.historyTruncated}
-        loadingOlder={loadingOlderRef.current}
+        loadingOlder={state.loadingOlder}
         onLoadOlder={() => loadOlder()}
         newestFetchedId={state.newestFetchedId}
         onLoadNewer={() => loadNewer()}

@@ -18,38 +18,63 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Building production artifacts (pnpm install + build)"
-cd "$SRC"
+echo "==> Resolving Node runtime"
+# The systemd unit needs an ABSOLUTE node path: /usr/bin/env node fails on
+# nvm hosts where node only exists in an interactive user's PATH.
+NODE_BIN="$(command -v node)"
+if [[ -z "$NODE_BIN" ]]; then
+  echo "node not found on PATH; install Node 22+ first" >&2
+  exit 1
+fi
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [[ "$NODE_MAJOR" -lt 22 ]]; then
+  echo "Node 22+ required (found $(node -v))" >&2
+  exit 1
+fi
+
+echo "==> Building production artifacts in a STAGING copy (never as root inside the operator's checkout)"
+STAGING="$(mktemp -d /tmp/noesis-build.XXXXXX)"
+rsync -a --exclude node_modules --exclude .git --exclude data \
+  --exclude .noesis --exclude .verify-daily --exclude .verify-refactor \
+  --exclude '*.log' --exclude test-results --exclude playwright-report \
+  "$SRC"/ "$STAGING"/
+cd "$STAGING"
 pnpm install --frozen-lockfile
 pnpm build
 
 echo "==> Installing to $OPT"
 mkdir -p "$OPT"
-rsync -a --delete \
-  --exclude node_modules --exclude .git --exclude data \
-  --exclude .noesis --exclude .verify-daily --exclude .verify-refactor \
-  --exclude '*.log' --exclude test-results --exclude playwright-report \
-  "$SRC"/ "$OPT"/
+rsync -a --delete "$STAGING"/ "$OPT"/
+rm -rf "$STAGING"
 cd "$OPT"
 pnpm install --frozen-lockfile --prod
 
 echo "==> Creating system user and data dir"
 id -u noesis &>/dev/null || useradd --system --home "$VAR" --shell /usr/sbin/nologin noesis
 mkdir -p "$VAR/data"
-chown -R noesis:noesis "$VAR" "$OPT"
+# App files root-owned and read-only for the runtime user; only the data
+# volume is writable by noesis.
+chown -R root:noesis "$OPT"
+chmod -R go-w "$OPT"
+chown -R noesis:noesis "$VAR"
 
 echo "==> Master key (only generated on first install)"
 # resolveMasterKey() hard-fails without one; it must live OUTSIDE the data
-# volume by contract (never enters backups). Kept across upgrades.
+# volume by contract (never enters backups). Kept across upgrades. The key
+# is created under umask 077 so there is no world-readable window between
+# creation and chmod.
 test -f /etc/noesis/master.key || (
   install -d -m 0750 -o root -g noesis /etc/noesis
-  openssl rand -hex 32 > /etc/noesis/master.key
+  (umask 077 && openssl rand -hex 32 > /etc/noesis/master.key)
   chown noesis:noesis /etc/noesis/master.key
   chmod 0600 /etc/noesis/master.key
 )
 
 echo "==> Installing systemd unit"
-install -m 0644 "$SRC/packaging/systemd/noesis.service" "$UNIT"
+# Substitute the resolved absolute node path: /usr/bin/env node cannot see
+# an nvm-managed node from systemd's minimal environment.
+sed "s|__NODE_BIN__|${NODE_BIN}|g" "$SRC/packaging/systemd/noesis.service" > "$UNIT"
+chmod 0644 "$UNIT"
 systemctl daemon-reload
 systemctl enable noesis.service
 

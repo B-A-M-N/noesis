@@ -653,8 +653,12 @@ export function openRunStream(runId: string, onEvent: (event: RunEvent) => void,
   let closed = false;
   let source: EventSource | null = null;
   let attempts = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   const handleData = (data: string): void => {
+    // Any successfully parsed frame proves the connection is healthy —
+    // reset the reconnect backoff ladder (see onerror).
+    attempts = 0;
     try {
       const frame = JSON.parse(data) as { seq?: number; type?: string; payload?: unknown };
       const seq = typeof frame.seq === "number" ? frame.seq : NaN;
@@ -687,13 +691,17 @@ export function openRunStream(runId: string, onEvent: (event: RunEvent) => void,
       source = null;
       if (closed) return;
       attempts += 1;
+      // Only the FINAL failure is terminal: firing onError on every retry
+      // made the UI surface transient dropouts as fatal stream errors.
       if (attempts > 5) {
         onError?.();
         closed = true;
         return;
       }
-      onError?.();
-      setTimeout(connect, Math.min(1500 * attempts, 5000));
+      // A successfully opened connection (any frame received) resets the
+      // backoff ladder — otherwise one dropout an hour ago still capped
+      // this connection's retries.
+      reconnectTimer = setTimeout(connect, Math.min(1500 * attempts, 5000));
     };
   };
 
@@ -702,5 +710,6 @@ export function openRunStream(runId: string, onEvent: (event: RunEvent) => void,
     closed = true;
     source?.close();
     source = null;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   };
 }

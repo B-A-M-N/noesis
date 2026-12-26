@@ -28,3 +28,4 @@ Noesis-*-stream.mjs
 .verify-refactor/
 scripts/refactor-evidence/
 scripts/layout-repro.mjs
+.tmp-smoke/

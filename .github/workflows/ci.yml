@@ -39,7 +39,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y poppler-utils
-          pnpm exec playwright install --with-deps chromium
+          # Chromium installs ONCE here; the e2e step re- ran the same
+          # --with-deps install redundantly (a full browser+apt download
+          # per job for no change in cache state).
 
       - name: Integration tests
         run: pnpm test:integration

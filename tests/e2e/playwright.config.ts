@@ -38,8 +38,11 @@ export default defineConfig({
   webServer: {
     // Server stdout is the ground truth for stalled turns; redirect the
     // whole stream to a file (CI uploads it) instead of relying on the
-    // runner keeping it in memory.
-    command: `node --enable-source-maps "${serverEntry}" >> "${join(repoRoot, "e2e-server.log")}" 2>&1`,
+    // runner keeping it in memory. `>` truncates per run (the file grew to
+    // 70 MB across rounds); running node directly means SIGTERM hits the
+    // server itself, not a /bin/sh parent that outlives it and leaks the
+    // child as an orphan.
+    command: `node --enable-source-maps "${serverEntry}" > "${join(repoRoot, "e2e-server.log")}" 2>&1`,
     url: `http://127.0.0.1:${e2ePort}/api/v1/health`,
     reuseExistingServer: false,
     timeout: 30_000,
