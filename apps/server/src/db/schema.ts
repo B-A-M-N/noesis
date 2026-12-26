@@ -1289,6 +1289,90 @@ export const MIGRATIONS: Migration[] = [
         last_used_at TEXT,
         expires_at TEXT
       )`);
+    },
+  },
+  {
+    // C6 Aviarchy service integration (P2-A/P3-A baseline): machine
+    // principals, project bindings, append-only reconciliation receipts.
+    // Receipts are immutable — supersession is a column, never an UPDATE.
+    version: 32,
+    up: (db) => {
+      db.exec(`CREATE TABLE IF NOT EXISTS service_principals (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        scopes_json TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        expires_at TEXT,
+        revoked_at TEXT
+      )`);
+      db.exec(`CREATE TABLE IF NOT EXISTS project_bindings (
+        id TEXT PRIMARY KEY,
+        aviarchy_project_ref TEXT NOT NULL,
+        service_principal_id TEXT NOT NULL REFERENCES service_principals(id),
+        state TEXT NOT NULL CHECK (state IN ('active','revoked')),
+        actor_ref TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT,
+        UNIQUE(aviarchy_project_ref)
+      )`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_bindings_principal
+        ON project_bindings(service_principal_id, state)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS reconciliation_receipts (
+        id TEXT PRIMARY KEY,
+        receipt_identity TEXT NOT NULL UNIQUE,
+        execution_id TEXT NOT NULL,
+        investigation_id TEXT NOT NULL,
+        receipt_seq INTEGER NOT NULL,
+        binding_id TEXT NOT NULL REFERENCES project_bindings(id),
+        service_principal_id TEXT NOT NULL REFERENCES service_principals(id),
+        payload_digest TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        supersedes_receipt_id TEXT REFERENCES reconciliation_receipts(id),
+        received_at TEXT NOT NULL,
+        UNIQUE(execution_id, investigation_id, receipt_seq)
+      )`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_receipts_pair
+        ON reconciliation_receipts(execution_id, investigation_id, receipt_seq)`);
+      // Integrity enforcement the API cannot provide alone: a direct SQL
+      // writer must not resurrect a revoked binding, re-point its project
+      // ref, or rewrite/delete an accepted receipt. Revocation is terminal
+      // and receipts are append-only — enforced at the storage layer.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_bindings_terminal_revocation
+        BEFORE UPDATE ON project_bindings
+        WHEN OLD.state = 'revoked'
+        BEGIN
+          SELECT RAISE(ABORT, 'project binding revocation is terminal; state cannot be reactivated');
+        END`);
+      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_bindings_ref_immutable
+        BEFORE UPDATE OF aviarchy_project_ref ON project_bindings
+        BEGIN
+          SELECT RAISE(ABORT, 'project binding aviarchy_project_ref is immutable');
+        END`);
+      // SQLite has no combined "UPDATE OR DELETE" trigger timing; one
+      // trigger per event enforces the same append-only contract.
+      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_receipts_append_only_update
+        BEFORE UPDATE ON reconciliation_receipts
+        BEGIN
+          SELECT RAISE(ABORT, 'reconciliation receipts are append-only');
+        END`);
+      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_receipts_append_only_delete
+        BEFORE DELETE ON reconciliation_receipts
+        BEGIN
+          SELECT RAISE(ABORT, 'reconciliation receipts are append-only');
+        END`);
+      // Which integration submission produced each run (NULL = human turn).
+      db.exec(`ALTER TABLE runs ADD COLUMN binding_id TEXT REFERENCES project_bindings(id)`);
+    },
+  },
+  {
+    // Generated-document provenance: which run produced the version.
+    version: 33,
+    up: (db) => {
+      db.exec(`ALTER TABLE document_versions ADD COLUMN origin_run_id TEXT REFERENCES runs(id) ON DELETE RESTRICT`);
       db.exec(`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`);
     },
   },

@@ -82,14 +82,26 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
       url === "/api/v1/openapi.json"
     ) return;
     if (hasServicePrincipal) {
+      const forwardedHeaders = ["x-forwarded-for", "forwarded", "x-real-ip"].filter((h) => request.headers[h] !== undefined);
       const principal = resolveServicePrincipal(
         ctx.db,
         (authHeader as string).slice("Bearer ".length),
-        request.raw.socket.remoteAddress,
+        {
+          remoteAddress: request.raw.socket.remoteAddress,
+          resolvedIp: typeof request.ip === "string" ? request.ip : null,
+          forwardedHeaders,
+        },
         ctx.allowRemoteServicePrincipals,
       );
       if (!principal) return unauthorized(reply, "Invalid, expired, revoked, or non-loopback service principal");
       (request as FastifyRequest & { servicePrincipal: AuthenticatedServicePrincipal }).servicePrincipal = principal;
+      // Principal management routes (POST /service-principals, revoke)
+      // are session/PAT-owned but call currentUser() for created_by
+      // attribution. A machine token has no user row; the routes must not
+      // 500 — attribute to the bootstrap owner, the same account runs
+      // submissions use.
+      const ownerRow = ctx.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+      (request as FastifyRequest & { user: { id: string } }).user = { id: ownerRow?.id ?? "" };
       return;
     }
     if (url.startsWith("/api/v1/integrations/aviarchy/")) {

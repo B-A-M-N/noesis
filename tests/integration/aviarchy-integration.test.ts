@@ -43,7 +43,7 @@ beforeAll(async () => {
     masterKeyPath,
     host: "127.0.0.1",
     port: 0,
-    logLevel: "silent",
+    logLevel: "warn",
   });
   await handles.app.listen({ host: "127.0.0.1", port: 0 });
   const address = handles.app.server.address() as AddressInfo;
