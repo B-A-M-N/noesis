@@ -61,7 +61,10 @@ export interface SnapshotResult {
 }
 
 export function isExcludedPath(path: string): string | null {
-  const parts = path.split("/");
+  // Windows-packed archives use backslashes; validateRelativePath
+  // normalizes them, so exclusion must too — `src\.env` bypassed both
+  // EXCLUDED_DIRS and EXCLUDED_BASENAMES otherwise.
+  const parts = path.replace(/\\/g, "/").split("/");
   for (const part of parts) {
     if (EXCLUDED_DIRS[part]) return `dependency/build directory (${part})`;
   }
@@ -95,9 +98,41 @@ export function importZip(bytes: Uint8Array): SnapshotResult {
   let totalBytes = 0;
   let truncated = false;
 
+  // Pre-inflation bounds: unzipSync's filter decides BEFORE any entry is
+  // inflated, so an oversized entry is never decompressed. Symlinks come
+  // from the central directory's Unix mode bits.
+  const symlinkPaths = collectZipSymlinks(bytes);
+  let fileCount = 0;
+  let projectedBytes = 0;
   let entries: Record<string, Uint8Array>;
   try {
-    entries = unzipSync(bytes, { filter: () => true });
+    entries = unzipSync(bytes, {
+      filter: (file) => {
+        const name = file.name;
+        if (symlinkPaths.has(name)) {
+          issues.push({ path: name, reason: "symlink rejected" });
+          return false;
+        }
+        if (file.originalSize > MAX_SINGLE_FILE) {
+          issues.push({ path: name, reason: `file exceeds ${MAX_SINGLE_FILE} bytes` });
+          return false;
+        }
+        if (projectedBytes + file.originalSize > MAX_EXPANDED_BYTES) {
+          truncated = true;
+          issues.push({ path: name, reason: "expanded size limit reached" });
+          return false;
+        }
+        if (fileCount >= MAX_FILES) {
+          truncated = true;
+          issues.push({ path: name, reason: "file limit reached; archive not fully imported" });
+          return false;
+        }
+        if (name.endsWith("/") || name.endsWith("\\") || file.originalSize === 0) return false;
+        projectedBytes += file.originalSize;
+        fileCount += 1;
+        return true;
+      },
+    });
   } catch (err) {
     issues.push({ path: "<archive>", reason: `unreadable archive: ${String(err)}` });
     return { files, issues, totalBytes, truncated };
@@ -169,4 +204,35 @@ function isNestedArchive(name: string): boolean {
 /** Detect a ZIP by magic bytes. */
 export function looksLikeZip(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05);
+}
+
+
+
+/**
+ * Names of entries whose external attributes carry a S_IFLNK Unix mode
+ * (symlinks). Scans the central directory directly — fflate does not
+ * surface mode bits — so symlink entries can be refused BEFORE inflation.
+ * Malformed archives yield an empty set (bounds checks still apply).
+ */
+export function collectZipSymlinks(bytes: Uint8Array): Set<string> {
+  const out = new Set<string>();
+  // Scan for central-directory signatures; the EOCD count is untrusted, so
+  // walk every occurrence and validate the record length before reading.
+  for (let i = 0; i + 46 <= bytes.length; i++) {
+    if (bytes[i] !== 0x50 || bytes[i + 1] !== 0x4b || bytes[i + 2] !== 0x01 || bytes[i + 3] !== 0x02) continue;
+    const view = new DataView(bytes.buffer, bytes.byteOffset + i, 46);
+    const nameLen = view.getUint16(28, true);
+    const extraLen = view.getUint16(30, true);
+    const commentLen = view.getUint16(32, true);
+    const externalAttr = view.getUint32(38, true);
+    const nameStart = i + 46;
+    const recEnd = nameStart + nameLen + extraLen + commentLen;
+    if (recEnd > bytes.length) continue;
+    const mode = ((externalAttr >>> 16) & 0o170000) === 0o120000; // S_IFLNK
+    if (mode && nameLen > 0) {
+      out.add(new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLen)));
+    }
+    i = recEnd - 1;
+  }
+  return out;
 }

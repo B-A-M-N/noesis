@@ -100,13 +100,14 @@ export function resolveReasoning(input: ResolverInput): Resolution {
     } else if (capability.kind === "enum") {
       const levels = capability.levels;
       if (task.extraction) {
-        effective = pickLowest(levels, ["low", "medium", "high", "max"]);
+        effective = pickByOrder(levels, ["low", "medium", "high", "max"]);
         explanation = "Auto chose low: the request is direct extraction or restatement.";
       } else if (task.complex || task.explicitDeep || task.evidenceInScope) {
-        effective = pickHighest(levels, ["high", "max", "medium", "low"]);
+        // Highest = lowest under a high-first order.
+        effective = pickByOrder(levels, ["high", "max", "medium", "low"]);
         explanation = "Auto chose high: the task involves complex design, conflicting evidence, or explicit deep analysis.";
       } else {
-        effective = pickLowest(levels, ["medium", "low", "high", "max"]);
+        effective = pickByOrder(levels, ["medium", "low", "high", "max"]);
         explanation = "Auto chose medium: the request is a bounded explanation.";
       }
       if (effective && !levels.includes(effective)) effective = levels[0] ?? null;
@@ -139,7 +140,9 @@ export function resolveReasoning(input: ResolverInput): Resolution {
       : mapped.incompatible;
 
   const detailOverriddenByUser = Boolean(task.explicitFormat);
-  const effectiveDetail: Detail = detailOverriddenByUser ? input.detail : input.detail;
+  // Both branches returned input.detail — the user override flag is
+  // reported for downstream UI, but there is nothing to switch here.
+  const effectiveDetail: Detail = input.detail;
   let responseTokens = DETAIL_TOKEN_TARGETS[input.detail] ?? 1024;
   if (input.detail === "adaptive") {
     if (task.extraction) responseTokens = 512;
@@ -172,14 +175,8 @@ export function resolveReasoning(input: ResolverInput): Resolution {
   };
 }
 
-function pickLowest(levels: Effort[], order: Effort[]): Effort | null {
-  for (const candidate of order) {
-    if (levels.includes(candidate)) return candidate;
-  }
-  return null;
-}
-
-function pickHighest(levels: Effort[], order: Effort[]): Effort | null {
+/** First level from `order` that the model supports; null when none match. */
+function pickByOrder(levels: Effort[], order: Effort[]): Effort | null {
   for (const candidate of order) {
     if (levels.includes(candidate)) return candidate;
   }

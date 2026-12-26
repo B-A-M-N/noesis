@@ -5,7 +5,7 @@ import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
-import { badRequest, notFound, validate } from "./http.js";
+import { badRequest, forbidden, notFound, unprocessable, validate } from "./http.js";
 import { resolveBackupDestination } from "../db/backup-service.js";
 import { join } from "node:path";
 import { lookupEffortPreference, writeUserDefaultEffort } from "../conversations/resolve-model-settings.js";
@@ -130,8 +130,7 @@ export function registerSettingsRoutes(
       .filter((k) => body[k] !== undefined && body[k] !== null)
       .map((k) => body[k]!.currency);
     if (new Set(requestedCurrencies).size > 1) {
-      reply.code(422);
-      return { error: "All active spend caps must share one currency; refusing to mix currencies in one request" };
+      return unprocessable(reply, "All active spend caps must share one currency; refusing to mix currencies in one request");
     }
     const finalAmounts: Record<WindowKey, number | null> = {
       spendCapDaily: 0, spendCapWeekly: 0, spendCapMonthly: 0,
@@ -186,8 +185,7 @@ export function registerSettingsRoutes(
           if (!row) invalid.push(responsibility);
         }
         if (invalid.length > 0) {
-          reply.code(422);
-          return { error: "modelRouting references unknown, disabled, or unauthorized models", details: { entries: invalid } };
+          return unprocessable(reply, "modelRouting references unknown, disabled, or unauthorized models", { entries: invalid });
         }
       }
       fields.push("routing_json = ?");
@@ -364,9 +362,7 @@ export function registerSettingsRoutes(
     // between a revoked grant and a live run. Revive authority by granting
     // a standing scope or by a fresh explicit Allow-once in the composer.
     if (body.scope === "turn") {
-      return reply.code(403).send({
-        error: "Turn grants are created internally during turn acceptance and cannot be minted directly",
-      });
+      return forbidden(reply, "Turn grants are created internally during turn acceptance and cannot be minted directly");
     }
     if (body.scope === "chat") {
       if (!repo.conversations.getChat(body.scopeId)) return notFound(reply, "Chat not found for grant scope");

@@ -32,13 +32,20 @@ function toChatMessages(messages: PortableMessage[]): ChatMessage[] {
       }
       continue;
     }
+    // A tool-call-only assistant turn must serialize content: null — strict
+    // OpenAI-compatible servers (OpenAI, vLLM, Groq, llama.cpp) reject
+    // { role: "assistant", content: [], tool_calls: [...] } with HTTP 400.
     const content: ChatMessage["content"] =
-      textParts.length === 1 && textParts[0]?.kind === "text"
-        ? textParts[0].text
-        : textParts.map((p) => {
-            if (p.kind === "text") return { type: "text", text: p.text };
-            return { type: "image_url", image_url: { url: `data:${p.mediaType};base64,${p.data}` } };
-          });
+      textParts.length === 0
+        ? toolCalls.length > 0
+          ? null
+          : ""
+        : textParts.length === 1 && textParts[0]?.kind === "text"
+          ? textParts[0].text
+          : textParts.map((p) => {
+              if (p.kind === "text") return { type: "text", text: p.text };
+              return { type: "image_url", image_url: { url: `data:${p.mediaType};base64,${p.data}` } };
+            });
     const msg: ChatMessage = { role: m.role as "user" | "assistant", content };
     if (toolCalls.length > 0) {
       msg.tool_calls = toolCalls.map((p) => ({
@@ -68,6 +75,11 @@ function buildBody(request: DispatchRequest, baseUrl: string): Record<string, un
   const host = new URL(baseUrl).hostname;
   const cacheKeyTolerant = /(^|\.)openai\.com$/.test(host) || /(^|\.)openrouter\.ai$/.test(host);
   if (request.promptCacheKey && cacheKeyTolerant) body["prompt_cache_key"] = request.promptCacheKey;
+  // OpenAI streaming omits usage unless requested. Without the receipt,
+  // settleAttemptReceipt leaves an open spend-cap liability hold
+  // (usage-missing-at-settlement) on every turn. Same host gating as
+  // prompt_cache_key: NIM's gateway 422s on unknown stream fields.
+  if (cacheKeyTolerant) body["stream_options"] = { include_usage: true };
   if (request.tools.length > 0) {
     body["tools"] = request.tools.map((t) => ({
       type: "function",
@@ -311,6 +323,13 @@ export class ChatCompletionsAdapter extends BaseAdapter {
               } satisfies ProviderError;
             }
             if (result.done) {
+              // Un-ID'd tool-call fragments streamed by non-standard servers
+              // were silently discarded at EOF — the caller never learned
+              // the call existed.
+              for (const [slotKey] of pendingSlotFragments) {
+                yield { kind: "protocol_violation", itemId: slotKey, callId: null, reason: `tool call slot ${slotKey} streamed fragments without a tool call id` };
+              }
+              pendingSlotFragments.clear();
               if (!emittedFinish) {
                 for (const evt of parser.flush()) {
                   if (evt.data === "[DONE]") {
@@ -334,6 +353,10 @@ export class ChatCompletionsAdapter extends BaseAdapter {
             const events = parser.push(result.value);
             for (const evt of events) {
               if (evt.data === "[DONE]") {
+                for (const [slotKey] of pendingSlotFragments) {
+                  yield { kind: "protocol_violation", itemId: slotKey, callId: null, reason: `tool call slot ${slotKey} streamed fragments without a tool call id` };
+                }
+                pendingSlotFragments.clear();
                 if (!emittedFinish) {
                   emittedFinish = true;
                   yield { kind: "finish", reason: pendingFinish ?? "stop" };
@@ -379,7 +402,7 @@ export class ChatCompletionsAdapter extends BaseAdapter {
   }
 }
 
-function emptyIterable(): AsyncIterable<StreamChunk> {
+export function emptyIterable(): AsyncIterable<StreamChunk> {
   return {
     [Symbol.asyncIterator]: () => ({
       next: () => Promise.resolve({ done: true, value: undefined as never }),

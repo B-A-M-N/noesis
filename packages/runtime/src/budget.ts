@@ -58,6 +58,21 @@ export class BudgetLedger {
    * Throws BudgetExhaustedError when the ceiling would be exceeded.
    */
   reserve(kind: "model_call" | "tool_read", estimatedInputTokens: number, estimatedOutputTokens: number, costSubunits: number | null): Reservation {
+    // Token/cost ceilings are checked BEFORE any state mutation — a throw
+    // mid-way previously left modelCalls incremented (leaked on throw).
+    if (this.budget.maxInputTokens != null && this.state.inputTokens + estimatedInputTokens > this.budget.maxInputTokens) {
+      throw new BudgetExhaustedError("input token ceiling reached", this.budget, this.getState());
+    }
+    if (this.budget.maxOutputTokens != null && this.state.outputTokens + estimatedOutputTokens > this.budget.maxOutputTokens) {
+      throw new BudgetExhaustedError("output token ceiling reached", this.budget, this.getState());
+    }
+    if (
+      this.budget.maxCostAmount != null &&
+      costSubunits != null &&
+      this.state.actualCostSubunits + this.state.reservedCostSubunits + costSubunits > this.budget.maxCostAmount
+    ) {
+      throw new BudgetExhaustedError("cost ceiling reached", this.budget, this.getState());
+    }
     if (kind === "model_call") {
       if (this.state.modelCalls >= this.budget.maxModelCalls) {
         throw new BudgetExhaustedError("model call ceiling reached", this.budget, this.getState());
@@ -110,6 +125,12 @@ export class BudgetLedger {
     if (!res) return;
     this.state.inputTokens += actual.inputTokens - res.inputTokens;
     this.state.outputTokens += actual.outputTokens - res.outputTokens;
+    // The reservation's worst-case cost was added to reservedCostSubunits at
+    // reserve() and never released — every completed call was then counted
+    // TWICE (once as estimate, once as actual) against the cost ceiling.
+    if (res.costSubunits != null) {
+      this.state.reservedCostSubunits = Math.max(0, this.state.reservedCostSubunits - res.costSubunits);
+    }
     if (actual.cost != null) {
       this.state.actualCostSubunits += actual.cost.amount;
     }

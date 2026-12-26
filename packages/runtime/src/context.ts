@@ -45,15 +45,11 @@ export function buildContext(input: BuildContextInput): BuiltContext {
   const omitted: ContextBreakdown["omitted"] = [];
   let used = 0;
 
+  // `pinned` is constructed from exactly this predicate, so the inclusion
+  // condition is always true here — the old else branch was dead code.
   for (const item of pinned) {
-    const tokens = estimateTokens(item.text);
-    if (used + tokens <= available || item.pinned || item.kind === "policy" || item.kind === "instruction") {
-      included.push(item);
-      used += tokens;
-    } else {
-      // Even pinned items must fit; surface rather than silently drop.
-      omitted.push({ kind: item.kind, id: item.id, label: item.label, reason: "exceeds context window" });
-    }
+    included.push(item);
+    used += estimateTokens(item.text);
   }
 
   for (const item of rest) {
@@ -164,7 +160,9 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
   const pinned = input.pinnedItems ?? [];
   for (const p of pinned) {
     messages.push({ role: "user", parts: [{ kind: "text", text: `Pinned: ${p.text}` }] });
-    used += estimateTokens(p.text);
+    // The wire prefix was emitted but not budgeted — undercount by 9 tokens
+    // per pin compounds with the missing-`used` subtraction above.
+    used += estimateTokens(`Pinned: ${p.text}`);
   }
 
   const sourceText = input.sourceBlocks.join("\n\n");
@@ -208,19 +206,33 @@ export function assembleRequest(input: RequestAssemblyInput): AssembledRequest {
   });
   if (input.contextTokens != null) {
     const available = input.contextTokens - input.overheadReserve - input.outputReserve;
-    let budget = Math.max(0, available - fixedCost - estimateTokens(input.currentRequest));
+    // `used` (system parts + pins) was NOT subtracted here: with 3,000
+    // tokens of instructions on an 8k window the loop still packed 6.4k of
+    // history, guaranteeing a provider context_overflow 400 while the
+    // Context panel reported zero omissions.
+    let budget = Math.max(0, available - used - fixedCost - estimateTokens(input.currentRequest));
     // Walk newest-first, keep what fits; omit oldest overflow explicitly.
     // Omissions are collected newest-first then reversed so the report —
     // and every consumer (compaction candidates) — sees OLDEST first,
     // matching the excluded-by-user entries pushed in history order.
+    // Once one message fails to fit, EVERYTHING older is omitted too:
+    // without the break, an older smaller message could sneak in before an
+    // omitted newer one, producing non-contiguous history (a wire format
+    // that confuses models and breaks branch ancestry assumptions).
     const kept: typeof history = [];
     const budgetOmitted: typeof omitted = [];
+    let overflow = false;
     for (let i = history.length - 1; i >= 0; i--) {
+      if (overflow) {
+        budgetOmitted.push({ messageId: history[i]!.messageId, reason: "omitted: context budget" });
+        continue;
+      }
       const cost = estimateTokens(history[i]!.content);
       if (cost <= budget) {
         kept.unshift(history[i]!);
         budget -= cost;
       } else {
+        overflow = true;
         budgetOmitted.push({ messageId: history[i]!.messageId, reason: "omitted: context budget" });
       }
     }

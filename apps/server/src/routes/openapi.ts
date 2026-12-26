@@ -26,10 +26,11 @@ function ok(schema?: Record<string, unknown>, description = "Success") {
 /** Path → methods. Kept deliberately shallow: the value is route coverage,
  * not per-field schemas (the zod contracts remain the source of truth). */
 const PATHS: Record<string, Record<string, { summary: string; security?: unknown[]; body?: Record<string, unknown> }>> = {
-  "/api/v1/health": { get: { summary: "Liveness probe" } },
-  "/api/v1/bootstrap": { post: { summary: "Create the owner account (first run)", body: {} } },
-  "/api/v1/login": { post: { summary: "Password login; sets the session cookie", body: {} } },
-  "/api/v1/logout": { post: { summary: "Revoke the current session" } },
+  // Public routes require no auth (routes.ts preHandler exemption).
+  "/api/v1/health": { get: { summary: "Liveness probe", security: [] } },
+  "/api/v1/bootstrap": { post: { summary: "Create the owner account (first run)", body: {}, security: [] } },
+  "/api/v1/login": { post: { summary: "Password login; sets the session cookie", body: {}, security: [] } },
+  "/api/v1/logout": { post: { summary: "Revoke the current session", security: [] } },
   "/api/v1/sessions": { get: { summary: "List the owner's sessions" } },
   "/api/v1/sessions/{id}": { delete: { summary: "Revoke a session" } },
   "/api/v1/tokens": {
@@ -173,11 +174,10 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   "/api/v1/usage/liabilities/{attemptId}/resolve": { post: { summary: "Resolve an in-flight spend hold (audited owner action)", body: {} } },
   "/api/v1/images/revisions/{revisionId}/selections": { post: { summary: "Create a crop/region selection on a revision", body: {} } },
   "/api/v1/images/selections/{id}": {
-    get: { summary: "Selection metadata" },
     patch: { summary: "Update a selection", body: {} },
     delete: { summary: "Delete a selection" },
   },
-  "/api/v1/session": { get: { summary: "Current session state" } },
+  "/api/v1/session": { get: { summary: "Current session state", security: [] } },
   "/api/v1/provider-presets": { get: { summary: "Curated provider connection presets" } },
   "/api/v1/drafts": {
     get: { summary: "List drafts" },
@@ -247,7 +247,10 @@ export function openApiDocument(): Record<string, unknown> {
               summary: def.summary,
               operationId: `${method}_${path.replace(/[^a-zA-Z0-9]+/g, "_")}`,
               security: def.security ?? [bearer, session],
-              ...(def.body ? { requestBody: jsonBody() } : {}),
+              // An empty {} body declaration still advertises a JSON
+              // request body — jsonBody(undefined) returned undefined and
+              // zero endpoints advertised a requestBody.
+              ...(def.body ? { requestBody: jsonBody(Object.keys(def.body).length > 0 ? def.body : { type: "object" }) } : {}),
               responses: {
                 "200": ok(undefined, def.summary),
                 "400": { description: "Validation error", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },

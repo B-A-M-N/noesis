@@ -50,6 +50,10 @@ export class SourceService {
   private sources = new Map<string, SourceRecord>();
   private snapshots = new Map<string, SourceSnapshot>();
   private evidence = new Map<string, EvidenceRecord>();
+  /** source id -> most recently INGESTED version id. `newId()` produces
+   * random hex that does not sort monotonically, so "latest" by
+   * lexicographic version comparison was a coin flip on every refresh. */
+  private latestVersionBySource = new Map<string, string>();
 
   createSource(input: {
     chatId: string | null;
@@ -90,7 +94,13 @@ export class SourceService {
    */
   evictSource(id: string): void {
     this.sources.delete(id);
-    this.snapshots.delete(id);
+    // snapshots is keyed by VERSION id, not source id — the old direct
+    // delete(id) was a guaranteed no-op, so deleted sources' full text
+    // stayed in memory and kept serving to search/assembler.
+    for (const [vid, snap] of Array.from(this.snapshots.entries())) {
+      if (snap.sourceId === id) this.snapshots.delete(vid);
+    }
+    this.latestVersionBySource.delete(id);
     for (const [key, ev] of Array.from(this.evidence.entries())) {
       if (ev.sourceId === id) this.evidence.delete(key);
     }
@@ -204,6 +214,7 @@ export class SourceService {
       truncated,
     };
     this.snapshots.set(versionId, snapshot);
+    this.latestVersionBySource.set(input.sourceId, versionId);
     source.updatedAt = nowIso();
     if (input.revision != null) source.revision = input.revision;
     return snapshot;
@@ -214,12 +225,12 @@ export class SourceService {
   }
 
   latestSnapshot(sourceId: string): SourceSnapshot | undefined {
-    let best: SourceSnapshot | undefined;
-    for (const snap of this.snapshots.values()) {
-      if (snap.sourceId !== sourceId) continue;
-      if (!best || snap.versionId > best.versionId) best = snap;
-    }
-    return best;
+    // Ingestion order (the map), never random-id comparison: version ids
+    // are random hex, so picking the lexicographic max returned the stale
+    // version ~50% of the time and refresh diffs compared a snapshot
+    // against itself.
+    const vid = this.latestVersionBySource.get(sourceId);
+    return vid ? this.snapshots.get(vid) : undefined;
   }
 
   search(sourceId: string, query: string, limit = 50): SearchHit[] {
@@ -349,6 +360,12 @@ export class SourceService {
     for (const s of input.sources) this.sources.set(s.id, s);
     for (const snap of input.snapshots) this.snapshots.set(snap.versionId, snap);
     for (const e of input.evidence) this.evidence.set(e.id, e);
+    // Callers pass snapshots in observation order; the LAST entry per source
+    // is the restored "latest". Without this, latestSnapshot() after restore
+    // returned undefined and refresh diffs lost their baseline.
+    for (const snap of input.snapshots) {
+      this.latestVersionBySource.set(snap.sourceId, snap.versionId);
+    }
   }
 }
 

@@ -202,14 +202,25 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
       if (!commandId || !text || typeof text !== "string") {
         return unprocessable(reply, "Steer requires steerText and the x-noesis-command-id header; the ID deduplicates repeated submissions");
       }
-      const seq = ((ctx.db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM run_commands WHERE run_id = ?").get(id) as { n: number }).n) + 1;
+      const seqRow = ctx.db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM run_commands WHERE run_id = ?").get(id) as { n: number } | undefined;
+      const seq = (seqRow?.n ?? 0) + 1;
+      // run_commands.id is a GLOBAL primary key: a bare client command ID
+      // collided across runs and the second steer was silently swallowed
+      // as a duplicate. Scope the stored key to the run.
+      const scopedId = `${id}:${commandId}`;
       try {
         ctx.db.prepare(
           "INSERT INTO run_commands (id, run_id, seq, action, payload_json, applied, created_at) VALUES (?, ?, ?, 'steer', ?, 0, ?)",
-        ).run(commandId, id, seq, JSON.stringify({ text }), new Date().toISOString());
-      } catch {
-        // Duplicate command ID: idempotent replay, not an error.
-        return { ok: true, action: "steer", message: "Command already accepted; it will be applied exactly once" };
+        ).run(scopedId, id, seq, JSON.stringify({ text }), new Date().toISOString());
+      } catch (err) {
+        // Only a true key collision is an idempotent replay; a disk/FK
+        // error masquerading as "already accepted" dropped the steer
+        // without any record.
+        const msg = err instanceof Error ? err.message : "";
+        if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+          return { ok: true, action: "steer", message: "Command already accepted; it will be applied exactly once" };
+        }
+        throw err;
       }
       return { ok: true, action: "steer", message: "Direction queued; it applies at the next eligible stage" };
     }

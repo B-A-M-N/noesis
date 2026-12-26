@@ -74,7 +74,10 @@ export function persistEvidence(db: Database.Database, evidence: EvidenceRecord)
  */
 export function hydrateSources(db: Database.Database, blobs: BlobStore, sources: SourceService): { sources: number; versions: number; evidence: number } {
   const sourceRows = db.prepare("SELECT * FROM sources").all() as Array<Record<string, unknown>>;
-  const versionRows = db.prepare("SELECT * FROM source_versions").all() as SourceVersionRow[];
+  // Observation order matters: restore() takes the LAST snapshot per source
+  // as the latest version, and observed_at ties (same-millisecond refreshes)
+  // previously made that pick nondeterministic.
+  const versionRows = db.prepare("SELECT * FROM source_versions ORDER BY observed_at ASC, rowid ASC").all() as SourceVersionRow[];
   const evidenceRows = db.prepare("SELECT * FROM excerpts").all() as Array<Record<string, unknown>>;
 
   const records: SourceRecord[] = sourceRows.map((r) => ({
@@ -157,7 +160,7 @@ export function listScopedSources(
        FROM sources s
        JOIN source_versions v ON v.id = (
          SELECT v2.id FROM source_versions v2 WHERE v2.source_id = s.id
-         ORDER BY v2.observed_at DESC LIMIT 1
+         ORDER BY v2.observed_at DESC, v2.rowid DESC LIMIT 1
        )
        WHERE (? IS NULL OR s.chat_id = ? OR s.access_scope = 'owner'
               OR (s.access_scope = 'project' AND s.project_id = (

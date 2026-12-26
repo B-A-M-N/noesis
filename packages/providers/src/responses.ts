@@ -66,6 +66,9 @@ function buildBody(request: DispatchRequest, baseUrl: string): Record<string, un
     body["reasoning"] = { effort: wire.value };
   }
   if (request.temperature != null) body["temperature"] = request.temperature;
+  // Parity with the Chat Completions and Anthropic adapters: topP was the
+  // only sampling control silently dropped.
+  if (request.topP != null) body["top_p"] = request.topP;
   return body;
 }
 

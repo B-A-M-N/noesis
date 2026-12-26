@@ -22,19 +22,36 @@ export class SseParser {
   private pendingCr = false;
 
   push(chunk: Uint8Array): SseEvent[] {
-    this.buffer += this.decoder.decode(chunk, { stream: true });
+    let incoming = this.decoder.decode(chunk, { stream: true });
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      // The previous push ended with a CR that was stripped into
+      // pendingCr. Its meaning depends on the NEXT character: "\n" makes
+      // it a CRLF terminator (one newline — prepend one "\n" and drop the
+      // incoming "\n" so no blank line is fabricated); anything else makes
+      // it a lone-CR line terminator (prepend "\n" so the buffered line
+      // and the incoming text do not CONCATENATE — "data: a\r" +
+      // "data: b" previously became "data: adata: b").
+      if (incoming.startsWith("\n")) incoming = "\n" + incoming.slice(1);
+      else if (incoming.length > 0) incoming = "\n" + incoming;
+      else this.pendingCr = true; // still no next character; stay pending
+    }
+    this.buffer += incoming;
     return this.consume(false);
   }
 
   flush(): SseEvent[] {
-    const out = this.consume(true);
-    // Flush any decoder-held bytes.
+    // Decoder bytes come FIRST: consuming before decode() split an
+    // incomplete trailing UTF-8 sequence into a phantom event.
     const tail = this.decoder.decode();
-    if (tail) {
-      this.buffer = tail;
-      out.push(...this.consume(true));
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      // EOF settles the pending CR as a line terminator.
+      this.buffer += tail.startsWith("\n") ? "\n" + tail.slice(1) : "\n" + tail;
+    } else if (tail) {
+      this.buffer += tail;
     }
-    return out;
+    return this.consume(true);
   }
 
   /**

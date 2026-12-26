@@ -20,7 +20,7 @@ import { acceptTurn } from "../conversations/submit-turn.js";
 import { submitRegenerateTurn } from "../conversations/regenerate.js";
 import { submitContinueTurn } from "../conversations/continue.js";
 import { validateAndOrderImport } from "../conversations/import-chat.js";
-import { conflict, notFound, unprocessable, validate } from "./http.js";
+import { badRequest, conflict, notFound, unprocessable, validate } from "./http.js";
 import { toMessageDTO } from "./message-dto.js";
 
 function digest(obj: unknown): string {
@@ -414,7 +414,9 @@ export function registerConversationRoutes(
   app.get("/api/v1/search", async (request, reply) => {
     const body = validate(SearchRequest, request.query, reply);
     if (!body) return;
-    const ftsQuery = `"${body.q.replace(/"/g, '""')}"`;
+    const query = body.q.trim();
+    if (query === "") return badRequest(reply, "Search query is empty");
+    const ftsQuery = `"${query.replace(/"/g, '""')}"`;
     // Optional filters (contract §search): project, chat, date range, model.
     // Each ANDs into both the FTS and title passes; a filtered title pass
     // only fires when no other discriminator (chatId) excludes it.
@@ -444,11 +446,14 @@ export function registerConversationRoutes(
     // has no matching message must still be findable — the title is a
     // first-class local search target.
     const titleConds: string[] = ["temporary = 0", "title LIKE ? ESCAPE '\\'"];
-    const titleArgs: unknown[] = [`%${body.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`];
+    const titleArgs: unknown[] = [`%${query.replace(/[\\%_]/g, (m) => `\\${m}`)}%`];
     if (body.projectId) { titleConds.push("project_id = ?"); titleArgs.push(body.projectId); }
     if (body.chatId) { titleConds.push("id = ?"); titleArgs.push(body.chatId); }
     if (body.from) { titleConds.push("created_at >= ?"); titleArgs.push(body.from); }
     if (body.to) { titleConds.push("created_at <= ?"); titleArgs.push(body.to); }
+    // modelId filters titles too: a title-only chat whose runs never used
+    // that model is not a model-filtered hit.
+    if (body.modelId) { titleConds.push("EXISTS (SELECT 1 FROM runs r WHERE r.chat_id = chats.id AND r.model_id = ?)"); titleArgs.push(body.modelId); }
     const titleRows = ctx.db
       .prepare(
         `SELECT id, title, created_at, updated_at FROM chats
@@ -470,7 +475,10 @@ export function registerConversationRoutes(
         chat_title: t.title,
       });
     }
-    return { results };
+    // One limit across the combined result: rows and titleRows were each
+    // LIMIT'd separately, so the merged list could return 2x the requested
+    // number of results.
+    return { results: results.slice(0, body.limit) };
   });
 
   app.post("/api/v1/chats/:id/branches", async (request, reply) => {
@@ -485,15 +493,29 @@ export function registerConversationRoutes(
     const sourceBranch = repo.conversations.getBranch(source.branch_id);
     if (!sourceBranch) return notFound(reply, "Source branch not found");
 
-    const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
-    if (existing) {
-      if (existing.request_digest === digest(body)) return reply.code(201).send(JSON.parse(existing.response_json));
-      return conflict(reply, "Idempotency key reused with a different payload");
-    }
+    // Idempotency lookup runs INSIDE the transaction: two concurrent
+    // retries both passed a check outside it and the loser died on
+    // UNIQUE(user_id, key) as HTTP 500 instead of replaying the winner's
+    // 201. saveIdempotency in the same tx also makes the response atomic
+    // with the branch creation.
+    const digestBody = digest(body);
+    const replayExisting = (): unknown => {
+      const existing = repo.owner.findByIdempotency(userId, body.idempotencyKey);
+      if (existing) {
+        if (existing.request_digest === digestBody) return reply.code(201).send(JSON.parse(existing.response_json));
+        return conflict(reply, "Idempotency key reused with a different payload");
+      }
+      return null;
+    };
 
     if (body.mode === "fork") {
       const path = repo.conversations.ancestorPath(sourceBranch.id, body.fromMessageId);
       const forkTx = ctx.db.transaction(() => {
+        const existingInTx = repo.owner.findByIdempotency(userId, body.idempotencyKey);
+        if (existingInTx) {
+          if (existingInTx.request_digest === digestBody) return { replay: JSON.parse(existingInTx.response_json) as unknown, response: null };
+          throw new Error("conflict: Idempotency key reused with a different payload");
+        }
         const newChat = repo.conversations.createChat(body.title ?? `${chat.title} (fork)`, null);
         const newBranch = repo.conversations.listBranches(newChat.id)[0]!;
         const idMap = new Map<string, string>();
@@ -516,17 +538,26 @@ export function registerConversationRoutes(
         if (newHead) repo.conversations.setBranchHead(newBranch.id, newHead);
         repo.conversations.updateChat(newChat.id, { activeBranchId: newBranch.id });
         const response = { chatId: newChat.id, branchId: newBranch.id, headMessageId: newHead, forked: true };
-        repo.owner.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-        return response;
+        repo.owner.saveIdempotency(userId, body.idempotencyKey, digestBody, response);
+        return { replay: null, response };
       });
-      return reply.code(201).send(forkTx());
+      const outcome = forkTx();
+      if (outcome.replay !== null) return reply.code(201).send(outcome.replay);
+      return reply.code(201).send(outcome.response);
     }
 
-    const branch = repo.conversations.createBranch(id, sourceBranch.id, body.fromMessageId);
-    repo.conversations.updateChat(id, { activeBranchId: branch.id });
-    const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
-    repo.owner.saveIdempotency(userId, body.idempotencyKey, digest(body), response);
-    return reply.code(201).send(response);
+    const branchTx = ctx.db.transaction(() => {
+      const replayed = replayExisting();
+      if (replayed !== null) return { replayed };
+      const branch = repo.conversations.createBranch(id, sourceBranch.id, body.fromMessageId);
+      repo.conversations.updateChat(id, { activeBranchId: branch.id });
+      const response = { chatId: id, branchId: branch.id, headMessageId: body.fromMessageId, forked: false };
+      repo.owner.saveIdempotency(userId, body.idempotencyKey, digestBody, response);
+      return { response };
+    });
+    const outcome = branchTx();
+    if (outcome.replayed !== undefined) return outcome.replayed;
+    return reply.code(201).send(outcome.response);
   });
 
   app.post("/api/v1/chats/:id/regenerate", async (request, reply) => {
