@@ -118,6 +118,7 @@ export interface ConversationViewProps {
   onContinue: (assistantId: string) => Promise<void>;
   onSaveAsDocument: (assistantMessageId: string, content: string) => Promise<void>;
   onEditResend: (userMessageId: string, newText: string) => Promise<boolean>;
+  onDeleteMessage?: (userMessageId: string) => void;
   /** Bounded-history backfill (§G): true while older ancestors exist. */
   historyTruncated: boolean;
   onLoadOlder: () => Promise<void>;
@@ -231,6 +232,7 @@ export function ConversationView({
   onContinue,
   onSaveAsDocument,
   onEditResend,
+  onDeleteMessage,
   historyTruncated,
   onLoadOlder,
   loadingOlder,
@@ -838,6 +840,7 @@ export function ConversationView({
                       onContinue={onContinue}
                       onSaveAsDocument={onSaveAsDocument}
                       onEditResend={onEditResend}
+                      onDeleteMessage={onDeleteMessage}
                     />
                   ));
                 })()

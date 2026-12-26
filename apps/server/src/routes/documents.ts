@@ -249,6 +249,25 @@ export function registerDocumentRoutes(
   });
 
   /** Restore a previous revision as a new immutable revision atomically. */
+  app.delete("/api/v1/documents/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    // dependencies has NO FK cascade (plain table): remove rows referencing
+    // this document's versions explicitly, inside one transaction with the
+    // delete. document_versions rows cascade via FK.
+    const versionIds = (ctx.db.prepare("SELECT id FROM document_versions WHERE document_id = ?").all(id) as Array<{ id: string }>).map((v) => v.id);
+    const tx = ctx.db.transaction(() => {
+      for (const vid of versionIds) {
+        ctx.db.prepare("DELETE FROM dependencies WHERE (from_id = ? AND from_kind = 'document_version') OR (to_id = ? AND to_kind = 'document_version')").run(vid, vid);
+      }
+      const res = ctx.db.prepare("DELETE FROM documents WHERE id = ?").run(id);
+      if (res.changes === 0) return false;
+      return true;
+    });
+    const ok = tx();
+    if (!ok) return notFound(reply, "Document not found");
+    return { ok: true };
+  });
+
   app.post("/api/v1/documents/:id/restore", async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = validate(RestoreDocumentRequest, request.body, reply);

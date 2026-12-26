@@ -257,6 +257,21 @@ export function registerConversationRoutes(
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
+  app.delete("/api/v1/chats/:id/messages/:messageId", async (request, reply) => {
+    const { id, messageId } = request.params as { id: string; messageId: string };
+    const body = validate(z.object({ branchId: z.string().min(1) }), request.body ?? {}, reply);
+    if (!body) return;
+    const chat = repo.conversations.getChat(id);
+    if (!chat) return notFound(reply, "Chat not found");
+    const branch = repo.conversations.getBranch(body.branchId);
+    if (!branch || branch.chat_id !== id) return notFound(reply, "Branch not found in this chat");
+    // Deleting the head pair would orphan nothing but the context anchor;
+    // allowed, with head fixup in the repo method.
+    const result = repo.conversations.deleteMessagePair(ctx.db, body.branchId, messageId);
+    if (result.deleted === 0) return notFound(reply, "Message not found on this branch");
+    return { ok: true, deleted: result.deleted };
+  });
+
   const ChatPatchSchema = z.object({
     title: z.string().min(1).max(200).optional(),
     archived: z.boolean().optional(),
@@ -302,6 +317,21 @@ export function registerConversationRoutes(
     const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
     const branches = repo.conversations.listBranches(id);
+    // Markdown transcript export (?format=md): readable archive of the
+    // active branch. JSON remains the default (lossless re-import).
+    if ((request.query as { format?: string }).format === "md") {
+      const activeBranchId = chat.active_branch_id ?? branches[0]?.id;
+      const path = repo.conversations.ancestorPath(activeBranchId!);
+      const safeTitle = chat.title.replace(/[^\w\- ]+/g, "").trim() || "chat";
+      const lines: string[] = [`# ${chat.title}`, ""];
+      for (const m of path) {
+        const label = m.role === "assistant" ? "Assistant" : m.role === "user" ? "You" : m.role;
+        lines.push(`## ${label}`, "", m.content, "");
+      }
+      reply.header("content-type", "text/markdown; charset=utf-8");
+      reply.header("content-disposition", `attachment; filename="noesis-chat-${safeTitle}.md"`);
+      return lines.join("\n");
+    }
     const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map((m) => toMessageDTO(m, ctx.db));
     const payload = {
       schemaVersion: 1,
@@ -378,23 +408,46 @@ export function registerConversationRoutes(
     const body = validate(SearchRequest, request.query, reply);
     if (!body) return;
     const ftsQuery = `"${body.q.replace(/"/g, '""')}"`;
+    // Optional filters (contract §search): project, chat, date range, model.
+    // Each ANDs into both the FTS and title passes; a filtered title pass
+    // only fires when no other discriminator (chatId) excludes it.
+    const conds: string[] = ["c.temporary = 0"];
+    const condArgs: unknown[] = [];
+    if (body.projectId) { conds.push("c.project_id = ?"); condArgs.push(body.projectId); }
+    if (body.chatId) { conds.push("m.chat_id = ?"); condArgs.push(body.chatId); }
+    if (body.from) { conds.push("m.created_at >= ?"); condArgs.push(body.from); }
+    if (body.to) { conds.push("m.created_at <= ?"); condArgs.push(body.to); }
+    if (body.modelId) {
+      conds.push(
+        `EXISTS (SELECT 1 FROM messages sm JOIN runs r ON r.assistant_message_id = sm.id
+         WHERE sm.id = m.id AND r.model_id = ?)`,
+      );
+      condArgs.push(body.modelId);
+    }
+    const whereClause = conds.join(" AND ");
     const rows = ctx.db.prepare(
       `SELECT m.id, m.chat_id, m.branch_id, m.role, m.content, m.created_at, c.title AS chat_title
        FROM message_fts f JOIN messages m ON m.id = f.message_id JOIN chats c ON c.id = m.chat_id
-       WHERE message_fts MATCH ? AND c.temporary = 0 ORDER BY rank LIMIT ?`,
-    ).all(ftsQuery, body.limit) as Array<Record<string, unknown>>;
+       WHERE message_fts MATCH ? AND ${whereClause} ORDER BY rank LIMIT ?`,
+    ).all(ftsQuery, ...condArgs, body.limit) as Array<Record<string, unknown>>;
     // Message hits carry their own IDs so the client can request the
     // neighborhood around the exact hit (audit older) instead of just the
     // chat's latest page.
     // Title-only search (audit flow): a chat whose title matches but which
     // has no matching message must still be findable — the title is a
     // first-class local search target.
+    const titleConds: string[] = ["temporary = 0", "title LIKE ? ESCAPE '\\'"];
+    const titleArgs: unknown[] = [`%${body.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`];
+    if (body.projectId) { titleConds.push("project_id = ?"); titleArgs.push(body.projectId); }
+    if (body.chatId) { titleConds.push("id = ?"); titleArgs.push(body.chatId); }
+    if (body.from) { titleConds.push("created_at >= ?"); titleArgs.push(body.from); }
+    if (body.to) { titleConds.push("created_at <= ?"); titleArgs.push(body.to); }
     const titleRows = ctx.db
       .prepare(
         `SELECT id, title, created_at, updated_at FROM chats
-         WHERE temporary = 0 AND title LIKE ? ESCAPE '\\' LIMIT ?`,
+         WHERE ${titleConds.join(" AND ")} LIMIT ?`,
       )
-      .all(`%${body.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`, body.limit) as Array<Record<string, unknown>>;
+      .all(...titleArgs, body.limit) as Array<Record<string, unknown>>;
     const seenChats = new Set(rows.map((r) => r.chat_id as string));
     const results = rows.map(redactSecrets);
     for (const t of titleRows) {

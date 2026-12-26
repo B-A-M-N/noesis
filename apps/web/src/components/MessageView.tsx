@@ -22,6 +22,8 @@ export interface MessageViewProps {
   onContinue: (assistantMessageId: string) => void;
   onSaveAsDocument?: (assistantMessageId: string, content: string) => void;
   onEditResend?: (userMessageId: string, newText: string) => Promise<boolean> | boolean | void;
+  /** Delete this user turn + its assistant reply (confirm handled by caller). */
+  onDeleteMessage?: (userMessageId: string) => void;
   compareModels?: CompareModelOption[];
   onCompare?: (
     userMessageId: string,
@@ -42,6 +44,7 @@ export function MessageView({
   onContinue,
   onSaveAsDocument,
   onEditResend,
+  onDeleteMessage,
   compareModels,
   onCompare,
 }: MessageViewProps) {
@@ -244,6 +247,16 @@ export function MessageView({
             title="Compare two models"
           >
             ⇄
+          </button>
+        )}
+        {message.role === "user" && onDeleteMessage && (
+          <button
+            className="icon-btn"
+            aria-label="Delete this exchange"
+            onClick={() => onDeleteMessage(message.id)}
+            title="Delete this exchange (prompt + reply)"
+          >
+            🗑
           </button>
         )}
         {message.role === "assistant" && !isStreaming && (

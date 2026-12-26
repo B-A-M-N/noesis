@@ -44,6 +44,9 @@ function pkceChallenge(verifier: string): string {
 const McpUpdateServerSchema = z.object({
   approvedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
   disabled: z.boolean().optional(),
+  /** Bearer token rotation (audit P2): replace the stored credential.
+   * Empty string clears it. */
+  bearerToken: z.string().max(4096).optional(),
   // §5 mention alias edit; uniqueness enforced by the route + DB index.
   mentionAlias: z
     .string()
@@ -409,16 +412,24 @@ export function registerMcpRoutes(
     }
     const nextDisabled = body.disabled !== undefined ? body.disabled : Boolean(cfg.disabled);
     const now = new Date().toISOString();
+    // Bearer rotation: encrypt the new token through the same vault path as
+    // registration; clearing writes NULL.
+    let nextSecretRef: string | null | undefined;
+    if (body.bearerToken !== undefined) {
+      nextSecretRef = body.bearerToken === "" ? null : ctx.vault.encrypt(body.bearerToken);
+    }
     try {
       const tx = ctx.db.transaction(() => {
+        // secret_ref: body.bearerToken undefined = untouched; "" = clear
+        // (NULL); a value = replace. COALESCE would break the clear case.
         if (aliasUpdate) {
           ctx.db
-            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, mention_alias = ? WHERE id = ?`)
-            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextAliasValue, id);
+            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, mention_alias = ?, secret_ref = ? WHERE id = ?`)
+            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextAliasValue, nextSecretRef === undefined ? undefined : nextSecretRef, id);
         } else {
           ctx.db
-            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ? WHERE id = ?`)
-            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, id);
+            .prepare(`UPDATE mcpservers SET approved_tools_json = ?, disabled = ?, updated_at = ?, secret_ref = ? WHERE id = ?`)
+            .run(JSON.stringify(nextApproved), nextDisabled ? 1 : 0, now, nextSecretRef === undefined ? undefined : nextSecretRef, id);
         }
         if (aliasUpdate) {
           const stored = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(id) as { mention_alias: string | null };
@@ -439,6 +450,9 @@ export function registerMcpRoutes(
       ...cfg,
       approvedToolNames: nextApproved,
       disabled: nextDisabled,
+      // Rotation reaches the live transport: the in-memory registry carries
+      // the NEW credential (or none after a clear), never the stale one.
+      bearerToken: body.bearerToken !== undefined ? (body.bearerToken === "" ? undefined : body.bearerToken) : cfg.bearerToken,
     });
     if (nextDisabled) {
       await mcp.disconnect(id).catch(() => {});

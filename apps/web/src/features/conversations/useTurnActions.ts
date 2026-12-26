@@ -316,6 +316,22 @@ export function useTurnActions(deps: TurnActionsDeps) {
   const handleEditResend = useCallback(
     async (userMessageId: string, newText: string): Promise<boolean> => {
       if (!activeChatId || !selectedModelRow) return false;
+      // Inherit the original turn's scope: the edited message keeps its
+      // attachments, image selections, source scope, work scope and
+      // subagent policy unless the user changes something — editing text
+      // must never silently drop files (audit P2). Effort/detail inherit
+      // too (omitted = inherit the saved preference chain).
+      const priorSettings = (messages.find((m) => m.id === userMessageId) as
+        | { settings?: Record<string, unknown> | null }
+        | undefined)?.settings ?? {};
+      const attRefs = priorSettings["attachments"] as Array<{ attachmentId?: string }> | undefined;
+      const priorAttachmentIds: string[] = (attRefs ?? []).map((a) => a.attachmentId ?? "").filter(Boolean);
+      const priorImageSelections =
+        (priorSettings["imageSelections"] as Array<{ selectionId: string; revisionId: string; delivery: "crop" | "crop_and_overview" | "full" }>) ?? [];
+      const priorSourceScopeIds = (priorSettings["sourceScopeIds"] as string[]) ?? [];
+      const ws = priorSettings["workScope"];
+      const priorWorkScope: "chat" | "investigate" | "review" | "write" =
+        ws === "investigate" || ws === "review" || ws === "write" ? ws : "chat";
       // §2.3: capture the view's token; scope the edit to the chat it started in.
       const actionToken = nav.capture();
       const targetChatId = activeChatId;
@@ -331,10 +347,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
           editMessageId: userMessageId,
           modelRefId: selectedModelRow.id,
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          workScope: "chat",
-          attachmentIds: [],
-          imageSelections: [],
-          sourceScopeIds: [],
+          workScope: priorWorkScope,
+          attachmentIds: priorAttachmentIds,
+          imageSelections: priorImageSelections,
+          sourceScopeIds: priorSourceScopeIds,
           subagents: { enabled: false },
           mcpSelection: { mode: "default" },
         });
@@ -353,7 +369,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
         return false;
       }
     },
-    [selectedModelRow, nav, loadChat, getActiveRunId, subscribeToRun, patchState],
+    [selectedModelRow, messages, nav, loadChat, getActiveRunId, subscribeToRun, patchState],
   );
 
   const handleCompare = useCallback(

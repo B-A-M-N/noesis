@@ -33,6 +33,7 @@ interface SidebarProps {
   onArchive: (chatId: string, archived: boolean) => Promise<void>;
   onMoveChatToProject?: (chatId: string, projectId: string | null) => Promise<void>;
   onExportChat: (chatId: string) => Promise<void>;
+  onExportChatMarkdown?: (chatId: string) => Promise<void>;
   onImportChat?: (payload: Record<string, unknown>) => Promise<void>;
   onDelete: (chatId: string) => void;
   onOpenSettings: () => void;
@@ -90,6 +91,7 @@ export function Sidebar({
   onArchive,
   onMoveChatToProject,
   onExportChat,
+  onExportChatMarkdown,
   onImportChat,
   onDelete,
   onOpenSettings,
@@ -142,6 +144,12 @@ export function Sidebar({
     };
   }, [showArchived, chats, projects]);
 
+  // Optional search filters (audit P2 §search): project and date range.
+  // Model filter is available through searchFiltered but has no quick input
+  // here — the model picker is chat-scoped, project/date answer the common
+  // "where did I discuss X" cases.
+  const [searchFrom, setSearchFrom] = useState("");
+  const [searchTo, setSearchTo] = useState("");
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q) {
@@ -151,7 +159,11 @@ export function Sidebar({
     const seq = ++searchSeq.current;
     const t = window.setTimeout(() => {
       void api
-        .search(q)
+        .searchFiltered(q, {
+          projectId: activeProjectId ?? undefined,
+          from: searchFrom || undefined,
+          to: searchTo || undefined,
+        })
         .then((res) => {
           if (searchSeq.current === seq) setSearchResults(res.results);
         })
@@ -160,7 +172,7 @@ export function Sidebar({
         });
     }, 200);
     return () => window.clearTimeout(t);
-  }, [searchQuery]);
+  }, [searchQuery, activeProjectId, searchFrom, searchTo]);
 
   const visibleChats = useMemo(
     () => (activeProjectId ? chats.filter((c) => c.projectId === activeProjectId) : chats.filter((c) => !c.archived)),
@@ -248,6 +260,27 @@ export function Sidebar({
           aria-label="Search conversations"
           style={{ width: "100%", marginBottom: 10, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)" }}
         />
+
+        {searchQuery.trim() !== "" && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+            <input
+              type="date"
+              value={searchFrom}
+              onChange={(e) => setSearchFrom(e.target.value)}
+              aria-label="Search from date"
+              title="From date (optional)"
+              style={{ flex: 1, fontSize: 11, padding: "3px 5px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)" }}
+            />
+            <input
+              type="date"
+              value={searchTo}
+              onChange={(e) => setSearchTo(e.target.value)}
+              aria-label="Search to date"
+              title="To date (optional)"
+              style={{ flex: 1, fontSize: 11, padding: "3px 5px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)" }}
+            />
+          </div>
+        )}
 
         {searchResults !== null ? (
           <div>
@@ -483,6 +516,18 @@ export function Sidebar({
                         >
                           Export JSON
                         </button>
+                        {onExportChatMarkdown && (
+                          <button
+                            className="btn ghost"
+                            style={{ width: "100%", justifyContent: "flex-start" }}
+                            onClick={() => {
+                              void onExportChatMarkdown(chat.id);
+                              setMenuChatId(null);
+                            }}
+                          >
+                            Export Markdown
+                          </button>
+                        )}
                         {onMoveChatToProject && projects.length > 0 && (
                           <label style={{ display: "block", padding: "4px 6px", fontSize: 11, color: "var(--text-muted)" }}>
                             Project

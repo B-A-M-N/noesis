@@ -43,6 +43,67 @@ export interface PdfExtractionResult {
   issues: string[];
 }
 
+/** Like runTool but collects stdout as raw bytes (rasterized page images
+ * are binary; UTF-8 decoding would corrupt them). */
+function runToolBinary(cmd: string, args: string[], input: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: Buffer; err: string }> {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let err = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGKILL");
+        reject(new Error(`${cmd} timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+    const onAbort = () => {
+      if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(new Error(`${cmd} aborted`)); }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", (d: Buffer) => { chunks.push(d); });
+    child.stderr.on("data", (d: Buffer) => { err += d.toString("utf8"); });
+    child.on("error", (e) => {
+      if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(e); }
+    });
+    child.on("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve({ code: code ?? -1, out: Buffer.concat(chunks), err });
+      }
+    });
+    child.stdin.on("error", () => { /* EPIPE when the tool exits early */ });
+    child.stdin.end(input);
+  });
+}
+
+/** OCR a single PDF page via tesseract, if the host provides it. Rasterizes
+ * with pdftoppm (poppler, already a dependency) at 150 dpi and feeds the PNG
+ * to `tesseract stdin stdout`. Returns null when either tool is missing or
+ * OCR fails — callers keep the page `empty` rather than inventing text. */
+async function ocrPdfPage(buf: Buffer, page: number, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const png = await runToolBinary("pdftoppm", ["-f", String(page), "-l", String(page), "-r", "150", "-png"], buf, PDF_TIMEOUT_MS, signal);
+    if (png.code !== 0 || png.out.length === 0) return null;
+    const ocr = await runTool("tesseract", ["stdin", "stdout"], png.out, PDF_TIMEOUT_MS * 2, signal);
+    if (ocr.code !== 0) return null;
+    const text = ocr.out.trim();
+    return text.length > 0 ? text : null;
+  } catch {
+    // ENOENT (tesseract/pdftoppm not installed) or timeout: no OCR.
+    return null;
+  }
+}
+
 function runTool(cmd: string, args: string[], input: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve, reject) => {
     let child;
@@ -160,7 +221,22 @@ export async function extractPdfPages(
       text = text.slice(0, MAX_PDF_PAGE_CHARS);
     }
     extractedChars += text.length;
-    pages.push({ page: p, status: text.trim().length === 0 ? "empty" : "ok", text, locator: `${sourceTitle}#page=${p}` });
+    if (text.trim().length === 0) {
+      // Scanned page (no embedded text): try OCR through tesseract when the
+      // host provides it. Best-effort — an absent binary or an OCR failure
+      // leaves the page honestly `empty`, never fabricated text.
+      const ocr = await ocrPdfPage(buf, p, opts.signal);
+      if (ocr != null) {
+        const clipped = ocr.length > MAX_PDF_PAGE_CHARS ? ocr.slice(0, MAX_PDF_PAGE_CHARS) : ocr;
+        extractedChars += clipped.length;
+        pages.push({ page: p, status: "ok", text: clipped, locator: `${sourceTitle}#page=${p}` });
+        if (ocr.length > MAX_PDF_PAGE_CHARS) issues.push(`page ${p} OCR output truncated at ${MAX_PDF_PAGE_CHARS} chars`);
+        continue;
+      }
+      pages.push({ page: p, status: "empty", text: "", locator: `${sourceTitle}#page=${p}` });
+      continue;
+    }
+    pages.push({ page: p, status: "ok", text, locator: `${sourceTitle}#page=${p}` });
   }
   if (truncatedByLimit) issues.push("extraction was bounded by configured limits; later pages are marked error, not silently dropped");
   const okPages = pages.filter((p) => p.status === "ok");

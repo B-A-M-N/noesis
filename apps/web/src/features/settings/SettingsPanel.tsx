@@ -7,6 +7,7 @@ import { MCP } from "./MCP.js";
 import { Usage } from "./Usage.js";
 import { ModelRouting } from "./ModelRouting.js";
 import { Automations } from "./Automations.js";
+import { Sources } from "./Sources.js";
 
 interface SettingsPanelProps {
   /** Navigate to a chat (e.g. "Open chat" from an automation occurrence). */
@@ -20,7 +21,7 @@ interface SettingsPanelProps {
   autoOpenMcpDialog?: boolean;
 }
 
-type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "routing" | "automations" | "usage";
+type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "sources" | "routing" | "automations" | "usage";
 
 /**
  * Dialog shell composing the five independent settings tabs.
@@ -68,7 +69,7 @@ export function SettingsPanel({
         </div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
-          {(["general", "connections", "subagents", "memory", "mcp", "routing", "automations", "usage"] as Tab[]).map((t) => (
+          {(["general", "connections", "subagents", "memory", "mcp", "sources", "routing", "automations", "usage"] as Tab[]).map((t) => (
             <button
               key={t}
               className={`btn ${tab === t ? "primary" : "ghost"}`}
@@ -84,7 +85,9 @@ export function SettingsPanel({
                       ? "Memory & Presets"
                       : t === "mcp"
                         ? "MCP"
-                        : t === "routing"
+                        : t === "sources"
+                          ? "Sources"
+                          : t === "routing"
                           ? "Routing"
                           : t === "automations"
                             ? "Automations"
@@ -109,6 +112,9 @@ export function SettingsPanel({
         </div>
         <div hidden={tab !== "mcp"}>
           <MCP onError={handleError} autoOpenDialog={autoOpenMcpDialog} />
+        </div>
+        <div hidden={tab !== "sources"}>
+          <Sources onError={handleError} />
         </div>
         <div hidden={tab !== "routing"}>
           <ModelRouting onError={handleError} onSettingsChanged={onSettingsChanged} />

@@ -63,19 +63,12 @@ export function Memory({ onError }: MemoryTabProps) {
         </button>
       </div>
       {memories.map((m) => (
-        <div key={String(m["id"])} className="panel-list-row" style={{ marginBottom: 6 }}>
-          <span style={{ fontSize: 13 }}>{String(m["content"])}</span>
-          <button
-            className="icon-btn"
-            aria-label="Delete memory"
-            onClick={async () => {
-              await api.deleteMemory(String(m["id"]));
-              await loadMemories();
-            }}
-          >
-            ✕
-          </button>
-        </div>
+        <MemoryRow
+          key={String(m["id"])}
+          id={String(m["id"])}
+          content={String(m["content"])}
+          onReload={loadMemories}
+        />
       ))}
 
       <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "16px 0" }} />
@@ -126,6 +119,65 @@ export function Memory({ onError }: MemoryTabProps) {
           </button>
         </div>
       ))}
+    </div>
+  );
+}
+
+/** One memory row with inline edit. PATCH /memories/:id existed server-side;
+ * the UI was delete-only. */
+function MemoryRow({ id, content, onReload }: { id: string; content: string; onReload: () => Promise<void> }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(content);
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    if (!text.trim()) return;
+    setBusy(true);
+    try {
+      await api.updateMemory(id, text.trim());
+      setEditing(false);
+      await onReload();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="panel-list-row" style={{ marginBottom: 6, display: "grid", gap: 6 }}>
+        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={2} maxLength={5000} aria-label={`Edit memory ${id}`} style={{ width: "100%" }} />
+        <div style={{ display: "flex", gap: 6 }}>
+          <button type="button" className="primary" style={{ fontSize: 12 }} onClick={() => void save()} disabled={busy || text.trim() === ""}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+          <button type="button" style={{ fontSize: 12 }} onClick={() => { setEditing(false); setText(content); }}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="panel-list-row" style={{ marginBottom: 6 }}>
+      <span style={{ fontSize: 13, flex: 1 }}>{content}</span>
+      <button
+        className="icon-btn"
+        aria-label={`Edit memory: ${content.slice(0, 40)}`}
+        title="Edit memory"
+        onClick={() => { setText(content); setEditing(true); }}
+      >
+        ✎
+      </button>
+      <button
+        className="icon-btn"
+        aria-label="Delete memory"
+        onClick={async () => {
+          await api.deleteMemory(id);
+          await onReload();
+        }}
+      >
+        ✕
+      </button>
     </div>
   );
 }

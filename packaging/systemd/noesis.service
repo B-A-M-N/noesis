@@ -1,0 +1,34 @@
+[Unit]
+Description=Noesis — local-first AI workbench
+Documentation=https://github.com/bamn/Noesis
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=noesis
+Group=noesis
+# Data, vault key and DB live under /var/lib/noesis (created by install.sh).
+WorkingDirectory=/var/lib/noesis
+Environment=NOESIS_DATA_DIR=/var/lib/noesis/data
+Environment=NODE_ENV=production
+Environment=NOESIS_HOST=127.0.0.1
+Environment=NOESIS_PORT=8787
+ExecStart=/usr/bin/env node --enable-source-maps /opt/noesis/apps/server/dist/main.js
+Restart=on-failure
+RestartSec=5
+# Hardening: Noesis needs no privileged operations at runtime.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/noesis
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+
+[Install]
+WantedBy=multi-user.target

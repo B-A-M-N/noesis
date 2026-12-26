@@ -1,5 +1,9 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { randomBytes } from "node:crypto";
+import { hashPatToken } from "../auth/api-tokens.js";
 import { BootstrapRequest, LoginRequest } from "@noesis/contracts";
+import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
@@ -140,6 +144,56 @@ export function registerAuthRoutes(
       .prepare("SELECT id, created_at, last_used_at, expires_at, user_agent, revoked_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC")
       .all(userId) as Array<Record<string, unknown>>;
     return { sessions: rows.map(redactSecrets) };
+  });
+
+  // Personal access tokens (audit P2): create/list/revoke for headless
+  // access. The plaintext secret is returned ONCE at creation — only its
+  // SHA-256 persists.
+  app.post("/api/v1/tokens", async (request, reply) => {
+    const body = validate(z.object({ name: z.string().min(1).max(200), expiresAt: z.string().nullable().optional() }), request.body ?? {}, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const secret = `npat_${randomBytes(24).toString("base64url")}`;
+    const id = newId("tok");
+    ctx.db
+      .prepare(
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        userId,
+        body.name,
+        hashPatToken(secret),
+        secret.slice(0, 12),
+        new Date().toISOString(),
+        body.expiresAt ?? null,
+      );
+    return reply.code(201).send({ token: { id, name: body.name, createdAt: new Date().toISOString(), expiresAt: body.expiresAt ?? null }, secret });
+  });
+
+  app.get("/api/v1/tokens", async (request) => {
+    const userId = currentUser(request);
+    const rows = ctx.db
+      .prepare("SELECT id, name, prefix, created_at, last_used_at, expires_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC")
+      .all(userId) as Array<Record<string, unknown>>;
+    return {
+      tokens: rows.map((r) => ({
+        id: r["id"],
+        name: r["name"],
+        prefix: r["prefix"],
+        createdAt: r["created_at"],
+        lastUsedAt: r["last_used_at"],
+        expiresAt: r["expires_at"],
+      })),
+    };
+  });
+
+  app.delete("/api/v1/tokens/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    const res = ctx.db.prepare("DELETE FROM api_tokens WHERE id = ? AND user_id = ?").run(id, userId);
+    if (res.changes === 0) return notFound(reply, "Token not found");
+    return { ok: true };
   });
 
   app.delete("/api/v1/sessions/:id", async (request, reply) => {

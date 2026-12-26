@@ -92,6 +92,43 @@ export class ConversationStore {
     return expired.length;
   }
 
+  /** Delete a single message pair (user turn + its direct assistant reply)
+   * from a branch: removes the rows, their FTS entries, claims, and
+   * detaches runs. Runs are historical accounting — they keep existing but
+   * lose their message anchor (assistant_message_id). Deletion rewrites
+   * branch parentage: children of the deleted pair re-parent to the pair's
+   * parent, so the branch never dangles. */
+  deleteMessagePair(db: Database.Database, branchId: string, userMessageId: string): { deleted: number } {
+    const userMsg = this.getMessage(userMessageId);
+    if (!userMsg || userMsg.branch_id !== branchId) return { deleted: 0 };
+    const assistant = this.db
+      .prepare("SELECT id FROM messages WHERE parent_message_id = ? AND branch_id = ? AND role = 'assistant' LIMIT 1")
+      .get(userMessageId, branchId) as { id: string } | undefined;
+    const ids = [userMessageId, ...(assistant ? [assistant.id] : [])];
+    const placeholders = ids.map(() => "?").join(",");
+    const parentId = userMsg.parent_message_id;
+    const tx = db.transaction(() => {
+      // Children of the PAIR re-parent to the pair's parent.
+      db.prepare(`UPDATE messages SET parent_message_id = ? WHERE parent_message_id IN (${placeholders})`).run(parentId, ...ids);
+      db.prepare(`DELETE FROM message_fts WHERE message_id IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM message_claims WHERE message_id IN (${placeholders})`).run(...ids);
+      db.prepare(`UPDATE runs SET assistant_message_id = NULL WHERE assistant_message_id IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM messages WHERE id IN (${placeholders})`).run(...ids);
+      // Branch head fixup: if the head was deleted, walk to the new tip.
+      const head = this.db
+        .prepare(
+          `SELECT id FROM messages WHERE branch_id = ? AND id NOT IN (${placeholders})
+           ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(branchId, ...ids) as { id: string } | undefined;
+      if (head && ids.includes(String(this.getBranch(branchId)?.head_message_id))) {
+        this.db.prepare("UPDATE branches SET head_message_id = ? WHERE id = ?").run(head.id, branchId);
+      }
+    });
+    tx();
+    return { deleted: ids.length };
+  }
+
   updateChat(id: string, patch: { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null; activeBranchId?: string | null }): void {
     const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"];

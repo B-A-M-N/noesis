@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { resolvePatToken } from "./auth/api-tokens.js";
 import { Repository } from "./db/repository.js";
 import { resolveSession, getSessionToken } from "./auth/sessions.js";
 import type { ServerContext } from "./context.js";
@@ -17,6 +18,7 @@ import { registerDocumentRoutes } from "./routes/documents.js";
 import { registerDecisionRoutes } from "./routes/decisions.js";
 import { registerProjectAndMemoryRoutes } from "./routes/projects.js";
 import { registerImageRoutes } from "./routes/images.js";
+import { registerOpenApiRoute } from "./routes/openapi.js";
 export { toMessageDTO, type RawMessageRow } from "./routes/message-dto.js";
 
 function currentUser(request: FastifyRequest): string {
@@ -29,7 +31,13 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   // Shared authentication & CSRF guard across all protected API routes.
   app.addHook("preHandler", async (request, reply) => {
     const url = request.url.split("?")[0] ?? "";
-    if (url === "/api/v1/health" || url === "/api/v1/bootstrap" || url === "/api/v1/login" || url === "/api/v1/logout") return;
+    if (
+      url === "/api/v1/health" ||
+      url === "/api/v1/bootstrap" ||
+      url === "/api/v1/login" ||
+      url === "/api/v1/logout" ||
+      url === "/api/v1/openapi.json"
+    ) return;
     const method = request.method.toUpperCase();
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
       const origin = request.headers["origin"];
@@ -45,12 +53,27 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
         }
       }
     }
+    // Bearer PAT (personal access token): headless scripts and external
+    // orchestrators authenticate with `Authorization: Bearer npat_…`
+    // instead of a browser session cookie. Tokens are stored hashed; the
+    // prefix identifies them without a DB hit.
+    const authHeader = request.headers["authorization"];
+    if (typeof authHeader === "string" && authHeader.startsWith("Bearer npat_")) {
+      const userId = resolvePatToken(ctx.db, authHeader.slice("Bearer ".length));
+      if (!userId) return unauthorized(reply, "Invalid or expired API token");
+      (request as FastifyRequest & { user: { id: string } }).user = { id: userId };
+      return;
+    }
     const token = getSessionToken(request);
     if (!token) return unauthorized(reply);
     const session = resolveSession(ctx.db, token);
     if (!session) return unauthorized(reply, "Session expired or revoked");
     (request as FastifyRequest & { user: { id: string } }).user = { id: session.userId };
   });
+
+  // Machine-readable API description — exempt from auth so integrators can
+  // discover the surface (it contains no secrets).
+  registerOpenApiRoute(app);
 
   registerAuthRoutes(app, ctx, repo, currentUser);
   registerConversationRoutes(app, ctx, repo, currentUser);

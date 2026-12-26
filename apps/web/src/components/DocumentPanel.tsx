@@ -35,6 +35,7 @@ export function DocumentPanel({
   const [activeDoc, setActiveDoc] = useState<Record<string, unknown> | null>(null);
   const [revisions, setRevisions] = useState<DocRevision[]>([]);
   const [viewingRev, setViewingRev] = useState<number>(1);
+  const [diffVsCurrent, setDiffVsCurrent] = useState(false);
   const [sections, setSections] = useState<DocSection[]>([]);
   const [changeSummary, setChangeSummary] = useState("");
   const [dirty, setDirty] = useState(false);
@@ -269,9 +270,18 @@ export function DocumentPanel({
                 </select>
               </label>
               {viewingRev !== currentRev && (
-                <button className="btn ghost" onClick={() => void restoreRevision(viewingRev)}>
-                  Restore r{viewingRev}
-                </button>
+                <>
+                  <button className="btn ghost" onClick={() => void restoreRevision(viewingRev)}>
+                    Restore r{viewingRev}
+                  </button>
+                  <button
+                    className="btn ghost"
+                    onClick={() => setDiffVsCurrent((v) => !v)}
+                    aria-pressed={diffVsCurrent}
+                  >
+                    {diffVsCurrent ? "Hide diff" : "Diff vs current"}
+                  </button>
+                </>
               )}
               <button className="btn ghost" onClick={() => void downloadExport("markdown")}>
                 Export MD
@@ -279,19 +289,106 @@ export function DocumentPanel({
               <button className="btn ghost" onClick={() => void downloadExport("json")}>
                 Export JSON
               </button>
+              {activeDoc && (
+                <button
+                  className="btn ghost"
+                  aria-label={`Delete document ${String(activeDoc["title"])}`}
+                  onClick={() => {
+                    if (!window.confirm(`Delete document "${String(activeDoc["title"])}"? Revisions are removed with it.`)) return;
+                    void (async () => {
+                      try {
+                        await api.deleteDocument(String(activeDoc["id"]));
+                        setActiveDoc(null);
+                        setSections([]);
+                        setStatusMsg("Document deleted.");
+                        await loadList();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    })();
+                  }}
+                >
+                  Delete
+                </button>
+              )}
             </div>
+
+            {diffVsCurrent && viewingRev !== currentRev && (
+              <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 8, marginBottom: 10, fontSize: 12, fontFamily: "monospace", whiteSpace: "pre-wrap" }}>
+                {(() => {
+                  const current = revisions.find((r) => r.revision === currentRev);
+                  const older = revisions.find((r) => r.revision === viewingRev);
+                  if (!current || !older) return <span>No revision snapshots available for diff.</span>;
+                  const render = (secs: DocSection[]) => secs.map((s) => `## ${s.title}\n${s.text}`).join("\n\n");
+                  const a = render(JSON.parse(older.sections_json || "[]") as DocSection[]).split("\n");
+                  const b = render(JSON.parse(current.sections_json || "[]") as DocSection[]).split("\n");
+                  const setB = new Set(b);
+                  const setA = new Set(a);
+                  const out: Array<{ kind: "add" | "del" | "same"; line: string }> = [];
+                  for (const line of a) {
+                    if (setB.has(line)) out.push({ kind: "same", line });
+                    else out.push({ kind: "del", line });
+                  }
+                  for (const line of b) if (!setA.has(line)) out.push({ kind: "add", line });
+                  return out.slice(0, 400).map((row, i) => (
+                    <div key={i} style={{ color: row.kind === "add" ? "var(--success, green)" : row.kind === "del" ? "var(--error, red)" : "var(--text-muted)" }}>
+                      {row.kind === "add" ? "+ " : row.kind === "del" ? "− " : "  "}{row.line}
+                    </div>
+                  ));
+                })()}
+              </div>
+            )}
 
             {sections.map((sec, idx) => (
               <div key={idx} className="field">
-                <input
-                  aria-label={`Section ${idx + 1} title`}
-                  value={sec.title}
-                  onChange={(e) => {
-                    const next = sections.map((s, i) => (i === idx ? { ...s, title: e.target.value } : s));
-                    setSections(next);
-                    setDirty(true);
-                  }}
-                />
+                <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                  <input
+                    aria-label={`Section ${idx + 1} title`}
+                    value={sec.title}
+                    onChange={(e) => {
+                      const next = sections.map((s, i) => (i === idx ? { ...s, title: e.target.value } : s));
+                      setSections(next);
+                      setDirty(true);
+                    }}
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Move section ${idx + 1} up`}
+                    title="Move up"
+                    disabled={idx === 0}
+                    onClick={() => {
+                      const next = [...sections];
+                      [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+                      setSections(next);
+                      setDirty(true);
+                    }}
+                  >↑</button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Move section ${idx + 1} down`}
+                    title="Move down"
+                    disabled={idx === sections.length - 1}
+                    onClick={() => {
+                      const next = [...sections];
+                      [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+                      setSections(next);
+                      setDirty(true);
+                    }}
+                  >↓</button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Delete section ${idx + 1}`}
+                    title="Delete section"
+                    onClick={() => {
+                      setSections(sections.filter((_, i) => i !== idx));
+                      setDirty(true);
+                    }}
+                  >🗑</button>
+                </div>
                 <textarea
                   aria-label={`Section ${idx + 1} text`}
                   rows={6}
@@ -305,6 +402,17 @@ export function DocumentPanel({
                 />
               </div>
             ))}
+            <button
+              type="button"
+              style={{ fontSize: 12 }}
+              onClick={() => {
+                setSections([...sections, { title: "New section", text: "" }]);
+                setDirty(true);
+              }}
+              aria-label="Add section"
+            >
+              + Add section
+            </button>
 
             <div className="field">
               <input

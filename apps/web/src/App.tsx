@@ -769,6 +769,18 @@ export default function App() {
           a.remove();
           URL.revokeObjectURL(url);
         }}
+        onExportChatMarkdown={async (chatId) => {
+          const md = await api.exportChatMarkdown(chatId);
+          const blob = new Blob([md as unknown as string], { type: "text/markdown" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `noesis-chat-${chatId}.md`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }}
         onImportChat={async (payload) => {
           // §2.4: do not take a fresh token after import resolves — reuse the
           // one captured at act time so a later selection keeps the view.
@@ -910,6 +922,18 @@ export default function App() {
         onContinue={actions.handleContinue}
         onSaveAsDocument={actions.handleSaveAsDocument}
         onEditResend={actions.handleEditResend}
+        onDeleteMessage={(userMessageId) => {
+          if (!state.activeChatId || !state.activeBranchId) return;
+          if (!window.confirm("Delete this exchange (prompt + reply)? Runs and accounting history are kept.")) return;
+          void (async () => {
+            try {
+              await api.deleteMessage(state.activeChatId!, userMessageId, state.activeBranchId!);
+              await loadChat(state.activeChatId!, state.activeBranchId ?? undefined, false);
+            } catch (err) {
+              setState((s) => ({ ...s, error: toConversationError(err, "delete_message") }));
+            }
+          })();
+        }}
         historyTruncated={state.historyTruncated}
         loadingOlder={loadingOlderRef.current}
         onLoadOlder={() => loadOlder()}

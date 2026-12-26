@@ -1273,6 +1273,25 @@ export const MIGRATIONS: Migration[] = [
       db.exec(`CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_schedule ON scheduled_job_runs(schedule_id, scheduled_for)`);
     },
   },
+  {
+    version: 31,
+    up: (db) => {
+      // Personal access tokens (P2 audit): headless CLI/webhook access.
+      // Only the SHA-256 of the secret is stored; the plaintext is shown
+      // exactly once at creation.
+      db.exec(`CREATE TABLE IF NOT EXISTS api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        prefix TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        expires_at TEXT
+      )`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`);
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

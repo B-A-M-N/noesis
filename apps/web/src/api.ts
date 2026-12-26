@@ -76,7 +76,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw err;
   }
   if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) return (await res.json()) as T;
+  // Markdown/text exports (e.g. GET /chats/:id/export?format=md) come back
+  // as plain text — parsing them as JSON would throw or corrupt the body.
+  return (await res.text()) as unknown as T;
 }
 
 export class ApiError extends Error {
@@ -276,7 +280,22 @@ export const api = {
     return { chat: normalizeChat(res.chat) };
   },
   deleteChat: (id: string) => request<{ ok: boolean }>(`/chats/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteMessage: (chatId: string, messageId: string, branchId: string) =>
+    request<{ ok: boolean; deleted: number }>(`/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ branchId }),
+    }),
+  refreshSource: (id: string, body?: { text?: string }) =>
+    request<{ changed: boolean; changedFiles: Array<{ path: string; changed: boolean }> }>(`/sources/${encodeURIComponent(id)}/refresh`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  deleteSource: (id: string) => request<{ ok: boolean }>(`/sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteDocument: (id: string) =>
+    request<{ ok: boolean }>(`/documents/${encodeURIComponent(id)}`, { method: "DELETE" }),
   exportChat: (id: string) => request<Record<string, unknown>>(`/chats/${encodeURIComponent(id)}/export`),
+  exportChatMarkdown: (id: string) =>
+    request<string>(`/chats/${encodeURIComponent(id)}/export?format=md`, { headers: { accept: "text/markdown" } }),
   importChat: async (payload: Record<string, unknown>): Promise<{ chat: Chat }> => {
     const res = await request<{ chat: unknown }>("/chats/import", { method: "POST", body: JSON.stringify(payload) });
     return { chat: normalizeChat(res.chat) };
@@ -288,6 +307,14 @@ export const api = {
     ),
 
   search: (q: string) => request<SearchResponse>(`/search?q=${encodeURIComponent(q)}`),
+  searchFiltered: (
+    q: string,
+    filters: { projectId?: string; chatId?: string; from?: string; to?: string; modelId?: string },
+  ) => {
+    const params = new URLSearchParams({ q });
+    for (const [k, v] of Object.entries(filters)) if (v) params.set(k, v);
+    return request<SearchResponse>(`/search?${params.toString()}`);
+  },
 
   // P0 §2 (typed send): the composer path serializes through this typed
   // shape — never an untyped record. mcpSelection and the explicit one-turn
@@ -462,12 +489,28 @@ export const api = {
   discoverMcp: (id: string) => request<{ discovery: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}/discover`, { method: "POST" }),
   listInstalledMcp: () => request<{ discovered: Array<{ source: string; configPath: string; name: string; transport: "stdio" | "http"; command?: string; argsCount: number; url?: string; envKeys: string[] }> }>("/mcp/discover-installed"),
   importInstalledMcp: (names: string[]) => request<{ results: Array<{ name: string; ok: boolean; serverId?: string; tools?: number; error?: string }> }>("/mcp/import-installed", { method: "POST", body: JSON.stringify({ names }) }),
-  updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean; mentionAlias?: string | null }) =>
+  updateMcpServer: (id: string, patch: { approvedToolNames?: string[]; disabled?: boolean; mentionAlias?: string | null; bearerToken?: string }) =>
     request<{ server: Record<string, unknown> }>(`/mcp/servers/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
   deleteMcpServer: (id: string) => request<{ ok: boolean }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** Start PKCE OAuth: requires the server's OAuth endpoint config. Returns
+   * the provider's authorization URL to open in a new tab. */
+  startMcpOAuth: (id: string, body: { authorizationEndpoint: string; tokenEndpoint: string; clientId: string; redirectUri: string; scope?: string }) =>
+    request<{ authorizationUrl: string; state: string; expiresAt: number }>(`/mcp/servers/${encodeURIComponent(id)}/oauth/start`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** Exchange the pasted authorization code (the redirect lands where the
+   * operator pointed it; Noesis pastes the code back). */
+  completeMcpOAuth: (id: string, body: { code: string; state: string; redirectUri: string }) =>
+    request<{ ok: boolean }>(`/mcp/servers/${encodeURIComponent(id)}/oauth/callback`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  clearMcpOAuth: (id: string) =>
+    request<{ ok: boolean }>(`/mcp/servers/${encodeURIComponent(id)}/oauth`, { method: "DELETE" }),
 
   getSettings: () => request<{ settings: Record<string, unknown> | null }>("/settings"),
   updateSettings: (patch: Record<string, unknown>) => request<{ ok: boolean }>("/settings", { method: "PUT", body: JSON.stringify(patch) }),
@@ -574,6 +617,10 @@ export const api = {
   reverseDecision: (id: string, body: { reason: string; authorizingTurnId: string }) =>
     request<{ decision: Record<string, unknown> }>(`/decisions/${encodeURIComponent(id)}/reverse`, { method: "POST", body: JSON.stringify(body) }),
   listSessions: () => request<{ sessions: Array<Record<string, unknown>> }>("/sessions"),
+  listTokens: () => request<{ tokens: Array<Record<string, unknown>> }>("/tokens"),
+  createToken: (body: { name: string; expiresAt?: string | null }) =>
+    request<{ token: Record<string, unknown>; secret: string }>("/tokens", { method: "POST", body: JSON.stringify(body) }),
+  revokeToken: (id: string) => request<{ ok: boolean }>(`/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
   revokeSession: (id: string) =>
     request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getAutomation: (id: string) =>
