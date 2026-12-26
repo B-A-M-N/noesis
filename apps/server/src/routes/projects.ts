@@ -13,7 +13,7 @@ function currentUser(request: FastifyRequest): string {
 
 const UpdateProjectRequest = z.object({
   name: z.string().min(1).max(200).optional(),
-  instructions: z.string().max(50_000).optional(),
+  instructions: z.string().max(50_000).nullable().optional(),
   icon: z.string().max(32).nullable().optional(),
   color: z.string().max(32).nullable().optional(),
   defaultModelRefId: z.string().max(128).nullable().optional(),
@@ -103,7 +103,7 @@ export function registerProjectAndMemoryRoutes(
     const fields: string[] = ["updated_at = ?"];
     const values: unknown[] = [new Date().toISOString()];
     if (body.name !== undefined) { fields.push("name = ?"); values.push(body.name); }
-    if (body.instructions !== undefined) { fields.push("instructions = ?"); values.push(body.instructions); }
+    if (body.instructions !== undefined) { fields.push("instructions = ?"); values.push(body.instructions ?? ""); }
     if (body.icon !== undefined) { fields.push("icon = ?"); values.push(body.icon); }
     if (body.color !== undefined) { fields.push("color = ?"); values.push(body.color); }
     if (body.defaultModelRefId !== undefined) {

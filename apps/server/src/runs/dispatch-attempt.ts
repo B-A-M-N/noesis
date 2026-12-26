@@ -75,6 +75,11 @@ interface RunBudget {
   maxWallClockMs: number;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  /** Automations only: per-schedule monetary cap in integer subunits.
+   * Enforced on the same reservation path as owner caps — a cap the UI
+   * displays but the engine never checks is a placebo. */
+  maxCostAmount?: number | null;
+  maxCostCurrency?: string | null;
 }
 
 interface RunConsumed {
@@ -459,6 +464,53 @@ export function reserveModelAttempt(
               message: `Owner ${label} spend cap reached (worst-case projection ${projection.amount} + ${settledCost.n} settled + ${heldMoney.n} reserved exceeds remaining ${Math.max(0, remaining)} of ${cap} ${currency} since ${start.toISOString()})`,
             };
           }
+        }
+      }
+
+      // Per-schedule cost cap (automations): enforced here so the limit the
+      // UI stores is a real engine boundary, not a displayed number. Same
+      // discipline as owner caps: settled rows + unresolved holds in the
+      // cap's currency, worst-case projection counted at admission, and
+      // refuse rather than guess when currency or pricing is unknown.
+      const scheduleCap = budget.maxCostAmount;
+      const scheduleCurrency = budget.maxCostCurrency;
+      if (scheduleCap != null) {
+        if (!projection || !modelPricing) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: "Schedule cost cap is active and the destination model pricing is missing or incomplete; the cost of this dispatch cannot be bounded. Configure pricing or raise the schedule cap.",
+          };
+        }
+        if (scheduleCurrency == null) {
+          return { ok: false, reason: "spend_cap_exceeded", message: "Schedule cost cap has no currency; refusing to aggregate unlike values." };
+        }
+        if (projection.currency !== scheduleCurrency) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: `Destination model prices in ${projection.currency} but the schedule cost cap is in ${scheduleCurrency}; unlike currencies cannot be compared`,
+          };
+        }
+        const scheduleSettled = db
+          .prepare(
+            `SELECT COALESCE(SUM(cost_amount), 0) AS n FROM usage_ledger
+             WHERE run_id = ? AND cost_currency = ? AND state IS NOT 'hold'`,
+          )
+          .get(rootRunId, scheduleCurrency) as { n: number };
+        const scheduleHeld = db
+          .prepare(
+            `SELECT COALESCE(SUM(reserved_cost_amount), 0) AS n FROM usage_ledger
+             WHERE state IN ('hold','uncertain') AND user_id = ? AND reserved_cost_currency = ?`,
+          )
+          .get(ownerRow.id, scheduleCurrency) as { n: number };
+        const remainingSchedule = scheduleCap - scheduleSettled.n - scheduleHeld.n;
+        if (projection.amount > remainingSchedule) {
+          return {
+            ok: false,
+            reason: "spend_cap_exceeded",
+            message: `Schedule cost cap reached (projection ${projection.amount} + ${scheduleSettled.n} settled + ${scheduleHeld.n} reserved exceeds remaining ${Math.max(0, remainingSchedule)} of ${scheduleCap} ${scheduleCurrency})`,
+          };
         }
       }
     }

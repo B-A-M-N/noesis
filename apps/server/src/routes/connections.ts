@@ -64,6 +64,12 @@ export function registerConnectionRoutes(
     if (!body) return;
     const conn = repo.catalog.getConnection(id) as Record<string, unknown> | null;
     if (!conn) return notFound(reply, "Connection not found");
+    // Owner scoping (P2-1): a connection owned by another operator is as
+    // invisible as a missing one — never admit its existence via PATCH.
+    const patchOwner = conn["owner_user_id"] as string | null | undefined;
+    if (patchOwner != null && patchOwner !== currentUser(request)) {
+      return notFound(reply, "Connection not found");
+    }
     const now = new Date().toISOString();
     const fields: string[] = ["updated_at = ?"];
     const values: unknown[] = [now];
@@ -132,6 +138,12 @@ export function registerConnectionRoutes(
     if (body.connectionId) {
       const conn = repo.catalog.getConnection(body.connectionId) as Record<string, unknown> | null;
       if (!conn) return notFound(reply, "Connection not found");
+      // Owner scoping (P2-1): testing someone else's connection would leak
+      // its (valid/invalid) credential status to a foreign operator.
+      const testOwner = conn["owner_user_id"] as string | null | undefined;
+      if (testOwner != null && testOwner !== currentUser(request)) {
+        return notFound(reply, "Connection not found");
+      }
       baseUrl = conn["base_url"] as string;
       kind = conn["kind"] as ConnectionKind;
       if (conn["secret_ref"]) apiKey = ctx.vault.decrypt(conn["secret_ref"] as string);
@@ -230,7 +242,15 @@ export function registerConnectionRoutes(
     }
   });
 
-  app.get("/api/v1/models", async () => ({
-    models: (ctx.db.prepare("SELECT * FROM models ORDER BY connection_id, model_id").all() as Array<Record<string, unknown>>).map(redactSecrets),
+  app.get("/api/v1/models", async (request) => ({
+    // Owner scoping (P2-1): only models on connections this operator can
+    // see. A NULL owner_user_id is a shared/system connection — visible.
+    models: (ctx.db
+      .prepare(
+        `SELECT m.* FROM models m JOIN connections c ON c.id = m.connection_id
+         WHERE c.owner_user_id IS NULL OR c.owner_user_id = ?
+         ORDER BY m.connection_id, m.model_id`,
+      )
+      .all(currentUser(request)) as Array<Record<string, unknown>>).map(redactSecrets),
   }));
 }

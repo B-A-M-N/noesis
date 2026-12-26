@@ -7,8 +7,8 @@ import { useEffect, useRef } from "react";
 export interface HeaderOverflowProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
-  sidePanel: null | "context" | "documents";
-  onToggleSidePanel: (panel: "context" | "documents") => void;
+  sidePanel: null | "context" | "documents" | "decisions";
+  onToggleSidePanel: (panel: "context" | "documents" | "decisions") => void;
   open: boolean;
   onClose: () => void;
 }
@@ -44,6 +44,9 @@ export function HeaderOverflow({ sidebarOpen, onToggleSidebar, sidePanel, onTogg
       </button>
       <button role="menuitem" onClick={() => { onToggleSidePanel("documents"); onClose(); }}>
         {sidePanel === "documents" ? "Close Docs" : "Open Docs"}
+      </button>
+      <button role="menuitem" onClick={() => { onToggleSidePanel("decisions"); onClose(); }}>
+        {sidePanel === "decisions" ? "Close Decisions" : "Open Decisions"}
       </button>
     </div>
   );

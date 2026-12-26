@@ -567,6 +567,19 @@ export const api = {
     request<{ ok: boolean }>(`/automations/${encodeURIComponent(id)}`, { method: "DELETE" }),
   automationHistory: (id: string) =>
     request<{ runs: Array<Record<string, unknown>> }>(`/automations/${encodeURIComponent(id)}/history`),
+  listDecisions: (branchId?: string) =>
+    request<{ decisions: Array<Record<string, unknown>> }>(`/decisions${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
+  createDecision: (body: Record<string, unknown>) =>
+    request<{ decision: Record<string, unknown> }>("/decisions", { method: "POST", body: JSON.stringify(body) }),
+  reverseDecision: (id: string, body: { reason: string; authorizingTurnId: string }) =>
+    request<{ decision: Record<string, unknown> }>(`/decisions/${encodeURIComponent(id)}/reverse`, { method: "POST", body: JSON.stringify(body) }),
+  listSessions: () => request<{ sessions: Array<Record<string, unknown>> }>("/sessions"),
+  revokeSession: (id: string) =>
+    request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getAutomation: (id: string) =>
+    request<{ schedule: Record<string, unknown> }>(`/automations/${encodeURIComponent(id)}`),
+  runAutomationNow: (id: string) =>
+    request<{ ok: boolean; scheduledFor: string }>(`/automations/${encodeURIComponent(id)}/run`, { method: "POST" }),
   compactPreview: (chatId: string, body?: { contextTokens?: number; branchId?: string }) =>
     request<{ compactionNeeded: boolean; candidateMessageIds: string[]; estimatedTokens: number }>(`/chats/${encodeURIComponent(chatId)}/compact`, {
       method: "POST",

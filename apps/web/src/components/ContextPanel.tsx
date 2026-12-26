@@ -14,6 +14,9 @@ interface ContextPanelProps {
   effort?: string;
   detail?: string | null;
   workScope?: string;
+  /** Incremented by parents when context-affecting state changes elsewhere
+   * (e.g. a compaction summary applied) — reloads immediately. */
+  refreshSignal?: number;
   onClose: () => void;
   onRefreshChat: () => void;
 }
@@ -49,6 +52,7 @@ export function ContextPanel({
   effort,
   detail,
   workScope,
+  refreshSignal,
   onClose,
   onRefreshChat,
 }: ContextPanelProps) {
@@ -94,6 +98,15 @@ export function ContextPanel({
       if (seq === loadSeq.current) setLoading(false);
     }
   }, [chatId, branchId, draftText, draftAttachmentIds, imageSelections, pickedSourceIds, modelRefId, effort, detail, workScope]);
+
+  // A compaction apply (or other parent-side context change) invalidates
+  // the preview immediately — no 300 ms wait.
+  useEffect(() => {
+    if (refreshSignal == null || refreshSignal === 0) return;
+    clearTimeout(debounceTimer.current);
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
 
   // P1-1: keystroke debounce — the composer's draft fires load() on EVERY
   // character (each an unthrottled POST /context/preview). 300ms trailing

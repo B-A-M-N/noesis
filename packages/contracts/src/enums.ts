@@ -123,6 +123,10 @@ export const Budget = z.object({
   maxWallClockMs: z.number().int().positive(),
   maxInputTokens: z.number().int().positive().optional(),
   maxOutputTokens: z.number().int().positive().optional(),
+  /** Automations: per-schedule monetary cap (subunits) + currency, enforced
+   * at dispatch reservation time. Absent for ordinary turns. */
+  maxCostAmount: z.number().int().nonnegative().nullable().optional(),
+  maxCostCurrency: z.string().min(1).nullable().optional(),
 });
 export type Budget = z.infer<typeof Budget>;
 

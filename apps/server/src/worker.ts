@@ -169,6 +169,11 @@ export class RunWorker {
         maxModelCalls: job.max_model_calls ?? 10,
         maxToolReads: 20,
         maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
+        // The schedule's monetary cap is enforced at dispatch reservation
+        // time (dispatch-attempt.ts); stored-and-displayed-but-never-checked
+        // was a placebo.
+        maxCostAmount: job.max_cost_amount ?? null,
+        maxCostCurrency: job.max_cost_currency ?? null,
       },
     });
     markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);

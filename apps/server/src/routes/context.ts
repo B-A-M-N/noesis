@@ -253,6 +253,14 @@ export function registerContextRoutes(
       .prepare("SELECT id FROM messages WHERE id = ? AND branch_id = ?")
       .get(coversThrough, branchId) as { id: string } | undefined;
     if (!message) return notFound(reply, "Covers-through message not found on this branch");
+    // A summary covering the ENTIRE branch head is never applicable:
+    // findApplicableSummary refuses to substitute a summary for messages
+    // still on the wire, so accepting it here would silently store a
+    // dead row while the caller believes the history was compacted.
+    const branchHead = repo.conversations.getBranch(branchId)?.head_message_id;
+    if (branchHead === coversThrough) {
+      return unprocessable(reply, "Summary cannot cover the branch head; keep at least one raw message on the wire");
+    }
     const row = applyCompactionSummary(ctx.db, {
       chatId: id,
       branchId,

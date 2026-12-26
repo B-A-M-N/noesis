@@ -9,6 +9,8 @@ import { ModelRouting } from "./ModelRouting.js";
 import { Automations } from "./Automations.js";
 
 interface SettingsPanelProps {
+  /** Navigate to a chat (e.g. "Open chat" from an automation occurrence). */
+  onOpenChat?: (chatId: string, branchId?: string) => void;
   onClose: () => void;
   onModelsChanged?: () => void;
   onSettingsChanged?: () => void;
@@ -26,7 +28,8 @@ type Tab = "general" | "connections" | "subagents" | "memory" | "mcp" | "routing
  * behind `hidden` guarantees switching tabs or mutating an unrelated resource
  * never resets unsaved edits in another tab.
  */
-export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, initialTab, autoOpenMcpDialog }: SettingsPanelProps) {
+export function SettingsPanel({
+  onOpenChat, onClose, onModelsChanged, onSettingsChanged, initialTab, autoOpenMcpDialog }: SettingsPanelProps) {
   const [tab, setTab] = useState<Tab>(initialTab ?? "connections");
   const [error, setError] = useState<string | null>(null);
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
@@ -111,7 +114,7 @@ export function SettingsPanel({ onClose, onModelsChanged, onSettingsChanged, ini
           <ModelRouting onError={handleError} onSettingsChanged={onSettingsChanged} />
         </div>
         <div hidden={tab !== "automations"}>
-          <Automations onError={handleError} />
+          <Automations onError={handleError} onOpenChat={onOpenChat} />
         </div>
         <div hidden={tab !== "usage"}>
           <Usage />

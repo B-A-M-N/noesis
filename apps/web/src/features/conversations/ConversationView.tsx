@@ -11,6 +11,7 @@ import { MessageView } from "../../components/MessageView.js";
 import { RidgeIllustration } from "../../components/RidgeIllustration.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
 import { DocumentPanel } from "../../components/DocumentPanel.js";
+import { DecisionsPanel } from "../../components/DecisionsPanel.js";
 import { LayoutMenu } from "../../workspace/LayoutMenu.js";
 import { CompactionDialog } from "./CompactionDialog.js";
 import { WorkspaceDivider } from "../../workspace/WorkspaceDivider.js";
@@ -40,7 +41,7 @@ export interface ConversationViewProps {
   error: ConversationError | null;
   /** Explanation for a real reasoning fallback on the accepted turn (scoped; cleared on navigation). */
   fallbackNotice: { runId: string; explanation: string } | null;
-  sidePanel: null | "context" | "documents";
+  sidePanel: null | "context" | "documents" | "decisions";
   activeDocId: string | null;
   theme: "system" | "light" | "dark";
   hasConnection: boolean;
@@ -84,7 +85,7 @@ export interface ConversationViewProps {
   onToggleSidebar: () => void;
   onSelectModel: (opaqueId: string) => void;
   onDismissFallbackNotice: () => void;
-  onToggleSidePanel: (panel: "context" | "documents") => void;
+  onToggleSidePanel: (panel: "context" | "documents" | "decisions") => void;
   onCloseSidePanel: () => void;
   onCycleTheme: () => void;
   onLoadChat: (chatId: string, branchId?: string) => Promise<void>;
@@ -102,6 +103,9 @@ export interface ConversationViewProps {
   /** H: composer-owned new-chat adoption flag (see Composer). */
   adoptNextBranchRef?: MutableRefObject<boolean>;
   onStop: () => void;
+  onPauseRun?: () => void;
+  onResumeRun?: () => void;
+  onSteerRun?: (text: string) => void;
   onCancelChild: (childRunId: string) => void;
   onCompare: (
     userMessageId: string,
@@ -216,6 +220,9 @@ export function ConversationView({
   onSubmit,
   adoptNextBranchRef,
   onStop,
+  onPauseRun,
+  onResumeRun,
+  onSteerRun,
   onCancelChild,
   onCompare,
   onBranch,
@@ -467,6 +474,14 @@ export function ConversationView({
         >
           Docs
         </button>
+        <button
+          className={`btn ghost ${sidePanel === "decisions" ? "active" : ""}`}
+          style={{ fontSize: 12, padding: "4px 8px" }}
+          onClick={() => onToggleSidePanel("decisions")}
+          aria-label="Toggle decisions panel"
+        >
+          Decisions
+        </button>
         {/* Compaction: preview + apply an operator-authored history summary.
             Only meaningful with an active chat — hidden on the empty-state
             screen where there is no history to compact. */}
@@ -610,6 +625,7 @@ export function ConversationView({
           <ContextPanel
             chatId={activeChatId}
             branchId={activeBranchId}
+            refreshSignal={contextRefreshSignal}
             messages={messages}
             modelRefId={selectedModelRow?.id ?? null}
             pickedSourceIds={pickedSourceIds}
@@ -628,6 +644,10 @@ export function ConversationView({
               if (activeChatId) void onRefreshChat(activeChatId, activeBranchId ?? undefined);
             }}
           />
+        )}
+
+        {sidePanel === "decisions" && (
+          <DecisionsPanel branchId={activeBranchId} onClose={onCloseSidePanel} />
         )}
 
         {sidePanel === "documents" && (
@@ -840,6 +860,22 @@ export function ConversationView({
             )}
           </main>
 
+          {runState === "paused" && onResumeRun && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", padding: "4px 0" }} role="status">
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Run paused at a safe stage boundary — its checkpoint is durable.</span>
+              <button type="button" className="primary" style={{ fontSize: 12 }} onClick={onResumeRun}>Resume</button>
+            </div>
+          )}
+          {runState === "running" && liveDraft.workScope !== "chat" && (onPauseRun || onSteerRun) && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", padding: "4px 0" }}>
+              {onPauseRun && (
+                <button type="button" style={{ fontSize: 12 }} onClick={onPauseRun} aria-label="Pause run">
+                  Pause
+                </button>
+              )}
+              {onSteerRun && <SteerBox onSteer={onSteerRun} />}
+            </div>
+          )}
           <div className="composer-bar">
             <div className="composer-inner">
               <Composer
@@ -875,5 +911,39 @@ export function ConversationView({
         </div>
       </div>
     </div>
+  );
+}
+
+/** Inline steering input for an active investigation/write run. Enter or
+ * the Steer button queues the command; the executor applies it once at the
+ * next eligible stage boundary. */
+function SteerBox({ onSteer }: { onSteer: (text: string) => void }) {
+  const [text, setText] = useState("");
+  return (
+    <>
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder="Steer the run…"
+        aria-label="Steer the run"
+        maxLength={4000}
+        style={{ flex: 1, fontSize: 12, padding: "4px 6px" }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && text.trim()) {
+            onSteer(text);
+            setText("");
+          }
+        }}
+      />
+      <button
+        type="button"
+        style={{ fontSize: 12 }}
+        onClick={() => { if (text.trim()) { onSteer(text); setText(""); } }}
+        disabled={text.trim() === ""}
+        aria-label="Send steering"
+      >
+        Steer
+      </button>
+    </>
   );
 }

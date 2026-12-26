@@ -209,6 +209,18 @@ export function listRunHistory(store: AutomationsStore, scheduleId: string, limi
     .all(scheduleId, limit) as ScheduledJobRunRow[];
 }
 
+/** History rows enriched with the produced run's chat id, so the UI can
+ * link straight to the conversation an occurrence created. */
+export function listRunHistoryWithChats(store: AutomationsStore, scheduleId: string, limit = 50): Array<ScheduledJobRunRow & { chat_id: string | null }> {
+  return store.db
+    .prepare(
+      `SELECT sjr.*, r.chat_id AS chat_id FROM scheduled_job_runs sjr
+       LEFT JOIN runs r ON r.id = sjr.run_id
+       WHERE sjr.schedule_id = ? ORDER BY sjr.scheduled_for DESC LIMIT ?`,
+    )
+    .all(scheduleId, limit) as Array<ScheduledJobRunRow & { chat_id: string | null }>;
+}
+
 /**
  * The scheduler tick: find due jobs, claim occurrences atomically, mark
  * misses, and return the claims for the caller to enqueue as runs. One tick

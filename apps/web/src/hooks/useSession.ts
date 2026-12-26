@@ -19,6 +19,9 @@ export function useSession() {
   const [ownerDefaultDetail, setOwnerDefaultDetail] = useState<string>("");
   const [ownerSendOnEnter, setOwnerSendOnEnter] = useState<boolean>(false);
 
+  /** Server theme value from the last settings load, hydrated into the DOM
+   * by useTheme's consumer. Exposed so the theme follows the account. */
+  const [ownerTheme, setOwnerTheme] = useState<string | null>(null);
   const loadOwnerSettings = useCallback(async () => {
     try {
       const res = await api.getSettings();
@@ -39,6 +42,8 @@ export function useSession() {
       // Boolean in the public contract (§6): the DB stores an integer, the
       // settings route normalizes before responding.
       setOwnerSendOnEnter(res.settings?.["sendOnEnter"] === true);
+      const rawTheme = res.settings?.["theme"];
+      setOwnerTheme(typeof rawTheme === "string" && ["system", "light", "dark"].includes(rawTheme) ? rawTheme : null);
     } catch {
       // ignore if unauthenticated or malformed
     }
@@ -102,6 +107,7 @@ export function useSession() {
     ownerDefaultEffort,
     ownerDefaultDetail,
     ownerSendOnEnter,
+    ownerTheme,
     loadOwnerSettings,
   };
 }

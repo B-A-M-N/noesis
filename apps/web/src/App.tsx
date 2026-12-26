@@ -6,7 +6,7 @@ import { useRunStream, type SubagentActivityItem, type ToolActivityItem } from "
 import { useModelPicker } from "./hooks/useModelPicker.js";
 import { useChatFiles } from "./hooks/useChatFiles.js";
 import { useSession } from "./hooks/useSession.js";
-import { useTheme } from "./hooks/useTheme.js";
+import { useTheme, type ThemePreference } from "./hooks/useTheme.js";
 import { useConversationNavigation } from "./features/conversations/useConversationNavigation.js";
 import { useUrlSync } from "./features/conversations/useChatLifecycle.js";
 import { useTurnActions } from "./features/conversations/useTurnActions.js";
@@ -63,7 +63,7 @@ interface AppState {
   showSettings: boolean;
   /** P1 §3.1: tab the settings panel opens on (null = default). */
   settingsInitialTab: "general" | "connections" | "subagents" | "memory" | "mcp" | "usage" | null;
-  sidePanel: null | "context" | "documents";
+  sidePanel: null | "context" | "documents" | "decisions";
   activeDocId: string | null;
   sidebarOpen: boolean;
 }
@@ -222,7 +222,7 @@ export default function App() {
     }
   }, []);
 
-  const { theme, cycleTheme } = useTheme();
+  const { theme: localTheme, cycleTheme } = useTheme();
 
   const refreshChats = useCallback(async () => {
     try {
@@ -238,7 +238,10 @@ export default function App() {
   }, []);
 
   const session = useSession();
-  const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, loadOwnerSettings } = session;
+  const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, ownerTheme, loadOwnerSettings } = session;
+  // Server theme wins once the owner settings load — localStorage is only
+  // the pre-auth/offline cache. Exposed to the shell as `theme`.
+  const theme = (ownerTheme as ThemePreference | null) ?? localTheme;
 
   const selectedProject = state.projects.find((p) => p.id === state.activeProjectId) ?? null;
   const activeProjectDefaultModelRefId =
@@ -367,7 +370,10 @@ export default function App() {
           streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
           activeRunId: res.activeRun?.runId ?? null,
-          runState: res.activeRun ? "running" : "idle",
+          // Honest run state: a paused run keeps its activeRun row (state
+          // NOT in the terminal set) — map it through instead of showing a
+          // paused run as running/idle.
+          runState: res.activeRun ? (res.activeRun.state === "paused" ? "paused" : "running") : "idle",
           runStateVersion: res.activeRun?.stateVersion ?? 0,
           subagentActivity: [],
     toolActivity: [],
@@ -734,6 +740,7 @@ export default function App() {
           }
           await refreshChats();
         }}
+        onProjectsChanged={() => void refreshChats()}
         onNew={handleNewChat}
         onRename={async (chatId, title) => { await api.updateChat(chatId, { title }); await refreshChats(); }}
         onPin={async (chatId, pinned) => { await api.updateChat(chatId, { pinned }); await refreshChats(); }}
@@ -892,6 +899,9 @@ export default function App() {
         onSubmit={actions.handleSubmit}
         adoptNextBranchRef={composerOwnedChatRef}
         onStop={actions.handleStop}
+        onPauseRun={() => void actions.handlePauseRun()}
+        onResumeRun={() => void actions.handleResumeRun()}
+        onSteerRun={(text) => void actions.handleSteerRun(text)}
         onCancelChild={(cid) => void actions.handleCancelChild(cid)}
         onCompare={actions.handleCompare}
         onBranch={actions.handleBranch}
@@ -909,6 +919,10 @@ export default function App() {
 
       {state.showSettings && (
         <SettingsPanel
+          onOpenChat={(cid, bid) => {
+            setState((s) => ({ ...s, showSettings: false, settingsInitialTab: null }));
+            void loadChatForUser(cid, bid);
+          }}
           initialTab={state.settingsInitialTab ?? undefined}
           autoOpenMcpDialog={state.settingsInitialTab === "mcp"}
           onModelsChanged={() => void loadModelPicker()}

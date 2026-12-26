@@ -5,7 +5,7 @@ import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
 import { hashPassword, verifyPassword, hashSetupSecret } from "../auth/password.js";
 import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "../auth/sessions.js";
-import { conflict, forbidden, unauthorized, validate } from "./http.js";
+import { conflict, forbidden, notFound, unauthorized, validate } from "./http.js";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -140,5 +140,17 @@ export function registerAuthRoutes(
       .prepare("SELECT id, created_at, last_used_at, expires_at, user_agent, revoked_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC")
       .all(userId) as Array<Record<string, unknown>>;
     return { sessions: rows.map(redactSecrets) };
+  });
+
+  app.delete("/api/v1/sessions/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const userId = currentUser(request);
+    // Owner-scoped: a session of another user is as invisible as a missing
+    // one. The CURRENT session is not special-cased — revoking it is a
+    // valid "sign out here" and the cookie simply stops resolving.
+    const row = ctx.db.prepare("SELECT id FROM sessions WHERE id = ? AND user_id = ?").get(id, userId);
+    if (!row) return notFound(reply, "Session not found");
+    revokeSession(ctx.db, id);
+    return { ok: true };
   });
 }

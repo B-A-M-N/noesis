@@ -20,3 +20,11 @@ apps/web/dist/
 apps/server/dist/
 packages/*/dist/
 e2e-server.log
+# One-off audit/verification probes (session artifacts, not source)
+Noesis-*-check.mjs
+Noesis-*-regenerate.mjs
+Noesis-*-stream.mjs
+.verify-daily/
+.verify-refactor/
+scripts/refactor-evidence/
+scripts/layout-repro.mjs

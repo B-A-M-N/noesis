@@ -25,6 +25,7 @@ interface OccurrenceRun {
   scheduledFor: string;
   state: string;
   runId: string | null;
+  chatId?: string | null;
   error: string | null;
 }
 
@@ -50,11 +51,13 @@ function formatWhen(iso: string | null): string {
  * history per schedule. Execution limits mirror the backend: per-occurrence
  * model-call and cost budgets; no shell execution exists anywhere in this
  * path. */
-export function Automations({ onError }: { onError: (msg: string | null) => void }) {
+export function Automations({ onError, onOpenChat }: { onError: (msg: string | null) => void; onOpenChat?: (chatId: string) => void }) {
   const [schedules, setSchedules] = useState<Schedule[] | null>(null);
   const [historyFor, setHistoryFor] = useState<string | null>(null);
   const [history, setHistory] = useState<OccurrenceRun[] | null>(null);
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const loadSeq = useRef(0);
@@ -81,11 +84,13 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
       ]);
       if (seq !== loadSeq.current) return;
       setSchedules(res.schedules as unknown as Schedule[]);
-      const rows = (catalog.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string }>;
+      const rows = (catalog.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string; connection_name?: string }>;
+      // Label shows the connection too: bare model ids collide across
+      // connections (the same model frequently exists on several).
       setModels(
         rows
           .filter((m) => m.id && m.connection_id && m.model_id)
-          .map((m) => ({ id: m.id!, label: `${m.model_id}` })),
+          .map((m) => ({ id: m.id!, label: m.connection_name ? `${m.model_id} — ${m.connection_name}` : `${m.model_id}` })),
       );
       onError(null);
     } catch {
@@ -144,6 +149,68 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
     }
   };
 
+  const runNow = async (s: Schedule) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api.runAutomationNow(s.id);
+      setMessage(`Run queued for "${s.name}". Check History in a moment.`);
+      await load();
+    } catch {
+      setError("Could not queue the run.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startEdit = async (s: Schedule) => {
+    setBusy(true);
+    try {
+      const res = await api.getAutomation(s.id);
+      const cfg = (res.schedule as { config?: { text?: string; modelRefId?: string | null } }).config ?? {};
+      setEditingId(s.id);
+      setName(s.name);
+      setPrompt(cfg.text ?? "");
+      setModelRefId(cfg.modelRefId ?? "");
+      setEditing(true);
+      setCreating(false);
+    } catch {
+      setError("Could not load the automation for editing.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveEdit = async () => {
+    if (!editingId) return;
+    setBusy(true);
+    try {
+      await api.updateAutomation(editingId, {
+        name: name.trim(),
+        frozenInput: { text: prompt.trim(), workScope: "chat", connectionId: null, modelId: null, modelRefId },
+      });
+      setMessage("Automation updated.");
+      setEditing(false);
+      setEditingId(null);
+      setName("");
+      setPrompt("");
+      setModelRefId("");
+      await load();
+    } catch {
+      setError("Could not update the automation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelEdit = () => {
+    setEditing(false);
+    setEditingId(null);
+    setName("");
+    setPrompt("");
+    setModelRefId("");
+  };
+
   const toggle = async (s: Schedule) => {
     setBusy(true);
     try {
@@ -182,9 +249,10 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
       ) : (
         <>
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-            <button type="button" className="primary" onClick={() => setCreating((v) => !v)}>
+            <button type="button" className="primary" onClick={() => { setCreating((v) => !v); if (editing) cancelEdit(); }}>
               {creating ? "Cancel" : "New automation"}
             </button>
+            {editing && <span style={{ fontSize: 13 }}>Editing — change the prompt/name, then Save.</span>}
           </div>
           {creating && (
             <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 12, marginBottom: 12, display: "grid", gap: 8 }}>
@@ -229,9 +297,18 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
                 budgets are a roadmap item — the fields are stored but not yet enforced, so they are not shown.
               </p>
               <div>
-                <button type="button" className="primary" onClick={() => void create()} disabled={busy || name.trim() === "" || prompt.trim() === "" || modelRefId === "" || (preset === "" && customCron.trim() === "")}>
-                  {busy ? "Creating…" : "Create automation"}
-                </button>
+                {editing ? (
+                  <>
+                    <button type="button" className="primary" onClick={() => void saveEdit()} disabled={busy || name.trim() === "" || prompt.trim() === "" || modelRefId === ""}>
+                      {busy ? "Saving…" : "Save changes"}
+                    </button>{" "}
+                    <button type="button" onClick={cancelEdit} disabled={busy}>Cancel</button>
+                  </>
+                ) : (
+                  <button type="button" className="primary" onClick={() => void create()} disabled={busy || name.trim() === "" || prompt.trim() === "" || modelRefId === "" || (preset === "" && customCron.trim() === "")}>
+                    {busy ? "Creating…" : "Create automation"}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -243,6 +320,8 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{s.cron} · {s.timezone}</span>
                 <span style={{ fontSize: 12, color: s.enabled ? "var(--success, green)" : "var(--text-muted)" }}>{s.enabled ? "enabled" : "paused"}</span>
                 <div style={{ flex: 1 }} />
+                <button type="button" onClick={() => void runNow(s)} disabled={busy} aria-label={`Run now ${s.name}`}>Run now</button>
+                <button type="button" onClick={() => { setCreating(false); void startEdit(s); }} disabled={busy} aria-label={`Edit ${s.name}`}>Edit</button>
                 <button type="button" onClick={() => void toggle(s)} disabled={busy} aria-label={`${s.enabled ? "Pause" : "Resume"} ${s.name}`}>{s.enabled ? "Pause" : "Resume"}</button>
                 <button type="button" onClick={() => void loadHistory(s.id)} aria-label={`${historyFor === s.id ? "Hide history" : "History"} ${s.name}`}>{historyFor === s.id ? "Hide history" : "History"}</button>
                 <button type="button" onClick={() => void remove(s)} disabled={busy} aria-label={`Delete ${s.name}`}>Delete</button>
@@ -262,6 +341,11 @@ export function Automations({ onError }: { onError: (msg: string | null) => void
                       <span>{formatWhen(h.scheduledFor)}</span>
                       <span style={{ color: h.state === "completed" ? "var(--success, green)" : h.state === "missed" || h.state === "failed" ? "var(--warning, orange)" : "inherit" }}>{h.state}</span>
                       {h.error && <span title={h.error}>{h.error.slice(0, 60)}</span>}
+                      {h.chatId && (
+                        <button type="button" style={{ fontSize: 12 }} onClick={() => onOpenChat?.(h.chatId!)} aria-label="Open chat">
+                          Open chat
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>

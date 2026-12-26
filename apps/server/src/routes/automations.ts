@@ -13,7 +13,7 @@ import {
   listJobsFor,
   updateSchedule,
   deleteSchedule,
-  listRunHistory,
+  listRunHistoryWithChats,
   type ScheduledJobRow,
 } from "../automations/scheduler.js";
 
@@ -296,16 +296,17 @@ export function registerAutomationRoutes(
     const userId = currentUser(request);
     const existing = getSchedule({ db: ctx.db }, id);
     if (!existing || existing.user_id !== userId) return notFound(reply, "Schedule not found");
-    const runs = listRunHistory({ db: ctx.db }, id);
+    const runRows = listRunHistoryWithChats({ db: ctx.db }, id) as unknown as Array<Record<string, unknown>>;
     return {
-      runs: runs.map((r) => ({
-        id: r.id,
-        scheduledFor: r.scheduled_for,
-        state: r.state,
-        runId: r.run_id,
-        startedAt: r.started_at,
-        finishedAt: r.finished_at,
-        error: r.error,
+      runs: runRows.map((r) => ({
+        id: r.id as string,
+        scheduledFor: r.scheduled_for as string,
+        state: r.state as string,
+        runId: (r.run_id as string | null) ?? null,
+        chatId: (r.chat_id as string | null) ?? null,
+        startedAt: (r.started_at as string | null) ?? null,
+        finishedAt: (r.finished_at as string | null) ?? null,
+        error: (r.error as string | null) ?? null,
       })),
     };
   });

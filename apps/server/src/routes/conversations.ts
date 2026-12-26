@@ -257,11 +257,25 @@ export function registerConversationRoutes(
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
+  const ChatPatchSchema = z.object({
+    title: z.string().min(1).max(200).optional(),
+    archived: z.boolean().optional(),
+    pinned: z.boolean().optional(),
+    projectId: z.string().min(1).nullable().optional(),
+  });
   app.patch("/api/v1/chats/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
     const chat = repo.conversations.getChat(id);
     if (!chat) return notFound(reply, "Chat not found");
-    const body = request.body as { title?: string; archived?: boolean; pinned?: boolean; projectId?: string | null };
+    const body = validate(ChatPatchSchema, request.body, reply);
+    if (!body) return;
+    if (body.projectId != null) {
+      // Referential integrity the column type alone does not enforce: a
+      // projectId pointing nowhere would strand the chat outside every
+      // project view.
+      const project = ctx.db.prepare("SELECT id FROM projects WHERE id = ?").get(body.projectId);
+      if (!project) return unprocessable(reply, "Unknown project");
+    }
     repo.conversations.updateChat(id, body);
     return { chat: repo.conversations.getChat(id) };
   });

@@ -228,8 +228,74 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
             </button>
           </div>
           {saving && <p style={{ margin: "8px 0 0", fontSize: 12 }} role="status">Saving…</p>}
+
+          <SessionsSection onError={onError} />
         </>
       )}
     </div>
+  );
+}
+
+/** Active sessions (this owner) with revoke. Backed by GET /sessions and
+ * DELETE /sessions/:id — previously read-only-at-best (no UI at all). */
+function SessionsSection({ onError }: { onError: (msg: string | null) => void }) {
+  const [sessions, setSessions] = useState<Array<Record<string, unknown>> | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const res = await api.listSessions();
+      setSessions(res.sessions);
+      setError(null);
+    } catch {
+      setError("Could not load sessions.");
+    }
+  };
+
+  useEffect(() => { void load(); }, []);
+
+  const revoke = async (id: string) => {
+    setBusyId(id);
+    try {
+      await api.revokeSession(id);
+      await load();
+    } catch {
+      setError("Could not revoke the session.");
+      onError("Could not revoke the session.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <>
+      <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Active sessions</h2>
+      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+        Signed-in devices for this account. Revoking a session signs that device out (revoking the current one signs you out here).
+      </p>
+      {sessions === null && <p role="status">Loading…</p>}
+      {sessions?.length === 0 && <p style={{ fontSize: 13 }}>No active sessions.</p>}
+      {sessions?.map((s) => {
+        const id = String(s["id"]);
+        const revoked = s["revoked_at"] != null;
+        return (
+          <div key={id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0", opacity: revoked ? 0.5 : 1 }}>
+            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis" }} title={String(s["user_agent"] ?? "")}>
+              {String(s["user_agent"] ?? "Unknown device").slice(0, 60)}
+            </span>
+            <span style={{ color: "var(--muted, #9a9a9a)" }}>
+              {typeof s["last_used_at"] === "string" ? new Date(s["last_used_at"] as string).toLocaleString() : ""}
+            </span>
+            {!revoked && (
+              <button type="button" onClick={() => void revoke(id)} disabled={busyId === id} aria-label={`Revoke session ${id}`}>
+                {busyId === id ? "Revoking…" : "Revoke"}
+              </button>
+            )}
+          </div>
+        );
+      })}
+      {error && <div className="error-banner" role="alert">{error}</div>}
+    </>
   );
 }

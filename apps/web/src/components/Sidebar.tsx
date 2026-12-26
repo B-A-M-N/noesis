@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Chat } from "@noesis/contracts";
 import { api } from "../api.js";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog.js";
 import { NoesisMark, NoesisWordmark } from "./NoesisMark.js";
 
 export interface ProjectSummary {
@@ -24,6 +25,8 @@ interface SidebarProps {
   onCreateProject: (input: { name: string; icon?: string; color?: string }) => Promise<void>;
   onArchiveProject: (projectId: string, archived: boolean) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
+  /** Project settings saved — parent refreshes project labels/instructions. */
+  onProjectsChanged?: () => void;
   onNew: (temporary?: boolean, projectId?: string | null) => void;
   onRename: (chatId: string, title: string) => Promise<void>;
   onPin: (chatId: string, pinned: boolean) => Promise<void>;
@@ -80,6 +83,7 @@ export function Sidebar({
   onCreateProject,
   onArchiveProject,
   onDeleteProject,
+  onProjectsChanged,
   onNew,
   onRename,
   onPin,
@@ -116,6 +120,8 @@ export function Sidebar({
   const [showArchived, setShowArchived] = useState(false);
   const [archivedChats, setArchivedChats] = useState<Chat[]>([]);
   const [archivedProjects, setArchivedProjects] = useState<ProjectSummary[]>([]);
+  const [editProjectId, setEditProjectId] = useState<string | null>(null);
+  const [projectModels, setProjectModels] = useState<Array<{ id: string; label: string }>>([]);
   const [importError, setImportError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -343,6 +349,26 @@ export function Sidebar({
                   >
                     <span>{p.icon || "📁"}</span>{" "}
                     <span className="title">{p.name}</span>
+                  </button>
+                  <button
+                    className="icon-btn"
+                    aria-label={`Edit project ${p.name}`}
+                    title="Project settings"
+                    onClick={() => {
+                      // Model rows for the default-model dropdown; cached per open.
+                      void api.listModels().then((res) => {
+                        const rows = (res.models ?? []) as unknown as Array<{ id?: string; connection_id?: string; model_id?: string; connection_name?: string }>;
+                        setProjectModels(
+                          rows
+                            .filter((m) => m.id && m.connection_id && m.model_id)
+                            .map((m) => ({ id: m.id!, label: m.connection_name ? `${m.model_id} — ${m.connection_name}` : `${m.model_id}` })),
+                        );
+                      }).catch(() => setProjectModels([]));
+                      setEditProjectId(p.id);
+                    }}
+                    style={{ fontSize: 11 }}
+                  >
+                    ⚙
                   </button>
                   <button
                     className="icon-btn"
@@ -599,6 +625,24 @@ export function Sidebar({
           </>
         )}
       </div>
+      {editProjectId && (
+        <ProjectSettingsDialog
+          projectId={editProjectId}
+          models={projectModels}
+          onClose={() => setEditProjectId(null)}
+          onSaved={() => {
+            setEditProjectId(null);
+            void (async () => {
+              // Refresh the visible project list (name/icon may have changed).
+              try {
+                const res = await api.listProjects(true);
+                setArchivedProjects((res.projects as unknown as ProjectSummary[]).filter((p) => Number(p.archived ?? 0) === 1));
+              } catch { /* list refresh is best-effort */ }
+            })();
+            onProjectsChanged?.();
+          }}
+        />
+      )}
     </aside>
   );
 }

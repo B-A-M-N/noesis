@@ -52,7 +52,7 @@ export interface TurnActionsDeps {
     branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
     runState: string;
     activeRunId: string | null;
-    sidePanel: null | "context" | "documents";
+    sidePanel: null | "context" | "documents" | "decisions";
     activeDocId: string | null;
     error: ConversationError | null;
     fallbackNotice: { runId: string; explanation: string } | null;
@@ -63,7 +63,7 @@ export interface TurnActionsDeps {
     branches: Array<{ id: string; parent_id: string | null; head_message_id: string | null }>;
     runState: string;
     activeRunId: string | null;
-    sidePanel: null | "context" | "documents";
+    sidePanel: null | "context" | "documents" | "decisions";
     activeDocId: string | null;
     error: ConversationError | null;
     fallbackNotice: { runId: string; explanation: string } | null;
@@ -482,9 +482,45 @@ export function useTurnActions(deps: TurnActionsDeps) {
     [activeChatId, activeBranchId, loadChat, nav, subscribeToRun, patchState],
   );
 
+  // §R06 durable run control UI: pause (honored at the next safe stage
+  // boundary), resume (re-enqueues the paused run), steer (queued command
+  // applied once at the next eligible stage). Backend routes exist; these
+  // are the missing controls.
+  const handlePauseRun = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      await api.runAction(activeRunId, { action: "pause", expectedStateVersion: runStateVersion });
+      patchState(() => ({ runState: "paused" }));
+    } catch (err) {
+      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "pause_run") }));
+    }
+  }, [activeRunId, runStateVersion, patchState]);
+
+  const handleResumeRun = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      await api.runAction(activeRunId, { action: "resume", expectedStateVersion: runStateVersion });
+      patchState(() => ({ runState: "running" }));
+    } catch (err) {
+      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "resume_run") }));
+    }
+  }, [activeRunId, runStateVersion, patchState]);
+
+  const handleSteerRun = useCallback(async (text: string) => {
+    if (!activeRunId || !text.trim()) return;
+    try {
+      await api.runAction(activeRunId, { action: "steer", text: text.trim(), expectedStateVersion: runStateVersion });
+    } catch (err) {
+      if (!(err instanceof ApiError)) patchState(() => ({ error: toConversationError(err, "steer_run") }));
+    }
+  }, [activeRunId, runStateVersion, patchState]);
+
   return {
     handleSubmit,
     handleStop,
+    handlePauseRun,
+    handleResumeRun,
+    handleSteerRun,
     handleCancelChild,
     handleSaveAsDocument,
     handleEditResend,
