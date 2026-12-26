@@ -149,37 +149,60 @@ export class RunWorker {
     // A chat-bound schedule CONTINUES its conversation: anchor the prompt
     // at the branch's current head so prior history assembles on the wire
     // (parentMessageId: null severed the turn and orphaned the transcript).
-    const currentHead = repo.conversations.getBranch(branchId)?.head_message_id ?? null;
-    const userMessage = promptText.trim()
-      ? repo.conversations.appendMessage({
-          chatId,
-          branchId,
-          parentMessageId: currentHead,
-          role: "user",
-          content: promptText,
-          status: "complete",
-          settings: { scheduled: true, scheduleId: job.id },
-        })
-      : null;
-    const run = repo.runs.createRun({
-      chatId,
-      branchId,
-      parentMessageId: userMessage?.id ?? null,
-      workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
-      connectionId: (frozen["connectionId"] as string | null) ?? null,
-      modelId: (frozen["modelId"] as string | null) ?? null,
-      frozenInput: frozen,
-      budget: {
-        maxModelCalls: job.max_model_calls ?? 10,
-        maxToolReads: 20,
-        maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
-        // The schedule's monetary cap is enforced at dispatch reservation
-        // time (dispatch-attempt.ts); stored-and-displayed-but-never-checked
-        // was a placebo.
-        maxCostAmount: job.max_cost_amount ?? null,
-        maxCostCurrency: job.max_cost_currency ?? null,
-      },
-    });
+    // Atomic turn creation. Previously: no assistant placeholder, no head
+    // advance, and runs.assistant_message_id left NULL — execute-turn then
+    // fell back to assistantMessageId = run.id, which matches zero message
+    // rows, so the model's reply was never persisted and "Open chat"
+    // showed an empty conversation.
+    const run = this.ctx.db.transaction(() => {
+      const currentHead = repo.conversations.getBranch(branchId)?.head_message_id ?? null;
+      const userMessage = promptText.trim()
+        ? repo.conversations.appendMessage({
+            chatId,
+            branchId,
+            parentMessageId: currentHead,
+            role: "user",
+            content: promptText,
+            status: "complete",
+            settings: { scheduled: true, scheduleId: job.id },
+          })
+        : null;
+      const assistantMessage = repo.conversations.appendMessage({
+        chatId,
+        branchId,
+        parentMessageId: userMessage?.id ?? currentHead,
+        role: "assistant",
+        content: "",
+        status: "streaming",
+        settings: { scheduled: true, scheduleId: job.id },
+      });
+      repo.conversations.setBranchHead(branchId, assistantMessage.id);
+      const created = repo.runs.createRun({
+        chatId,
+        branchId,
+        parentMessageId: userMessage?.id ?? null,
+        workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
+        connectionId: (frozen["connectionId"] as string | null) ?? null,
+        modelId: (frozen["modelId"] as string | null) ?? null,
+        frozenInput: frozen,
+        budget: {
+          maxModelCalls: job.max_model_calls ?? 10,
+          maxToolReads: 20,
+          maxWallClockMs: job.max_duration_ms ?? 10 * 60_000,
+          // The schedule's monetary cap is enforced at dispatch reservation
+          // time (dispatch-attempt.ts); stored-and-displayed-but-never-checked
+          // was a placebo.
+          maxCostAmount: job.max_cost_amount ?? null,
+          maxCostCurrency: job.max_cost_currency ?? null,
+        },
+      });
+      // Bind the reply destination BEFORE the worker can claim the run —
+      // finalize writes the answer into THIS message row.
+      this.ctx.db
+        .prepare("UPDATE runs SET assistant_message_id = ? WHERE id = ?")
+        .run(assistantMessage.id, created.id);
+      return created;
+    })();
     markOccurrenceQueued(store, job.id, occurrence.toISOString(), run.id);
   }
 

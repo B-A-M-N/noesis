@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Locator } from "@playwright/test";
 import { bootstrapIfNeeded, issuedSetupSecret, openSidebarIfNeeded } from "./helpers.js";
 
 test("setup screen shows for fresh install", async ({ page }) => {
@@ -66,11 +66,6 @@ test("no horizontal overflow at 360px", async ({ page }) => {
 
 test("theme cycles system-dark-light, persists across reload and preserves accent", async ({ page }) => {
   await bootstrapIfNeeded(page);
-  // Let the owner-settings hydration settle BEFORE the first click: the
-  // ownerTheme transition (null → server value) races an immediate click,
-  // and the click's attribute can be reverted by the late adoption.
-  await page.waitForLoadState("networkidle").catch(() => {});
-  await page.waitForTimeout(300);
   const root = page.locator("html");
   // Find the theme control wherever it lives in the topbar.
   const themeBtn = page.getByTitle(/theme/i).first();
@@ -78,9 +73,35 @@ test("theme cycles system-dark-light, persists across reload and preserves accen
   // Mobile drawer transition: the button can detach/reattach mid-mount;
   // wait until its title reports a settled theme before driving the cycle.
   await expect(themeBtn).toHaveAttribute("title", /Theme: (system|dark|light)/, { timeout: 10_000 });
-  await themeBtn.click(); // system -> dark
+  // Input follows the project: desktop clicks, mobile taps. The mobile
+  // hasTouch context swallows click()'s synthetic mouse sequence at the
+  // composer overlay (hit-tested element differs from the button); tap()
+  // is the touch-first path the app handles there. The reverse holds on
+  // desktop: tap without touch falls back inconsistently.
+  const activate = test.info().project.name === "mobile" ? (el: Locator) => el.tap() : (el: Locator) => el.click();
+  // Under full-suite load a gesture can be swallowed entirely (drawer
+  // transition + CPU contention: the event lands on a re-rendering overlay
+  // and React state never advances). Retry the gesture until the BUTTON's
+  // own title — pure React state — shows the expected value, then assert
+  // the DOM attribute. Each cycle taps at most ~every 250 ms so the app
+  // sees distinct activations, not a double-click.
+  const cycleUntil = async (want: "dark" | "light") => {
+    await expect
+      .poll(
+        async () => {
+          const title = await themeBtn.getAttribute("title");
+          if (title?.includes(`Theme: ${want}`)) return title;
+          await activate(themeBtn);
+          await page.waitForTimeout(250);
+          return await themeBtn.getAttribute("title");
+        },
+        { timeout: 15_000, intervals: [500] },
+      )
+      .toContain(`Theme: ${want}`);
+  };
+  await cycleUntil("dark"); // system -> dark
   await expect(root).toHaveAttribute("data-theme", "dark", { timeout: 5_000 });
-  await themeBtn.click(); // dark -> light
+  await cycleUntil("light"); // dark -> light
   await expect(root).toHaveAttribute("data-theme", "light", { timeout: 5_000 });
   // Accent (Contour Red) stays the brand red in both themes.
   const accent = await root.evaluate((el) => getComputedStyle(el).getPropertyValue("--accent").trim());

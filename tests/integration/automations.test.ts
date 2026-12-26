@@ -89,6 +89,27 @@ describe("automations scheduler", () => {
     expect(later.length).toBeGreaterThanOrEqual(1);
   });
 
+  it("DOW ranges: 5-7 includes Sunday (7→0); 7-2 wraps Sun-Tue; 7 alone is Sunday", () => {
+    // 0 9 * * 5-7 — Fri/Sat/SUN. Anchor: 2027-01-01 is a Friday.
+    const fri = new Date("2027-01-01T12:00:00Z");
+    // Next occurrence at 09:00 local — first eligible day after the anchor.
+    // Fri Jan 1 12:00Z already past 09:00, so first hit is Sat Jan 2 09:00Z
+    // unless SATURDAY is missing — a 5-6 clamp would answer Mon Jan 4.
+    const sat = nextOccurrence("0 9 * * 5-7", "UTC", fri);
+    expect(sat?.toISOString()).toBe("2027-01-02T09:00:00.000Z");
+    // 0 9 * * 6-7 — Sat,SUN (7 alone in max position).
+    const sat7 = nextOccurrence("0 9 * * 6-7", "UTC", new Date("2027-01-02T12:00:00Z"));
+    expect(sat7?.toISOString()).toBe("2027-01-03T09:00:00.000Z");
+    // 0 9 * * 7 — plain Sunday (min=max=7 normalizes to 0).
+    const sun = nextOccurrence("0 9 * * 7", "UTC", new Date("2027-01-04T12:00:00Z"));
+    expect(sun?.toISOString()).toBe("2027-01-10T09:00:00.000Z");
+    // 0 9 * * 7-2 — wraparound Sun-Tue; from Wed Jan 6 first hit Sun Jan 10.
+    const wrap = nextOccurrence("0 9 * * 7-2", "UTC", new Date("2027-01-06T12:00:00Z"));
+    expect(wrap?.toISOString()).toBe("2027-01-10T09:00:00.000Z");
+    // Guard: the pre-fix clamp would land on Monday — proves Sunday added.
+    expect(sat!.getUTCDay()).toBe(6); // Saturday, not Monday
+  });
+
   it("DST-safe: 02:30 daily in America/New_York resolves to correct UTC offsets across a transition", () => {
     // EST (UTC-5): 02:30 = 07:30Z. After the 2027-03-14 spring-forward, EDT (UTC-4): 02:30 = 06:30Z.
     const before = nextOccurrence("30 2 * * *", "America/New_York", new Date("2027-03-12T12:00:00Z"));

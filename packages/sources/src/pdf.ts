@@ -65,7 +65,15 @@ function runToolBinary(cmd: string, args: string[], input: Buffer, timeoutMs: nu
       }
     }, timeoutMs);
     const onAbort = () => {
-      if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(new Error(`${cmd} aborted`)); }
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        // The child survives the run otherwise — pdftoppm rendering a large
+        // page would keep burning CPU after the caller gave up.
+        child.kill("SIGKILL");
+        reject(new Error(`${cmd} aborted`));
+      }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (d: Buffer) => { chunks.push(d); });

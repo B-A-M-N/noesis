@@ -83,7 +83,6 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
     put: { summary: "Update owner settings (validated routing, spend caps, theme…)", body: {} },
   },
   "/api/v1/usage": { get: { summary: "Usage accounting (cache, per-model, spend-cap progress, liabilities)" } },
-  "/api/v1/usage/liabilities/{id}/resolve": { post: { summary: "Reconcile or write off a stuck hold", body: {} } },
   "/api/v1/sources": {
     get: { summary: "List sources (chat-scoped optional)" },
     post: { summary: "Register a text source", body: {} },

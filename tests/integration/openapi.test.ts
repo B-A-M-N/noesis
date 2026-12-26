@@ -57,7 +57,10 @@ describe("OpenAPI route coverage", () => {
       if (r.url === "/api/v1/openapi.json") continue;
       const template = r.url.replace(/:(\w+)/g, "{$1}");
       const pathKey = template.replace(/\/\{(GET|POST|PUT|PATCH|DELETE)\}/g, "");
-      if (!documented.has(pathKey)) missing.push(`${r.method} ${r.url}`);
+      // Method-level: a path existing with only OTHER methods must count
+      // as missing — path-only checking let undocumented verbs through.
+      const pathObj = (doc.paths as Record<string, Record<string, unknown>>)[pathKey];
+      if (!pathObj || !(r.method.toLowerCase() in pathObj)) missing.push(`${r.method} ${r.url}`);
     }
     expect(missing).toEqual([]);
   });

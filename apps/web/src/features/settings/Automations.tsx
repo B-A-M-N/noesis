@@ -177,7 +177,12 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
       setModelRefId(cfg.modelRefId ?? "");
       // Pre-fill every editable field — an edit form that silently resets
       // cron/timezone/budget on save is worse than no form.
-      const knownPresets = ["0 9 * * *", "0 * * * *", "0 9 * * 1", "0 9 1 * *"];
+      // Derive from CRON_PRESETS — the hardcoded copy drifted (it listed a
+      // monthly option absent from the select), so a monthly schedule's
+      // value had no <option> and the browser snapped the select to
+      // option 0, silently converting "monthly" to "every 15 minutes"
+      // on save.
+      const knownPresets: string[] = CRON_PRESETS.filter((p) => p.value !== "").map((p) => p.value);
       if (knownPresets.includes(s.cron)) {
         setPreset(s.cron);
         setCustomCron("");

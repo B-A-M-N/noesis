@@ -101,16 +101,15 @@ function parseField(field: string, bounds: { min: number; max: number }): Set<nu
       if (!Number.isInteger(a) || !Number.isInteger(b)) throw new Error("Cron range endpoints must be integers: " + part);
       min = a!;
       max = b!;
-      // Standard cron extra: DOW 7 = Sunday. `max === 7` maps 7 → 0 but
-      // must ADD Sunday, not clamp the range: 5-7 = FRI,SAT,SUN (5,6,0) —
-      // setting max = 6 silently dropped Sunday.
+      // Standard cron extras for DOW (0-6 with 7 = Sunday):
+      // - min 7 normalizes to 0 FIRST so wraparound ranges work —
+      //   7-2 (Sun-Tue) becomes 0-2 instead of failing "out of range 0-6".
+      // - max 7 must ADD Sunday, not clamp: 5-7 = FRI,SAT,SUN (5,6,0) —
+      //   setting max = 6 silently dropped Sunday.
+      if (bounds.max === 6 && min === 7) min = 0;
       if (bounds.max === 6 && max === 7) {
         if (min < 0 || min > 7) throw new Error("Cron field value out of range 0-7: " + part);
         for (let v = min; v <= 7; v += step) out.add(v === 7 ? 0 : v);
-        continue;
-      }
-      if (bounds.max === 6 && min === 7 && max === 7) {
-        out.add(0);
         continue;
       }
     } else {

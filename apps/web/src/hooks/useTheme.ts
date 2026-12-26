@@ -37,6 +37,11 @@ export function useTheme(serverTheme?: ThemePreference | null, onThemePersisted?
   // is a no-op setTheme.
   const lastLocalWriteMsRef = useRef(0);
   const lastAdoptedRef = useRef<ThemePreference | null>(null);
+  // Mirror of `theme` for the imperative cycle handler — the updater
+  // function must stay pure (React StrictMode double-invokes updaters,
+  // which previously fired duplicate PUT /settings requests).
+  const themeRef = useRef<ThemePreference>("system");
+  themeRef.current = theme;
   useEffect(() => {
     if (serverTheme == null) return;
     if (serverTheme === lastAdoptedRef.current) return; // no change
@@ -58,21 +63,24 @@ export function useTheme(serverTheme?: ThemePreference | null, onThemePersisted?
   }, [theme]);
 
   const cycleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: ThemePreference = prev === "system" ? "dark" : prev === "dark" ? "light" : "system";
-      // Explicit user action — persist, then re-fetch owner settings so
-      // the server-side value converges. The refetch changes ownerTheme to
-      // the clicked value; the guard above admits it (differs from the
-      // last ADOPTED value) and setTheme(next) is a no-op — UI stays put.
-      void api
-        .updateSettings({ theme: next })
-        .then(() => onThemePersisted?.())
-        .catch(() => { /* offline or pre-auth */ });
-      return next;
-    });
-    // onThemePersisted is stable (a useCallback in App); including it
-    // keeps the closure honest without re-creating on every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Pure read from the mirror ref — no side effects inside the state
+    // updater (StrictMode invokes updaters twice in dev).
+    const prev = themeRef.current;
+    const next: ThemePreference = prev === "system" ? "dark" : prev === "dark" ? "light" : "system";
+    // THE guard write: stamps the click so any later ownerTheme arrival
+    // carrying the PRE-click value is refused by the hydration effect.
+    // This ref was previously declared but never assigned — the guard was
+    // dead and stale settings loads snapped the DOM back over the click
+    // (the mobile theme-cycle flake).
+    lastLocalWriteMsRef.current = Date.now();
+    lastAdoptedRef.current = next;
+    setTheme(next);
+    // Explicit user action — persist, then re-fetch owner settings so the
+    // server-side value converges to the click.
+    void api
+      .updateSettings({ theme: next })
+      .then(() => onThemePersisted?.())
+      .catch(() => { /* offline or pre-auth */ });
   }, [onThemePersisted]);
 
   return { theme, cycleTheme };

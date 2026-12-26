@@ -664,7 +664,27 @@ function AuthSection({
           <button type="button" style={{ fontSize: 12 }} onClick={() => void rotateBearer()} disabled={busy || bearer === ""}>
             Rotate
           </button>
-          <button type="button" style={{ fontSize: 12 }} onClick={() => { setBearer(""); void (async () => { setBusy(true); try { await api.updateMcpServer(sid, { bearerToken: "" }); await onDone(); } finally { setBusy(false); } })(); }} disabled={busy}>
+          <button
+            type="button"
+            style={{ fontSize: 12 }}
+            onClick={() => {
+              setBearer("");
+              void (async () => {
+                setBusy(true);
+                try {
+                  await api.updateMcpServer(sid, { bearerToken: "" });
+                  await onDone();
+                } catch (err) {
+                  // A failed clear left the button silently stuck before —
+                  // surface it like the Rotate path does.
+                  onError(err instanceof Error ? err.message : "Could not clear bearer token.");
+                } finally {
+                  setBusy(false);
+                }
+              })();
+            }}
+            disabled={busy}
+          >
             Clear
           </button>
         </div>
