@@ -10,6 +10,7 @@ import {
   type AuthenticatedServicePrincipal,
   type AviarchyServiceScope,
 } from "../auth/service-principals.js";
+import type { ConnectionKind } from "@noesis/contracts";
 import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
@@ -729,6 +730,11 @@ export function registerAviarchyRoutes(
       // frozen revision pins the transport the same way turn acceptance does.
       const catalogRow = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
       if (!catalogRow) return { status: 422, kind: "unknown_model", errorPayload: { code: "unknown_model", message: "modelRefId does not resolve in the catalog", details: { modelRefId: body.modelRefId } } };
+      // R-5: the connection is resolved BEFORE the effort selection so the
+      // frozen wire field matches submit-turn.ts (reasoning_effort for
+      // chat_completions) instead of relying on adapter-side normalization.
+      const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
+      if (!connection || connection.enabled === 0) return { status: 422, kind: "connection_unavailable", errorPayload: { code: "connection_unavailable", message: "The model's connection is missing or disabled" } };
       // U-2: the effort selection resolves AT ACCEPTANCE and freezes into
       // the job — an explicit effort the model cannot honour is a 422
       // here, never a silent degradation at claim time.
@@ -736,6 +742,7 @@ export function registerAviarchyRoutes(
         db,
         connectionId: catalogRow.connection_id,
         modelId: catalogRow.model_id,
+        connectionKind: connection.kind as ConnectionKind,
         requestedEffort: body.effort,
         detail: body.detail,
         workScope: body.workScope,
@@ -744,8 +751,6 @@ export function registerAviarchyRoutes(
       if (!effortRes.ok) {
         return { status: 422, kind: "incompatible_effort", errorPayload: { code: "incompatible_effort", message: effortRes.message } };
       }
-      const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
-      if (!connection || connection.enabled === 0) return { status: 422, kind: "connection_unavailable", errorPayload: { code: "connection_unavailable", message: "The model's connection is missing or disabled" } };
       // The revision is the connection's OWN monotonic config_revision column —
       // exactly what getConnectionRevision() reads for turn acceptance.
       const revision = db.prepare("SELECT config_revision AS revision FROM connections WHERE id = ?").get(catalogRow.connection_id) as { revision: number } | undefined;
