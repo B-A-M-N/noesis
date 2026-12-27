@@ -562,7 +562,12 @@ export function registerAviarchyRoutes(
     const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
     let cursor = afterSeq;
     let closed = false;
-    request.raw.on("close", () => { closed = true; });
+    let closeTimer: NodeJS.Timeout | null = null;
+    request.raw.on("close", () => {
+      closed = true;
+      // P0-E: a disconnected SSE client must not leave the poll timer alive.
+      if (closeTimer) clearTimeout(closeTimer);
+    });
     const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
       reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
     };
@@ -583,7 +588,6 @@ export function registerAviarchyRoutes(
       return reply;
     }
     let polls = 0;
-    let timer: NodeJS.Timeout | null = null;
     const tick = async (): Promise<void> => {
       try {
         if (closed) return;
@@ -598,7 +602,8 @@ export function registerAviarchyRoutes(
         polls += 1;
         if (polls % 15 === 0) reply.raw.write(": keepalive\n\n");
         if (polls > 7200) { reply.raw.end(); return; }
-        timer = setTimeout(tick, 250);
+        // P0-E: the close handler clears this handle when the client leaves.
+        closeTimer = setTimeout(tick, 250);
       } catch {
         reply.raw.end();
       }
@@ -637,6 +642,8 @@ export function registerAviarchyRoutes(
       if (!ctrl?.paused || run.state !== "paused") return sendError(reply, 422, "invalid_state", `Run is ${run.state}; only a paused run can resume`);
       db.prepare("UPDATE run_control SET paused = 0, updated_at = ? WHERE run_id = ?").run(new Date().toISOString(), runId);
       db.prepare("UPDATE runs SET state = 'queued', state_version = state_version + 1 WHERE id = ? AND state = 'paused'").run(runId);
+      // P0-E: a queued run nobody enqueues is a zombie — wake the worker.
+      ctx.enqueueRun?.(runId);
       return { ok: true, action };
     }
     if (action === "steer") {
