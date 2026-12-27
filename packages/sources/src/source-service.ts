@@ -424,6 +424,11 @@ export class SourceService {
     for (const snap of input.snapshots) {
       if (this.snapshots.has(snap.versionId)) this.touchSnapshot(snap.versionId);
     }
+    // ...and the bound must hold AT RESTORE TIME, not only on the first
+    // getSnapshot loader path — boot hydration of 70 snapshots would
+    // otherwise keep all 70 resident until unrelated reads triggered
+    // eviction (audit round-3).
+    this.evictSnapshotsIfNeeded();
     this.evictSnapshotsIfNeeded();
   }
 }

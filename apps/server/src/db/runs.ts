@@ -73,13 +73,36 @@ export class RunEventBus {
   }
 }
 
+/**
+ * One bus per database HANDLE (audit round-3): the route layer, worker and
+ * executors each construct their own Repository/RunStore over the same
+ * BetterSQLite3 handle — a per-store bus would split writers from
+ * subscribers and the SSE wake-up would never fire. Keyed on the handle,
+ * all stores in the process that share a database share a bus. (Different
+ * handles/processes still need a bounded polling fallback — see routes.)
+ */
+const eventBusesByHandle = new WeakMap<Database.Database, RunEventBus>();
+
+function eventBusFor(db: Database.Database): RunEventBus {
+  let bus = eventBusesByHandle.get(db);
+  if (!bus) {
+    bus = new RunEventBus();
+    eventBusesByHandle.set(db, bus);
+  }
+  return bus;
+}
+
 export class RunStore {
   /** Fired AFTER an appendEventAuto transaction commits, for SSE wake-ups. */
-  readonly eventBus = new RunEventBus();
+  readonly eventBus: RunEventBus;
+  /** better-sqlite3 nests transactions as savepoints; depth 1 = outermost. */
+  private txDepth = 0;
   constructor(
     private readonly db: Database.Database,
     private readonly conversations: Pick<ConversationStore, "updateMessageContent" | "appendMessageSettings" | "updateMessageUsage">,
-  ) {}
+  ) {
+    this.eventBus = eventBusFor(db);
+  }
 
   createRun(input: {
     chatId: string;
@@ -452,6 +475,11 @@ export class RunStore {
   }
 
   appendEventAuto(runId: string, type: string, payload: unknown): number | null {
+    // Emit only when the OUTERMOST transaction commits: better-sqlite3
+    // nests via savepoints, so this.txDepth === 1 means the commit is
+    // durable. Emitting inside a nested transaction would wake readers for
+    // an event that an outer rollback could still erase.
+    const txDepthBefore = this.txDepth;
     const tx = this.db.transaction(() => {
       if (type === "terminal") {
         const existing = this.db.prepare("SELECT seq FROM events WHERE run_id = ? AND type = 'terminal' LIMIT 1").get(runId) as { seq: number } | undefined;
@@ -464,8 +492,25 @@ export class RunStore {
       );
       return seq;
     });
-    const seq = tx();
-    if (seq !== null) this.eventBus.emit(runId); // SSE wake-up after commit (Perf-4)
+    // Truth for "am I nested?" is the DATABASE, not our own counter: outer
+    // callers open their own db.transaction() before invoking us.
+    const isOutermost = !this.db.inTransaction && this.txDepth === 0;
+    this.txDepth += 1;
+    let seq: number | null;
+    try {
+      seq = tx();
+    } finally {
+      this.txDepth -= 1;
+    }
+    if (seq !== null && isOutermost) {
+      // Outermost (we opened the transaction ourselves): commit is durable —
+      // wake subscribers now (Perf-4). When nested (an outer caller's
+      // transaction wraps us), do NOT emit: a wake for an event the outer
+      // rollback could erase is a phantom notification, and a deferred wake
+      // is impossible because the store cannot observe the outer commit.
+      // Nested events ride the SSE route's recurring 5 s fallback instead.
+      this.eventBus.emit(runId);
+    }
     return seq;
   }
 

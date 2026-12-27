@@ -21,8 +21,6 @@ import {
   type BehavioralProfileSelection,
 } from "@noesis/contracts";
 import {
-  acceptedPolicyDigest,
-  behavioralDigest,
   compileBehavioralPolicy,
   type InvestigationStage,
 } from "@noesis/runtime";

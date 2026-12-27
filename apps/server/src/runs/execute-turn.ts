@@ -357,6 +357,18 @@ export async function executeClaimedRun(
   // chat tail, leaking an armed timer (up to the full wall-clock budget)
   // holding closure references for the process lifetime.
   let leaseLost = false;
+  // If the worker loses the lease mid-stream, abort fires while dispatch is
+  // still pushing deltas — before any return path runs. Discard on abort so
+  // the coalescer timer can never flush stale text after fencing, regardless
+  // of which cleanup path eventually executes. abort("lease_lost") carries
+  // the reason; ordinary cancellation keeps its flush semantics.
+  const onLeaseLostAbort = () => {
+    if (signal.reason === "lease_lost") {
+      leaseLost = true;
+      deltaCoalescer.discard();
+    }
+  };
+  signal.addEventListener("abort", onLeaseLostAbort, { once: true });
   try {
 
   // Model responsibility routing (cost workstream §4): the routing table
@@ -750,7 +762,11 @@ export async function executeClaimedRun(
 
     if (round.leaseLost) {
       // Lost lease: abort immediately without touching terminal state or message.
+      // Discard NOW, not in finally — the 100 ms coalescer timer could fire
+      // between this point and cleanup and flush stale text into the run the
+      // new owner is writing.
       leaseLost = true;
+      deltaCoalescer.discard();
       return;
     }
 
@@ -806,6 +822,11 @@ export async function executeClaimedRun(
       break;
     }
 
+    if (signal.reason === "lease_lost") {
+      // Lease lost between rounds: same discard-now rule as above.
+      leaseLost = true;
+      deltaCoalescer.discard();
+    }
     if (round.aborted || signal.aborted || !afterRun || afterRun.state === "cancelled") {
       finalStatus = "cancelled";
       break;

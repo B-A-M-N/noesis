@@ -11,8 +11,10 @@
  * render profile id, module lists and verdicts — never the raw text — so
  * the view strips `policyText` and per-stage `text`/`digest`, cutting the
  * payload by ~95% while keeping every field the UI and Aviarchy display.
- * The verification helper memoizes digest checks so repeated GETs do not
- * re-render the policy text for the same (contentDigest, registryVersion).
+ * Integrity verdicts are NOT memoized (deliberate): a tampered row can
+ * carry the ORIGINAL stored digest over replaced text, so a verdict cache
+ * keyed on digest/registry version could return a stale "intact" for
+ * tampered data. Re-hash the persisted text on every verification.
  */
 import { AcceptedBehavioralPolicy } from "@noesis/contracts";
 import { verifyAcceptedPolicy } from "@noesis/runtime";

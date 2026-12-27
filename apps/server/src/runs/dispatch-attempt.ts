@@ -955,7 +955,7 @@ export async function dispatchModelStream(params: {
   onReasoningDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
-    return { ok: false, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
+    return { ok: false, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true, leaseLost: params.signal.reason === "lease_lost" };
   }
 
   // Estimate input tokens conservatively from messages + tool definitions.
@@ -1017,7 +1017,7 @@ export async function dispatchModelStream(params: {
   // Recheck abort BEFORE touching transport so a pre-dispatch cancel refunds cleanly.
   if (params.signal.aborted) {
     cancelPreDispatchAttempt(params.db, attemptId);
-    return { ok: false, attemptId, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
+    return { ok: false, attemptId, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true, leaseLost: params.signal.reason === "lease_lost" };
   }
 
   markAttemptDispatched(params.db, attemptId);
@@ -1092,6 +1092,7 @@ export async function dispatchModelStream(params: {
       toolCalls: [...pendingCalls.values()],
       rejectedToolCalls,
       aborted: params.signal.aborted,
+      leaseLost: params.signal.aborted && params.signal.reason === "lease_lost",
     };
   } catch (err) {
     const message = safeProviderError(err);
@@ -1106,6 +1107,7 @@ export async function dispatchModelStream(params: {
       toolCalls: [],
       rejectedToolCalls: [],
       aborted: params.signal.aborted,
+      leaseLost: params.signal.aborted && params.signal.reason === "lease_lost",
       error: message,
     };
   }

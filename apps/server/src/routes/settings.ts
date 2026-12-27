@@ -246,6 +246,20 @@ export function registerSettingsRoutes(
     return reply.code(201).send({ preset: { id, name: body.name, content: body.content, created_at: now, updated_at: now } });
   });
 
+  // Audit phase 3: preset editing — create/list/delete existed; the UI
+  // could not rename or revise a saved prompt. Owner-scoped like the rest.
+  app.patch("/api/v1/prompt-presets/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(PromptPresetRequest, request.body, reply);
+    if (!body) return;
+    const userId = currentUser(request);
+    const res = ctx.db
+      .prepare("UPDATE prompt_presets SET name = ?, content = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .run(body.name, body.content, new Date().toISOString(), id, userId);
+    if (res.changes === 0) return notFound(reply, "Prompt preset not found");
+    return { ok: true };
+  });
+
   app.delete("/api/v1/prompt-presets/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
     const userId = currentUser(request);

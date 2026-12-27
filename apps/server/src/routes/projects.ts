@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { CreateProjectRequest, MemoryRequest, PinRequest } from "@noesis/contracts";
+import { CreateProjectRequest, MemoryRequest, PinRequest, PinUpdateRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
@@ -287,6 +287,28 @@ export function registerProjectAndMemoryRoutes(
       .prepare("INSERT INTO pins (id, scope, scope_id, text, created_at) VALUES (?, ?, ?, ?, ?)")
       .run(id, body.scope, body.scopeId, body.text, new Date().toISOString());
     return reply.code(201).send({ pin: { id, scope: body.scope, scopeId: body.scopeId, text: body.text } });
+  });
+
+  // Audit phase 2: pin editing — the UI can manage scope-aware pins, but
+  // the API was create/delete only. Ownership follows the pin's resource:
+  // scope_id must still exist; the update touches text only.
+  app.patch("/api/v1/pins/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = validate(PinUpdateRequest, request.body, reply);
+    if (!body) return;
+    const row = ctx.db.prepare("SELECT scope, scope_id FROM pins WHERE id = ?").get(id) as
+      | { scope: string; scope_id: string }
+      | undefined;
+    if (!row) return notFound(reply, "Pin not found");
+    const exists =
+      row.scope === "branch"
+        ? ctx.db.prepare("SELECT 1 FROM branches WHERE id = ?").get(row.scope_id)
+        : row.scope === "chat"
+          ? ctx.db.prepare("SELECT 1 FROM chats WHERE id = ?").get(row.scope_id)
+          : ctx.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(row.scope_id);
+    if (!exists) return notFound(reply, "Pin target no longer exists");
+    ctx.db.prepare("UPDATE pins SET text = ? WHERE id = ?").run(body.text, id);
+    return { ok: true };
   });
 
   app.delete("/api/v1/pins/:id", async (request, reply) => {

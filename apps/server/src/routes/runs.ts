@@ -168,8 +168,19 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
     })();
   };
   const unsubscribe = repo.runs.eventBus.subscribe(id, onWake);
-  keepalive = setTimeout(() => {
+  // Recurring fallback (audit round-3): a one-shot timer re-armed nothing,
+  // so a single missed wake idled the stream forever. Every 5 s this both
+  // re-checks state (catching missed/cross-process wakes — the bus is
+  // in-process only) and emits a real SSE keepalive comment so proxies do
+  // not reap an idle stream.
+  keepalive = setInterval(() => {
     if (closed || ended) return;
+    try {
+      reply.raw.write(": keepalive\n\n");
+    } catch {
+      finish();
+      return;
+    }
     onWake();
   }, 5000);
   keepalive.unref?.();

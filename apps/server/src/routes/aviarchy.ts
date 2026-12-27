@@ -664,8 +664,17 @@ export function registerAviarchyRoutes(
       })();
     };
     unsub = repo.runs.eventBus.subscribe(runId, onWake);
-    keepalive = setTimeout(() => {
+    // Recurring fallback (audit round-3, same rationale as the in-app
+    // route): re-check state every 5 s and emit a real SSE keepalive so a
+    // missed wake or a proxy idle timeout cannot strand the stream.
+    keepalive = setInterval(() => {
       if (closed || ended) return;
+      try {
+        reply.raw.write(": keepalive\n\n");
+      } catch {
+        finish();
+        return;
+      }
       onWake();
     }, 5000);
     keepalive.unref?.();
@@ -696,6 +705,15 @@ export function registerAviarchyRoutes(
       "SELECT r.id, r.state, r.state_version FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
     ).get(runId, bindingId, principal.id) as { id: string; state: string; state_version: number } | undefined;
     if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
+    // Revocation policy: resume/steer are new work on existing runs — a
+    // revoked binding cannot drive the run forward. Cancel and pause stay
+    // available as emergency stops. (See requiresActiveBinding above.)
+    if (action === "pause" || action === "cancel") {
+      // pause/cancel only make sense on an active run — no active-binding
+      // check needed for state transitions that stop work.
+    } else if (!runControlAllowed(bindingId, principal.id, action)) {
+      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; only cancel or pause is available");
+    }
     if (action === "pause") {
       if (run.state !== "running" && run.state !== "queued") {
         return sendError(reply, 422, "invalid_state", `Run is ${run.state}; only a running or queued run can pause`);
@@ -959,6 +977,23 @@ export function registerAviarchyRoutes(
     return row !== undefined;
   };
 
+  // Binding revocation policy (audit round-3), encoded centrally:
+  //  - requiresActiveBinding: new work (new runs, new receipts, new source
+  //    snapshots, context preview) — a revoked binding cannot start anything.
+  //  - runControlAllowed: resume/steer are NEW work on existing runs —
+  //    blocked after revocation. Cancel remains an emergency stop (allowed).
+  //  - Historic readback (runs, events, artifacts, documents, decisions,
+  //    chats/messages) stays available after revocation for audit purposes;
+  //    the accepted-receipt replay exception is unchanged.
+  const requiresActiveBinding = (bindingId: string, principalId: string): boolean => {
+    const row = db.prepare(
+      "SELECT 1 FROM project_bindings WHERE id = ? AND service_principal_id = ? AND state = 'active'",
+    ).get(bindingId, principalId);
+    return row !== undefined;
+  };
+  const runControlAllowed = (bindingId: string, principalId: string, action: string): boolean =>
+    action === "cancel" || requiresActiveBinding(bindingId, principalId);
+
   app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/chats", async (request, reply) => {
     const principal = requireScope(request, reply, "aviarchy:runs:read");
     if (!principal) return;
@@ -1218,6 +1253,11 @@ export function registerAviarchyRoutes(
     const { bindingId } = request.params as { bindingId: string };
     const bindingRow = db.prepare("SELECT id FROM project_bindings WHERE id = ? AND service_principal_id = ?").get(bindingId, principal.id) as { id: string } | undefined;
     if (!bindingRow) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    // Revocation policy: preview models dispatch for a NEW turn — it needs
+    // an active binding, same as POST /runs.
+    if (!requiresActiveBinding(bindingId, principal.id)) {
+      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; context preview is unavailable");
+    }
     const parsed = AviarchyContextPreviewRequest.safeParse(request.body);
     if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
     const body = parsed.data;
@@ -1225,13 +1265,22 @@ export function registerAviarchyRoutes(
     // Same estimator the in-app context preview uses — the numbers Aviarchy
     // renders must equal what dispatch would actually consume.
     const chat = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(body.chatId) as { project_id: string | null } | undefined;
+    // Source eligibility mirrors resolveFrozenSources (submit-turn) EXACTLY —
+    // chat-scoped, owner-scoped, and project-scoped sources are accepted for
+    // dispatch, so the preview must accept the same set or its numbers can
+    // diverge from what a submitted run would actually consume.
     for (const sourceId of body.sourceScopeIds) {
       const record = ctx.sources.getSource(sourceId);
-      const eligible = record && (record.chatId === body.chatId || (record.accessScope === "project" && record.projectId != null && record.projectId === chat?.project_id));
+      const eligible = record && (record.chatId === body.chatId || record.accessScope === "owner" || (record.accessScope === "project" && record.projectId != null && record.projectId === chat?.project_id));
       if (!eligible) return sendError(reply, 404, "source_not_in_scope", `Source ${sourceId} is not in scope for this chat`);
     }
-    const branchId = body.branchId ?? (db.prepare("SELECT b.id FROM branches b WHERE b.chat_id = ? ORDER BY b.created_at DESC LIMIT 1").get(body.chatId) as { id: string } | undefined)?.id;
+    // Branch binding: an explicit branchId must belong to body.chatId —
+    // looking up by ID alone let a foreign chat's branch be previewed.
+    let branchId = body.branchId ?? (db.prepare("SELECT b.id FROM branches b WHERE b.chat_id = ? ORDER BY b.created_at DESC LIMIT 1").get(body.chatId) as { id: string } | undefined)?.id;
     if (!branchId) return sendError(reply, 404, "no_branch", "The referenced chat has no branch");
+    const branchRow = db.prepare("SELECT id, head_message_id FROM branches WHERE id = ? AND chat_id = ?").get(branchId, body.chatId) as { id: string; head_message_id: string | null } | undefined;
+    if (!branchRow) return sendError(reply, 404, "branch_not_found", "The referenced branch does not belong to this chat");
+    const branchHeadMessageId = branchRow.head_message_id;
     let connectionId: string | null = null;
     let modelId: string | null = null;
     if (body.modelRefId) {
@@ -1251,7 +1300,7 @@ export function registerAviarchyRoutes(
       {
         chatId: body.chatId,
         branchId,
-        includeHeadMessageId: (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branchId) as { head_message_id: string | null } | undefined)?.head_message_id ?? null,
+        includeHeadMessageId: branchHeadMessageId,
         text: body.text,
         sourceScopeIds: body.sourceScopeIds,
         userId: ownerRow.id,
@@ -1265,7 +1314,7 @@ export function registerAviarchyRoutes(
       preview: {
         chatId: body.chatId,
         branchId,
-        headMessageId: (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branchId) as { head_message_id: string | null } | undefined)?.head_message_id ?? null,
+        headMessageId: branchHeadMessageId,
         report: assembled.report,
         messageCount: assembled.messages.length,
         modelContextTokens: assembled.modelContextTokens,

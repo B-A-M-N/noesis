@@ -268,22 +268,18 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
           content: matches.length > 0 ? matches.map((f) => `- ${f.path} (${f.content.length} bytes)`).join("\n") : `No paths matching "${query}".`,
         };
       }
-      let regex: RegExp | null = null;
       if (mode === "regex") {
-        // Synchronous ReDoS guard: the model supplies this pattern and it
-        // runs on the event loop over every line of every file. Reject the
-        // classic catastrophic shapes (nested quantifiers, backreferences,
-        // bounded-nested repetition) before compiling — a rejected pattern
-        // is a clean tool error; a hostile one would freeze the server,
-        // worker ticks, and lease heartbeats indefinitely.
-        if (/(?:[+*?}]\??\)|\)\??[+*{])/.test(query) || /\\[1-9]/.test(query)) {
-          return fail(callId, "Regular expression rejected: nested quantifiers and backreferences are not supported (catastrophic backtracking risk). Rewrite as a literal or simpler pattern.");
-        }
-        try {
-          regex = new RegExp(query);
-        } catch {
-          return fail(callId, `Invalid regular expression: ${query}`);
-        }
+        // Regex mode is DISABLED: the model supplies this pattern and the
+        // JavaScript RegExp engine is a backtracking engine — even
+        // innocent-looking patterns like ^a*a*a*…*b$ exhibit catastrophic
+        // backtracking on short non-matching inputs, and a synchronous test
+        // over every line of every file on the event loop would freeze the
+        // server, worker ticks, and lease heartbeats indefinitely. Pattern
+        // denylists are NOT a security boundary (audited bypass:
+        // ^a*a*a*a*a*a*a*a*a*a*b$). A linear-time engine (RE2) is required
+        // before regex mode can be re-enabled; until then, fail cleanly and
+        // direct the model to literal search, which covers most use cases.
+        return fail(callId, "Regex search is unavailable: the runtime cannot bound regex execution safely. Use literal search (mode \"literal\"), path search (mode \"path\"), or symbol search (mode \"symbol\") instead.");
       }
       const q = query.toLowerCase();
       const results: string[] = [];
@@ -291,7 +287,7 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
         const lines = f.content.split("\n");
         for (let i = 0; i < lines.length && results.length < limit; i++) {
           const line = lines[i]!.slice(0, 4096);
-          if (regex ? regex.test(line) : line.toLowerCase().includes(q)) {
+          if (line.toLowerCase().includes(q)) {
             results.push(`${f.path}:${i + 1}: ${line.trim().slice(0, 240)}`);
           }
         }
@@ -327,7 +323,15 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       for (let i = offset - 1; i < Math.min(offset - 1 + limit, totalLines); i++) {
         const line = lines[i]!;
         const candidate = slice.length === 0 ? line : content + "\n" + line;
-        if (slice.length > 0 && candidate.length > MAX_READ_CHARS) {
+        if (candidate.length > MAX_READ_CHARS) {
+          if (slice.length === 0) {
+            // A single line larger than the whole cap: returning it intact
+            // would violate the declared output bound, and truncating it
+            // would silently lose data. Reject with an actionable error and
+            // NO cursor advance — the caller can re-plan (the model is
+            // told the line's length).
+            return fail(callId, `${path} line ${offset} is ${line.length} characters, exceeding the ${MAX_READ_CHARS}-character read cap. The line cannot be returned in one read and is not truncated. Process this file with noesis_source_search (mode "literal") or split the file before upload.`);
+          }
           truncatedByChars = true;
           break;
         }

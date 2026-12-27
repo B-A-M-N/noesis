@@ -79,38 +79,29 @@ export function toMessageDTOs(rows: RawMessageRow[], db?: CitationDb): Array<Rec
         if (!citationsById.has(r.message_id as string)) citationsById.set(r.message_id as string, []);
         citationsById.get(r.message_id as string)!.push(citationRow(r));
       }
-      // Fallback for assistant messages with no direct links: resolve the
-      // run → generated document version, in ONE query, then one query for
-      // that version's claims.
+      // Fallback for assistant messages with no direct links: runs → their
+      // generated document version's claims in ONE joined query, grouped by
+      // the assistant_message_id the page is keyed on (audit round-3: the
+      // previous two-step lookup made the worst case three queries, not the
+      // claimed two; the join restores the two-query bound).
       const remaining = assistantIds.filter((id) => !linkedIds.has(id));
       if (remaining.length > 0) {
         const ph2 = remaining.map(() => "?").join(",");
-        const runRows = db
-          .prepare(`SELECT id, assistant_message_id, generated_document_version_id FROM runs WHERE assistant_message_id IN (${ph2}) AND generated_document_version_id IS NOT NULL`)
-          .all(...remaining) as Array<{ assistant_message_id: string; generated_document_version_id: string }>;
-        if (runRows.length > 0) {
-          const byMessage = new Map(runRows.map((r) => [r.assistant_message_id, r.generated_document_version_id]));
-          const versionIds = [...new Set(runRows.map((r) => r.generated_document_version_id))];
-          const ph3 = versionIds.map(() => "?").join(",");
-          const depRows = db
-            .prepare(
-              `SELECT d.from_id, ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id, e.retrieved_at
-               FROM dependencies d
-               JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
-               JOIN claim_evidence ce ON ce.claim_id = c.id
-               JOIN excerpts e ON e.id = ce.evidence_id
-               WHERE d.from_id IN (${ph3})`,
-            )
-            .all(...versionIds) as Array<Record<string, unknown>>;
-          const claimsByVersion = new Map<string, Array<Record<string, unknown>>>();
-          for (const r of depRows) {
-            if (!claimsByVersion.has(r.from_id as string)) claimsByVersion.set(r.from_id as string, []);
-            claimsByVersion.get(r.from_id as string)!.push(citationRow(r));
-          }
-          for (const [messageId, versionId] of byMessage) {
-            const claims = claimsByVersion.get(versionId) ?? [];
-            if (claims.length > 0) citationsById.set(messageId, claims);
-          }
+        const depRows = db
+          .prepare(
+            `SELECT r.assistant_message_id, ce.evidence_id, ce.relation, c.statement, e.locator, e.excerpt, e.source_version_id, e.source_id, e.retrieved_at
+             FROM runs r
+             JOIN dependencies d ON d.from_id = r.generated_document_version_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
+             JOIN claims c ON c.id = d.to_id
+             JOIN claim_evidence ce ON ce.claim_id = c.id
+             JOIN excerpts e ON e.id = ce.evidence_id
+             WHERE r.assistant_message_id IN (${ph2}) AND r.generated_document_version_id IS NOT NULL`,
+          )
+          .all(...remaining) as Array<Record<string, unknown>>;
+        for (const r of depRows) {
+          const messageId = r.assistant_message_id as string;
+          if (!citationsById.has(messageId)) citationsById.set(messageId, []);
+          citationsById.get(messageId)!.push(citationRow(r));
         }
       }
     } catch {

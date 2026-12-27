@@ -762,6 +762,13 @@ export async function runInvestigation(
     const stageCoalescer = stage === "synthesis"
       ? new DeltaCoalescer(runId, `synthesis:${runId}`, (rid, type, payload) => repo.runs.appendEventAuto(rid, type, payload))
       : null;
+    // Lease loss mid-stage: discard immediately on the abort signal (same
+    // rationale as execute-turn) AND on the result — the coalescer timer must
+    // never flush stale synthesis text into the run the new owner owns.
+    const onLeaseLostAbort = () => {
+      if (signal.reason === "lease_lost") stageCoalescer?.discard();
+    };
+    signal.addEventListener("abort", onLeaseLostAbort, { once: true });
     const result = await runStage({
       db,
       mcp,
@@ -790,6 +797,7 @@ export async function runInvestigation(
       resourceDeps,
       onDelta: stageCoalescer ? (text) => stageCoalescer.push(text) : undefined,
     });
+    signal.removeEventListener("abort", onLeaseLostAbort);
 
     if (result.leaseLost) {
       if (stageCoalescer) stageCoalescer.discard();

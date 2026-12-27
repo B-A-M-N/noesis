@@ -474,6 +474,9 @@ export class RunWorker {
     }
 
     // Periodically renew the lease at 1/3 of leaseMs; abort immediately if lease is lost.
+    // The abort carries a distinct reason so executors can distinguish lease
+    // loss (fenced out — must DISCARD buffered deltas) from ordinary
+    // cancellation/timeout (must flush/cancel normally). See dispatch-attempt.
     const renewIntervalMs = Math.max(50, Math.floor(this.leaseMs / 3));
     const renewTimer = setInterval(() => {
       if (controller.signal.aborted) return;
@@ -481,11 +484,11 @@ export class RunWorker {
         const ok = repo.runs.renewLease(runId, this.workerId, this.leaseMs, fencingGeneration, this.now());
         if (!ok) {
           if (trace) console.log(`[worker-trace] lease-lost ${runId} after ${Date.now() - t0}ms — aborting`);
-          controller.abort();
+          controller.abort("lease_lost");
         }
       } catch (renewErr) {
         if (trace) console.log(`[worker-trace] renew-error ${runId}: ${renewErr instanceof Error ? renewErr.message : String(renewErr)}`);
-        controller.abort();
+        controller.abort("lease_lost");
       }
     }, renewIntervalMs);
     renewTimer.unref?.();

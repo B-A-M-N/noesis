@@ -370,13 +370,9 @@ export const AviarchyContextPreviewRequest = z.object({
 });
 export type AviarchyContextPreviewRequest = z.infer<typeof AviarchyContextPreviewRequest>;
 
-export const AviarchyContextPreview = z.object({
-  chatId: z.string().min(1),
-  branchId: z.string().nullable(),
-  headMessageId: z.string().nullable(),
-  report: z.unknown(),
-  messageCount: z.number().int().nonnegative(),
-  modelContextTokens: z.number().optional(),
-  effectiveOutputReserve: z.number().optional(),
-});
+// Superseded by AviarchyContextPreviewResponse (which adds behavioralPolicy
+// and non-nullable branchId). Kept as a deprecated alias so any external
+// import keeps typechecking; do not use in new code (audit round-3: two
+// independent preview shapes were an API-contract drift point).
+export const AviarchyContextPreview = AviarchyContextPreviewResponse.shape.preview;
 export type AviarchyContextPreview = z.infer<typeof AviarchyContextPreview>;
