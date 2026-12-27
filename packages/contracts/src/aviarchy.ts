@@ -183,3 +183,156 @@ export const AviarchySourceSnapshotResponse = z.object({
   replayed: z.boolean(),
 });
 export type AviarchySourceSnapshotResponse = z.infer<typeof AviarchySourceSnapshotResponse>;
+
+// ---------------------------------------------------------------------------
+// W1: binding-scoped Research-surface reads. These mirror the route response
+// shapes in apps/server/src/routes/aviarchy.ts so Aviarchy's renderer can
+// parse every payload through a named contract instead of ad-hoc casts.
+// ---------------------------------------------------------------------------
+
+export const AviarchyChatSummary = z.object({
+  chatId: z.string().min(1),
+  title: z.string(),
+  branchId: z.string().nullable(),
+  lastRunId: z.string().nullable(),
+  lastRunState: z.string().nullable(),
+  workScope: z.string().nullable(),
+  messageCount: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+});
+export type AviarchyChatSummary = z.infer<typeof AviarchyChatSummary>;
+
+export const AviarchyChatThread = z.object({
+  chat: z.object({
+    chatId: z.string().min(1),
+    title: z.string(),
+    projectId: z.string().nullable(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  }),
+  activeBranchId: z.string().nullable().optional(),
+  messages: z.array(z.object({
+    id: z.string().min(1),
+    branchId: z.string(),
+    parentMessageId: z.string().nullable(),
+    role: z.string(),
+    content: z.string(),
+    status: z.string(),
+    settings: z.unknown().nullable(),
+    usage: z.unknown().nullable(),
+    createdAt: z.string(),
+  })),
+  runs: z.array(z.object({
+    runId: z.string().min(1),
+    state: z.string(),
+    workScope: z.string().nullable(),
+    assistantMessageId: z.string().nullable(),
+    createdAt: z.string(),
+    finishedAt: z.string().nullable(),
+  })),
+});
+export type AviarchyChatThread = z.infer<typeof AviarchyChatThread>;
+
+export const AviarchyDocumentSummary = z.object({
+  documentId: z.string().min(1),
+  chatId: z.string(),
+  branchId: z.string(),
+  title: z.string(),
+  format: z.string(),
+  currentRevision: z.number().int().nonnegative(),
+  latestVersionId: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type AviarchyDocumentSummary = z.infer<typeof AviarchyDocumentSummary>;
+
+export const AviarchyDocumentSection = z.object({
+  id: z.string().optional(),
+  title: z.string(),
+  text: z.string(),
+  order: z.number().int().nonnegative().optional(),
+});
+export type AviarchyDocumentSection = z.infer<typeof AviarchyDocumentSection>;
+
+export const AviarchyDocumentDetail = z.object({
+  document: z.object({
+    documentId: z.string().min(1),
+    chatId: z.string(),
+    branchId: z.string(),
+    title: z.string(),
+    format: z.string(),
+    currentRevision: z.number().int().nonnegative(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  }),
+  revisions: z.array(z.object({
+    versionId: z.string().min(1),
+    revision: z.number().int().nonnegative(),
+    author: z.enum(["model", "user"]),
+    baseRevision: z.number().int().nonnegative(),
+    sections: z.array(z.unknown()),
+    editRecords: z.array(z.unknown()),
+    changeSummary: z.string().nullable(),
+    createdAt: z.string(),
+  })),
+});
+export type AviarchyDocumentDetail = z.infer<typeof AviarchyDocumentDetail>;
+
+export const AviarchyDocumentRevisionRequest = z.object({
+  baseRevision: z.number().int().nonnegative(),
+  author: z.enum(["model", "user"]).default("user"),
+  sections: z.array(AviarchyDocumentSection).min(1),
+  changeSummary: z.string().max(2000).optional(),
+});
+export type AviarchyDocumentRevisionRequest = z.infer<typeof AviarchyDocumentRevisionRequest>;
+
+export const AviarchyDocumentRevisionResult = z.object({
+  document: z.object({
+    documentId: z.string().min(1),
+    currentRevision: z.number().int().nonnegative(),
+  }),
+  versionId: z.string().min(1),
+});
+export type AviarchyDocumentRevisionResult = z.infer<typeof AviarchyDocumentRevisionResult>;
+
+export const AviarchyDecisionRow = z.object({
+  id: z.string().min(1),
+  branchId: z.string(),
+  selectedOption: z.string(),
+  authorizingTurnId: z.string().nullable(),
+  rationale: z.string(),
+  alternatives: z.array(z.unknown()),
+  constraints: z.array(z.unknown()),
+  affectedClaims: z.array(z.unknown()),
+  reversalConditions: z.array(z.unknown()),
+  supersededBy: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type AviarchyDecisionRow = z.infer<typeof AviarchyDecisionRow>;
+
+export const AviarchyDecisionReverseRequest = z.object({
+  reason: z.string().min(1).max(8000),
+  authorizingTurnId: z.string().min(1),
+});
+export type AviarchyDecisionReverseRequest = z.infer<typeof AviarchyDecisionReverseRequest>;
+
+export const AviarchyContextPreviewRequest = z.object({
+  chatId: z.string().min(1),
+  branchId: z.string().optional(),
+  text: z.string().default(""),
+  sourceScopeIds: z.array(z.string()).default([]),
+  modelRefId: z.string().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+});
+export type AviarchyContextPreviewRequest = z.infer<typeof AviarchyContextPreviewRequest>;
+
+export const AviarchyContextPreview = z.object({
+  chatId: z.string().min(1),
+  branchId: z.string().nullable(),
+  headMessageId: z.string().nullable(),
+  report: z.unknown(),
+  messageCount: z.number().int().nonnegative(),
+  modelContextTokens: z.number().optional(),
+  effectiveOutputReserve: z.number().optional(),
+});
+export type AviarchyContextPreview = z.infer<typeof AviarchyContextPreview>;

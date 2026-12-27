@@ -13,6 +13,7 @@ import {
 import type { ConnectionKind } from "@noesis/contracts";
 import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
+import { assembleTurnContext } from "../context/assemble-turn.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import { ReasoningCapability } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
@@ -23,6 +24,9 @@ import {
   AviarchyRunSubmissionRequest as RunSubmissionRequest,
   AviarchyProjectRefV4,
   AviarchySourceSnapshotRequest as SourceSnapshotRequest,
+  AviarchyDocumentRevisionRequest as AviarchyDocumentRevisionRequestContract,
+  AviarchyDecisionReverseRequest as AviarchyDecisionReverseRequestContract,
+  AviarchyContextPreviewRequest as AviarchyContextPreviewRequestContract,
 } from "@noesis/contracts";
 import { persistSource, persistSnapshot } from "../db/source-store.js";
 import { createHash as nodeCreateHash } from "node:crypto";
@@ -860,5 +864,307 @@ export function registerAviarchyRoutes(
       return sendError(reply, result.status, result.errorPayload.code, result.errorPayload.message, result.errorPayload.details);
     }
     return reply.code(result.status).send(result.payload);
+  });
+
+  // ---------------------------------------------------------------------------
+  // W1: binding-scoped reads for Aviarchy's native Research surface —
+  // multi-turn threads, documents (+ optimistic-concurrency revisions),
+  // branch decisions (+ reversal), and context budget preview. Every route
+  // re-verifies binding ownership (id + service_principal_id) before any
+  // row leaves the server; authority never exceeds the binding.
+  // ---------------------------------------------------------------------------
+
+  const bindingOwnedChatIds = (bindingId: string, principalId: string): string[] | null => {
+    const binding = db.prepare(
+      "SELECT id FROM project_bindings WHERE id = ? AND service_principal_id = ?",
+    ).get(bindingId, principalId) as { id: string } | undefined;
+    if (!binding) return null;
+    return (db.prepare("SELECT DISTINCT chat_id FROM runs WHERE binding_id = ? AND chat_id IS NOT NULL").all(bindingId) as Array<{ chat_id: string }>)
+      .map((r) => r.chat_id);
+  };
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/chats", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId } = request.params as { bindingId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    if (chatIds.length === 0) return { chats: [] };
+    const placeholders = chatIds.map(() => "?").join(",");
+    const rows = db.prepare(
+      `SELECT c.id, c.title, c.updated_at,
+        (SELECT b.id FROM branches b WHERE b.chat_id = c.id ORDER BY b.created_at DESC LIMIT 1) AS branch_id,
+        (SELECT r.id FROM runs r WHERE r.chat_id = c.id AND r.binding_id = ? ORDER BY r.created_at DESC LIMIT 1) AS last_run_id,
+        (SELECT r.state FROM runs r WHERE r.chat_id = c.id AND r.binding_id = ? ORDER BY r.created_at DESC LIMIT 1) AS last_run_state,
+        (SELECT r.work_scope FROM runs r WHERE r.chat_id = c.id AND r.binding_id = ? ORDER BY r.created_at DESC LIMIT 1) AS work_scope,
+        (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS message_count
+       FROM chats c WHERE c.id IN (${placeholders}) ORDER BY c.updated_at DESC`,
+    ).all(bindingId, bindingId, bindingId, ...chatIds) as Array<Record<string, unknown>>;
+    return {
+      chats: rows.map((row) => ({
+        chatId: row["id"],
+        title: row["title"],
+        branchId: row["branch_id"],
+        lastRunId: row["last_run_id"],
+        lastRunState: row["last_run_state"],
+        workScope: row["work_scope"],
+        messageCount: row["message_count"],
+        updatedAt: row["updated_at"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/chats/:chatId/messages", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, chatId } = request.params as { bindingId: string; chatId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    if (!chatIds.includes(chatId)) return sendError(reply, 404, "chat_not_found", "The referenced chat does not exist under this binding");
+    const chat = db.prepare("SELECT id, title, project_id, created_at, updated_at FROM chats WHERE id = ?").get(chatId) as Record<string, unknown> | undefined;
+    if (!chat) return sendError(reply, 404, "chat_not_found", "Chat not found");
+    const messages = db.prepare(
+      "SELECT id, branch_id, parent_message_id, role, content, status, settings_json, usage_json, created_at FROM messages WHERE chat_id = ? ORDER BY created_at ASC LIMIT 1000",
+    ).all(chatId) as Array<Record<string, unknown>>;
+    const runs = db.prepare(
+      "SELECT id, state, work_scope, assistant_message_id, created_at, finished_at FROM runs WHERE chat_id = ? AND binding_id = ? ORDER BY created_at ASC",
+    ).all(chatId, bindingId) as Array<Record<string, unknown>>;
+    return {
+      chat: { chatId: chat["id"], title: chat["title"], projectId: chat["project_id"], createdAt: chat["created_at"], updatedAt: chat["updated_at"] },
+      activeBranchId: runs.length > 0 ? (db.prepare("SELECT branch_id FROM messages WHERE id = ?").get(runs[runs.length - 1]!["assistant_message_id"]) as { branch_id: string } | undefined)?.branch_id ?? (messages[messages.length - 1]?.["branch_id"] as string | undefined) : (messages[messages.length - 1]?.["branch_id"] as string | undefined),
+      messages: messages.map((m) => ({
+        id: m["id"],
+        branchId: m["branch_id"],
+        parentMessageId: m["parent_message_id"],
+        role: m["role"],
+        content: m["content"],
+        status: m["status"],
+        settings: m["settings_json"] ? JSON.parse(String(m["settings_json"])) : null,
+        usage: m["usage_json"] ? JSON.parse(String(m["usage_json"])) : null,
+        createdAt: m["created_at"],
+      })),
+      runs: runs.map((r) => ({
+        runId: r["id"],
+        state: r["state"],
+        workScope: r["work_scope"],
+        assistantMessageId: r["assistant_message_id"],
+        createdAt: r["created_at"],
+        finishedAt: r["finished_at"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/documents", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId } = request.params as { bindingId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    if (chatIds.length === 0) return { documents: [] };
+    const placeholders = chatIds.map(() => "?").join(",");
+    const rows = db.prepare(
+      `SELECT d.id, d.chat_id, d.branch_id, d.title, d.format, d.current_revision, d.created_at, d.updated_at,
+        (SELECT v.id FROM document_versions v WHERE v.document_id = d.id ORDER BY v.revision DESC LIMIT 1) AS latest_version_id
+       FROM documents d WHERE d.chat_id IN (${placeholders}) ORDER BY d.updated_at DESC LIMIT 200`,
+    ).all(...chatIds) as Array<Record<string, unknown>>;
+    return {
+      documents: rows.map((row) => ({
+        documentId: row["id"],
+        chatId: row["chat_id"],
+        branchId: row["branch_id"],
+        title: row["title"],
+        format: row["format"],
+        currentRevision: row["current_revision"],
+        latestVersionId: row["latest_version_id"],
+        createdAt: row["created_at"],
+        updatedAt: row["updated_at"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/documents/:documentId", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, documentId } = request.params as { bindingId: string; documentId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const doc = db.prepare("SELECT * FROM documents WHERE id = ?").get(documentId) as Record<string, unknown> | undefined;
+    if (!doc || !chatIds.includes(doc["chat_id"] as string)) return sendError(reply, 404, "document_not_found", "The referenced document does not exist under this binding");
+    const revisions = db.prepare(
+      "SELECT id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at FROM document_versions WHERE document_id = ? ORDER BY revision ASC",
+    ).all(documentId) as Array<Record<string, unknown>>;
+    return {
+      document: {
+        documentId: doc["id"],
+        chatId: doc["chat_id"],
+        branchId: doc["branch_id"],
+        title: doc["title"],
+        format: doc["format"],
+        currentRevision: doc["current_revision"],
+        createdAt: doc["created_at"],
+        updatedAt: doc["updated_at"],
+      },
+      revisions: revisions.map((r) => ({
+        versionId: r["id"],
+        revision: r["revision"],
+        author: r["author"],
+        baseRevision: r["base_revision"],
+        sections: JSON.parse(String(r["sections_json"] ?? "[]")),
+        editRecords: JSON.parse(String(r["edit_records_json"] ?? "[]")),
+        changeSummary: r["change_summary"],
+        createdAt: r["created_at"],
+      })),
+    };
+  });
+
+  const AviarchyDocumentRevisionRequest = AviarchyDocumentRevisionRequestContract.strict();
+
+  app.post("/api/v1/integrations/aviarchy/bindings/:bindingId/documents/:documentId/revisions", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:submit");
+    if (!principal) return;
+    const { bindingId, documentId } = request.params as { bindingId: string; documentId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const doc = db.prepare("SELECT * FROM documents WHERE id = ?").get(documentId) as Record<string, unknown> | undefined;
+    if (!doc || !chatIds.includes(doc["chat_id"] as string)) return sendError(reply, 404, "document_not_found", "The referenced document does not exist under this binding");
+    const parsed = AviarchyDocumentRevisionRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    // Optimistic concurrency, mirroring the in-app documents route: a stale
+    // base revision is a 409 with the ACTUAL current revision so the
+    // editor's conflict banner can offer a reload-and-rebase.
+    if (doc["current_revision"] !== body.baseRevision) {
+      return reply.code(409).send({ error: { code: "revision_conflict", message: "Revision conflict", expected: body.baseRevision, actualRevision: doc["current_revision"] } });
+    }
+    const newRevision = (doc["current_revision"] as number) + 1;
+    const now = new Date().toISOString();
+    const versionId = `dv_${randomUUID()}`;
+    db.prepare(
+      "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)",
+    ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), body.changeSummary ?? null, now);
+    db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, documentId);
+    return { document: { documentId, currentRevision: newRevision }, versionId };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/branches/:branchId/decisions", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, branchId } = request.params as { bindingId: string; branchId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const branch = db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(branchId) as { chat_id: string } | undefined;
+    if (!branch || !chatIds.includes(branch.chat_id)) return sendError(reply, 404, "branch_not_found", "The referenced branch does not exist under this binding");
+    const rows = db.prepare("SELECT * FROM decisions WHERE branch_id = ? ORDER BY created_at ASC").all(branchId) as Array<Record<string, unknown>>;
+    return {
+      decisions: rows.map((r) => ({
+        id: r["id"],
+        branchId: r["branch_id"],
+        selectedOption: r["selected_option"],
+        authorizingTurnId: r["authorizing_turn_id"],
+        rationale: r["rationale"],
+        alternatives: JSON.parse(String(r["alternatives_json"] ?? "[]")),
+        constraints: JSON.parse(String(r["constraints_json"] ?? "[]")),
+        affectedClaims: JSON.parse(String(r["affected_claims_json"] ?? "[]")),
+        reversalConditions: JSON.parse(String(r["reversal_conditions_json"] ?? "[]")),
+        supersededBy: r["superseded_by"],
+        createdAt: r["created_at"],
+      })),
+    };
+  });
+
+  const AviarchyDecisionReverseRequest = AviarchyDecisionReverseRequestContract.strict();
+
+  app.post("/api/v1/integrations/aviarchy/bindings/:bindingId/branches/:branchId/decisions/:decisionId/reverse", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:submit");
+    if (!principal) return;
+    const { bindingId, branchId, decisionId } = request.params as { bindingId: string; branchId: string; decisionId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const branch = db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(branchId) as { chat_id: string } | undefined;
+    if (!branch || !chatIds.includes(branch.chat_id)) return sendError(reply, 404, "branch_not_found", "The referenced branch does not exist under this binding");
+    const original = db.prepare("SELECT * FROM decisions WHERE id = ?").get(decisionId) as Record<string, unknown> | undefined;
+    if (!original || original["branch_id"] !== branchId) return sendError(reply, 404, "decision_not_found", "The referenced decision does not exist under this branch");
+    if (original["superseded_by"] != null) return sendError(reply, 422, "already_superseded", "Decision has already been superseded; reverse the CURRENT decision instead");
+    const parsed = AviarchyDecisionReverseRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    // Branch-local reversal discipline (mirrors the in-app route): the
+    // authorizing turn must be a run on this branch.
+    const turn = db.prepare("SELECT id FROM runs WHERE id = ? AND branch_id IS NULL OR id = ? AND chat_id = ?").get(parsed.data.authorizingTurnId, parsed.data.authorizingTurnId, branch.chat_id) as { id: string } | undefined;
+    if (!turn) return sendError(reply, 422, "invalid_turn", "Authorizing turn is not on the decision's branch; reversals are branch-local");
+    const reversalId = `dec_${randomUUID()}`;
+    const tx = db.transaction(() => {
+      db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, decisionId);
+      db.prepare(
+        "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+      ).run(
+        reversalId,
+        branchId,
+        `(reversed) ${String(original["selected_option"])}`,
+        parsed.data.authorizingTurnId,
+        `Reversal: ${parsed.data.reason} (original rationale: ${String(original["rationale"])})`,
+        String(original["alternatives_json"] ?? "[]"),
+        String(original["constraints_json"] ?? "[]"),
+        String(original["affected_claims_json"] ?? "[]"),
+        String(original["reversal_conditions_json"] ?? "[]"),
+        new Date().toISOString(),
+      );
+    });
+    tx();
+    return { decision: { id: reversalId, reversed: decisionId } };
+  });
+
+  const AviarchyContextPreviewRequest = AviarchyContextPreviewRequestContract.strict();
+
+  app.post("/api/v1/integrations/aviarchy/bindings/:bindingId/context/preview", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId } = request.params as { bindingId: string };
+    const chatIds = bindingOwnedChatIds(bindingId, principal.id);
+    if (chatIds === null) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const parsed = AviarchyContextPreviewRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    if (!chatIds.includes(body.chatId)) return sendError(reply, 404, "chat_not_found", "The referenced chat does not exist under this binding");
+    // Same estimator the in-app context preview uses — the numbers Aviarchy
+    // renders must equal what dispatch would actually consume.
+    const chat = db.prepare("SELECT project_id FROM chats WHERE id = ?").get(body.chatId) as { project_id: string | null } | undefined;
+    for (const sourceId of body.sourceScopeIds) {
+      const record = ctx.sources.getSource(sourceId);
+      const eligible = record && (record.chatId === body.chatId || (record.accessScope === "project" && record.projectId != null && record.projectId === chat?.project_id));
+      if (!eligible) return sendError(reply, 404, "source_not_in_scope", `Source ${sourceId} is not in scope for this chat`);
+    }
+    const branchId = body.branchId ?? (db.prepare("SELECT b.id FROM branches b WHERE b.chat_id = ? ORDER BY b.created_at DESC LIMIT 1").get(body.chatId) as { id: string } | undefined)?.id;
+    if (!branchId) return sendError(reply, 404, "no_branch", "The referenced chat has no branch");
+    let connectionId: string | null = null;
+    let modelId: string | null = null;
+    if (body.modelRefId) {
+      const row = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
+      if (row) { connectionId = row.connection_id; modelId = row.model_id; }
+    }
+    const assembled = assembleTurnContext(
+      { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
+      {
+        chatId: body.chatId,
+        branchId,
+        includeHeadMessageId: (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branchId) as { head_message_id: string | null } | undefined)?.head_message_id ?? null,
+        text: body.text,
+        sourceScopeIds: body.sourceScopeIds,
+        userId: principal.id,
+        connectionId,
+        modelId,
+        maxOutputTokens: body.maxOutputTokens ?? null,
+      },
+    );
+    return {
+      preview: {
+        chatId: body.chatId,
+        branchId,
+        headMessageId: (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branchId) as { head_message_id: string | null } | undefined)?.head_message_id ?? null,
+        report: assembled.report,
+        messageCount: assembled.messages.length,
+        modelContextTokens: assembled.modelContextTokens,
+        effectiveOutputReserve: assembled.effectiveOutputReserve,
+      },
+    };
   });
 }

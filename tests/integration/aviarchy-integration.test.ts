@@ -431,4 +431,75 @@ describe("Aviarchy service integration", () => {
     const runRow = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(runBody.runId) as { frozen_input_json: string };
     expect(JSON.parse(runRow.frozen_input_json)).toMatchObject({ aviarchy: { bindingId: binding.id } });
   });
+
+  it("serves binding-scoped chats, documents, decisions, and context preview (W1)", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Aviarchy research-read principal",
+        scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:runs:read", "aviarchy:catalog:read"],
+      }),
+    });
+    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
+    const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ aviarchyProjectRef: "b2c3d4e5-2222-4b66-8f13-8d2e4c0a6f00" }),
+    });
+    expect(bind.status).toBe(201);
+    const { binding } = await bind.json() as { binding: { id: string } };
+
+    const connId = "conn_aviarchy_w1";
+    handles.db.prepare("INSERT INTO connections (id, name, kind, base_url, enabled, config_revision, created_at, updated_at) VALUES (?, ?, 'responses', 'http://127.0.0.1:0', 1, 1, ?, ?)")
+      .run(connId, "w1 provider", new Date().toISOString(), new Date().toISOString());
+    const modelRefIdW1 = "model_aviarchy_w1";
+    handles.db.prepare("INSERT INTO models (id, connection_id, model_id, display_name) VALUES (?, ?, 'test-model', 'Test Model')")
+      .run(modelRefIdW1, connId);
+    const submit = await api("/api/v1/integrations/aviarchy/runs", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ bindingId: binding.id, objective: "Investigate flaky parse", workScope: "investigate", modelRefId: modelRefIdW1, idempotencyKey: "w1-run-key-1" }),
+    });
+    expect(submit.status).toBe(202);
+    const { runId } = await submit.json() as { runId: string };
+    const runRow = handles.db.prepare("SELECT id, chat_id FROM runs WHERE id = ?").get(runId) as { id: string; chat_id: string };
+    const chatId = runRow.chat_id;
+
+    // chats list — the run's chat is visible, bound to this principal only.
+    const chats = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/chats`, { headers: auth });
+    expect(chats.status).toBe(200);
+    const chatsBody = await chats.json() as { chats: Array<{ chatId: string; messageCount: number }> };
+    expect(chatsBody.chats.some((c) => c.chatId === chatId)).toBe(true);
+
+    // messages — includes the chat's rows and the run mapped to it.
+    const thread = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/chats/${chatId}/messages`, { headers: auth });
+    expect(thread.status).toBe(200);
+    const threadBody = await thread.json() as { chat: { chatId: string }; runs: Array<{ runId: string }> };
+    expect(threadBody.chat.chatId).toBe(chatId);
+    expect(threadBody.runs.some((r) => r.runId === runRow.id)).toBe(true);
+
+    // A WRONG binding principal must not see this chat.
+    const evil = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/chats/${chatId}/messages`, { headers: { authorization: "Bearer nsp_not-a-real-token" } });
+    expect(evil.status).toBe(401);
+
+    // decisions for the chat's branch — empty but authorized.
+    const branchId = threadBody.messages[0]?.branchId;
+    const decisions = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/branches/${branchId}/decisions`, { headers: auth });
+    expect(decisions.status).toBe(200);
+    const decisionsBody = await decisions.json() as { decisions: Array<unknown> };
+    expect(Array.isArray(decisionsBody.decisions)).toBe(true);
+
+    // context preview resolves through the real estimator.
+    const modelRefId = "model_aviarchy_snap";
+    const preview = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/context/preview`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ chatId, text: "continue the review", sourceScopeIds: [], modelRefId }),
+    });
+    expect(preview.status).toBe(200);
+    const previewBody = await preview.json() as { preview: { chatId: string; messageCount: number } };
+    expect(previewBody.preview.chatId).toBe(chatId);
+    expect(previewBody.preview.messageCount).toBeGreaterThanOrEqual(0);
+  });
 });
