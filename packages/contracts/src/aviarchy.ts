@@ -76,6 +76,66 @@ export const AviarchyReconciliationRequest = z
   .strict();
 export type AviarchyReconciliationRequest = z.infer<typeof AviarchyReconciliationRequest>;
 
+/** Catalog read views (scope `aviarchy:catalog:read`). Only enabled
+ * connections' models and binding-visible indexed sources are listed. */
+export const AviarchyCatalogModelView = z.object({
+  id: z.string().min(1),
+  modelId: z.string().min(1),
+  displayName: z.string().nullable(),
+  connectionId: z.string().min(1),
+  connectionName: z.string(),
+  contextTokens: z.number().nullable(),
+  maxOutputTokens: z.number().nullable(),
+});
+export type AviarchyCatalogModelView = z.infer<typeof AviarchyCatalogModelView>;
+
+export const AviarchyCatalogSourceView = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  kind: z.string(),
+  origin: z.string(),
+  accessScope: z.string(),
+  revision: z.string().nullable(),
+  updatedAt: z.string(),
+});
+export type AviarchyCatalogSourceView = z.infer<typeof AviarchyCatalogSourceView>;
+
+/** Run observation views (scope `aviarchy:runs:read`). Binding-pinned. */
+export const AviarchyRunView = z.object({
+  runId: z.string().min(1),
+  chatId: z.string().min(1),
+  state: z.string(),
+  workScope: AviarchyRunWorkScope,
+  modelId: z.string().nullable(),
+  createdAt: z.string(),
+  finishedAt: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type AviarchyRunView = z.infer<typeof AviarchyRunView>;
+
+export const AviarchyRunDetailView = z.object({
+  run: AviarchyRunView,
+  /** The run's final assistant message, when the run reached one. */
+  assistantMessage: z.object({
+    id: z.string(),
+    content: z.string(),
+    status: z.string(),
+    createdAt: z.string(),
+  }).nullable(),
+});
+export type AviarchyRunDetailView = z.infer<typeof AviarchyRunDetailView>;
+
+export const AviarchyRunArtifactView = z.object({
+  documentId: z.string().min(1),
+  title: z.string(),
+  revision: z.number().int().positive(),
+  changeSummary: z.string().nullable(),
+  sections: z.unknown(),
+  citations: z.unknown(),
+  createdAt: z.string(),
+});
+export type AviarchyRunArtifactView = z.infer<typeof AviarchyRunArtifactView>;
+
 export const AviarchyReconciliationReceiptView = z.object({
   id: z.string().min(1),
   identity: z.string().min(1),

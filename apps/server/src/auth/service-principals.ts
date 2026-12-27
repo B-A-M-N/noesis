@@ -6,6 +6,8 @@ export const AVIARCHY_SERVICE_SCOPES = [
   "aviarchy:bindings:write",
   "aviarchy:runs:submit",
   "aviarchy:reconciliations:write",
+  "aviarchy:catalog:read",
+  "aviarchy:runs:read",
 ] as const;
 export type AviarchyServiceScope = (typeof AVIARCHY_SERVICE_SCOPES)[number];
 

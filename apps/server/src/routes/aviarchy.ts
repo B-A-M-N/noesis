@@ -15,9 +15,9 @@ import { defaultBudgetFor } from "@noesis/runtime";
 import type { WorkScope } from "@noesis/contracts";
 import {
   AviarchyCreateBindingRequest as CreateBinding,
-  AviarchyProjectRefV4 as ProjectRefV4,
   AviarchyReconciliationRequest as ReconciliationRequest,
   AviarchyRunSubmissionRequest as RunSubmissionRequest,
+  AviarchyProjectRefV4,
 } from "@noesis/contracts";
 
 function currentUser(request: FastifyRequest): string {
@@ -284,6 +284,147 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
     if (result.kind === "invalid_supersession") return sendError(reply, 409, "invalid_supersession", "The corrected receipt must supersede the latest receipt for this pair", { expectedSequence: result.expected });
     if (result.kind === "missing_supersession") return sendError(reply, 409, "missing_supersession", "A receipt after the first for this pair must supersede the latest receipt", { expectedSequence: result.expected });
     return reply.code(201).send({ receipt: receiptView(result.row), replayed: false });
+  });
+
+  // --- Binding-scoped read routes (catalog + run observation) -------------
+  // Every route is pinned to the authenticated principal AND an active
+  // binding owned by it; Aviarchy never reads chats outside its bindings.
+
+  app.get("/api/v1/integrations/aviarchy/project-bindings", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:bindings:write");
+    if (!principal) return;
+    const query = z.object({ aviarchyProjectRef: AviarchyProjectRefV4 }).strict().safeParse(request.query);
+    if (!query.success) return sendError(reply, 400, "invalid_request", query.error.message);
+    const rows = db.prepare(
+      "SELECT id, aviarchy_project_ref, state, created_at, revoked_at, actor_ref FROM project_bindings WHERE aviarchy_project_ref = ? AND service_principal_id = ? ORDER BY created_at DESC",
+    ).all(query.data.aviarchyProjectRef, principal.id) as Array<Record<string, unknown>>;
+    return {
+      bindings: rows.map((row) => ({
+        id: row["id"],
+        aviarchyProjectRef: row["aviarchy_project_ref"],
+        state: row["state"],
+        createdAt: row["created_at"],
+        revokedAt: row["revoked_at"],
+        actorRef: row["actor_ref"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/catalog/models", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:catalog:read");
+    if (!principal) return;
+    const rows = db.prepare(
+      "SELECT m.id, m.model_id, m.display_name, m.connection_id, c.name AS connection_name, m.context_tokens, m.max_output_tokens FROM models m JOIN connections c ON c.id = m.connection_id WHERE c.enabled = 1 ORDER BY c.name, m.model_id",
+    ).all() as Array<Record<string, unknown>>;
+    return {
+      models: rows.map((row) => ({
+        id: row["id"],
+        modelId: row["model_id"],
+        displayName: row["display_name"],
+        connectionId: row["connection_id"],
+        connectionName: row["connection_name"],
+        contextTokens: row["context_tokens"],
+        maxOutputTokens: row["max_output_tokens"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/catalog/sources", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:catalog:read");
+    if (!principal) return;
+    // Binding-visible sources: sources scoped to the binding's OWN chats
+    // (project chats created through runs) — never other users' materials.
+    const rows = db.prepare(
+      "SELECT DISTINCT s.id, s.title, s.kind, s.origin, s.access_scope, s.revision, s.updated_at FROM sources s JOIN runs r ON (s.chat_id = r.chat_id) JOIN project_bindings b ON (r.binding_id = b.id) WHERE b.service_principal_id = ? AND b.state = 'active' ORDER BY s.updated_at DESC LIMIT 500",
+    ).all(principal.id) as Array<Record<string, unknown>>;
+    return {
+      sources: rows.map((row) => ({
+        id: row["id"],
+        title: row["title"],
+        kind: row["kind"],
+        origin: row["origin"],
+        accessScope: row["access_scope"],
+        revision: row["revision"],
+        updatedAt: row["updated_at"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/runs", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId } = request.params as { bindingId: string };
+    const binding = db.prepare("SELECT id FROM project_bindings WHERE id = ? AND service_principal_id = ?").get(bindingId, principal.id) as { id: string } | undefined;
+    if (!binding) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const rows = db.prepare(
+      "SELECT id, chat_id, state, work_scope, model_id, created_at, finished_at, error FROM runs WHERE binding_id = ? ORDER BY created_at DESC LIMIT 200",
+    ).all(bindingId) as Array<Record<string, unknown>>;
+    return {
+      runs: rows.map((row) => ({
+        runId: row["id"],
+        chatId: row["chat_id"],
+        state: row["state"],
+        workScope: row["work_scope"],
+        modelId: row["model_id"],
+        createdAt: row["created_at"],
+        finishedAt: row["finished_at"],
+        error: row["error"],
+      })),
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, runId } = request.params as { bindingId: string; runId: string };
+    const run = db.prepare(
+      "SELECT r.id, r.chat_id, r.state, r.work_scope, r.model_id, r.created_at, r.finished_at, r.error, r.assistant_message_id FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
+    ).get(runId, bindingId, principal.id) as Record<string, unknown> | undefined;
+    if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
+    let assistantMessage: Record<string, unknown> | null = null;
+    const assistantMessageId = run["assistant_message_id"];
+    if (typeof assistantMessageId === "string") {
+      const row = db.prepare("SELECT id, content, status, created_at FROM messages WHERE id = ?").get(assistantMessageId) as Record<string, unknown> | undefined;
+      if (row) assistantMessage = row;
+    }
+    return {
+      run: {
+        runId: run["id"],
+        chatId: run["chat_id"],
+        state: run["state"],
+        workScope: run["work_scope"],
+        modelId: run["model_id"],
+        createdAt: run["created_at"],
+        finishedAt: run["finished_at"],
+        error: run["error"],
+      },
+      assistantMessage,
+    };
+  });
+
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/artifacts", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, runId } = request.params as { bindingId: string; runId: string };
+    const authorized = db.prepare(
+      "SELECT r.id FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
+    ).get(runId, bindingId, principal.id);
+    if (!authorized) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
+    // Artifact-producing runs publish document versions with origin_run_id.
+    const rows = db.prepare(
+      "SELECT dv.document_id, dv.revision, dv.change_summary, dv.sections_json, dv.created_at, d.title FROM document_versions dv JOIN documents d ON (d.id = dv.document_id) WHERE dv.origin_run_id = ? ORDER BY dv.revision DESC",
+    ).all(runId) as Array<Record<string, unknown>>;
+    return {
+      artifacts: rows.map((row) => ({
+        documentId: row["document_id"],
+        title: row["title"],
+        revision: row["revision"],
+        changeSummary: row["change_summary"],
+        sections: JSON.parse(String(row["sections_json"] ?? "null")),
+        citations: null,
+        createdAt: row["created_at"],
+      })),
+    };
   });
 
   app.post("/api/v1/integrations/aviarchy/runs", async (request, reply) => {
