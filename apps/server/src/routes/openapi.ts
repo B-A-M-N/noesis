@@ -86,6 +86,30 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}/actions": {
     post: { summary: "pause | resume | steer | cancel a binding's run", body: {}, security: [servicePrincipalBearer] },
   },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/chats": {
+    get: { summary: "List multi-turn research threads for a binding", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/chats/{chatId}/messages": {
+    get: { summary: "Full message thread for a binding's chat", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/documents": {
+    get: { summary: "List documents produced under a binding", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/documents/{documentId}": {
+    get: { summary: "Document detail with revisions and citations", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/documents/{documentId}/revisions": {
+    post: { summary: "Append an optimistic-concurrency document revision", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/branches/{branchId}/decisions": {
+    get: { summary: "Branch-scoped decision ledger", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/branches/{branchId}/decisions/{decisionId}/reverse": {
+    post: { summary: "Reverse a branch decision", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/context/preview": {
+    post: { summary: "Binding-scoped context budget preview", body: {}, security: [servicePrincipalBearer] },
+  },
   "/api/v1/chats": {
     get: { summary: "List chats (archived filter)" },
     post: { summary: "Create a chat", body: {} },

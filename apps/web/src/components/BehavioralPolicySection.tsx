@@ -63,6 +63,14 @@ export function BehavioralPolicySection({ runId, refreshSignal = 0 }: { runId: s
 								.map((id, i) => `${id}${policy.moduleVersions?.[i] ? `@${policy.moduleVersions[i]}` : ""}`)
 								.join(", ")}
 				</dd>
+				{(policy.stagePolicies?.length ?? 0) > 0 && (
+					<>
+						<dt>Stage composition</dt>
+						<dd>
+							{policy.stagePolicies!.map((sp) => `${sp.stage}: +${sp.moduleIds.join(", +")}`).join(" · ")}
+						</dd>
+					</>
+				)}
 				{verification && (
 					<>
 						<dt>Policy integrity</dt>

@@ -185,6 +185,17 @@ export const RunView = z.object({
       moduleVersions: z.array(z.string()).optional(),
       policyText: z.string().optional(),
       contentDigest: z.string(),
+      // Review round 2: investigation runs freeze per-stage variations —
+      // each stage's emphasized module set. Surfaced so the inspector can
+      // show the full stage-specific composition, not just the base.
+      stagePolicies: z
+        .array(
+          z.object({
+            stage: z.string(),
+            moduleIds: z.array(z.string()),
+          }),
+        )
+        .optional(),
     })
     .nullable()
     .optional(),

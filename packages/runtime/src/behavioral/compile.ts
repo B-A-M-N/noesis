@@ -203,8 +203,29 @@ export function verifyAcceptedPolicy(accepted: AcceptedBehavioralPolicy): Behavi
       return { intact: false, tampered: "stage", tamperedStage: sp.stage, registryDrift: false };
     }
   }
-  const frozenDigest = accepted.contentDigest;
-  const registryDrift = behavioralDigest(renderPolicyText(accepted.profileId, accepted.moduleIds)) !== frozenDigest;
+  // Registry drift (review round 2): recompose from the accepted module set
+  // plus each stage's emphasized set using CURRENT definitions, and compare
+  // against every frozen digest. A change to ANY module — base or
+  // stage-emphasis — reports drift; the frozen snapshot itself stays intact
+  // and executable either way (drift is informational).
+  let registryDrift = false;
+  if (accepted.contentDigest !== undefined) {
+    const currentBase = behavioralDigest(renderPolicyText(accepted.profileId, accepted.moduleIds));
+    if (currentBase !== accepted.contentDigest) {
+      registryDrift = true;
+    } else {
+      for (const sp of stages) {
+        // Recompose the stage's full set: base modules (minus those the stage
+        // render already covered) + the stage's emphasized extras — mirroring
+        // the acceptance-time composition in compileBehavioralPolicy.
+        const stageModuleIds = dedupe([...accepted.moduleIds, ...sp.moduleIds]);
+        if (behavioralDigest(renderPolicyText(accepted.profileId, stageModuleIds)) !== sp.digest) {
+          registryDrift = true;
+          break;
+        }
+      }
+    }
+  }
   return { intact: true, tampered: null, tamperedStage: null, registryDrift };
 }
 

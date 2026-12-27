@@ -70,20 +70,67 @@ describe("behavioral integrity enforcement (review P1)", () => {
 	});
 
 	it("legitimate registry drift sets registryDrift=true while keeping an intact snapshot executable", () => {
+		// Real registry mutation (review round 2): take an intact snapshot,
+		// then change the CURRENT registry definition of one of its base
+		// modules. The snapshot text is untouched — integrity stays intact —
+		// but the recomposition from live definitions no longer reproduces
+		// the frozen digest, so registryDrift must fire.
 		const accepted = compileEvidenceWithStages();
-		const historicalText = `${accepted.policyText}\n\n[historical registry wording v0]`;
-		const driftedButIntact: AcceptedBehavioralPolicy = {
-			...accepted,
-			policyText: historicalText,
-			contentDigest: behavioralDigest(historicalText),
-		};
-		const verification = verifyAcceptedPolicy(driftedButIntact);
-		// The snapshot is self-consistent (every frozen text hashes to its
-		// stored digest) even though the live registry moved on.
-		expect(verification.intact).toBe(true);
-		expect(verification.tampered).toBeNull();
-		expect(verification.registryDrift).toBe(true);
-		expect(frozenPolicyTextForExecution(driftedButIntact)).toBe(historicalText);
+		expect(verifyAcceptedPolicy(accepted).registryDrift).toBe(false);
+		const target = accepted.moduleIds[0] as keyof typeof BEHAVIORAL_MODULES;
+		const original = BEHAVIORAL_MODULES[target];
+		try {
+			BEHAVIORAL_MODULES[target] = {
+				...original,
+				text: `${original.text}\n[current-registry wording drift]`,
+			};
+			const verification = verifyAcceptedPolicy(accepted);
+			expect(verification.intact).toBe(true);
+			expect(verification.tampered).toBeNull();
+			expect(verification.registryDrift).toBe(true);
+			// And an intact snapshot still executes its FROZEN text:
+			expect(frozenPolicyTextForExecution(accepted)).toBe(accepted.policyText);
+		} finally {
+			// Restore the registry so other tests see production definitions.
+			BEHAVIORAL_MODULES[target] = original;
+		}
+		// After restoration the drift flag returns to false.
+		expect(verifyAcceptedPolicy(accepted).registryDrift).toBe(false);
+	});
+
+	it("stage-emphasis module drift is detected via per-stage recomposition (review round 2)", () => {
+		// The review's exact scenario: default profile + frame stage. The
+		// frozen stage includes task_decomposition as stage emphasis; mutating
+		// the CURRENT registry definition of that stage module must report
+		// drift — the base-only comparison could never see it.
+		const compiled = compileBehavioralPolicy({
+			profileId: "default",
+			explicitlySelected: false,
+			stages: ["frame"],
+		});
+		const accepted = compiled.accepted;
+		if (!accepted) throw new Error("compile failed");
+		const stage = (accepted.stagePolicies ?? []).find((sp) => sp.stage === "frame");
+		expect(stage).toBeTruthy();
+		expect(stage!.moduleIds).toContain("task_decomposition");
+		// No drift before mutation:
+		expect(verifyAcceptedPolicy(accepted).registryDrift).toBe(false);
+		const original = BEHAVIORAL_MODULES.task_decomposition;
+		try {
+			BEHAVIORAL_MODULES.task_decomposition = {
+				...original,
+				text: `${original.text}\n[frame-stage drift wording]`,
+			};
+			const verification = verifyAcceptedPolicy(accepted);
+			// The frozen snapshot is untouched and intact:
+			expect(verification.intact).toBe(true);
+			expect(verification.tampered).toBeNull();
+			// But per-stage recomposition detects the drift:
+			expect(verification.registryDrift).toBe(true);
+		} finally {
+			BEHAVIORAL_MODULES.task_decomposition = original;
+		}
+		expect(verifyAcceptedPolicy(accepted).registryDrift).toBe(false);
 	});
 
 	it("a snapshot stripped of policyText but carrying contentDigest is base-tampered", () => {
