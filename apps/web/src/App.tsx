@@ -57,6 +57,10 @@ interface AppState {
   streamingMessageId: string | null;
   streamingText: string;
   activeRunId: string | null;
+  /** The most recent run observed on the active chat (subscribe OR terminal);
+   * survives run completion so the Context panel's behavioral-policy card
+   * stays inspectable after the run finishes. Cleared on chat switch. */
+  lastRunId: string | null;
   runState: string;
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
@@ -101,6 +105,7 @@ export default function App() {
     streamingMessageId: null,
     streamingText: "",
     activeRunId: null,
+    lastRunId: null,
     runState: "idle",
     runStateVersion: 0,
     subagentActivity: [],
@@ -375,6 +380,7 @@ export default function App() {
           streamingMessageId: res.activeRun?.messageId ?? null,
           streamingText: "",
           activeRunId: res.activeRun?.runId ?? null,
+          lastRunId: res.lastRunId ?? res.activeRun?.runId ?? null,
           // Honest run state: a paused run keeps its activeRun row (state
           // NOT in the terminal set) — map it through instead of showing a
           // paused run as running/idle.
@@ -623,6 +629,7 @@ export default function App() {
             streamingMessageId: wasActive ? null : s.streamingMessageId,
             streamingText: wasActive ? "" : s.streamingText,
             activeRunId: wasActive ? null : s.activeRunId,
+            lastRunId: wasActive ? null : s.lastRunId,
             runState: wasActive ? "idle" : s.runState,
             subagentActivity: wasActive ? [] : s.subagentActivity,
         }));
@@ -659,6 +666,7 @@ export default function App() {
       streamingMessageId: null,
       streamingText: "",
       activeRunId: null,
+      lastRunId: null,
       runState: "idle",
       subagentActivity: [],
     toolActivity: [],
@@ -819,6 +827,7 @@ export default function App() {
             messages: [],
             branches: [],
             activeRunId: null,
+            lastRunId: null,
             showSettings: false,
             settingsInitialTab: null,
             sidePanel: null,
@@ -881,6 +890,7 @@ export default function App() {
         ownerDefaultProfile={ownerDefaultProfile}
         ownerSendOnEnter={ownerSendOnEnter}
         activeRunId={state.activeRunId}
+        inspectRunId={state.activeRunId ?? state.lastRunId}
         pendingImageSelections={images.pendingImageSelections}
         computeEffectiveAttachmentIds={images.computeEffectiveAttachmentIds}
         pickerFiles={pickerFiles}

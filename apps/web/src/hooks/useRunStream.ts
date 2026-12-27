@@ -77,6 +77,7 @@ export function useRunStream(options: RunStreamOptions) {
         streamingMessageId: messageId,
         streamingText: "",
         activeRunId: runId,
+        lastRunId: runId,
         runState: "running",
         runStateVersion: stateVersion,
         subagentActivity: [],
@@ -267,6 +268,10 @@ export function useRunStream(options: RunStreamOptions) {
                 ...s,
                 runState: terminal.state,
                 activeRunId: null,
+                // Keep the finished run inspectable: the Context panel's
+                // behavioral-policy card reads the LAST run of the branch,
+                // not only the currently-active one (audit Edit 3).
+                lastRunId: runId,
                 streamingMessageId: null,
               }));
               if (subscribedChatId && onTerminalReconcile) {

@@ -78,7 +78,7 @@ export function resolveBehavioralPolicy(
 
 /** Snapshot integrity: the frozen text must hash to its stored digest. */
 export function snapshotIntegrity(accepted: AcceptedBehavioralPolicy): boolean {
-  return behavioralDigest(accepted.policyText) === accepted.contentDigest;
+  return accepted.policyText !== undefined && behavioralDigest(accepted.policyText) === accepted.contentDigest;
 }
 
 /** Verify a stored snapshot against the current registry. A digest mismatch

@@ -9,6 +9,9 @@ interface ContextPanelProps {
   /** The run whose accepted policy should be displayed (review P2: run
    * details expose the effective profile + integrity verdict). */
   activeRunId?: string | null;
+  /** The run whose policy is displayed: the ACTIVE run while streaming, or
+   * the branch's last finished run after completion (audit Edit 3). */
+  inspectRunId?: string | null;
   messages: Message[];
   modelRefId: string | null;
   pickedSourceIds: string[];
@@ -48,6 +51,7 @@ export function ContextPanel({
   chatId,
   branchId,
   activeRunId,
+  inspectRunId,
   messages,
   modelRefId,
   pickedSourceIds,
@@ -197,7 +201,7 @@ export function ContextPanel({
           {/* §behavioral (review P2): the effective policy + integrity verdict
               for the active run, so the user can verify what actually went to
               the model. */}
-          <BehavioralPolicySection runId={activeRunId ?? null} />
+          <BehavioralPolicySection runId={inspectRunId ?? activeRunId ?? null} />
 
           <div className="field" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>

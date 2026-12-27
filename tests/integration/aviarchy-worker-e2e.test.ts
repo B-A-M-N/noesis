@@ -216,4 +216,69 @@ describe("Aviarchy run submission executes end to end", () => {
     const count = (handles.db.prepare("SELECT COUNT(*) AS n FROM reconciliation_receipts").get() as { n: number }).n;
     expect(count).toBeGreaterThanOrEqual(0);
   });
+
+  it("a DB-tampered behavioral snapshot aborts BEFORE provider dispatch and finalizes failed", async () => {
+    // The server auto-starts its own RunWorker; hold it while the frozen
+    // input is tampered so the built-in worker cannot claim the run first.
+    await handles.worker.stopAndDrain();
+    const model = handles.db.prepare("SELECT id FROM models WHERE model_id = 'fixture' LIMIT 1").get() as { id: string };
+    // Fresh chat + chat turn with the accepted behavioral snapshot frozen in.
+    const chat = await api("/chats", {});
+    const chatId = ((await chat.json()) as { chat: { id: string } }).chat.id;
+    const turn = await api(`/chats/${chatId}/turns`, {
+      text: "tamper-canary",
+      workScope: "chat",
+      modelRefId: model.id,
+      idempotencyKey: "tamper-boundary-1",
+    });
+    expect(turn.status).toBe(202);
+    const { runId } = (await turn.json()) as { runId: string };
+
+    // Corrupt the frozen policy TEXT in SQLite while LEAVING contentDigest
+    // unchanged — the exact tamper shape verifyAcceptedPolicy exists for.
+    const runRow = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(runId) as { frozen_input_json: string };
+    const decoded = decodeAcceptedInput(runRow.frozen_input_json);
+    expect(decoded.executable).toBe(true);
+    const raw = JSON.parse(runRow.frozen_input_json) as { behavioralPolicy?: { policyText: string; contentDigest: string } | null };
+    expect(raw.behavioralPolicy?.policyText ?? null).not.toBeNull();
+    raw.behavioralPolicy!.policyText = raw.behavioralPolicy!.policyText + "\ninjected-by-attacker";
+    handles.db.prepare("UPDATE runs SET frozen_input_json = ? WHERE id = ?").run(JSON.stringify(raw), runId);
+
+
+    // Track EVERY request that reaches the stub provider: a tampered run
+    // must send ZERO (abort before dispatch).
+    let providerHits = 0;
+    const hits = peer.listeners("request");
+    peer.removeAllListeners("request");
+    peer.on("request", (_req, res) => {
+      providerHits += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "x" }, finish_reason: "stop" }], usage: {} })}\n\ndata: [DONE]\n\n`);
+    });
+
+    const worker = new RunWorker(
+      { db: handles.db, sources: handles.sources, mcp: handles.mcp, vault: handles.vault, blobs: handles.blobs },
+      { pollMs: 50, leaseMs: 4000 },
+    );
+    worker.start();
+    try {
+      const deadline = Date.now() + 20_000;
+      let state: string | null = null;
+      while (Date.now() < deadline) {
+        const row = handles.db.prepare("SELECT state, error FROM runs WHERE id = ?").get(runId) as { state: string; error: string | null } | undefined;
+        if (row && ["completed", "partial", "failed", "cancelled"].includes(row.state)) { state = row.state; break; }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(state).toBe("failed");
+      const errRow = handles.db.prepare("SELECT error FROM runs WHERE id = ?").get(runId) as { error: string | null };
+      expect(errRow.error).toContain("behavioral_policy_integrity_failed");
+      expect(errRow.error).toContain("base");
+      // ZERO requests reached the provider: the integrity gate fired before dispatch.
+      expect(providerHits).toBe(0);
+    } finally {
+      await worker.stopAndDrain();
+      peer.removeAllListeners("request");
+      for (const h of hits) peer.on("request", h as never);
+    }
+  });
 });

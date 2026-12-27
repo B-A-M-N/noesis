@@ -120,6 +120,16 @@ export function registerConversationRoutes(
             stateVersion: liveRunRow.state_version,
           }
         : null;
+      // The branch's MOST RECENT run (any state): the Context panel's
+      // behavioral-policy card stays inspectable after a run finishes, so
+      // reopening a chat rehydrates the last-run identity, not only the
+      // live one.
+      const lastRunRow = ctx.db.prepare(
+        `SELECT id FROM runs
+         WHERE chat_id = ? AND branch_id = ? AND parent_run_id IS NULL
+         ORDER BY created_at DESC LIMIT 1`,
+      ).get(id, branchId) as { id: string } | undefined;
+      const lastRunId = lastRunRow?.id ?? null;
       // Provider selection recorded on the branch's assistant messages,
       // resolved from the branch's own rows — NOT the visible page: the
       // recorded model belongs to the branch even when the anchor view
@@ -152,7 +162,7 @@ export function registerConversationRoutes(
           // ignore malformed settings_json
         }
       }
-      return { headMessageId, activeRun, branchModelRefId };
+      return { headMessageId, activeRun, branchModelRefId, lastRunId };
     };
 
     // Older-page backfill (§G): return the bounded page ENDING at
@@ -176,6 +186,7 @@ export function registerConversationRoutes(
         activeBranchId: beforeBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
+        lastRunId: meta.lastRunId,
         branchModelRefId: meta.branchModelRefId,
         historyTruncated: page.truncated,
         oldestMessageId: page.messages[0]?.id ?? null,
@@ -201,6 +212,7 @@ export function registerConversationRoutes(
         activeBranchId: afterBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
+        lastRunId: meta.lastRunId,
         branchModelRefId: meta.branchModelRefId,
         historyTruncated: page.truncated,
         newestMessageId: page.messages[page.messages.length - 1]?.id ?? null,
@@ -220,6 +232,7 @@ export function registerConversationRoutes(
         activeBranchId: hitBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
+        lastRunId: meta.lastRunId,
         branchModelRefId: meta.branchModelRefId,
         historyTruncated: page.truncated,
         oldestMessageId: page.messages[0]?.id ?? null,
@@ -244,6 +257,7 @@ export function registerConversationRoutes(
           activeBranchId: resolvedBranchId,
           headMessageId: meta.headMessageId,
           activeRun: meta.activeRun,
+          lastRunId: meta.lastRunId,
           branchModelRefId: meta.branchModelRefId,
           // Bounded-page contract: true means older ancestors exist beyond
           // this page and can be backfilled from the oldest returned row.

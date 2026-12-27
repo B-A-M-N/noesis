@@ -106,8 +106,11 @@ export const AcceptedBehavioralPolicy = z.object({
   /** Per-module versions at acceptance, mirroring the composition order. */
   moduleVersions: z.array(BehavioralVersion),
   /** The EXACT rendered policy text the provider received. Frozen verbatim —
-   * the central immutability guarantee. */
-  policyText: z.string().min(1),
+   * the central immutability guarantee. Optional only to model legacy
+   * pre-content-freeze snapshots; a MODERN snapshot (one carrying
+   * `contentDigest`) with a missing `policyText` is base-tampered at the
+   * execution boundary (verifyAcceptedPolicy). */
+  policyText: z.string().min(1).optional(),
   /** SHA-256 of `policyText` (lowercase hex). */
   contentDigest: z.string().regex(/^[0-9a-f]{64}$/),
   /** Investigation runs only: one frozen policy per stage that received one. */

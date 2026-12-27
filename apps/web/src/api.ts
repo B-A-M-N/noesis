@@ -174,6 +174,7 @@ export interface ChatDetailResponse {
   headMessageId?: string | null;
   branchModelRefId?: string | null;
   activeRun?: ActiveRunDescriptor | null;
+  lastRunId?: string | null;
   /** Present when the read was anchored to a search hit rather than the head. */
   anchorMessageId?: string | null;
   /** True when older ancestors exist beyond this page (§G backfill contract). */

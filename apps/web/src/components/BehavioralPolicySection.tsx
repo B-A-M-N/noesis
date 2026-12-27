@@ -2,7 +2,8 @@
 // behavioral policy. Shows which profile governed a run, whether the user
 // selected it per-turn or it was inherited, the composed module list with
 // versions, and the integrity/registry-drift verdict — so the user can
-// verify what actually went to the model. Pure display; fetches nothing.
+// verify what actually went to the model. Fetches the run on `runId` change
+// (and re-fetches when `refreshSignal` bumps, e.g. a terminal transition).
 import { useEffect, useState } from "react";
 import type { RunView } from "@noesis/contracts";
 import { api } from "../api.js";
@@ -15,7 +16,7 @@ const PROFILE_LABELS: Record<string, string> = {
 	implementation_delivery: "Implementation Delivery",
 };
 
-export function BehavioralPolicySection({ runId }: { runId: string | null }) {
+export function BehavioralPolicySection({ runId, refreshSignal = 0 }: { runId: string | null; refreshSignal?: number }) {
 	const [run, setRun] = useState<RunView | null>(null);
 
 	useEffect(() => {
@@ -34,7 +35,9 @@ export function BehavioralPolicySection({ runId }: { runId: string | null }) {
 		return () => {
 			cancelled = true;
 		};
-	}, [runId]);
+		// `refreshSignal` bumps on a terminal transition so the verdict
+		// re-fetches even when `runId` itself did not change.
+	}, [runId, refreshSignal]);
 
 	const policy = run?.behavioralPolicy ?? null;
 	if (!policy) return null; // legacy run or no run yet — nothing to show

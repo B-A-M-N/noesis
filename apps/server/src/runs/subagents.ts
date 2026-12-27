@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { AcceptedBehavioralPolicy, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
-import { frozenPolicyTextForExecution } from "@noesis/runtime";
+import { reconstructBehavioralText, verifyAcceptedPolicy } from "@noesis/runtime";
 import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
@@ -203,6 +203,24 @@ export async function executeSubagentCall(params: {
     };
   }
 
+  // 2b. Behavioral integrity gate BEFORE the durable child row: a tampered
+  // parent snapshot must not leave a zombie 'running' child for lease-expiry
+  // to sweep — reject at the same gate stage as authority (audit Edit 1).
+  let parentPolicyText: string | null = null;
+  if (params.parentBehavioralPolicy) {
+    const verification = verifyAcceptedPolicy(params.parentBehavioralPolicy);
+    if (!verification.intact) {
+      return {
+        callId: params.callId,
+        ok: false,
+        outcome: "failed",
+        content: `Subagent blocked: behavioral_policy_integrity_failed:${verification.tampered}${verification.tamperedStage ? `:${verification.tamperedStage}` : ""}`,
+        isError: true,
+      };
+    }
+    parentPolicyText = reconstructBehavioralText(params.parentBehavioralPolicy);
+  }
+
   // 3. Create the durable child run row (inherits parent lease for crash recovery).
   const childId = newId("run");
   const nowIso = new Date().toISOString();
@@ -317,15 +335,9 @@ export async function executeSubagentCall(params: {
       },
     ];
     // Review P1 (acceptance audit): the child inherits the parent's FROZEN
-    // policy only after integrity verification — a corrupted parent
-    // snapshot fails the child dispatch instead of leaking modified
-    // instructions into an isolated context.
-    const parentPolicyText = params.parentBehavioralPolicy
-      ? frozenPolicyTextForExecution(params.parentBehavioralPolicy)
-      : null;
-    if (params.parentBehavioralPolicy && parentPolicyText === null) {
-      throw new Error("behavioral_policy_integrity_failed:base:subagent");
-    }
+    // policy — integrity was verified BEFORE the durable child row was
+    // created (step 2b), so a tampered snapshot can never leave a zombie
+    // 'running' row behind.
     if (parentPolicyText) childSystemParts.push({ kind: "text", text: parentPolicyText });
     const childMessages: PortableMessage[] = [
       { role: "system", parts: childSystemParts },

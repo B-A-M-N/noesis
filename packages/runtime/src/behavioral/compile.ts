@@ -139,7 +139,9 @@ export function compileBehavioralPolicy(
 /** Snapshot INTEGRITY: verify the stored text hashes to its stored digest.
  * Registry-independent — valid forever, by construction. */
 export function verifyPolicyIntegrity(accepted: AcceptedBehavioralPolicy): boolean {
-  return behavioralDigest(accepted.policyText) === accepted.contentDigest;
+  // A snapshot stripped of its frozen text cannot verify (the caller treats
+  // a missing text + present digest as base-tampered).
+  return accepted.policyText !== undefined && behavioralDigest(accepted.policyText) === accepted.contentDigest;
 }
 
 /** Current-registry DRIFT check: recompose from the accepted module set and
@@ -187,8 +189,13 @@ export interface BehavioralIntegrityResult {
  * snapshot is rejected rather than executed. Registry drift is computed
  * separately and is purely informational. */
 export function verifyAcceptedPolicy(accepted: AcceptedBehavioralPolicy): BehavioralIntegrityResult {
-  if (accepted.policyText !== undefined && !verifyPolicyIntegrity(accepted)) {
-    return { intact: false, tampered: "base", tamperedStage: null, registryDrift: false };
+  if (accepted.contentDigest !== undefined) {
+    // Modern snapshot: the frozen base digest is the acceptance authority.
+    // A snapshot stripped of `policyText` (e.g. tampered DB row) has nothing
+    // to verify the frozen content against and must NOT pass as intact.
+    if (accepted.policyText === undefined || !verifyPolicyIntegrity(accepted)) {
+      return { intact: false, tampered: "base", tamperedStage: null, registryDrift: false };
+    }
   }
   const stages = accepted.stagePolicies ?? [];
   for (const sp of stages) {
@@ -208,7 +215,7 @@ export function verifyAcceptedPolicy(accepted: AcceptedBehavioralPolicy): Behavi
  * content-freeze acceptance era) and skip base verification. */
 export function frozenPolicyTextForExecution(accepted: AcceptedBehavioralPolicy): string | null {
   const verification = verifyAcceptedPolicy(accepted);
-  if (!verification.intact && verification.tampered === "base") return null;
+  if (!verification.intact) return null;
   return reconstructBehavioralText(accepted);
 }
 

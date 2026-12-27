@@ -36,6 +36,8 @@ export interface ConversationViewProps {
   runState: string;
   /** Active/last run ID for actionable failure reporting (Copy details). */
   activeRunId: string | null;
+  /** The inspectable run for the Context panel (active OR last finished). */
+  inspectRunId?: string | null;
   subagentActivity: SubagentActivityItem[];
   toolActivity: ToolActivityItem[];
   error: ConversationError | null;
@@ -167,6 +169,7 @@ export function ConversationView({
   streamingText,
   runState,
   activeRunId,
+  inspectRunId,
   subagentActivity,
   toolActivity,
   error,
@@ -341,6 +344,11 @@ export function ConversationView({
   const [showImageHistory, setShowImageHistory] = useState(false);
   const [showCompaction, setShowCompaction] = useState(false);
   const [contextRefreshSignal, setContextRefreshSignal] = useState(0);
+  // A terminal transition (or any run-state move) re-fetches the Context
+  // panel's behavioral-policy verdict even when the run id is unchanged.
+  useEffect(() => {
+    setContextRefreshSignal((n) => n + 1);
+  }, [runState]);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -631,6 +639,7 @@ export function ConversationView({
             chatId={activeChatId}
             branchId={activeBranchId}
             activeRunId={activeRunId}
+            inspectRunId={inspectRunId ?? activeRunId}
             refreshSignal={contextRefreshSignal}
             messages={messages}
             modelRefId={selectedModelRow?.id ?? null}

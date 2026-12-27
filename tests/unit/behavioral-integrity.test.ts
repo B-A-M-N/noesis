@@ -69,25 +69,30 @@ describe("behavioral integrity enforcement (review P1)", () => {
 		expect(behavioralDigest(tampered.policyText)).toBe(tampered.contentDigest);
 	});
 
-	it("legitimate registry drift is INFORMATIONAL — an intact snapshot still verifies and executes", () => {
+	it("legitimate registry drift sets registryDrift=true while keeping an intact snapshot executable", () => {
 		const accepted = compileEvidenceWithStages();
-		// Simulate a legitimate module definition change: recompute what the
-		// CURRENT registry would produce for the accepted module set and
-		// confirm the drift flag fires WITHOUT touching the frozen snapshot.
-		const currentRender = Object.values(BEHAVIORAL_MODULES)
-			.filter((m) => accepted.moduleIds.includes(m.id))
-			.map((m) => m.text)
-			.join("\n\n");
-		const frozenModuleTexts = accepted.policyText;
-		// Drift is derived by comparing digests of renders, not by mutating
-		// the snapshot:
-		const wouldDrift = behavioralDigest(currentRender) !== behavioralDigest(frozenModuleTexts);
-		// The exact boolean depends on whether the current render equals the
-		// composed text — either way the snapshot itself is untouched and:
-		const verification = verifyAcceptedPolicy(accepted);
+		const historicalText = `${accepted.policyText}\n\n[historical registry wording v0]`;
+		const driftedButIntact: AcceptedBehavioralPolicy = {
+			...accepted,
+			policyText: historicalText,
+			contentDigest: behavioralDigest(historicalText),
+		};
+		const verification = verifyAcceptedPolicy(driftedButIntact);
+		// The snapshot is self-consistent (every frozen text hashes to its
+		// stored digest) even though the live registry moved on.
 		expect(verification.intact).toBe(true);
-		expect(typeof verification.registryDrift).toBe("boolean");
-		expect(frozenPolicyTextForExecution(accepted)).toBe(frozenModuleTexts);
-		void wouldDrift;
+		expect(verification.tampered).toBeNull();
+		expect(verification.registryDrift).toBe(true);
+		expect(frozenPolicyTextForExecution(driftedButIntact)).toBe(historicalText);
+	});
+
+	it("a snapshot stripped of policyText but carrying contentDigest is base-tampered", () => {
+		const accepted = compileEvidenceWithStages();
+		const stripped: AcceptedBehavioralPolicy = { ...accepted, policyText: undefined };
+		const verification = verifyAcceptedPolicy(stripped);
+		expect(verification.intact).toBe(false);
+		expect(verification.tampered).toBe("base");
+		expect(verification.registryDrift).toBe(false);
+		expect(frozenPolicyTextForExecution(stripped)).toBeNull();
 	});
 });
