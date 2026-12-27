@@ -550,6 +550,8 @@ export const api = {
     request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
   deleteMemory: (id: string) => request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
+  listAllPins: () =>
+    request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>("/pins"),
   listPins: (scope: "branch" | "chat" | "project", scopeId: string) =>
     request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>(
       `/pins?scope=${encodeURIComponent(scope)}&scopeId=${encodeURIComponent(scopeId)}`,
@@ -560,6 +562,8 @@ export const api = {
       body: JSON.stringify({ scope, scopeId, text }),
     }),
   deletePin: (id: string) => request<{ ok: boolean }>(`/pins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  updatePin: (id: string, text: string) =>
+    request<{ ok: boolean }>(`/pins/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ text }) }),
 
   listDocuments: (opts: { chatId?: string; projectId?: string } = {}) => {
     const qs = new URLSearchParams();
@@ -643,6 +647,8 @@ export const api = {
   createPromptPreset: (name: string, content: string) =>
     request<{ preset: { id: string; name: string; content: string } }>("/prompt-presets", { method: "POST", body: JSON.stringify({ name, content }) }),
   deletePromptPreset: (id: string) => request<{ ok: boolean }>(`/prompt-presets/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  updatePromptPreset: (id: string, name: string, content: string) =>
+    request<{ ok: boolean }>(`/prompt-presets/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name, content }) }),
 };
 
 /** Open an EventSource for a run, reconnecting with Last-Event-ID.

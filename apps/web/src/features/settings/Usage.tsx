@@ -17,12 +17,35 @@ function capsFromSettings(settings: Record<string, unknown> | null | undefined):
     const raw = settings?.[`spendCap${window[0]!.toUpperCase()}${window.slice(1)}`];
     if (raw && typeof raw === "object") {
       const cap = raw as { amount?: unknown; currency?: unknown };
-      if (typeof cap.amount === "number") draft[window] = String(cap.amount);
+      if (typeof cap.amount === "number") draft[window] = subunitsToUnits(cap.amount);
       if (typeof cap.currency === "string" && cap.currency.length === 3) currency = cap.currency;
     }
   }
   if (currency) draft.currency = currency;
   return draft;
+}
+
+/** Currency units → integer subunits at the API boundary. Zero stays a
+ * meaningful block-all value; blank stays "no cap". */
+function unitsToSubunits(units: string): number | null {
+  const trimmed = units.trim();
+  if (trimmed === "") return null;
+  // Reject anything the money format cannot express exactly: non-numeric
+  // input, negatives, more than two decimal places (a value like 1.239
+  // previously SILENTLY rounded to 124 subunits), and magnitudes beyond
+  // the safe-integer range once converted to subunits.
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) return NaN;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) return NaN;
+  const sub = Math.round(value * 100);
+  if (!Number.isSafeInteger(sub)) return NaN;
+  return sub;
+}
+
+/** Integer subunits → familiar currency units for display (cents for USD). */
+function subunitsToUnits(sub: number | null | undefined): string {
+  if (sub == null) return "";
+  return (sub / 100).toFixed(2);
 }
 
 function subunits(micros: number | null | undefined, rounded: number): string {
@@ -71,9 +94,9 @@ function SpendingLimits() {
           patch[key] = null; // explicit "no cap for this window"
           continue;
         }
-        const amount = Number(trimmed);
-        if (!Number.isInteger(amount) || amount < 0) {
-          setMessage(`${window[0]!.toUpperCase()}${window.slice(1)} cap must be a non-negative integer of subunits (or empty for no cap).`);
+        const amount = unitsToSubunits(trimmed);
+        if (amount === null || !Number.isInteger(amount) || amount < 0) {
+          setMessage(`${window[0]!.toUpperCase()}${window.slice(1)} cap must be a non-negative amount in ${currency || "the selected currency"} (e.g. 5.00), or empty for no cap.`);
           setSaving(false);
           return;
         }
@@ -97,8 +120,8 @@ function SpendingLimits() {
       <h3>Spending limits</h3>
       <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
         Caps are enforced before dispatch: settled charges, in-flight reservations, and a full-price projection of the
-        next call all count. 0 blocks all spending for that window; an empty field means no cap. Amounts are integer
-        subunits (cents for USD).
+        next call all count. 0 blocks all spending for that window; an empty field means no cap. Enter familiar
+        currency amounts (e.g. 5.00 for five units); they are stored as integer subunits internally.
       </p>
       <div className="field" style={{ display: "flex", gap: 8, alignItems: "center" }}>
         <label style={{ minWidth: 70 }} htmlFor="cap-currency">Currency</label>
@@ -119,13 +142,13 @@ function SpendingLimits() {
             id={`cap-${window}`}
             type="number"
             min={0}
-            step={1}
+            step="0.01"
             placeholder="no cap"
             value={draft[window]}
             onChange={(e) => setDraft((d) => ({ ...d, [window]: e.target.value }))}
             style={{ width: 140 }}
           />
-          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>subunits — empty means no cap</span>
+          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>in currency units (e.g. 5.00) — empty means no cap, 0 blocks spending</span>
         </div>
       ))}
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>

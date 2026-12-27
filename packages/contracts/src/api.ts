@@ -430,6 +430,12 @@ export const PinRequest = z.object({
   text: z.string().min(1).max(5000),
 });
 
+/** Audit phase 2: pin editing — text-only update, scope/scopeId immutable. */
+export const PinUpdateRequest = z.object({
+  text: z.string().min(1).max(5000),
+});
+export type PinUpdateRequest = z.infer<typeof PinUpdateRequest>;
+
 export const GrantRequest = z.object({
   subjectKind: z.enum(["connection", "mcp_server"]),
   subjectId: ID,

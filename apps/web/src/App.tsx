@@ -13,6 +13,7 @@ import { useTurnActions } from "./features/conversations/useTurnActions.js";
 import { useImageWorkspace } from "./features/images/useImageWorkspace.js";
 import { ConversationView } from "./features/conversations/ConversationView.js";
 import { SettingsPanel } from "./features/settings/SettingsPanel.js";
+import type { SettingsSection } from "./features/settings/types.js";
 import { Sidebar, type ProjectSummary } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
@@ -68,8 +69,8 @@ interface AppState {
   error: ConversationError | null;
   fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
-  /** P1 §3.1: tab the settings panel opens on (null = default). */
-  settingsInitialTab: "general" | "connections" | "subagents" | "memory" | "mcp" | "usage" | null;
+  /** P1 §3.1 + audit phase 1: section the settings panel opens on (null = overview). */
+  settingsInitialTab: SettingsSection | null;
   sidePanel: null | "context" | "documents" | "decisions";
   activeDocId: string | null;
   sidebarOpen: boolean;
@@ -988,7 +989,11 @@ export default function App() {
           { id: "context", label: "Toggle Context", keywords: "inspector tokens preview", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "context" ? null : "context" })) },
           { id: "docs", label: "Toggle Docs", keywords: "documents deliverables", run: () => setState((s) => ({ ...s, sidePanel: s.sidePanel === "documents" ? null : "documents" })) },
           { id: "create-image", label: "🖼 Create image", keywords: "generate draw picture", run: images.openCreateImage },
-          { id: "settings", label: "Settings", keywords: "connections models preferences", run: () => setState((s) => ({ ...s, showSettings: true })) },
+          { id: "settings", label: "Settings", keywords: "connections models preferences", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: null })) },
+          { id: "settings-instructions", label: "Open Instructions & memory", keywords: "instructions pins memories", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "instructions" })) },
+          { id: "settings-prompts", label: "Open Prompt library", keywords: "presets templates prompts", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "prompts" })) },
+          { id: "settings-models", label: "Open Models & connections", keywords: "providers api keys models", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "connections" })) },
+          { id: "settings-usage", label: "Open Usage & limits", keywords: "tokens spend budget", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "usage" })) },
         ]}
       />
 

@@ -43,9 +43,9 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
   const [saving, setSaving] = useState(false);
   const loadSeq = useRef(0);
   // Remaining owner-wide settings (audit P1: exposed here instead of placebo
-  // — each control drives the real PUT /settings field).
-  const [personalInstructions, setPersonalInstructions] = useState("");
-  const [piSaved, setPiSaved] = useState("");
+  // — each control drives the real PUT /settings field). Personal
+  // instructions are edited ONLY in Instructions & memory — one authoritative
+  // editor per setting (UI audit P1: duplicate General/Security editors).
   const [defaultDetail, setDefaultDetail] = useState("adaptive");
   const [detailSaved, setDetailSaved] = useState("adaptive");
   // §behavioral: owner default profile; "default" = core doctrine only.
@@ -66,8 +66,6 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
       setSaved(value);
       setChoice(value);
       // The other owner-wide fields (real backend contract, audit P1).
-      setPersonalInstructions(typeof res.settings?.["personalInstructions"] === "string" ? (res.settings["personalInstructions"] as string) : "");
-      setPiSaved(typeof res.settings?.["personalInstructions"] === "string" ? (res.settings["personalInstructions"] as string) : "");
       const detailRaw = res.settings?.["defaultDetail"];
       const detail = detailRaw === "brief" || detailRaw === "standard" || detailRaw === "comprehensive" ? detailRaw : "adaptive";
       setDefaultDetail(detail);
@@ -251,179 +249,10 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
             Save cap
           </button>
 
-          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Personal instructions</h2>
-          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
-            Owner-wide instructions appended to every conversation (≤50k chars).
-          </p>
-          <textarea
-            aria-label="Personal instructions"
-            value={personalInstructions}
-            onChange={(e) => setPersonalInstructions(e.target.value)}
-            rows={4}
-            maxLength={50_000}
-            style={{ width: "100%" }}
-          />
-          <div style={{ marginTop: 8 }}>
-            <button className="btn primary" onClick={() => void saveField({ personalInstructions })} disabled={saving || personalInstructions === piSaved}>
-              Save instructions
-            </button>
-          </div>
-          {saving && <p style={{ margin: "8px 0 0", fontSize: 12 }} role="status">Saving…</p>}
-
-          <SessionsSection onError={onError} />
-
-          <TokensSection />
+          {/* Personal instructions: edited ONLY in Instructions & memory.
+              API tokens/sessions: edited ONLY in Security & access. */}
         </>
       )}
     </div>
-  );
-}
-
-/** Personal access tokens: headless API access. Secret shown exactly once. */
-function TokensSection() {
-  const [tokens, setTokens] = useState<Array<Record<string, unknown>> | null>(null);
-  const [name, setName] = useState("");
-  const [createdSecret, setCreatedSecret] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = async () => {
-    try {
-      const res = await api.listTokens();
-      setTokens(res.tokens);
-    } catch {
-      setError("Could not load tokens.");
-    }
-  };
-
-  useEffect(() => { void load(); }, []);
-
-  const create = async () => {
-    if (!name.trim()) return;
-    setBusy(true);
-    try {
-      const res = await api.createToken({ name: name.trim() });
-      setCreatedSecret(res.secret);
-      setName("");
-      await load();
-    } catch {
-      setError("Could not create the token.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const revoke = async (id: string) => {
-    try {
-      await api.revokeToken(id);
-      await load();
-    } catch {
-      setError("Could not revoke the token.");
-    }
-  };
-
-  return (
-    <>
-      <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>API tokens</h2>
-      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
-        Bearer tokens for headless access: <code>Authorization: Bearer npat_…</code>. The secret is shown once at creation — store it immediately.
-      </p>
-      {createdSecret && (
-        <div style={{ border: "1px solid var(--warning, orange)", borderRadius: 6, padding: 8, marginBottom: 8 }}>
-          <p style={{ margin: "0 0 4px", fontSize: 12, fontWeight: 600 }}>Copy this token now — it will not be shown again:</p>
-          <code style={{ fontSize: 12, wordBreak: "break-all" }}>{createdSecret}</code>
-          <div style={{ marginTop: 6 }}>
-            <button type="button" style={{ fontSize: 12 }} onClick={() => { void navigator.clipboard.writeText(createdSecret); setCreatedSecret(null); }}>
-              Copy and dismiss
-            </button>
-          </div>
-        </div>
-      )}
-      <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Token name (e.g. CI script)" aria-label="Token name" maxLength={200} style={{ flex: 1, maxWidth: 260 }} />
-        <button type="button" className="btn primary" onClick={() => void create()} disabled={busy || name.trim() === ""}>
-          {busy ? "Creating…" : "Create token"}
-        </button>
-      </div>
-      {tokens === null && <p role="status">Loading…</p>}
-      {tokens?.length === 0 && <p style={{ fontSize: 13 }}>No API tokens.</p>}
-      {tokens?.map((t) => (
-        <div key={String(t["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
-          <span style={{ flex: 1 }}>{String(t["name"])}</span>
-          <code style={{ color: "var(--muted, #9a9a9a)" }}>{String(t["prefix"])}…</code>
-          <span style={{ color: "var(--muted, #9a9a9a)" }}>
-            {typeof t["lastUsedAt"] === "string" ? `last used ${new Date(t["lastUsedAt"] as string).toLocaleDateString()}` : "never used"}
-          </span>
-          <button type="button" onClick={() => void revoke(String(t["id"]))} aria-label={`Revoke token ${String(t["name"])}`}>
-            Revoke
-          </button>
-        </div>
-      ))}
-      {error && <div className="error-banner" role="alert">{error}</div>}
-    </>
-  );
-}
-
-/** Active sessions (this owner) with revoke. Backed by GET /sessions and
- * DELETE /sessions/:id — previously read-only-at-best (no UI at all). */
-function SessionsSection({ onError }: { onError: (msg: string | null) => void }) {
-  const [sessions, setSessions] = useState<Array<Record<string, unknown>> | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = async () => {
-    try {
-      const res = await api.listSessions();
-      setSessions(res.sessions);
-      setError(null);
-    } catch {
-      setError("Could not load sessions.");
-    }
-  };
-
-  useEffect(() => { void load(); }, []);
-
-  const revoke = async (id: string) => {
-    setBusyId(id);
-    try {
-      await api.revokeSession(id);
-      await load();
-    } catch {
-      setError("Could not revoke the session.");
-      onError("Could not revoke the session.");
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  return (
-    <>
-      <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Active sessions</h2>
-      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
-        Signed-in devices for this account. Revoking a session signs that device out (revoking the current one signs you out here).
-      </p>
-      {sessions === null && <p role="status">Loading…</p>}
-      {sessions?.length === 0 && <p style={{ fontSize: 13 }}>No active sessions.</p>}
-      {sessions?.map((s) => {
-        const id = String(s["id"]);
-        const revoked = s["revoked_at"] != null;
-        return (
-          <div key={id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0", opacity: revoked ? 0.5 : 1 }}>
-            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis" }} title={String(s["user_agent"] ?? "")}>
-              {String(s["user_agent"] ?? "Unknown device").slice(0, 60)}
-            </span>
-            <span style={{ color: "var(--muted, #9a9a9a)" }}>
-              {typeof s["last_used_at"] === "string" ? new Date(s["last_used_at"] as string).toLocaleString() : ""}
-            </span>
-            {!revoked && (
-              <button type="button" onClick={() => void revoke(id)} disabled={busyId === id} aria-label={`Revoke session ${id}`}>
-                {busyId === id ? "Revoking…" : "Revoke"}
-              </button>
-            )}
-          </div>
-        );
-      })}
-      {error && <div className="error-banner" role="alert">{error}</div>}
-    </>
   );
 }

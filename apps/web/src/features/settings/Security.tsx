@@ -1,0 +1,168 @@
+import { useEffect, useState } from "react";
+import { api } from "../../api.js";
+
+interface SecurityProps {
+  onError: (msg: string | null) => void;
+}
+
+/**
+ * Security & access — API tokens and active sessions (audit phase 5).
+ *
+ * Extracted verbatim from General.tsx so each underlying setting has exactly
+ * one authoritative editor: tokens/sessions live here and nowhere else;
+ * behavioral/reasoning/composer settings stay in General.
+ */
+export function Security({ onError }: SecurityProps) {
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px" }}>Security &amp; access</h2>
+      <p style={{ marginTop: 0, color: "var(--muted, #888)", fontSize: 13 }}>
+        Bearer tokens for headless access and the devices currently signed in to this account.
+      </p>
+      <TokensSection />
+      <SessionsSection onError={onError} />
+    </div>
+  );
+}
+
+/** Personal access tokens: headless API access. Secret shown exactly once. */
+export function TokensSection() {
+  const [tokens, setTokens] = useState<Array<Record<string, unknown>> | null>(null);
+  const [name, setName] = useState("");
+  const [createdSecret, setCreatedSecret] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const res = await api.listTokens();
+      setTokens(res.tokens);
+    } catch {
+      setError("Could not load tokens.");
+    }
+  };
+
+  useEffect(() => { void load(); }, []);
+
+  const create = async () => {
+    if (!name.trim()) return;
+    setBusy(true);
+    try {
+      const res = await api.createToken({ name: name.trim() });
+      setCreatedSecret(res.secret);
+      setName("");
+      await load();
+    } catch {
+      setError("Could not create the token.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (id: string) => {
+    try {
+      await api.revokeToken(id);
+      await load();
+    } catch {
+      setError("Could not revoke the token.");
+    }
+  };
+
+  return (
+    <>
+      <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>API tokens</h2>
+      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+        Bearer tokens for headless access: <code>Authorization: Bearer npat_…</code>. The secret is shown once at creation — store it immediately.
+      </p>
+      {createdSecret && (
+        <div style={{ border: "1px solid var(--warning, orange)", borderRadius: 6, padding: 8, marginBottom: 8 }}>
+          <p style={{ margin: "0 0 4px", fontSize: 12, fontWeight: 600 }}>Copy this token now — it will not be shown again:</p>
+          <code style={{ fontSize: 12, wordBreak: "break-all" }}>{createdSecret}</code>
+          <div style={{ marginTop: 6 }}>
+            <button type="button" style={{ fontSize: 12 }} onClick={() => { void navigator.clipboard.writeText(createdSecret); setCreatedSecret(null); }}>
+              Copy and dismiss
+            </button>
+          </div>
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Token name (e.g. CI script)" aria-label="Token name" maxLength={200} style={{ flex: 1, maxWidth: 260 }} />
+        <button type="button" className="btn primary" onClick={() => void create()} disabled={busy || name.trim() === ""}>
+          {busy ? "Creating…" : "Create token"}
+        </button>
+      </div>
+      {tokens === null && <p role="status">Loading…</p>}
+      {tokens?.length === 0 && <p style={{ fontSize: 13 }}>No API tokens.</p>}
+      {tokens?.map((t) => (
+        <div key={String(t["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
+          <span style={{ flex: 1 }}>{String(t["name"])}</span>
+          <code style={{ color: "var(--muted, #9a9a9a)" }}>{String(t["prefix"])}…</code>
+          <span style={{ color: "var(--muted, #9a9a9a)" }}>
+            {typeof t["lastUsedAt"] === "string" ? `last used ${new Date(t["lastUsedAt"] as string).toLocaleDateString()}` : "never used"}
+          </span>
+          <button type="button" onClick={() => void revoke(String(t["id"]))} aria-label={`Revoke token ${String(t["name"])}`}>
+            Revoke
+          </button>
+        </div>
+      ))}
+      {error && <div className="error-banner" role="alert">{error}</div>}
+    </>
+  );
+}
+
+/** Active sessions (this owner) with revoke. Backed by GET /sessions and
+ * DELETE /sessions/:id — previously read-only-at-best (no UI at all). */
+export function SessionsSection({ onError }: { onError: (msg: string | null) => void }) {
+  const [sessions, setSessions] = useState<Array<Record<string, unknown>> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const res = await api.listSessions();
+      setSessions(res.sessions);
+      onError(null);
+    } catch {
+      setError("Could not load sessions.");
+      onError("Could not load sessions.");
+    }
+  };
+
+  useEffect(() => { void load(); }, [onError]);
+
+  const revoke = async (id: string) => {
+    try {
+      await api.revokeSession(id);
+      await load();
+      onError(null);
+    } catch {
+      setError("Could not revoke the session.");
+      onError("Could not revoke the session.");
+    }
+  };
+
+  return (
+    <>
+      <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Active sessions</h2>
+      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+        Signed-in devices for this account. Revoking a session signs that device out (revoking the current one signs you out here).
+      </p>
+      {sessions === null && <p role="status">Loading…</p>}
+      {sessions?.length === 0 && <p style={{ fontSize: 13 }}>No active sessions.</p>}
+      {sessions?.map((s) => (
+        <div key={String(s["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
+          <span style={{ flex: 1 }}>
+            {String(s["label"] ?? s["userAgent"] ?? s["id"])}
+            {s["current"] === true && <span style={{ color: "var(--muted, #9a9a9a)" }}> (this device)</span>}
+          </span>
+          {typeof s["createdAt"] === "string" && (
+            <span style={{ color: "var(--muted, #9a9a9a)" }}>since {new Date(s["createdAt"] as string).toLocaleDateString()}</span>
+          )}
+          <button type="button" onClick={() => void revoke(String(s["id"]))} aria-label="Revoke session">
+            Revoke
+          </button>
+        </div>
+      ))}
+      {error && <div className="error-banner" role="alert">{error}</div>}
+    </>
+  );
+}

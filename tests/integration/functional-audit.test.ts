@@ -243,4 +243,55 @@ describe("functional audit b6f5f1e: acceptance, delivery, holds, effort, handoff
     expect(await waitTerminal(queued.runId!)).toBe("failed");
     expect(JSON.stringify(captured.at(-1)?.body ?? {})).not.toContain("AUDIT_TEMP_NOTE");
   });
+
+  it("PATCH /prompt-presets/:id edits a saved prompt (owner-scoped) and 404s on foreign/missing rows", async () => {
+    const created = await api("/prompt-presets", { name: "PATCH_TEST", content: "original text" });
+    expect(created.status).toBe(201);
+    const id = String((created.json as Record<string, unknown>)["preset"] ? (created.json as { preset: { id: string } }).preset.id : (created.json as { id: string }).id);
+    const patched = await api(`/prompt-presets/${id}`, { name: "PATCH_TEST_2", content: "revised text" }, "PATCH");
+    expect(patched.status).toBe(200);
+    const listed = await api("/prompt-presets");
+    const found = (listed.json as { presets: Array<{ id: string; name: string; content: string }> }).presets.find((p) => p.id === id);
+    expect(found?.name).toBe("PATCH_TEST_2");
+    expect(found?.content).toBe("revised text");
+    expect((await api(`/prompt-presets/${id}`, { name: "x", content: "y" }, "DELETE")).status).toBe(200);
+    expect((await api(`/prompt-presets/${id}`, { name: "nope", content: "nope" }, "PATCH")).status).toBe(404);
+  });
+
+  it("PATCH /prompt-presets/:id rejects requests with no owner session (ownership boundary)", async () => {
+    // Single-owner instance: the only reachable foreign-identity vector is
+    // an unauthenticated caller. The SQL owner predicate (AND user_id = ?)
+    // makes a row owned by another user invisible to this update even if
+    // the instance later gains multiple owners; this pins the 401 path.
+    const created = await api("/prompt-presets", { name: "OWN_TEST", content: "owned" });
+    expect(created.status).toBe(201);
+    const id = String((created.json as { preset: { id: string } }).preset.id);
+    const anon = await fetch(`${base}/api/v1/prompt-presets/${id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "hijacked", content: "hijacked" }),
+    });
+    expect(anon.status).toBe(401);
+    const listed = await api("/prompt-presets");
+    const found = (listed.json as { presets: Array<{ id: string; name: string }> }).presets.find((p) => p.id === id);
+    expect(found?.name).toBe("OWN_TEST"); // untouched
+    expect((await api(`/prompt-presets/${id}`, null, "DELETE").then((r) => r.status))).toBe(200);
+  });
+
+  it("PATCH /pins/:id edits a pin's text and 404s on missing rows", async () => {
+    const chat = await newChat("pin-patch");
+    const created = await api("/pins", { scope: "chat", scopeId: chat.id, text: "original pin" });
+    expect(created.status).toBe(201);
+    const pinPath = "/pins";
+    const all = await api(pinPath);
+    const pin = (all.json as { pins: Array<{ id: string; text: string }> }).pins.find((p) => p.text === "original pin");
+    expect(pin).toBeTruthy();
+    const patched = await api(`/pins/${pin!.id}`, { text: "revised pin" }, "PATCH");
+    expect(patched.status).toBe(200);
+    const after = await api(pinPath);
+    const updated = (after.json as { pins: Array<{ id: string; text: string }> }).pins.find((p) => p.id === pin!.id);
+    expect(updated?.text).toBe("revised pin");
+    expect((await api(`/pins/${pin!.id}`, { text: "gone" }, "DELETE")).status).toBe(200);
+    expect((await api(`/pins/${pin!.id}`, { text: "nope" }, "PATCH")).status).toBe(404);
+  });
 });
