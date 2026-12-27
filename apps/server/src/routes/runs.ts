@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
-import { RunActionRequest, AcceptedBehavioralPolicy } from "@noesis/contracts";
-import { verifyAcceptedPolicy } from "@noesis/runtime";
+import { RunActionRequest } from "@noesis/contracts";
+import { projectRunBehavioralPolicy } from "../runs/behavioral-view.js";
 import { validate, notFound, conflict, unprocessable } from "./http.js";
 import { redactSecrets } from "../storage/vault.js";
 import type { Repository } from "../db/repository.js";
@@ -44,30 +44,10 @@ function toRunView(runIn: unknown): Record<string, unknown> {
     objective: run.objective ?? null,
     resultExcerpt: run.result_excerpt ?? null,
   };
-  // §behavioral: the accepted policy snapshot — which profile governed the
-  // run, whether the user selected it, and the composed module list. Read
-  // from the frozen input; absent (null) on legacy runs.
-  const frozen = parseJson(run.frozen_input_json, null) as Record<string, unknown> | null;
-  const policy = frozen && typeof frozen === "object" && "behavioralPolicy" in frozen
-    ? frozen["behavioralPolicy"]
-    : null;
-  view["behavioralPolicy"] = policy ?? null;
-  // Review P1 (acceptance audit): surface the integrity/drift verdict in run
-  // metadata. Integrity is the execution-boundary gate (a tampered snapshot
-  // never ran); registry drift is INFORMATIONAL — a legitimate module
-  // definition change does not invalidate an intact frozen snapshot.
-  const parsedPolicy = policy ? AcceptedBehavioralPolicy.safeParse(policy) : null;
-  if (parsedPolicy?.success) {
-    const verification = verifyAcceptedPolicy(parsedPolicy.data);
-    view["behavioralPolicyVerification"] = {
-      intact: verification.intact,
-      tampered: verification.tampered,
-      tamperedStage: verification.tamperedStage,
-      registryDrift: verification.registryDrift,
-    };
-  } else if (policy) {
-    view["behavioralPolicyVerification"] = { intact: false, tampered: "base", tamperedStage: null, registryDrift: false, structurallyInvalid: true };
-  }
+  // §behavioral: accepted snapshot + integrity/drift verdicts, projected by
+  // the shared helper so this view and the binding-scoped Aviarchy detail
+  // can never drift apart.
+  Object.assign(view, projectRunBehavioralPolicy(run));
   return view;
 }
 
@@ -141,42 +121,71 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
     return reply;
   }
 
-  let polls = 0;
-  // Serialized polling: overlapping async flush() calls (setInterval with a
-  // long replay in flight) could write the same page twice — sendFrame has
-  // no idempotency once two cursors advance independently. Each next tick
-  // is scheduled only after the previous flush finishes.
-  let timer: NodeJS.Timeout | null = null;
-  const scheduleNext = (): void => {
-    if (closed) return;
-    timer = setTimeout(scheduleTick, 250);
+  // Event-driven streaming (audit Perf-4): the bus notification flushes
+  // immediately after each commit; the 5s timer is only a keepalive/safety
+  // net (state transitions that append no event, or a missed wake). This
+  // replaces the former unconditional 250 ms SQLite poll (~8 queries/sec
+  // per stream) and drops live delta latency from ~125 ms to <2 ms.
+  let ended = false;
+  let keepalive: NodeJS.Timeout | null = null;
+  const finish = (): void => {
+    if (ended) return;
+    ended = true;
+    unsubscribe?.();
+    if (keepalive != null) clearTimeout(keepalive);
+    reply.raw.end();
   };
-  const scheduleTick = async (): Promise<void> => {
-    try {
-      if (closed) return;
-      await flush();
-      if (closed) return;
-      current = runRow();
-      if (!current || TERMINAL_STATES.has(current.state)) {
-        // Final flush catches events appended after the last poll.
+  let flushing = false;
+  let pending = false;
+  const onWake = (): void => {
+    if (closed || ended || flushing) {
+      pending = flushing;
+      return;
+    }
+    flushing = true;
+    void (async () => {
+      try {
         await flush();
-        reply.raw.end();
+        current = runRow();
+        if (!current || TERMINAL_STATES.has(current.state)) await flush();
+      } catch {
+        finish();
         return;
       }
-      polls += 1;
-      if (polls % 15 === 0) reply.raw.write(`: keepalive\n\n`);
-      if (polls > 7200) { reply.raw.end(); return; }
-      scheduleNext();
-    } catch {
-      reply.raw.end();
-    }
+      flushing = false;
+      if (pending && !closed && !ended) {
+        pending = false;
+        onWake();
+        return;
+      }
+      current = runRow();
+      if (closed || ended) return;
+      if (!current || TERMINAL_STATES.has(current.state)) {
+        // Final flush catches events appended after the last wake.
+        await flush().catch(() => {});
+        finish();
+      }
+    })();
   };
-  void scheduleTick();
-
+  const unsubscribe = repo.runs.eventBus.subscribe(id, onWake);
+  keepalive = setTimeout(() => {
+    if (closed || ended) return;
+    onWake();
+  }, 5000);
+  keepalive.unref?.();
   request.raw.on("close", () => {
     closed = true;
-    if (timer) { clearTimeout(timer); timer = null; }
+    finish();
   });
+  // Initial check: an already-terminal run (or one that terminates between
+  // replay and subscription) must end the stream, not idle on keepalives.
+  current = runRow();
+  if (!current || TERMINAL_STATES.has(current.state)) {
+    await flush();
+    finish();
+    return reply;
+  }
+
   return reply;
 });
 
@@ -215,6 +224,9 @@ app.post("/api/v1/runs/:id/actions", async (request, reply) => {
       // lease, connection revision, dependencies and budget on claim.
       ctx.db.prepare("UPDATE run_control SET paused = 0, updated_at = ? WHERE run_id = ?").run(new Date().toISOString(), id);
       ctx.db.prepare("UPDATE runs SET state = 'queued', state_version = state_version + 1 WHERE id = ? AND state = 'paused'").run(id);
+      // Immediate wake (matches the Aviarchy resume route): without it the
+      // run stalls up to one full 500 ms fallback poll after a resume.
+      ctx.enqueueRun?.(id);
       return { ok: true, action: "resume", message: "Run re-queued; it resumes from its checkpoint after fresh authorization" };
     }
     case "steer": {

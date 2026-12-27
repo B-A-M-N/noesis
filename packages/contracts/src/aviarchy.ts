@@ -128,6 +128,47 @@ export const AviarchyRunView = z.object({
 });
 export type AviarchyRunView = z.infer<typeof AviarchyRunView>;
 
+/** §behavioral: the accepted policy snapshot governing a run (null on legacy runs). */
+export const AviarchyBehavioralPolicyView = z.object({
+  profileId: z.string(),
+  explicitlySelected: z.boolean(),
+  moduleIds: z.array(z.string()),
+  moduleVersions: z.array(z.string()).optional(),
+  policyText: z.string().optional(),
+  contentDigest: z.string(),
+  stagePolicies: z
+    .array(z.object({ stage: z.string(), moduleIds: z.array(z.string()) }))
+    .optional(),
+});
+export type AviarchyBehavioralPolicyView = z.infer<typeof AviarchyBehavioralPolicyView>;
+
+export const AviarchyBehavioralVerificationView = z.object({
+  intact: z.boolean(),
+  tampered: z.string().nullable(),
+  tamperedStage: z.string().nullable(),
+  registryDrift: z.boolean(),
+  structurallyInvalid: z.boolean().optional(),
+});
+export type AviarchyBehavioralVerificationView = z.infer<typeof AviarchyBehavioralVerificationView>;
+
+export const AviarchyContextPreviewResponse = z.object({
+  preview: z.object({
+    chatId: z.string().min(1),
+    branchId: z.string().min(1),
+    headMessageId: z.string().nullable(),
+    report: z.unknown(),
+    messageCount: z.number().int().nonnegative(),
+    modelContextTokens: z.number().nullable().optional(),
+    effectiveOutputReserve: z.number().nullable().optional(),
+    behavioralPolicy: z.object({
+      profileId: z.string(),
+      explicitlySelected: z.boolean(),
+      moduleIds: z.array(z.string()),
+    }).optional(),
+  }),
+});
+export type AviarchyContextPreviewResponse = z.infer<typeof AviarchyContextPreviewResponse>;
+
 export const AviarchyRunDetailView = z.object({
   run: AviarchyRunView,
   /** The run's final assistant message, when the run reached one. */
@@ -137,6 +178,9 @@ export const AviarchyRunDetailView = z.object({
     status: z.string(),
     createdAt: z.string(),
   }).nullable(),
+  /** §behavioral: accepted snapshot + integrity/drift verdicts (auditable from Aviarchy). */
+  behavioralPolicy: AviarchyBehavioralPolicyView.nullable().optional(),
+  behavioralPolicyVerification: AviarchyBehavioralVerificationView.optional(),
 });
 export type AviarchyRunDetailView = z.infer<typeof AviarchyRunDetailView>;
 

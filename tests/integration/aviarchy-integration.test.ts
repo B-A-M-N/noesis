@@ -228,7 +228,7 @@ describe("Aviarchy service integration", () => {
         scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:runs:read"],
       }),
     });
-    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const { token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
     const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
 
     const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
@@ -295,6 +295,28 @@ describe("Aviarchy service integration", () => {
     expect(detail.status).toBe(200);
     const detailBody = await detail.json();
     expect(() => AviarchyRunDetailView.parse(detailBody)).not.toThrow();
+    // §behavioral parity: the binding-scoped detail exposes the SAME
+    // accepted snapshot + integrity verdicts as the in-app run detail —
+    // the policy engine must never be a hidden dependency across the
+    // Aviarchy boundary.
+    expect(detailBody.run.behavioralPolicy).toBeDefined();
+    expect(detailBody.run.behavioralPolicy.profileId).toBe(frozen.behavioralPolicy!.profileId);
+    expect(detailBody.run.behavioralPolicy.contentDigest).toBe(frozen.behavioralPolicy!.contentDigest);
+    expect(detailBody.run.behavioralPolicyVerification).toEqual({ intact: true, tampered: null, tamperedStage: null, registryDrift: false });
+
+    // Tamper case: corrupting the frozen snapshot (digest left intact)
+    // must flip the verdict — intact: false, tampered: "base".
+    const tamperedFrozen = JSON.parse(runRow.frozen_input_json);
+    tamperedFrozen.behavioralPolicy.policyText = `${tamperedFrozen.behavioralPolicy.policyText}\n[tampered]`;
+    const updateInfo = handles.db.prepare("UPDATE runs SET frozen_input_json = ? WHERE id = ?").run(JSON.stringify(tamperedFrozen), firstBody.runId);
+    expect(updateInfo.changes).toBe(1);
+    const readBack = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(firstBody.runId) as { frozen_input_json: string };
+    expect(JSON.parse(readBack.frozen_input_json).behavioralPolicy.policyText).toContain("[tampered]");
+    const tamperedDetail = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/runs/${firstBody.runId}`, { headers: auth });
+    expect(tamperedDetail.status).toBe(200);
+    const tamperedBody = await tamperedDetail.json();
+    expect(tamperedBody.run.behavioralPolicyVerification.intact, JSON.stringify(tamperedBody.run.behavioralPolicyVerification)).toBe(false);
+    expect(tamperedBody.run.behavioralPolicyVerification.tampered).toBe("base");
     const list = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/runs`, { headers: auth });
     expect(list.status).toBe(200);
     const listBody = await list.json() as { runs: unknown[] };
@@ -366,7 +388,7 @@ describe("Aviarchy service integration", () => {
         scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:catalog:read"],
       }),
     });
-    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const { token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
     const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
 
     const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
@@ -451,7 +473,7 @@ describe("Aviarchy service integration", () => {
         scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:runs:read", "aviarchy:catalog:read"],
       }),
     });
-    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const { token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
     const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
     const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
       method: "POST",

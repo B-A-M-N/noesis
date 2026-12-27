@@ -15,6 +15,7 @@ import { INVESTIGATION_STAGES } from "@noesis/runtime";
 import { resolveBehavioralPolicy } from "../behavioral/resolve.js";
 import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
+import { projectRunBehavioralPolicy } from "../runs/behavioral-view.js";
 import { assembleTurnContext } from "../context/assemble-turn.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 import { ReasoningCapability } from "@noesis/contracts";
@@ -417,7 +418,7 @@ export function registerAviarchyRoutes(
     if (!principal) return;
     const { bindingId, runId } = request.params as { bindingId: string; runId: string };
     const run = db.prepare(
-      "SELECT r.id, r.chat_id, r.state, r.work_scope, r.model_id, r.created_at, r.finished_at, r.error, r.assistant_message_id FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
+      "SELECT r.id, r.chat_id, r.state, r.work_scope, r.model_id, r.created_at, r.finished_at, r.error, r.assistant_message_id, r.frozen_input_json FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
     ).get(runId, bindingId, principal.id) as Record<string, unknown> | undefined;
     if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
     let assistantMessage: Record<string, unknown> | null = null;
@@ -438,6 +439,10 @@ export function registerAviarchyRoutes(
         createdAt: run["created_at"],
         finishedAt: run["finished_at"],
         error: run["error"],
+        // §behavioral: same accepted-snapshot + integrity/drift verdicts the
+        // in-app run detail exposes — Aviarchy Research mode must be able to
+        // audit the governing policy, not discover it silently.
+        ...projectRunBehavioralPolicy(run),
       },
       assistantMessage,
     };
@@ -594,28 +599,70 @@ export function registerAviarchyRoutes(
       reply.raw.end();
       return reply;
     }
-    let polls = 0;
-    const tick = async (): Promise<void> => {
-      try {
-        if (closed) return;
+    // Event-driven streaming (audit Perf-4, same design as the in-app
+    // route): bus notifications flush after each commit; the 5s timer is
+    // only a keepalive/safety net. Replaces the 250 ms SQLite poll.
+    let ended = false;
+    let keepalive: NodeJS.Timeout | null = null;
+    let unsub: (() => void) | null = null;
+    const finish = (): void => {
+      if (ended) return;
+      ended = true;
+      unsub?.();
+      if (keepalive != null) {
+        clearTimeout(keepalive);
+        keepalive = null;
+      }
+      reply.raw.end();
+    };
+    let flushing = false;
+    let pending = false;
+    const terminal = async (): Promise<boolean> => {
+      current = db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
+      if (!current || TERMINAL_STATES.has(current.state)) {
         await flush();
-        if (closed) return;
-        current = db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
-        if (!current || TERMINAL_STATES.has(current.state)) {
+        return true;
+      }
+      return false;
+    };
+    const onWake = (): void => {
+      if (closed || ended || flushing) {
+        pending = flushing;
+        return;
+      }
+      flushing = true;
+      void (async () => {
+        try {
           await flush();
-          reply.raw.end();
+          if (await terminal()) {
+            finish();
+            return;
+          }
+        } catch {
+          finish();
           return;
         }
-        polls += 1;
-        if (polls % 15 === 0) reply.raw.write(": keepalive\n\n");
-        if (polls > 7200) { reply.raw.end(); return; }
-        // P0-E: the close handler clears this handle when the client leaves.
-        closeTimer = setTimeout(tick, 250);
-      } catch {
-        reply.raw.end();
-      }
+        flushing = false;
+        if (pending && !closed && !ended) {
+          pending = false;
+          onWake();
+        }
+      })();
     };
-    void tick();
+    unsub = repo.runs.eventBus.subscribe(runId, onWake);
+    keepalive = setTimeout(() => {
+      if (closed || ended) return;
+      onWake();
+    }, 5000);
+    keepalive.unref?.();
+    request.raw.on("close", () => {
+      closed = true;
+      finish();
+    });
+    if (await terminal()) {
+      finish();
+      return reply;
+    }
     return reply;
   });
 
@@ -1043,18 +1090,30 @@ export function registerAviarchyRoutes(
     const body = parsed.data;
     // Optimistic concurrency, mirroring the in-app documents route: a stale
     // base revision is a 409 with the ACTUAL current revision so the
-    // editor's conflict banner can offer a reload-and-rebase.
-    if (doc["current_revision"] !== body.baseRevision) {
-      return reply.code(409).send({ error: { code: "revision_conflict", message: "Revision conflict", expected: body.baseRevision, actualRevision: doc["current_revision"] } });
+    // editor's conflict banner can offer a reload-and-rebase. The read,
+    // check, insert, and conditional update run in ONE transaction with a
+    // `AND current_revision = ?` guard — two concurrent writers with the
+    // same base revision cannot both win (one gets 409, never a 500 or a
+    // lost update).
+    const result = db.transaction(() => {
+      const current = db.prepare("SELECT current_revision FROM documents WHERE id = ?").get(documentId) as { current_revision: number } | undefined;
+      if (!current || current.current_revision !== body.baseRevision) {
+        return { conflict: true as const, actual: current?.current_revision ?? null };
+      }
+      const newRevision = current.current_revision + 1;
+      const now = new Date().toISOString();
+      const versionId = `dv_${randomUUID()}`;
+      db.prepare(
+        "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)",
+      ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), body.changeSummary ?? null, now);
+      const upd = db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ? AND current_revision = ?").run(newRevision, now, documentId, current.current_revision);
+      if (upd.changes !== 1) return { conflict: true as const, actual: current.current_revision };
+      return { conflict: false as const, newRevision, versionId };
+    })();
+    if (result.conflict) {
+      return reply.code(409).send({ error: { code: "revision_conflict", message: "Revision conflict", expected: body.baseRevision, actualRevision: result.actual } });
     }
-    const newRevision = (doc["current_revision"] as number) + 1;
-    const now = new Date().toISOString();
-    const versionId = `dv_${randomUUID()}`;
-    db.prepare(
-      "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)",
-    ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), body.changeSummary ?? null, now);
-    db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, documentId);
-    return { document: { documentId, currentRevision: newRevision }, versionId };
+    return { document: { documentId, currentRevision: result.newRevision }, versionId: result.versionId };
   });
 
   app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/branches/:branchId/decisions", async (request, reply) => {
@@ -1099,12 +1158,15 @@ export function registerAviarchyRoutes(
     const parsed = AviarchyDecisionReverseRequest.safeParse(request.body);
     if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
     // Branch-local reversal discipline (mirrors the in-app route): the
-    // authorizing turn must be a run on this branch.
-    const turn = db.prepare("SELECT id FROM runs WHERE id = ? AND branch_id IS NULL OR id = ? AND chat_id = ?").get(parsed.data.authorizingTurnId, parsed.data.authorizingTurnId, branch.chat_id) as { id: string } | undefined;
+    // authorizing turn must be a run pinned to THIS branch. AND binds
+    // tighter than OR, so a flat OR-chain would let any branchless run from
+    // any chat authorize a reversal here; a single conjunction avoids both.
+    const turn = db.prepare("SELECT id FROM runs WHERE id = ? AND chat_id = ? AND branch_id = ?").get(parsed.data.authorizingTurnId, branch.chat_id, branchId) as { id: string } | undefined;
     if (!turn) return sendError(reply, 422, "invalid_turn", "Authorizing turn is not on the decision's branch; reversals are branch-local");
     const reversalId = `dec_${randomUUID()}`;
     const tx = db.transaction(() => {
-      db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, decisionId);
+      const upd = db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, decisionId);
+      if (upd.changes !== 1) return false; // lost the race to a concurrent reversal
       db.prepare(
         "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
       ).run(
@@ -1120,7 +1182,7 @@ export function registerAviarchyRoutes(
         new Date().toISOString(),
       );
     });
-    tx();
+    if (tx() === false) return sendError(reply, 409, "already_superseded", "A concurrent reversal superseded this decision first; reverse the CURRENT decision instead");
     return { decision: { id: reversalId, reversed: decisionId } };
   });
 
@@ -1152,6 +1214,14 @@ export function registerAviarchyRoutes(
       const row = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
       if (row) { connectionId = row.connection_id; modelId = row.model_id; }
     }
+    // The preview must estimate what DISPATCH would consume (its comment's
+    // own contract). POST /runs runs as the bootstrap owner with the owner's
+    // behavioral policy frozen — the service principal row is not a user
+    // row, so resolving against `principal.id` would silently drop owner
+    // instructions, memories, and the behavioral policy block.
+    const ownerRow = db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+    if (!ownerRow) return sendError(reply, 409, "no_owner", "Server has no owner account; cannot estimate dispatch context");
+    const behavioral = resolveBehavioralPolicy(db, ownerRow.id, null, INVESTIGATION_STAGES);
     const assembled = assembleTurnContext(
       { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
       {
@@ -1160,7 +1230,8 @@ export function registerAviarchyRoutes(
         includeHeadMessageId: (db.prepare("SELECT head_message_id FROM branches WHERE id = ?").get(branchId) as { head_message_id: string | null } | undefined)?.head_message_id ?? null,
         text: body.text,
         sourceScopeIds: body.sourceScopeIds,
-        userId: principal.id,
+        userId: ownerRow.id,
+        behavioralPolicyText: behavioral.text,
         connectionId,
         modelId,
         maxOutputTokens: body.maxOutputTokens ?? null,
@@ -1175,6 +1246,11 @@ export function registerAviarchyRoutes(
         messageCount: assembled.messages.length,
         modelContextTokens: assembled.modelContextTokens,
         effectiveOutputReserve: assembled.effectiveOutputReserve,
+        behavioralPolicy: {
+          profileId: behavioral.accepted.profileId,
+          explicitlySelected: behavioral.accepted.explicitlySelected,
+          moduleIds: behavioral.accepted.moduleIds,
+        },
       },
     };
   });
