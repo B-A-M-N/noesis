@@ -420,6 +420,28 @@ describe("Responses tool-call identity correlation", () => {
     expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("search");
   });
 
+  it("documents: item B joining a shared call_id emits item A's buffered fragments under B's identity", async () => {
+    // Normal Responses lifecycle: A registers, A's fragment joins its entry,
+    // then B (same call_id, different index) joins A's entry via the call_id
+    // scan and overwrites its name; B's terminal event carries NO arguments,
+    // so the drain emits the still-buffered fragments — A's argument payload
+    // — under B's call. A's own completion is then fenced as a duplicate and
+    // emits nothing.
+    const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
+    const fragA = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"city":"Paris"}' });
+    const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
+    const doneB = JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search" } });
+    const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });
+    const seen = await streamChunks([addedA, fragA, addedB, doneB, doneA]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    // The contamination payload, asserted exactly: A's arguments emitted
+    // once, under B's name, through the shared call_id.
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]).toMatchObject({ callId: "call_shared", name: "search" });
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"city":"Paris"}');
+    expect(ends).toHaveLength(1);
+  });
   it("documents: same call_id and same output index from a distinct item id silently emits nothing for the second item", async () => {
     const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
     const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });

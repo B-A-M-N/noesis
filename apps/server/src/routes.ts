@@ -141,5 +141,5 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   registerDecisionRoutes(app, ctx, currentUser);
   registerProjectAndMemoryRoutes(app, ctx, repo);
   registerImageRoutes(app, ctx, repo, currentUser);
-  registerAviarchyRoutes(app, ctx);
+  registerAviarchyRoutes(app, ctx, repo);
 }

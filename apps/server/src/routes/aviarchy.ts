@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { ServerContext } from "../context.js";
+import type { Repository } from "../db/repository.js";
 import {
   AVIARCHY_SERVICE_SCOPES,
   hashServicePrincipalToken,
@@ -11,6 +12,8 @@ import {
 } from "../auth/service-principals.js";
 import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
+import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
+import { ReasoningCapability } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { WorkScope } from "@noesis/contracts";
 import {
@@ -113,7 +116,8 @@ function receiptView(row: ReceiptRow): Record<string, unknown> {
 
 export function registerAviarchyRoutes(
   app: FastifyInstance,
-  ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources" | "blobs">,
+  ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources" | "blobs" | "cancelRun">,
+  repo: Repository,
 ): void {
   const db = ctx.db;
 
@@ -329,7 +333,7 @@ export function registerAviarchyRoutes(
     const principal = requireScope(request, reply, "aviarchy:catalog:read");
     if (!principal) return;
     const rows = db.prepare(
-      "SELECT m.id, m.model_id, m.display_name, m.connection_id, c.name AS connection_name, m.context_tokens, m.max_output_tokens FROM models m JOIN connections c ON c.id = m.connection_id WHERE c.enabled = 1 ORDER BY c.name, m.model_id",
+      "SELECT m.id, m.model_id, m.display_name, m.connection_id, c.name AS connection_name, m.context_tokens, m.max_output_tokens, m.reasoning_json FROM models m JOIN connections c ON c.id = m.connection_id WHERE c.enabled = 1 ORDER BY c.name, m.model_id",
     ).all() as Array<Record<string, unknown>>;
     return {
       models: rows.map((row) => ({
@@ -340,6 +344,17 @@ export function registerAviarchyRoutes(
         connectionName: row["connection_name"],
         contextTokens: row["context_tokens"],
         maxOutputTokens: row["max_output_tokens"],
+        // U-2: the verified capability rides to the composer so the effort
+        // selector only offers levels the model actually supports.
+        reasoning: (() => {
+          const raw = row["reasoning_json"];
+          if (typeof raw !== "string" || raw.trim() === "") return null;
+          try {
+            return ReasoningCapability.parse(JSON.parse(raw));
+          } catch {
+            return null;
+          }
+        })(),
       })),
     };
   });
@@ -433,6 +448,25 @@ export function registerAviarchyRoutes(
     const rows = db.prepare(
       "SELECT dv.document_id, dv.revision, dv.change_summary, dv.sections_json, dv.created_at, d.title FROM document_versions dv JOIN documents d ON (d.id = dv.document_id) WHERE dv.origin_run_id = ? ORDER BY dv.revision DESC",
     ).all(runId) as Array<Record<string, unknown>>;
+    // U-2: citations come from the run's VALIDATED evidence (the events the
+    // evidence store appended after verbatim matching) — never fabricated.
+    type EvidenceCitation = { evidenceId: string; locator: string; excerptDigest: string };
+    const citations: EvidenceCitation[] = [];
+    for (const event of repo.runs.listEvents(runId, 0)) {
+      if (event.type !== "evidence.added") continue;
+      try {
+        const payload = JSON.parse(event.payload_json) as { evidenceId?: string; locator?: string; excerptDigest?: string };
+        if (payload.evidenceId && payload.locator) {
+          citations.push({
+            evidenceId: payload.evidenceId,
+            locator: payload.locator,
+            excerptDigest: payload.excerptDigest ?? "",
+          });
+        }
+      } catch {
+        // A malformed event frame is skipped, not fatal.
+      }
+    }
     return {
       artifacts: rows.map((row) => ({
         documentId: row["document_id"],
@@ -440,7 +474,7 @@ export function registerAviarchyRoutes(
         revision: row["revision"],
         changeSummary: row["change_summary"],
         sections: JSON.parse(String(row["sections_json"] ?? "null")),
-        citations: null,
+        citations,
         createdAt: row["created_at"],
       })),
     };
@@ -502,6 +536,143 @@ export function registerAviarchyRoutes(
     return reply.code(201).send({ sourceId: record.id, versionId: snapshot.versionId, replayed: false });
   });
 
+  // U-1: binding-scoped live observation — the same SSE frames the
+  // in-app run view streams (status, deltas, tool/evidence/usage,
+  // terminal), replayable from a cursor so a reconnect never misses.
+  app.get("/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/events", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:read");
+    if (!principal) return;
+    const { bindingId, runId } = request.params as { bindingId: string; runId: string };
+    const run = db.prepare(
+      "SELECT r.id, r.state, r.state_version FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
+    ).get(runId, bindingId, principal.id) as { id: string; state: string; state_version: number } | undefined;
+    if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
+    const lastEventIdHeader = request.headers["last-event-id"];
+    const afterSeqRaw = (request.query as { afterSeq?: string }).afterSeq;
+    const raw = typeof lastEventIdHeader === "string" ? lastEventIdHeader : afterSeqRaw;
+    const afterSeq = Number.parseInt(raw ?? "0", 10) || 0;
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
+    let cursor = afterSeq;
+    let closed = false;
+    request.raw.on("close", () => { closed = true; });
+    const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
+      reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
+    };
+    const flush = async (): Promise<void> => {
+      for (;;) {
+        if (closed) return;
+        const events = repo.runs.listEvents(runId, cursor);
+        if (events.length === 0) return;
+        for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
+        cursor = events[events.length - 1]!.seq;
+        if (events.length >= 500) await new Promise((r) => setImmediate(r));
+      }
+    };
+    await flush();
+    let current = db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
+    if (!current || TERMINAL_STATES.has(current.state)) {
+      reply.raw.end();
+      return reply;
+    }
+    let polls = 0;
+    let timer: NodeJS.Timeout | null = null;
+    const tick = async (): Promise<void> => {
+      try {
+        if (closed) return;
+        await flush();
+        if (closed) return;
+        current = db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
+        if (!current || TERMINAL_STATES.has(current.state)) {
+          await flush();
+          reply.raw.end();
+          return;
+        }
+        polls += 1;
+        if (polls % 15 === 0) reply.raw.write(": keepalive\n\n");
+        if (polls > 7200) { reply.raw.end(); return; }
+        timer = setTimeout(tick, 250);
+      } catch {
+        reply.raw.end();
+      }
+    };
+    void tick();
+    return reply;
+  });
+
+  // U-1: binding-scoped run control — pause | resume | steer | cancel on
+  // a run this principal's binding owns, delegating to the same durable
+  // control path as the in-app actions.
+  app.post("/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/actions", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:submit");
+    if (!principal) return;
+    const { bindingId, runId } = request.params as { bindingId: string; runId: string };
+    const body = request.body as { action?: string; text?: string; commandId?: string } | null;
+    const action = body?.action;
+    if (action !== "pause" && action !== "resume" && action !== "steer" && action !== "cancel") {
+      return sendError(reply, 400, "invalid_request", "action must be one of pause | resume | steer | cancel");
+    }
+    const run = db.prepare(
+      "SELECT r.id, r.state, r.state_version FROM runs r JOIN project_bindings b ON (r.binding_id = b.id) WHERE r.id = ? AND r.binding_id = ? AND b.service_principal_id = ?",
+    ).get(runId, bindingId, principal.id) as { id: string; state: string; state_version: number } | undefined;
+    if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
+    if (action === "pause") {
+      if (run.state !== "running" && run.state !== "queued") {
+        return sendError(reply, 422, "invalid_state", `Run is ${run.state}; only a running or queued run can pause`);
+      }
+      db.prepare(
+        "INSERT INTO run_control (run_id, paused, next_stage_index, active_elapsed_ms, command_seq, updated_at) VALUES (?, 1, 0, 0, 0, ?) ON CONFLICT(run_id) DO UPDATE SET paused = 1, updated_at = excluded.updated_at",
+      ).run(runId, new Date().toISOString());
+      return { ok: true, action };
+    }
+    if (action === "resume") {
+      const ctrl = db.prepare("SELECT paused FROM run_control WHERE run_id = ?").get(runId) as { paused: number } | undefined;
+      if (!ctrl?.paused || run.state !== "paused") return sendError(reply, 422, "invalid_state", `Run is ${run.state}; only a paused run can resume`);
+      db.prepare("UPDATE run_control SET paused = 0, updated_at = ? WHERE run_id = ?").run(new Date().toISOString(), runId);
+      db.prepare("UPDATE runs SET state = 'queued', state_version = state_version + 1 WHERE id = ? AND state = 'paused'").run(runId);
+      return { ok: true, action };
+    }
+    if (action === "steer") {
+      if (run.state !== "running" && run.state !== "paused") {
+        return sendError(reply, 422, "invalid_state", `Run is ${run.state}; steering applies to running or paused runs`);
+      }
+      const text = body?.text;
+      const commandId = body?.commandId;
+      if (!text || typeof text !== "string" || !commandId || typeof commandId !== "string") {
+        return sendError(reply, 422, "invalid_request", "steer requires text and commandId");
+      }
+      const seqRow = db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM run_commands WHERE run_id = ?").get(runId) as { n: number };
+      const scopedId = `${runId}:${commandId}`;
+      try {
+        db.prepare("INSERT INTO run_commands (id, run_id, seq, action, payload_json, applied, created_at) VALUES (?, ?, ?, 'steer', ?, 0, ?)")
+          .run(scopedId, runId, seqRow.n + 1, JSON.stringify({ text }), new Date().toISOString());
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) return { ok: true, action };
+        throw err;
+      }
+      return { ok: true, action };
+    }
+    // cancel
+    const res = repo.runs.cancelRunAtomic(runId, run.state_version, "cancelled by Aviarchy");
+    if (!res.ok) {
+      return sendError(reply, res.reason === "already_terminal" ? 409 : 409, "invalid_state", `Run is ${run.state}`);
+    }
+    ctx.cancelRun(runId);
+    for (const child of db.prepare("SELECT id, state_version FROM runs WHERE parent_run_id = ? OR root_run_id = ?").all(runId, runId) as Array<{ id: string; state_version: number }>) {
+      repo.runs.cancelRunAtomic(child.id, child.state_version, "cancelled by Aviarchy (child)");
+      ctx.cancelRun(child.id);
+    }
+    return { ok: true, action: "cancel" };
+  });
+
   app.post("/api/v1/integrations/aviarchy/runs", async (request, reply) => {
     const principal = requireScope(request, reply, "aviarchy:runs:submit");
     if (!principal) return;
@@ -551,6 +722,21 @@ export function registerAviarchyRoutes(
       // frozen revision pins the transport the same way turn acceptance does.
       const catalogRow = db.prepare("SELECT connection_id, model_id FROM models WHERE id = ?").get(body.modelRefId) as { connection_id: string; model_id: string } | undefined;
       if (!catalogRow) return { status: 422, kind: "unknown_model", errorPayload: { code: "unknown_model", message: "modelRefId does not resolve in the catalog", details: { modelRefId: body.modelRefId } } };
+      // U-2: the effort selection resolves AT ACCEPTANCE and freezes into
+      // the job — an explicit effort the model cannot honour is a 422
+      // here, never a silent degradation at claim time.
+      const effortRes = resolveModelEffort({
+        db,
+        connectionId: catalogRow.connection_id,
+        modelId: catalogRow.model_id,
+        requestedEffort: body.effort,
+        detail: body.detail,
+        workScope: body.workScope,
+        text: body.objective,
+      });
+      if (!effortRes.ok) {
+        return { status: 422, kind: "incompatible_effort", errorPayload: { code: "incompatible_effort", message: effortRes.message } };
+      }
       const connection = db.prepare("SELECT kind, enabled FROM connections WHERE id = ?").get(catalogRow.connection_id) as { kind: string; enabled: number } | undefined;
       if (!connection || connection.enabled === 0) return { status: 422, kind: "connection_unavailable", errorPayload: { code: "connection_unavailable", message: "The model's connection is missing or disabled" } };
       // The revision is the connection's OWN monotonic config_revision column —
@@ -607,6 +793,11 @@ export function registerAviarchyRoutes(
         liveTools: false,
         acceptedTools: [],
         acceptedToolBindings: [],
+        // U-2: the resolved selection freezes — the worker re-resolves
+        // nothing, so what Aviarchy accepted is exactly what runs.
+        effortSelection: effortRes.selection,
+        ...(body.writeFormat && body.workScope === "write" ? { writeFormat: body.writeFormat } : {}),
+        ...(body.subagents ? { subagents: body.subagents } : {}),
         aviarchy: { bindingId: binding.id, principalId: principal.id },
       },
     });

@@ -7,6 +7,8 @@
  * the route file — the wire contract is unchanged.
  */
 import { z } from "zod";
+import { EffortRequest, WriteFormat } from "./enums.js";
+import { ReasoningCapability } from "./reasoning.js";
 
 /** Aviarchy project references are opaque UUID v4 (delta §1.1(3)). */
 export const AviarchyProjectRefV4 = z
@@ -50,6 +52,17 @@ export const AviarchyRunSubmissionRequest = z
     modelRefId: z.string().min(1).max(200),
     sourceScopeIds: z.array(z.string().min(1).max(200)).max(50).default([]),
     idempotencyKey: z.string().min(8).max(200),
+    // U-2: reasoning depth controls, resolved at acceptance and frozen
+    // into the run's accepted input (fail-closed 422 on incompatibility).
+    effort: EffortRequest.default("auto"),
+    /** Honored when workScope === "write". */
+    writeFormat: WriteFormat.optional(),
+    subagents: z
+      .object({
+        enabled: z.boolean(),
+        maxChildren: z.number().int().min(1).max(4).optional(),
+      })
+      .optional(),
   })
   .strict();
 export type AviarchyRunSubmissionRequest = z.infer<typeof AviarchyRunSubmissionRequest>;
@@ -86,6 +99,8 @@ export const AviarchyCatalogModelView = z.object({
   connectionName: z.string(),
   contextTokens: z.number().nullable(),
   maxOutputTokens: z.number().nullable(),
+  /** U-2: the model's verified reasoning capability, null when unknown. */
+  reasoning: ReasoningCapability.nullable(),
 });
 export type AviarchyCatalogModelView = z.infer<typeof AviarchyCatalogModelView>;
 

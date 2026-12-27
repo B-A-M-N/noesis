@@ -177,25 +177,37 @@ Reusable Noesis assets: `packages/providers/src/responses.ts`
 
 ### Follow-up: duplicate `call_id` across distinct item ids (both projects)
 
-- Classification — Noesis implementation defect (identity ambiguity), NOT a
-  regression from any recent change; present in `ToolCallAccumulator.keyFor`
-  since the per-item design landed.
-- Evidence — Verified by execution against `main` (2026-12-27), three
-  manifestations: (1) distinct item ids sharing one `call_id` join a single
-  entry, so the first completion emits under the OTHER item's name; (2) when
-  both share the call_id AND the output_index, the second item emits nothing
-  — silently, with no diagnostic; (3) mid-stream fragments from the second
-  item merge into the first entry's argument buffer.
-- Expected contract (proposed) — an output item is identified by its item id;
-  a `call_id` already bound to one item id must not adopt a second item.
-  Collisions should be rejected per-item like existing
-  `identity_conflict`/`argument_conflict` rejections, never silently merged
-  or suppressed.
-- Current status — pinned, not fixed: `tests/unit/providers.test.ts` contains
-  two `documents: …` tests that fail if anyone changes the behavior without
-  noticing. Fixing requires deciding the diagnostic surface (a new
-  `ToolCallRejection` kind), the same decision the hybridInference follow-up
-  faces — hence one investigation covering both.
+- Classification — verified implementation behavior with unclear contract
+  standing; NOT a regression from any recent change (present in
+  `ToolCallAccumulator.keyFor` since the per-item design landed). Three
+  separately established layers, deliberately not conflated:
+  - **Verified behavior** — distinct item ids sharing one `call_id` resolve
+    to one accumulator entry; observable consequences confirmed by
+    execution and pinned by tests (below).
+  - **Proposed invariant** — an output item is identified by its item id; a
+    `call_id` already bound to one item id must not adopt a second item;
+    collisions are rejected per-item, never silently merged or suppressed.
+  - **Pending decision** — whether that invariant is the intended contract
+    has NOT been ratified. Implementing the fix requires confirming the
+    contract and choosing the diagnostic surface (a new `ToolCallRejection`
+    kind) first. Until then the pinned behavior must not drift silently.
+- Evidence — Verified by execution against `main` (2026-12-26), three
+  manifestations, each now pinned by a dedicated adapter-level test in
+  `tests/unit/providers.test.ts` (`documents: …`):
+  (1) "two item ids sharing a call_id emit two ends and swap names";
+  (2) "same call_id and same output index … silently emits nothing for the
+  second item";
+  (3) "item B joining a shared call_id emits item A's buffered fragments
+  under B's identity" — A's streamed fragments are emitted as B's argument
+  payload (asserted exactly: `{"city":"Paris"}` under name `search`), and
+  A's own completion is then fenced as a duplicate. This third test
+  constructs the sequence with B's terminal event carrying NO arguments, so
+  the emitted payload is the contaminated buffer itself and cannot be
+  concealed by a snapshot.
+- Current status — pinned, not fixed: three `documents: …` tests fail if
+  anyone changes the behavior without noticing. Fixing requires the
+  contract decision above (same decision the hybridInference follow-up
+  faces — hence one investigation covering both).
 - hybridInference mirror — same class: a delta reusing an existing call's id
   at a different index creates a second entry sharing that id (deliberately
   out of the prepared collision patch). Investigate both in one pass.
@@ -225,34 +237,41 @@ candidate entry; do not create a separate tracking system.
   landed).
 - Implementation status — pinned / fixed-and-tested / rejected / deferred.
 
-### Closeout — output-index collision investigation (2026-12-27)
+### Closeout — output-index collision investigation (2026-12-26)
 
 **Noesis Feedback**
 - Finding — the investigation's upstream defect (index-keyed merging) led
   re-inspection of Noesis's own identity lookup to a sibling ambiguity:
   distinct item ids sharing a `call_id` are merged by `keyFor`'s call_id
-  scan.
-- Classification — implementation defect (identity ambiguity), plus a
-  documentation defect (the backlog previously claimed Noesis "never merges
-  distinct items sharing an index or correlation id", which the code does
-  not establish for the correlation-id case).
+  scan, with observable cross-item contamination.
+- Classification — verified implementation behavior with unclear contract
+  standing (see the three-layer split in the follow-up entry above), plus a
+  documentation defect, since fixed (the backlog previously claimed Noesis
+  "never merges distinct items sharing an index or correlation id", which
+  the code does not establish for the correlation-id case).
 - Evidence — Verified: executed adversarial probes against
-  `packages/providers/src/responses.ts` (`npx tsx`, three manifestations
-  listed in the follow-up entry above) and pinned the behavior with two
-  adapter-level tests in `tests/unit/providers.test.ts`.
-- Expected contract — per-item identity: an output item is identified by its
-  item id; a correlation id already bound to one item must not silently
-  adopt another; collisions are rejected per-item with a diagnostic.
+  `packages/providers/src/responses.ts` (`npx tsx`), then pinned each
+  manifestation with a dedicated adapter-level test in
+  `tests/unit/providers.test.ts` — three `documents: …` tests, including
+  one asserting the exact contaminated argument payload (`{"city":"Paris"}`
+  emitted under name `search`).
+- Expected contract — PROPOSED, not ratified: per-item identity (an output
+  item is identified by its item id; a correlation id already bound to one
+  item must not silently adopt another; collisions rejected per-item with a
+  diagnostic). Whether this is the intended contract is the pending
+  decision.
 - Actual behavior — `keyFor` (responses.ts:535-537) returns the first
   buffered entry whose `callId` matches, regardless of the incoming item id;
   distinct items therefore share one entry (name swap on distinct indices;
-  silent suppression on the same index).
+  silent suppression on the same index; A's buffered fragments emitted as
+  B's payload).
 - Recommended action — fix in a dedicated pass shared with the
   hybridInference duplicate-call_id follow-up (one contract decision, two
-  implementations). Deferred because both need a diagnostic-surface decision
-  and the current behavior is now pinned by tests so it cannot drift
-  silently.
-- Regression coverage required — the two `documents: …` tests (landed) plus,
-  post-fix: collision rejected per-item with a new rejection kind, valid
-  sibling unaffected, repeat/late events fenced. Deferred with the fix.
-- Implementation status — pinned; fix deferred (follow-up above).
+  implementations). Deferred because both need the contract decision and a
+  diagnostic-surface choice, and the current behavior is pinned by tests so
+  it cannot drift silently.
+- Regression coverage required — the three `documents: …` tests (landed)
+  plus, post-fix: collision rejected per-item with a new rejection kind,
+  valid sibling unaffected, repeat/late events fenced. Deferred with the fix.
+- Implementation status — pinned; fix deferred pending contract decision
+  (follow-up above).

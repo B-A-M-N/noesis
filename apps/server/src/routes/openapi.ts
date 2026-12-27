@@ -80,6 +80,12 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   "/api/v1/integrations/aviarchy/bindings/{bindingId}/sources/snapshot": {
     post: { summary: "Push a binding-scoped workspace snapshot (digest-deduped)", body: {}, security: [servicePrincipalBearer] },
   },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}/events": {
+    get: { summary: "SSE event stream for a binding's run (cursor-replayable)", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}/actions": {
+    post: { summary: "pause | resume | steer | cancel a binding's run", body: {}, security: [servicePrincipalBearer] },
+  },
   "/api/v1/chats": {
     get: { summary: "List chats (archived filter)" },
     post: { summary: "Create a chat", body: {} },
