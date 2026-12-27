@@ -399,6 +399,41 @@ describe("Responses tool-call identity correlation", () => {
     expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{ "r": { "b": 2, "a": 1 }, "q": "blue" }');
   });
 
+  // KNOWN LIMITATION (documented in docs/upstream-improvements.md): keyFor's
+  // call_id scan joins distinct item ids sharing one call_id into a single
+  // entry. These tests PIN the current behavior so any future fix must
+  // consciously change it; they are not an endorsement.
+  it("documents: two item ids sharing a call_id emit two ends and swap names", async () => {
+    const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
+    const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
+    const fragB = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_B", output_index: 1, delta: '{"q":"docs"}' });
+    const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });
+    const doneB = JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: '{"q":"docs"}' } });
+    const seen = await streamChunks([addedA, addedB, fragB, doneA, doneB]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    // Both completions emit (B does not vanish), but under the SAME call_id
+    // — and B's entry joined A's, so A's completion emits B's name.
+    expect(deltas).toHaveLength(2);
+    expect(ends).toHaveLength(2);
+    expect(new Set(ends.map((c) => (c.kind === "tool_call_end" ? c.callId : "")))).toEqual(new Set(["call_shared"]));
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("search");
+  });
+
+  it("documents: same call_id and same output index from a distinct item id silently emits nothing for the second item", async () => {
+    const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
+    const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });
+    const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
+    const doneB = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: '{"q":"docs"}' } });
+    const seen = await streamChunks([addedA, doneA, addedB, doneB]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    // Exactly one call survives; the second item contributes no chunks and
+    // no diagnostic — the silent-suppression behavior this documents.
+    expect(deltas).toHaveLength(1);
+    expect(ends).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("get_weather");
+  });
   it("rejects a call whose call_id changes between added and done; no tool chunks", async () => {
     const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
     const badDone = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_B", name: "lookup", arguments: '{"q":"blue"}' } });

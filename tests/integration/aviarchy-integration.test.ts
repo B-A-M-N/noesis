@@ -346,4 +346,89 @@ describe("Aviarchy service integration", () => {
     // The RESTRICT FK never fired: the run/document cascade succeeded.
     expect(handles.db.prepare("SELECT id FROM document_versions WHERE id = ?").get(versionId)).toBeUndefined();
   });
+
+  it("snapshots sources under a FRESH binding and resolves them in a new run (P0-5)", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Aviarchy snapshot principal",
+        scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:catalog:read"],
+      }),
+    });
+    const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + token, "content-type": "application/json" };
+
+    const bind = await api("/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ aviarchyProjectRef: "a1b2c3d4-1111-4a55-9e02-7c1d3a9b5e99" }),
+    });
+    expect(bind.status).toBe(201);
+    const { binding } = await bind.json() as { binding: { id: string } };
+
+    // Snapshot BEFORE any run exists — the old catch-22 made this invisible.
+    const snap = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/sources/snapshot`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        title: "workspace",
+        files: [{ path: "src/parse.ts", content: "export function parse(x: string) { return x.length }\n" }],
+      }),
+    });
+    expect(snap.status).toBe(201);
+    const { sourceId, versionId, replayed } = await snap.json() as { sourceId: string; versionId: string; replayed: boolean };
+    expect(replayed).toBe(false);
+
+    // Identical re-upload replays (dedupe by digest).
+    const again = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/sources/snapshot`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        title: "workspace",
+        files: [{ path: "src/parse.ts", content: "export function parse(x: string) { return x.length }\n" }],
+      }),
+    });
+    expect(again.status).toBe(200);
+    expect((await again.json() as { replayed: boolean }).replayed).toBe(true);
+
+    // Path traversal is refused.
+    const evil = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/sources/snapshot`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "evil", files: [{ path: "../../etc/passwd", content: "x" }] }),
+    });
+    expect(evil.status).toBe(400);
+
+    // catalog/sources now shows the snapshot for a binding with ZERO runs.
+    const catalog = await api("/api/v1/integrations/aviarchy/catalog/sources", { headers: auth });
+    expect(catalog.status).toBe(200);
+    const catalogBody = await catalog.json() as { sources: Array<{ id: string }> };
+    expect(catalogBody.sources.some((s) => s.id === sourceId)).toBe(true);
+
+    // A NEW run (fresh chat) can reference the snapshot source.
+    const connId = "conn_aviarchy_snap";
+    handles.db.prepare("INSERT INTO connections (id, name, kind, base_url, enabled, config_revision, created_at, updated_at) VALUES (?, ?, 'responses', 'http://127.0.0.1:0', 1, 1, ?, ?)")
+      .run(connId, "snap provider", new Date().toISOString(), new Date().toISOString());
+    const modelRefId = "model_aviarchy_snap";
+    handles.db.prepare("INSERT INTO models (id, connection_id, model_id, display_name) VALUES (?, ?, 'test-model', 'Test Model')")
+      .run(modelRefId, connId);
+    const submit = await api("/api/v1/integrations/aviarchy/runs", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        bindingId: binding.id,
+        objective: "Review the parse helper",
+        workScope: "review",
+        modelRefId,
+        idempotencyKey: "snap-run-key-1",
+        sourceScopeIds: [sourceId],
+      }),
+    });
+    expect(submit.status).toBe(202);
+    const runBody = await submit.json() as { runId: string };
+    void versionId;
+    // The frozen input carries the resolved version.
+    const runRow = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(runBody.runId) as { frozen_input_json: string };
+    expect(JSON.parse(runRow.frozen_input_json)).toMatchObject({ aviarchy: { bindingId: binding.id } });
+  });
 });

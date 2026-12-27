@@ -149,3 +149,22 @@ export const AviarchyReconciliationReceiptView = z.object({
   receivedAt: z.string(),
 });
 export type AviarchyReconciliationReceiptView = z.infer<typeof AviarchyReconciliationReceiptView>;
+
+/** P0-5: a workspace snapshot pushed from Aviarchy (binding-scoped).
+ * Files are bounded and path-checked; content digests dedupe replays. */
+export const AviarchySourceSnapshotRequest = z.object({
+  title: z.string().min(1).max(200),
+  files: z.array(z.object({
+    path: z.string().min(1).max(400),
+    content: z.string().max(2_000_000),
+  })).min(1).max(200),
+  contentDigest: z.string().max(128).optional(),
+});
+export type AviarchySourceSnapshotRequest = z.infer<typeof AviarchySourceSnapshotRequest>;
+
+export const AviarchySourceSnapshotResponse = z.object({
+  sourceId: z.string().min(1),
+  versionId: z.string().min(1),
+  replayed: z.boolean(),
+});
+export type AviarchySourceSnapshotResponse = z.infer<typeof AviarchySourceSnapshotResponse>;

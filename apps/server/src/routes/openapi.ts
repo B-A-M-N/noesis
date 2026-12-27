@@ -77,6 +77,9 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}/artifacts": {
     get: { summary: "Run artifacts (document versions by origin_run_id)", security: [servicePrincipalBearer] },
   },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/sources/snapshot": {
+    post: { summary: "Push a binding-scoped workspace snapshot (digest-deduped)", body: {}, security: [servicePrincipalBearer] },
+  },
   "/api/v1/chats": {
     get: { summary: "List chats (archived filter)" },
     post: { summary: "Create a chat", body: {} },

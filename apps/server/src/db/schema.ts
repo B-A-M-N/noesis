@@ -1349,6 +1349,21 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    // P0-5: every binding owns ONE deterministic Noesis project so all
+    // chats/runs/snapshots created under it share a scope — kills the
+    // catalog/sources ↔ resolveFrozenSources catch-22.
+    version: 36,
+    up: (db) => {
+      const hasBindings = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_bindings'").get();
+      if (!hasBindings) return;
+      const cols = db.prepare("PRAGMA table_info(project_bindings)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "project_id")) {
+        db.exec("ALTER TABLE project_bindings ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL");
+      }
+      db.exec("CREATE INDEX IF NOT EXISTS idx_project_bindings_project ON project_bindings(project_id)");
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

@@ -18,7 +18,10 @@ import {
   AviarchyReconciliationRequest as ReconciliationRequest,
   AviarchyRunSubmissionRequest as RunSubmissionRequest,
   AviarchyProjectRefV4,
+  AviarchySourceSnapshotRequest as SourceSnapshotRequest,
 } from "@noesis/contracts";
+import { persistSource, persistSnapshot } from "../db/source-store.js";
+import { createHash as nodeCreateHash } from "node:crypto";
 
 function currentUser(request: FastifyRequest): string {
   return (request as FastifyRequest & { user: { id: string } }).user.id;
@@ -108,7 +111,10 @@ function receiptView(row: ReceiptRow): Record<string, unknown> {
  * user-facing acceptance path enforces. The run is durable and claimed by
  * the same worker; authority never exceeds the binding. */
 
-export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources">): void {
+export function registerAviarchyRoutes(
+  app: FastifyInstance,
+  ctx: Pick<ServerContext, "db" | "enqueueRun" | "sources" | "blobs">,
+): void {
   const db = ctx.db;
 
   // Owner/session-authenticated service-principal management. The credential
@@ -179,8 +185,17 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
         return { kind: "conflict" as const };
       }
       const id = "bind_" + randomUUID();
-      db.prepare("INSERT INTO project_bindings (id,aviarchy_project_ref,service_principal_id,state,actor_ref,created_at,revoked_at) VALUES (?,?,?,'active',?,?,NULL)")
-        .run(id, body.aviarchyProjectRef, principal.id, body.actorRef ?? null, now);
+      // P0-5: the binding owns ONE deterministic project so every chat/run/
+      // snapshot created under it shares one scope (catalog/sources and
+      // resolveFrozenSources agree).
+      const projectId = "proj_bind_" + body.aviarchyProjectRef.replace(/-/g, "").slice(0, 24);
+      const existingProject = db.prepare("SELECT id FROM projects WHERE id = ?").get(projectId);
+      if (!existingProject) {
+        db.prepare("INSERT INTO projects (id, name, instructions, created_at, updated_at) VALUES (?, ?, '', ?, ?)")
+          .run(projectId, `Aviarchy binding ${body.aviarchyProjectRef.slice(0, 12)}`, now, now);
+      }
+      db.prepare("INSERT INTO project_bindings (id,aviarchy_project_ref,service_principal_id,state,actor_ref,created_at,revoked_at,project_id) VALUES (?,?,?,'active',?,?,NULL,?)")
+        .run(id, body.aviarchyProjectRef, principal.id, body.actorRef ?? null, now, projectId);
       return { kind: "created" as const, row: db.prepare("SELECT * FROM project_bindings WHERE id=?").get(id) as Record<string, unknown> };
     })();
     if (result.kind === "conflict") return sendError(reply, 409, "active_binding_exists", "An active binding already exists for this Aviarchy project");
@@ -332,10 +347,12 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
   app.get("/api/v1/integrations/aviarchy/catalog/sources", async (request, reply) => {
     const principal = requireScope(request, reply, "aviarchy:catalog:read");
     if (!principal) return;
-    // Binding-visible sources: sources scoped to the binding's OWN chats
-    // (project chats created through runs) — never other users' materials.
+    // P0-5: sources under any active binding's OWN project (snapshots
+    // uploaded for the binding land there) — a fresh binding with a
+    // snapshot but no runs yet still sees its material. Never other
+    // users' sources.
     const rows = db.prepare(
-      "SELECT DISTINCT s.id, s.title, s.kind, s.origin, s.access_scope, s.revision, s.updated_at FROM sources s JOIN runs r ON (s.chat_id = r.chat_id) JOIN project_bindings b ON (r.binding_id = b.id) WHERE b.service_principal_id = ? AND b.state = 'active' ORDER BY s.updated_at DESC LIMIT 500",
+      "SELECT DISTINCT s.id, s.title, s.kind, s.origin, s.access_scope, s.revision, s.updated_at FROM sources s JOIN project_bindings b ON (s.project_id = b.project_id) WHERE b.service_principal_id = ? AND b.state = 'active' AND s.project_id IS NOT NULL ORDER BY s.updated_at DESC LIMIT 500",
     ).all(principal.id) as Array<Record<string, unknown>>;
     return {
       sources: rows.map((row) => ({
@@ -429,6 +446,62 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
     };
   });
 
+  // P0-5: workspace snapshot ingest — Aviarchy pushes project files under
+  // its binding BEFORE submitting a run, so the run's sourceScopeIds
+  // resolve under the binding's deterministic project scope. Digest
+  // dedupe: re-uploading identical content replays the same version.
+  app.post("/api/v1/integrations/aviarchy/bindings/:bindingId/sources/snapshot", async (request, reply) => {
+    const principal = requireScope(request, reply, "aviarchy:runs:submit");
+    if (!principal) return;
+    const { bindingId } = request.params as { bindingId: string };
+    const binding = db.prepare(
+      "SELECT id, project_id FROM project_bindings WHERE id = ? AND service_principal_id = ? AND state = 'active'",
+    ).get(bindingId, principal.id) as { id: string; project_id: string | null } | undefined;
+    if (!binding) return sendError(reply, 404, "binding_not_found", "The referenced binding does not exist for this service principal");
+    const parsed = SourceSnapshotRequest.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
+    const body = parsed.data;
+    // Path-traversal and size bounds: a snapshot is workspace material,
+    // never an archive-slip write primitive.
+    for (const file of body.files) {
+      if (file.path.includes("..") || file.path.startsWith("/") || file.path.includes("\\")) {
+        return sendError(reply, 400, "invalid_request", `path escapes the snapshot root: ${file.path}`);
+      }
+    }
+    // Digest matches the snapshot composite the ingest builds
+    // (sha256 of "path:fileSha256" lines) so a re-upload of IDENTICAL
+    // content replays the same version — dedupe by construction.
+    const digest = body.contentDigest ?? nodeCreateHash("sha256")
+      .update(
+        body.files
+          .map((f) => `${f.path}:${nodeCreateHash("sha256").update(f.content, "utf8").digest("hex")}`)
+          .join("\n"),
+      )
+      .digest("hex");
+    const existing = db.prepare(
+      "SELECT v.id AS version_id, v.source_id FROM source_versions v JOIN sources s ON (v.source_id = s.id) WHERE s.project_id = ? AND s.title = ? AND v.content_hash = ? ORDER BY v.observed_at DESC LIMIT 1",
+    ).get(binding.project_id, body.title, digest) as { version_id: string; source_id: string } | undefined;
+    if (existing) {
+      return reply.code(200).send({ sourceId: existing.source_id, versionId: existing.version_id, replayed: true });
+    }
+    const record = ctx.sources.createSource({
+      chatId: null,
+      projectId: binding.project_id,
+      title: body.title,
+      kind: "text",
+      origin: "aviarchy",
+      locator: `aviarchy://${bindingId}/${body.title}`,
+      accessScope: "project",
+    });
+    persistSource(db, record);
+    const snapshot = await ctx.sources.ingest({
+      sourceId: record.id,
+      pages: body.files.map((f) => ({ path: f.path, text: f.content })),
+    });
+    persistSnapshot(db, ctx.blobs, snapshot);
+    return reply.code(201).send({ sourceId: record.id, versionId: snapshot.versionId, replayed: false });
+  });
+
   app.post("/api/v1/integrations/aviarchy/runs", async (request, reply) => {
     const principal = requireScope(request, reply, "aviarchy:runs:submit");
     if (!principal) return;
@@ -493,8 +566,11 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
         if (!chat) return { status: 404, kind: "chat_not_found", errorPayload: { code: "chat_not_found", message: "The referenced chat does not exist" } };
       } else {
         const newChatId = "chat_" + randomUUID();
-        db.prepare("INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)")
-          .run(newChatId, "Aviarchy: " + body.objective.slice(0, 50), new Date().toISOString(), new Date().toISOString());
+        // P0-5: the chat is projected under the binding's deterministic
+        // project so binding-scoped sources resolve for every run.
+        const bindingProject = db.prepare("SELECT project_id FROM project_bindings WHERE id = ?").get(body.bindingId) as { project_id: string | null } | undefined;
+        db.prepare("INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+          .run(newChatId, bindingProject?.project_id ?? null, "Aviarchy: " + body.objective.slice(0, 50), new Date().toISOString(), new Date().toISOString());
         chatId = newChatId;
       }
       const branch = db.prepare("SELECT id, head_message_id FROM branches WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; head_message_id: string | null } | undefined
