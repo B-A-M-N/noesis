@@ -399,11 +399,13 @@ describe("Responses tool-call identity correlation", () => {
     expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{ "r": { "b": 2, "a": 1 }, "q": "blue" }');
   });
 
-  // KNOWN LIMITATION (documented in docs/upstream-improvements.md): keyFor's
-  // call_id scan joins distinct item ids sharing one call_id into a single
-  // entry. These tests PIN the current behavior so any future fix must
-  // consciously change it; they are not an endorsement.
-  it("documents: two item ids sharing a call_id emit two ends and swap names", async () => {
+  // Duplicate-execution-identity contract (docs/upstream-improvements.md):
+  // item id is the primary accumulator identity; a call_id is an execution
+  // correlation key and can drive exactly one execution. A distinct item
+  // claiming a bound call_id or a bound output index is REJECTED with an
+  // observable protocol_violation — never merged, never suppressed
+  // silently. The original item's state is untouched and still executes.
+  it("rejects a distinct item claiming a call_id bound to another item; original still completes", async () => {
     const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
     const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
     const fragB = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_B", output_index: 1, delta: '{"q":"docs"}' });
@@ -412,21 +414,23 @@ describe("Responses tool-call identity correlation", () => {
     const seen = await streamChunks([addedA, addedB, fragB, doneA, doneB]);
     const deltas = seen.filter((c) => c.kind === "tool_call_delta");
     const ends = seen.filter((c) => c.kind === "tool_call_end");
-    // Both completions emit (B does not vanish), but under the SAME call_id
-    // — and B's entry joined A's, so A's completion emits B's name.
-    expect(deltas).toHaveLength(2);
-    expect(ends).toHaveLength(2);
-    expect(new Set(ends.map((c) => (c.kind === "tool_call_end" ? c.callId : "")))).toEqual(new Set(["call_shared"]));
-    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("search");
+    // B is rejected at its `added` event: one diagnostic, no B delta/end.
+    const violations = seen.filter((c) => c.kind === "protocol_violation");
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toMatchObject({ itemId: "item_B", callId: "call_shared" });
+    expect(violations[0]!.kind === "protocol_violation" && violations[0]!.reason).toContain("already bound to item item_A");
+    // A completes exactly once with its own name and arguments.
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]).toMatchObject({ callId: "call_shared", name: "get_weather" });
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"city":"Paris"}');
+    expect(ends).toHaveLength(1);
   });
 
-  it("documents: item B joining a shared call_id emits item A's buffered fragments under B's identity", async () => {
-    // Normal Responses lifecycle: A registers, A's fragment joins its entry,
-    // then B (same call_id, different index) joins A's entry via the call_id
-    // scan and overwrites its name; B's terminal event carries NO arguments,
-    // so the drain emits the still-buffered fragments — A's argument payload
-    // — under B's call. A's own completion is then fenced as a duplicate and
-    // emits nothing.
+  it("a distinct item joining a shared call_id cannot inherit another item's fragments", async () => {
+    // Valid ordering: A registers, A streams fragments, B (same call_id)
+    // registers — B is rejected; B's terminal event must NOT drain A's
+    // buffered fragments under B's identity, and A still completes with
+    // its own arguments.
     const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
     const fragA = JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "item_A", output_index: 0, delta: '{"city":"Paris"}' });
     const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
@@ -435,14 +439,16 @@ describe("Responses tool-call identity correlation", () => {
     const seen = await streamChunks([addedA, fragA, addedB, doneB, doneA]);
     const deltas = seen.filter((c) => c.kind === "tool_call_delta");
     const ends = seen.filter((c) => c.kind === "tool_call_end");
-    // The contamination payload, asserted exactly: A's arguments emitted
-    // once, under B's name, through the shared call_id.
+    expect(seen.filter((c) => c.kind === "protocol_violation")).toHaveLength(1);
+    // Only A emits — A's fragments, A's name, A's arguments. No payload
+    // ever leaves A's item boundary under B's identity.
     expect(deltas).toHaveLength(1);
-    expect(deltas[0]).toMatchObject({ callId: "call_shared", name: "search" });
+    expect(deltas[0]).toMatchObject({ callId: "call_shared", name: "get_weather" });
     expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"city":"Paris"}');
     expect(ends).toHaveLength(1);
   });
-  it("documents: same call_id and same output index from a distinct item id silently emits nothing for the second item", async () => {
+
+  it("rejects a distinct item whose call_id AND output index are both bound; diagnostic is observable", async () => {
     const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
     const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });
     const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
@@ -450,12 +456,65 @@ describe("Responses tool-call identity correlation", () => {
     const seen = await streamChunks([addedA, doneA, addedB, doneB]);
     const deltas = seen.filter((c) => c.kind === "tool_call_delta");
     const ends = seen.filter((c) => c.kind === "tool_call_end");
-    // Exactly one call survives; the second item contributes no chunks and
-    // no diagnostic — the silent-suppression behavior this documents.
+    // B is rejected with a named diagnostic (duplicate execution identity),
+    // not silently dropped. A is untouched.
+    const violations = seen.filter((c) => c.kind === "protocol_violation");
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toMatchObject({ itemId: "item_B", callId: "call_shared" });
     expect(deltas).toHaveLength(1);
-    expect(ends).toHaveLength(1);
     expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("get_weather");
+    expect(ends).toHaveLength(1);
   });
+
+  it("a colliding output index with a distinct call_id still rejects the newcomer with a diagnostic", async () => {
+    const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "get_weather", arguments: "" } });
+    const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_B", call_id: "call_B", name: "search", arguments: "" } });
+    const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "get_weather", arguments: '{"city":"Paris"}' } });
+    const doneB = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_B", call_id: "call_B", name: "search", arguments: '{"q":"docs"}' } });
+    const seen = await streamChunks([addedA, addedB, doneA, doneB]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    const violations = seen.filter((c) => c.kind === "protocol_violation");
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.kind === "protocol_violation" && violations[0]!.reason).toContain("output index 0 already bound to item item_A");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("get_weather");
+    expect(ends).toHaveLength(1);
+  });
+  it("an id-less delta event still joins its entry and cannot be distinguished from a same-id sibling", async () => {
+    // Case E — the documented fallback limit: `arguments.delta` events
+    // without an item id correlate by call_id only. When the gateway omits
+    // item ids, two calls sharing a call_id CANNOT be distinguished — no
+    // test can claim safe identity resolution here, and the accumulator
+    // deliberately keeps the id-less join for compatibility.
+    const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
+    const idlessFrag = JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 0, delta: '{"q":"blue"}' });
+    const done = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: '{"q":"blue"}' } });
+    const seen = await streamChunks([added, idlessFrag, done]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.argumentsDelta).toBe('{"q":"blue"}');
+  });
+
+  it("a terminal repeat for a rejected duplicate-identity item changes nothing", async () => {
+    // Case D combined with the new rejection: B is rejected at `added`; its
+    // terminal event must not emit, must not resurrect B, and must not
+    // corrupt A, which still completes exactly once.
+    const addedA = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: "" } });
+    const addedB = JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: "" } });
+    const doneB = JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: '{"q":"docs"}' } });
+    const doneB2 = JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "item_B", call_id: "call_shared", name: "search", arguments: '{"q":"docs"}' } });
+    const doneA = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_shared", name: "get_weather", arguments: '{"city":"Paris"}' } });
+    const seen = await streamChunks([addedA, addedB, doneB, doneB2, doneA]);
+    const deltas = seen.filter((c) => c.kind === "tool_call_delta");
+    const ends = seen.filter((c) => c.kind === "tool_call_end");
+    const violations = seen.filter((c) => c.kind === "protocol_violation");
+    expect(violations.length).toBeGreaterThanOrEqual(1);
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]!.kind === "tool_call_delta" && deltas[0]!.name).toBe("get_weather");
+    expect(ends).toHaveLength(1);
+  });
+
   it("rejects a call whose call_id changes between added and done; no tool chunks", async () => {
     const added = JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_A", name: "lookup", arguments: "" } });
     const badDone = JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "item_A", call_id: "call_B", name: "lookup", arguments: '{"q":"blue"}' } });

@@ -326,7 +326,8 @@ export class ResponsesAdapter extends BaseAdapter {
             return [ { kind: "tool_call_delta", callId, name: typeof item["name"] === "string" ? item["name"] : null, argumentsDelta: "" } ];
           }
           const addedIndex = typeof o["output_index"] === "number" ? String(o["output_index"]) : undefined;
-          accumulator.registerItem(itemId, callId, typeof item["name"] === "string" ? item["name"] : null, addedIndex);
+          const registered = accumulator.registerItem(itemId, callId, typeof item["name"] === "string" ? item["name"] : null, addedIndex);
+          if (!registered.ok) return this.rejectionChunks(accumulator, registered.rejection);
           return accumulator.drain();
         }
         return [];
@@ -484,7 +485,11 @@ function stableStringify(v: unknown): string {
 /** Why a tool call was rejected, with safe identifiers only. */
 export type ToolCallRejection =
   | { kind: "identity_conflict"; itemId: string; beganCallId: string; completedCallId: string }
-  | { kind: "argument_conflict"; itemId: string; callId: string | null; streamedLength: number; completedLength: number };
+  | { kind: "argument_conflict"; itemId: string; callId: string | null; streamedLength: number; completedLength: number }
+  /** A distinct item claimed a call_id already bound to another item. */
+  | { kind: "duplicate_call_id"; itemId: string; callId: string | null; boundItemId: string }
+  /** A distinct item claimed an output index already bound to another item. */
+  | { kind: "duplicate_output_index"; itemId: string; outputIndex: string; boundItemId: string; callId: string | null };
 
 export type CompleteOutcome = { ok: true; duplicate: boolean } | { ok: false; rejection: ToolCallRejection };
 
@@ -508,15 +513,34 @@ export class ToolCallAccumulator {
   private rejectedItems = new Set<string>();
   /** Item ids that already emitted their exactly-once normalized chunks. */
   private emittedItems = new Set<string>();
+  /** Call ids already bound to a distinct item: never re-correlated. */
+  private duplicateCallIds = new Set<string>();
+  /** Call ids already emitted under an item id, kept after drain for diagnostics. */
+  private emittedCallOwner = new Map<string, string>();
 
   private keyFor(itemId: string, callId: string | null, outputIndex?: string): string {
     // A rejected or already-emitted item is terminal: no later fragment or
     // completion may rebuild buffered state for it. Fence by BOTH identities
     // (item id and output index) so mixed-id gateways cannot bypass fencing.
     if (itemId && (this.rejectedItems.has(itemId) || this.emittedItems.has(itemId))) {
+      // A fence hit on a FRESH item id whose call_id is already bound to a
+      // different item is still a duplicate-execution-identity violation:
+      // report it instead of treating the newcomer as an unknown repeat.
+      const bound = callId ? this.callIdBoundItem(callId) : undefined;
+      if (callId && bound && itemId && bound !== itemId) {
+        this.duplicateCallIds.add(callId);
+        return `duplicate:${itemId}:${callId}`;
+      }
       return `terminal:${itemId}`;
     }
     if (outputIndex && (this.rejectedItems.has(`idx:${outputIndex}`) || this.emittedItems.has(`idx:${outputIndex}`))) {
+      const boundKey = this.byOutputIndex.get(outputIndex);
+      const bound = boundKey != null ? this.items.get(boundKey) : undefined;
+      const boundItem = bound?.itemId ?? (callId ? this.emittedCallOwner.get(callId) : undefined);
+      if (boundItem && itemId && boundItem !== itemId) {
+        this.duplicateCallIds.add(callId ?? "");
+        return `duplicate:${itemId}:${callId ?? ""}:idx${outputIndex}`;
+      }
       return `terminal:idx:${outputIndex}`;
     }
     if (callId) {
@@ -531,9 +555,19 @@ export class ToolCallAccumulator {
         // Conflicting completion for the same item: keep the original.
         return existingByItem;
       }
-      // A call_id-keyed entry may already exist (added arrived twice).
+      // A call_id-keyed entry may already exist: only for a DIFFERENT item,
+      // this is a duplicate execution identity — the contract forbids one
+      // call_id from driving two executions, so the newcomer is rejected
+      // rather than silently merged into (or replacing) the earlier entry.
+      // Id-less events (gateway omits item id) still join by call_id, and
+      // an entry that has no item id yet may adopt this one.
       for (const [key, entry] of this.items) {
-        if (entry.callId === callId) return key;
+        if (entry.callId !== callId) continue;
+        if (!itemId) return key;
+        if (!entry.itemId) return this.adopt(key, itemId, outputIndex);
+        if (entry.itemId === itemId) return key;
+        this.duplicateCallIds.add(callId);
+        return `duplicate:${itemId}:${callId}`;
       }
     }
     // Cross-lookup by EITHER identity regardless of which one this event
@@ -544,7 +578,17 @@ export class ToolCallAccumulator {
     }
     if (outputIndex) {
       const existing = this.byOutputIndex.get(outputIndex);
-      if (existing != null) return this.adopt(existing, itemId, outputIndex);
+      if (existing != null) {
+        const bound = this.items.get(existing);
+        if (bound && bound.itemId && itemId && bound.itemId !== itemId) {
+          // A distinct item is claiming an output index already bound to
+          // another item: reject the newcomer (its own call_id join, or the
+          // item-id join above, decides its real entry first, so reaching
+          // here means the index itself is the collision).
+          return `terminal:${itemId}`;
+        }
+        return this.adopt(existing, itemId, outputIndex);
+      }
     }
     const key = `k${this.nextKey++}`;
     if (!this.items.has(key)) this.items.set(key, { itemId, outputIndex, callId, name: null, args: "", completeArgs: null, done: false });
@@ -569,18 +613,72 @@ export class ToolCallAccumulator {
   }
 
   /** An added item: fixes the item id to call id mapping and name. */
-  registerItem(itemId: string, callId: string, name: string | null, outputIndex?: string): void {
+  registerItem(itemId: string, callId: string, name: string | null, outputIndex?: string): CompleteOutcome {
     const key = this.keyFor(itemId, callId || null, outputIndex);
     const entry = this.items.get(key);
-    if (entry) {
-      if (entry.callId == null) entry.callId = callId || null;
-      if (name != null) entry.name = name;
+    if (!entry) {
+      const dup = this.duplicateRejectionFor(key, itemId, callId || null, outputIndex);
+      if (dup) {
+        // The rejected newcomer must never accumulate state: fence every
+        // identity it presented, like a contradiction rejection would.
+        this.fenceRejectedItem(itemId, outputIndex);
+        return { ok: false, rejection: dup };
+      }
+      return { ok: true, duplicate: true };
     }
+    if (entry.callId == null) entry.callId = callId || null;
+    if (name != null) entry.name = name;
+    return { ok: true, duplicate: false };
+  }
+
+  /** Fence a rejected item's identities so later events cannot rebuild it. */
+  private fenceRejectedItem(itemId: string, outputIndex?: string): void {
+    if (itemId) this.rejectedItems.add(itemId);
+    if (outputIndex) {
+      // Fence the index ONLY when it is not currently bound to another live
+      // item: a colliding index is owned by the original item, and fencing
+      // it here would suppress the original item's own completion.
+      const boundKey = this.byOutputIndex.get(outputIndex);
+      const bound = boundKey != null ? this.items.get(boundKey) : undefined;
+      if (!bound || !bound.itemId || bound.itemId === itemId) {
+        this.rejectedItems.add(`idx:${outputIndex}`);
+      }
+    }
+  }
+
+  /** Classify a sentinel key from keyFor into a duplicate-identity rejection. */
+  private duplicateRejectionFor(key: string, itemId: string, callId: string | null, outputIndex?: string): ToolCallRejection | null {
+    if (key.startsWith("duplicate:")) {
+      return { kind: "duplicate_call_id", itemId: itemId || "(no id)", callId, boundItemId: this.callIdBoundItem(callId) ?? "(unknown)" };
+    }
+    if (key.startsWith("terminal:") && !this.rejectedItems.has(itemId) && !this.emittedItems.has(itemId)) {
+      // keyFor fenced the newcomer against an output index bound to a
+      // different item (item-id fence itself was clean).
+      const boundOutputIndex = outputIndex ? this.byOutputIndex.get(outputIndex) : undefined;
+      const bound = boundOutputIndex != null ? this.items.get(boundOutputIndex) : undefined;
+      if (bound && bound.itemId && bound.itemId !== itemId) {
+        return { kind: "duplicate_output_index", itemId: itemId || "(no id)", outputIndex: outputIndex ?? "(unknown)", boundItemId: bound.itemId, callId };
+      }
+    }
+    return null;
+  }
+
+  /** Which live item id currently owns this call_id, if any. */
+  private callIdBoundItem(callId: string | null): string | undefined {
+    if (callId == null) return undefined;
+    for (const entry of this.items.values()) {
+      if (entry.callId === callId && entry.itemId) return entry.itemId;
+    }
+    return this.emittedCallOwner.get(callId);
   }
 
   /** Argument fragments. Identity may be item id before call id is known. */
   addArguments(itemId: string, delta: string, outputIndex?: string): void {
     const key = this.keyFor(itemId, null, outputIndex);
+    // Sentinel keys (rejected, emitted, or duplicate-identity fenced items)
+    // have no entry: fragments for them must be dropped, never buffered
+    // into a fresh entry that a later terminal event could drain.
+    if (key.includes(":") && !key.startsWith("k")) return;
     const entry = this.items.get(key);
     if (entry) entry.args += delta;
   }
@@ -633,7 +731,14 @@ export class ToolCallAccumulator {
     }
     const key = this.keyFor(itemId, callId || null, outputIndex);
     const entry = this.items.get(key);
-    if (!entry) return { ok: true, duplicate: false };
+    if (!entry) {
+      const dup = this.duplicateRejectionFor(key, itemId, callId || null, outputIndex);
+      if (dup) {
+        this.fenceRejectedItem(itemId, outputIndex);
+        return { ok: false, rejection: dup };
+      }
+      return { ok: true, duplicate: false };
+    }
     if (entry.callId == null) entry.callId = callId || null;
     // Identity conflict is checked UNCONDITIONALLY — the old gate inside
     // `completeArgs != null` let `output_item.done` with a contradictory
@@ -725,6 +830,12 @@ export class ToolCallAccumulator {
     if (rejection.kind === "identity_conflict") {
       return `item ${rejection.itemId} began as call_id ${rejection.beganCallId} but completed as call_id ${rejection.completedCallId}`;
     }
+    if (rejection.kind === "duplicate_call_id") {
+      return `item ${rejection.itemId} claims call_id ${rejection.callId} already bound to item ${rejection.boundItemId}`;
+    }
+    if (rejection.kind === "duplicate_output_index") {
+      return `item ${rejection.itemId} claims output index ${rejection.outputIndex} already bound to item ${rejection.boundItemId}`;
+    }
     return `item ${rejection.itemId} streamed ${rejection.streamedLength} chars of arguments but completed with ${rejection.completedLength} conflicting chars`;
   }
 
@@ -746,6 +857,7 @@ export class ToolCallAccumulator {
       out.push({ kind: "tool_call_end", callId: entry.callId });
       if (entry.itemId) this.emittedItems.add(entry.itemId);
       if (entry.outputIndex) this.emittedItems.add(`idx:${entry.outputIndex}`);
+      if (entry.callId && entry.itemId) this.emittedCallOwner.set(entry.callId, entry.itemId);
       this.items.delete(key);
     }
     return out;

@@ -175,43 +175,63 @@ Reusable Noesis assets: `packages/providers/src/responses.ts`
   duplicate `call_id` across distinct items still creates a second entry
   sharing that id.
 
-### Follow-up: duplicate `call_id` across distinct item ids (both projects)
+### Resolved: duplicate `call_id` across distinct item ids (Noesis)
 
-- Classification — verified implementation behavior with unclear contract
-  standing; NOT a regression from any recent change (present in
-  `ToolCallAccumulator.keyFor` since the per-item design landed). Three
-  separately established layers, deliberately not conflated:
-  - **Verified behavior** — distinct item ids sharing one `call_id` resolve
-    to one accumulator entry; observable consequences confirmed by
-    execution and pinned by tests (below).
-  - **Proposed invariant** — an output item is identified by its item id; a
-    `call_id` already bound to one item id must not adopt a second item;
-    collisions are rejected per-item, never silently merged or suppressed.
-  - **Pending decision** — whether that invariant is the intended contract
-    has NOT been ratified. Implementing the fix requires confirming the
-    contract and choosing the diagnostic surface (a new `ToolCallRejection`
-    kind) first. Until then the pinned behavior must not drift silently.
-- Evidence — Verified by execution against `main` (2026-12-26), three
-  manifestations, each now pinned by a dedicated adapter-level test in
-  `tests/unit/providers.test.ts` (`documents: …`):
-  (1) "two item ids sharing a call_id emit two ends and swap names";
-  (2) "same call_id and same output index … silently emits nothing for the
-  second item";
-  (3) "item B joining a shared call_id emits item A's buffered fragments
-  under B's identity" — A's streamed fragments are emitted as B's argument
-  payload (asserted exactly: `{"city":"Paris"}` under name `search`), and
-  A's own completion is then fenced as a duplicate. This third test
-  constructs the sequence with B's terminal event carrying NO arguments, so
-  the emitted payload is the contaminated buffer itself and cannot be
-  concealed by a snapshot.
-- Current status — pinned, not fixed: three `documents: …` tests fail if
-  anyone changes the behavior without noticing. Fixing requires the
-  contract decision above (same decision the hybridInference follow-up
-  faces — hence one investigation covering both).
-- hybridInference mirror — same class: a delta reusing an existing call's id
-  at a different index creates a second entry sharing that id (deliberately
-  out of the prepared collision patch). Investigate both in one pass.
-- Status — Discovered (pinned by tests; fix pending contract decision).
+- Contract (ratified 2026-12-26) — `item_id` is the primary accumulator
+  identity for Responses function calls; a `call_id` is an execution
+  correlation key and can drive exactly ONE execution. The wire contract
+  requires `function_call_output` to reference `call_id`, so two distinct
+  items cannot share one execution identity without downstream ambiguity —
+  preserve-both would emit two deltas under one `callId`, which the run
+  layer aggregates by `callId` (`dispatch-attempt.ts`), reproducing the
+  contamination. Therefore: **a distinct item claiming a `call_id` (or an
+  output index) already bound to another item is REJECTED with an
+  observable diagnostic; the original item's state is untouched.**
+  Id-less events (gateway omits item ids) still join by `call_id` — that
+  fallback is compatibility, not identity resolution, and is documented as
+  a limit (see case E below).
+- Implementation — `packages/providers/src/responses.ts` (+122/−10):
+  `keyFor` joins by `call_id` only when identity is compatible (same item
+  id, or an entry with no item id yet may adopt one). A distinct item
+  hitting a bound `call_id` or bound/emitted `output_index` yields a
+  `duplicate:`/`terminal:` sentinel; `registerItem`/`completeItem` convert
+  sentinels into two new rejection kinds (`duplicate_call_id`,
+  `duplicate_output_index`) fenced via `fenceRejectedItem` (which never
+  poisons an index still bound to its live owner). `addArguments` drops
+  fragments for sentinel keys so a rejected item can never rebuild state.
+  Emitted call owners are remembered (`emittedCallOwner`) so a duplicate
+  arriving after the original completed still surfaces the diagnostic.
+- Diagnostics — both kinds surface through the existing
+  `protocol_violation` chunk (safe identifiers only, no argument values):
+  logged via `describeRejection`, recorded in `rejectedToolCalls`, and
+  settled as an honest partial/error by the run layer. No breaking change.
+- Regression coverage — `tests/unit/providers.test.ts` (+85/−26), all
+  through the real adapter stream: (A) duplicate call_id, distinct items —
+  newcomer rejected at `added`, original completes exactly once with its
+  own name/arguments; (B) fragment isolation — B joining A's `call_id`
+  cannot inherit A's buffered fragments, valid ordering
+  `addedA → fragA → addedB → doneB → doneA`; (C) same-index collision with
+  a distinct `call_id` rejects the newcomer with a diagnostic naming the
+  bound item; (D) terminal repeat for a rejected item changes nothing; (E)
+  the id-less fallback limit documented explicitly; (F) the pre-existing
+  44 scenarios (fragment accumulation, terminal snapshots, duplicate
+  terminals, per-item rejection) all pass unchanged.
+- Validation — unit suite 50/50 (`tests/unit/providers.test.ts`), full
+  unit tree 166/166, Responses integration 5/5
+  (`tests/integration/responses-conflict.test.ts`), provider-relevant
+  integration 20/20, `tsc --noEmit` clean, eslint clean, `git diff
+  --check` clean. Two pre-existing, unrelated integration failures
+  (r10-traversal Playwright timeout; mcp-approval-restart flake) reproduced
+  on a stashed tree — not caused by this change.
+- hybridInference relationship — the Playground collision patch
+  (`PR_READY-COLLISION`) remains independently applicable to
+  `origin/dev` (`0d7dad75`); its preserve-both policy was the right
+  target-native choice there (client-side replay has no execution
+  authority and the run is user-gated), and it stays a separate
+  contribution pending maintainer authorization. Whether upstream adopts
+  the reject-and-diagnose invariant is a separate maintainer decision.
+- Status — Resolved (fixed and tested in Noesis; upstream mirror still
+  open as a separate, unauthorized contribution).
 
 ## Investigation closeout template (Noesis Feedback)
 
@@ -255,23 +275,20 @@ candidate entry; do not create a separate tracking system.
   `tests/unit/providers.test.ts` — three `documents: …` tests, including
   one asserting the exact contaminated argument payload (`{"city":"Paris"}`
   emitted under name `search`).
-- Expected contract — PROPOSED, not ratified: per-item identity (an output
-  item is identified by its item id; a correlation id already bound to one
-  item must not silently adopt another; collisions rejected per-item with a
-  diagnostic). Whether this is the intended contract is the pending
-  decision.
-- Actual behavior — `keyFor` (responses.ts:535-537) returns the first
-  buffered entry whose `callId` matches, regardless of the incoming item id;
-  distinct items therefore share one entry (name swap on distinct indices;
-  silent suppression on the same index; A's buffered fragments emitted as
-  B's payload).
-- Recommended action — fix in a dedicated pass shared with the
-  hybridInference duplicate-call_id follow-up (one contract decision, two
-  implementations). Deferred because both need the contract decision and a
-  diagnostic-surface choice, and the current behavior is pinned by tests so
-  it cannot drift silently.
-- Regression coverage required — the three `documents: …` tests (landed)
-  plus, post-fix: collision rejected per-item with a new rejection kind,
-  valid sibling unaffected, repeat/late events fenced. Deferred with the fix.
-- Implementation status — pinned; fix deferred pending contract decision
-  (follow-up above).
+- Expected contract — ratified 2026-12-26 (see the resolved entry above):
+  per-item identity; a `call_id` bound to one item never adopts another;
+  collisions rejected per-item with an observable diagnostic.
+- Actual behavior (pre-fix) — `keyFor` returned the first buffered entry
+  whose `callId` matched, regardless of the incoming item id; distinct
+  items shared one entry (name swap on distinct indices; silent
+  suppression on the same index; A's buffered fragments emitted as B's
+  payload).
+- Recommended action — DONE in Noesis: reject-and-diagnose implemented in
+  `packages/providers/src/responses.ts` with two new rejection kinds
+  surfaced through the existing `protocol_violation` chunk. The
+  hybridInference mirror remains a separate, unauthorized contribution.
+- Regression coverage — delivered: duplicate-identity rejection tests
+  (A/B/C/D above), the id-less fallback limit (E), and all pre-existing
+  scenarios unchanged (F). The old `documents: …` pinning tests were
+  replaced by contract tests asserting the corrected behavior.
+- Implementation status — fixed-and-tested (Noesis); upstream mirror open.
