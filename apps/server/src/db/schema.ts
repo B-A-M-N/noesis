@@ -1381,7 +1381,9 @@ export const MIGRATIONS: Migration[] = [
       if (hasColumn("messages", "parent_message_id")) {
         db.exec("CREATE INDEX IF NOT EXISTS idx_messages_branch_parent ON messages(branch_id, parent_message_id)");
       }
-
+    },
+  },
+  {
     // P0-5: every binding owns ONE deterministic Noesis project so all
     // chats/runs/snapshots created under it share a scope — kills the
     // catalog/sources ↔ resolveFrozenSources catch-22.
