@@ -3,7 +3,6 @@ import { SourceService } from "../../packages/sources/src/source-service.js";
 import { looksLikePdf } from "../../packages/sources/src/pdf.js";
 import { importZip, collectZipSymlinks } from "../../packages/sources/src/zip.js";
 import { zipSync } from "fflate";
-import { BudgetLedger, BudgetExhaustedError } from "../../packages/runtime/src/budget.js";
 import { assembleRequest } from "../../packages/runtime/src/context.js";
 
 /** Round-33 package-level regressions: source cache eviction, deterministic
@@ -93,33 +92,6 @@ describe("importZip bounds", () => {
     // A regular file mode (0o100644) is not a symlink.
     header.writeUInt32LE((0o100644 << 16) >>> 0, 38);
     expect(collectZipSymlinks(new Uint8Array(Buffer.concat([header, name]))).has("evil")).toBe(false);
-  });
-});
-
-describe("BudgetLedger ceilings and reserved-cost release", () => {
-  const budget = {
-    maxModelCalls: 10,
-    maxToolReads: 10,
-    maxWallClockMs: 60_000,
-    maxInputTokens: 100,
-    maxOutputTokens: 50,
-    maxCostAmount: 1_000,
-  };
-
-  it("reserve() enforces token ceilings without leaking modelCalls on throw", () => {
-    const ledger = new BudgetLedger(budget);
-    expect(() => ledger.reserve("model_call", 90, 60, null)).toThrow(BudgetExhaustedError); // output ceiling
-    expect(() => ledger.reserve("model_call", 200, 10, null)).toThrow(BudgetExhaustedError); // input ceiling
-    // Neither throw consumed a call.
-    expect(ledger.getState().modelCalls).toBe(0);
-    const res = ledger.reserve("model_call", 10, 5, 400); // ok
-    expect(ledger.getState().modelCalls).toBe(1);
-    ledger.reconcile(res.id, { inputTokens: 12, outputTokens: 6, cost: { amount: 300, currency: "USD", priceVersion: "test" } });
-    // Reserved estimate released; actual counted once.
-    expect(ledger.getState().reservedCostSubunits).toBe(0);
-    expect(ledger.getState().actualCostSubunits).toBe(300);
-    // Cost ceiling counts actuals + new reserves.
-    expect(() => ledger.reserve("model_call", 5, 5, 900)).toThrow(BudgetExhaustedError); // 300 + 900 > 1000
   });
 });
 

@@ -1349,6 +1349,40 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 36,
+    up: (db) => {
+      // Hot-path composite indexes (audit Edit 2.3.4, verification item):
+      // the reservation transaction, lease recovery and ancestry queries
+      // filtered single-column indexes at runtime. The composites cover:
+      // - spend-cap scans over UNRESOLVED holds per owner
+      // - cap-window cost sums per owner+currency
+      // - in-flight attempt sums per root run and state
+      // - lease recovery + claim filtering by state/parent/lease
+      // - branch ancestry + compaction lookups (parent pointer)
+      // Synthetic historical layouts (D1) may predate any of these tables;
+      // guard each the same way as migrations 34/35 so convergence never
+      // throws on a layout that never had them.
+      const hasTable = (name: string): boolean =>
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) != null;
+      const hasColumn = (table: string, column: string): boolean =>
+        hasTable(table) &&
+        (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
+      if (hasColumn("usage_ledger", "state") && hasColumn("usage_ledger", "cost_currency")) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_usage_user_state ON usage_ledger(user_id, state)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_usage_user_currency_time ON usage_ledger(user_id, cost_currency, recorded_at)");
+      }
+      if (hasColumn("attempts", "root_run_id")) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_attempts_root_state ON attempts(root_run_id, state)");
+      }
+      if (hasColumn("runs", "parent_run_id") && hasColumn("runs", "lease_expires_at")) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_runs_state_parent_lease ON runs(state, parent_run_id, lease_expires_at)");
+      }
+      if (hasColumn("messages", "parent_message_id")) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_messages_branch_parent ON messages(branch_id, parent_message_id)");
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

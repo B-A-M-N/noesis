@@ -1,11 +1,12 @@
 import type Database from "better-sqlite3";
 import { ToolResultCache, isReadOnlyHint, canonicalArgsKey } from "./tool-cache.js";
 import type { DispatchRequest } from "@noesis/contracts";
-import type { McpClientManager } from "@noesis/sources";
+import type { McpClientManager, SourceService } from "@noesis/sources";
 import { sha256 } from "@noesis/sources/util";
 import { encodeToolAlias } from "@noesis/sources";
 import { Repository } from "../db/repository.js";
 import { reserveToolRead, type LeaseToken } from "./dispatch-attempt.js";
+import { sourceToolDefinitions } from "./source-tools.js";
 
 export const INTERNAL_TOOL_PREFIX = "noesis_";
 export const SPAWN_SUBAGENT_TOOL = "noesis_spawn_investigation";
@@ -39,6 +40,14 @@ export interface ResolveTurnToolsScope {
   includeDelegation?: boolean;
   /** Whether external MCP tools are allowed for this run (defaults to true; Compare with liveTools=false sets false). */
   includeExternalTools?: boolean;
+  /** Built-in read-only source tools (audit Edit 1.2): when the run froze
+   * authorized source refs, offer noesis_source_list/search/read/diff —
+   * strictly bounded to those snapshots, never an external grant. */
+  sourceContext?: {
+    db: Database.Database;
+    sources: SourceService;
+    sourceRefs: Array<{ sourceId: string; versionId: string }>;
+  } | null;
 }
 
 /**
@@ -165,6 +174,18 @@ export function resolveTurnTools(
       }
     } catch {
       // MCP subsystem unavailable: proceed with zero external tools.
+    }
+  }
+
+  // Built-in source exploration tools (audit Edit 1.2): offered BEFORE
+  // delegation, keyed directly (not through the MCP alias map). Their wire
+  // names are their execution identities — internal namespace, no external
+  // tool can collide with them (the MCP loop rejects noesis_* above).
+  // An explicit liveTools=false (no tools this job) suppresses them too:
+  // the acceptedTools ceiling is the contract, and built-ins ride it.
+  if (scope.includeExternalTools !== false && scope.sourceContext && scope.sourceContext.sourceRefs.length > 0) {
+    for (const def of sourceToolDefinitions()) {
+      tools.push(def);
     }
   }
 

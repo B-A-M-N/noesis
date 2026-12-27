@@ -60,11 +60,25 @@ function toChatMessages(messages: PortableMessage[]): ChatMessage[] {
 }
 
 function buildBody(request: DispatchRequest, baseUrl: string): Record<string, unknown> {
+  // Newer OpenAI reasoning models (o1/o3/o4/gpt-5 families) on the official
+  // endpoint REJECT the legacy `max_tokens` key: the request fails before
+  // generation with a parameter-validation error. `max_completion_tokens`
+  // is the current key and is accepted by every OpenAI chat model, but
+  // third-party OpenAI-compatible gateways (vLLM, llama.cpp, older proxies)
+  // only implement `max_tokens` — so the modern key is scoped to the
+  // official host AND a reasoning-model name pattern or an active reasoning
+  // selection.
+  const host = new URL(baseUrl).hostname;
+  const isOpenAI = /(^|\.)openai\.com$/.test(host);
+  const reasoningModel = /^(o[134](-|$)|gpt-5)/i.test(request.model);
+  const reasoningActive =
+    request.effortSelection.wire != null && request.effortSelection.effective != null;
+  const useMaxCompletionTokens = isOpenAI && (reasoningModel || reasoningActive);
   const body: Record<string, unknown> = {
     model: request.model,
     stream: true,
     messages: toChatMessages(request.messages),
-    max_tokens: request.maxOutputTokens,
+    [useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
   };
   // OpenAI caches eligible prefixes automatically; prompt_cache_key improves
   // routing to the same cache shard for repeated turns of one conversation.
@@ -72,7 +86,6 @@ function buildBody(request: DispatchRequest, baseUrl: string): Record<string, un
   // ("input rejected by content safety screening" — its screener sees the
   // extra key as malformed input), so only emit it for known-tolerant
   // hosts: OpenAI itself and OpenRouter.
-  const host = new URL(baseUrl).hostname;
   const cacheKeyTolerant = /(^|\.)openai\.com$/.test(host) || /(^|\.)openrouter\.ai$/.test(host);
   if (request.promptCacheKey && cacheKeyTolerant) body["prompt_cache_key"] = request.promptCacheKey;
   // OpenAI streaming omits usage unless requested. Without the receipt,

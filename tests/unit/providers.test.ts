@@ -594,6 +594,39 @@ describe("advanced sampling controls reach the wire", () => {
     expect(captured).toMatchObject({ temperature: 0.3, top_p: 0.9, max_tokens: 777 });
   });
 
+  it("OpenAI host with reasoning selection sends max_completion_tokens, not max_tokens (audit Edit 0.1)", async () => {
+    let captured: Record<string, unknown> | null = null;
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "https://api.openai.com/v1",
+      fetchImpl: async (_input, init) => {
+        captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      },
+    } as never);
+    const handle = await adapter.stream(
+      makeRequest({ model: "gpt-5", maxOutputTokens: 14336 }),
+      new AbortController().signal,
+    );
+    for await (const chunk of handle.chunks) void chunk;
+    expect(captured?.["max_completion_tokens"]).toBe(14336);
+    expect(captured && "max_tokens" in captured).toBe(false);
+  });
+
+  it("non-OpenAI gateway keeps max_tokens even with reasoning active", async () => {
+    let captured: Record<string, unknown> | null = null;
+    const adapter = new ChatCompletionsAdapter({
+      baseUrl: "http://vllm-fixture/v1",
+      fetchImpl: async (_input, init) => {
+        captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      },
+    } as never);
+    const handle = await adapter.stream(makeRequest({ maxOutputTokens: 2048 }), new AbortController().signal);
+    for await (const chunk of handle.chunks) void chunk;
+    expect(captured?.["max_tokens"]).toBe(2048);
+    expect(captured && "max_completion_tokens" in captured).toBe(false);
+  });
+
   it("omitted sampling controls stay off the wire (provider default)", async () => {
     let captured: Record<string, unknown> | null = null;
     const adapter = new ChatCompletionsAdapter({

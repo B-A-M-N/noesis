@@ -15,6 +15,7 @@ import type { LeaseToken } from "./dispatch-attempt.js";
 import type { RoutingResponsibility } from "../conversations/model-routing.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
+import { executeSourceToolCall, materializeSourceFiles, SOURCE_TOOL_NAMES } from "./source-tools.js";
 import {
   gatherFrozenMaterial,
   validateFrozenEvidence,
@@ -27,6 +28,7 @@ import {
   stableResourceArgs,
   type RemoteReceipt,
 } from "./investigation-plan.js";
+import type { MaterialFile } from "./evidence-store.js";
 
 /**
  * Prove that joining page segments with "\n" reproduces line-exact source
@@ -293,10 +295,17 @@ export async function runInvestigation(
   const effectiveDetail = (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive" | undefined) ?? "standard";
   const defaultDetailCap =
     effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
-  // ONE output policy (audit effort): resolved responseTokens wins over the
+  // ONE output policy (audit effort): the resolved selection wins over the
   // silent detail-cap fallback when the user did not pin an explicit value.
+  // wireMaxOutputTokens (visible target + reasoning) is the total stage
+  // output budget so elevated effort expands stage answers; legacy frozen
+  // rows without the field fall back to the visible target.
   const resolvedStageResponseTokens = effortSelection.responseTokens ?? null;
-  const stageMaxOutputTokens = frozen.maxOutputTokens ?? resolvedStageResponseTokens ?? defaultDetailCap;
+  const stageMaxOutputTokens =
+    frozen.maxOutputTokens ??
+    effortSelection.wireMaxOutputTokens ??
+    resolvedStageResponseTokens ??
+    defaultDetailCap;
 
   // §review round 3 item 2: structured stages obey the SAME accepted
   // ceiling as ordinary chat. The accepted selection was frozen at
@@ -315,6 +324,15 @@ export async function runInvestigation(
       ? (raw as Array<{ grantId: string; serverId: string; toolName: string; alias: string }>)
       : null;
   })();
+  // Built-in source tools (audit Edit 1.2): offered to structured scopes
+  // whenever frozen source refs exist — investigation previously hid the
+  // entire indexing capability behind a 12k-char slice. Charged against
+  // maxToolReads; their receipts join `remoteReceipts` so evidence
+  // validation covers exactly the lines the tool returned.
+  const investigationSourceFiles = sourceRefs.length > 0
+    ? materializeSourceFiles(sources, sourceRefs)
+    : [];
+  const sourceToolFiles: MaterialFile[] = [...material.files, ...investigationSourceFiles];
   const turnTools = mcp
     ? resolveTurnTools(
         { db, mcp },
@@ -325,6 +343,10 @@ export async function runInvestigation(
           includeExternalTools: frozen.liveTools !== false,
           acceptedToolNames: acceptedToolCeiling ?? [],
           acceptedToolBindings: acceptedBindings ?? [],
+          sourceContext:
+            sourceRefs.length > 0
+              ? { db, sources, sourceRefs }
+              : null,
         },
       )
     : { tools: [], aliasMap: new Map<string, ResolvedToolEntry>(), rejectedTools: [] };
@@ -345,6 +367,9 @@ export async function runInvestigation(
   let frameJson: string | null = null;
   let synthesisRaw: string | null = null;
   let editsRaw: string | null = null;
+  // Audit Edit 1.3.1: the checks stage's discriminating checks, fed to the
+  // evidence stage and checkpointed like every other intermediate output.
+  let checksJson: string | null = null;
   let consecutiveNoProgress = 0;
   let lastEvidenceCount = 0;
   let partial = false;
@@ -360,12 +385,18 @@ export async function runInvestigation(
     stageWindows.edits = true;
   }
 
+  // Scope-aware stage plans (audit Edit 1.3.3): investigate previously
+  // never ran critique (synthesis always received critique: "") and review
+  // never synthesized (raw CritiqueOutput JSON reached the user). The
+  // expensive adversarial critique stage engages when the resolved effort
+  // is high/max or detail is comprehensive.
+  const deepAnalysis = effortSelection.effective === "high" || effortSelection.effective === "max" || effectiveDetail === "comprehensive";
   const stages: PromptTemplate["stage"][] =
     workScope === "review"
-      ? ["frame", "evidence", "critique"]
+      ? ["frame", "evidence", "critique", "synthesis"]
       : workScope === "write"
         ? ["frame", "evidence", "comparison", "synthesis", "edits"]
-        : ["frame", "checks", "evidence", "comparison", "synthesis"];
+        : ["frame", "checks", "evidence", "comparison", ...(deepAnalysis ? (["critique"] as const) : []), "synthesis"];
 
   // Stage → routing responsibility (cost workstream §4). Only stages with a
   // distinct cost/quality profile route; plumbing stages keep the turn's
@@ -462,6 +493,7 @@ export async function runInvestigation(
         critiqueJson,
         synthesisRaw,
         editsRaw,
+        checksJson,
         inaccessibleSources,
         coverageLimits,
         stageWindows,
@@ -504,6 +536,7 @@ export async function runInvestigation(
         if (Array.isArray(saved["coverageLimits"])) (coverageLimits as unknown[]).push(...(saved["coverageLimits"] as string[]));
         if (typeof saved["comparisonJson"] === "string") comparisonJson = saved["comparisonJson"];
         if (typeof saved["critiqueJson"] === "string") critiqueJson = saved["critiqueJson"];
+        if (typeof saved["checksJson"] === "string") checksJson = saved["checksJson"];
         if (typeof saved["synthesisRaw"] === "string") synthesisRaw = saved["synthesisRaw"];
         if (typeof saved["editsRaw"] === "string") editsRaw = saved["editsRaw"];
         if (typeof saved["sourceDependent"] === "boolean") sourceDependent = saved["sourceDependent"];
@@ -587,6 +620,12 @@ export async function runInvestigation(
         openQuestionCount = 1;
       }
     }
+    // Stop conditions (audit Edit 1.3.2): budget/no-progress/cancellation
+    // stop the run. "All discriminating checks resolved" does NOT skip the
+    // remaining mandatory stages (critique/synthesis of gathered evidence)
+    // — it only suppresses further EVIDENCE CYCLES below. The resolved
+    // reason rides the same shouldStop call so the semantics stay in one
+    // place.
     const limitCheck = shouldStop({
       consecutiveNoProgressCycles: consecutiveNoProgress,
       openQuestions: openQuestionCount,
@@ -594,7 +633,7 @@ export async function runInvestigation(
       budgetRemaining: { modelCalls: budget.maxModelCalls - consumed.modelCalls, toolReads: budget.maxToolReads - consumed.toolReads },
       cancelled: false,
     });
-    if (limitCheck.stop) {
+    if (limitCheck.stop && limitCheck.reason !== "all discriminating checks resolved") {
       stopReason = limitCheck.reason;
       partial = true;
       break;
@@ -611,11 +650,13 @@ export async function runInvestigation(
       priorHistory,
       sourceMaterial,
       frameJson,
+      checksJson,
       evidencePackets,
       comparisonJson,
       critiqueJson,
       synthesisRaw,
       remoteReceipts,
+      sourceToolFiles,
     });
     stageWindows[stage] = built.truncated;
     const input = built.input;
@@ -735,6 +776,13 @@ export async function runInvestigation(
     switch (stage) {
       case "frame":
         frameJson = result.raw;
+        break;
+      case "checks":
+        // Audit Edit 1.3.1: the checks stage output was previously DISCARDED
+        // (no case here) — a full model call whose discriminating checks
+        // never reached the evidence stage. Persisted and passed to
+        // evidence below via buildStageInput.
+        checksJson = result.raw;
         break;
       case "evidence": {
         // §4.3: group receipt pages by full resource identity (source/version/
@@ -870,9 +918,20 @@ export async function runInvestigation(
       case "comparison":
         comparisonJson = result.raw;
         break;
-      case "critique":
+      case "critique": {
         critiqueJson = result.raw;
+        // Deterministic self-review disclosure (audit Edit 1.3.3): the old
+        // prompt asked the LLM to GUESS whether it was reviewing itself.
+        // This is computable from the routing decision alone.
+        try {
+          const parsedCritique = JSON.parse(result.raw) as { sameModelReview?: boolean };
+          parsedCritique.sameModelReview = !routedActive && stageConnectionId === connectionId && stageModelId === modelId;
+          critiqueJson = JSON.stringify(parsedCritique);
+        } catch {
+          // Malformed JSON handled by the unverified path below; leave raw.
+        }
         break;
+      }
       case "synthesis":
         synthesisRaw = result.raw;
         break;

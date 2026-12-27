@@ -4,6 +4,42 @@ Recorded per the assignment's incidental-contribution rule: Noesis-first, only
 items necessary here, passing local tests, and independently reusable. Nothing
 in this file has been sent upstream; the owner chooses what to share.
 
+## Contribution lifecycle (lightweight, 2026-12-27)
+
+No new subsystem — this is the working loop, reusing the assets below.
+
+1. **Discover.** Noesis subsystem with strong behavioral coverage (e.g.
+   `packages/providers` protocol handling, `tests/unit/sse-parser.test.ts`,
+   `ToolCallAccumulator`) maps to an upstream area. Record repo, subsystem,
+   upstream issue/PR/source location, the behavior Noesis expects, and why it
+   matters. Existing candidates live in the backlog table below.
+2. **Compare.** Read the upstream implementation AT ITS CURRENT HEAD (never a
+   stale report). A difference from Noesis is a candidate, not a verdict:
+   classify as already-fixed / intentional / architectural / defect.
+3. **Reproduce.** Run the verbatim upstream function against the suspect
+   input (tsx scratch harness, or a failing test in the upstream checkout at
+   `~/hi-work/hybridInference` — dev branch). Classify:
+   **Confirmed** (failing repro/test) > **Strong** (source-proven path) >
+   **Hypothesis**. No speculative fixes.
+4. **Isolate the invariant.** State the violated behavior
+   implementation-free (e.g. "distinct items must never merge because they
+   share an identifier").
+5. **Port.** Smallest native patch in the upstream checkout, upstream
+   conventions, no Noesis imports, no refactoring, focused regression test.
+6. **Validate.** New test + focused upstream suites + typecheck. Fixture
+   passes are NOT production qualification.
+7. **Prepare.** Title, problem, root cause, minimal fix, test explanation,
+   exact commands/results, limitations. NEVER submit without explicit owner
+   authorization (HI CONTRIBUTING requires holding pending maintainer reply).
+
+Reusable Noesis assets: `packages/providers/src/responses.ts`
+(`ToolCallAccumulator`, `jsonEquivalent`, `isPrefixOf`),
+`packages/providers/src/sse.ts` (CRLF-safe parser),
+`tests/integration/responses-conflict.test.ts` (real stdio MCP peer audit),
+`tests/integration/fixtures/mcp-stdio-server.mjs` (invocation-auditing peer),
+`tests/unit/providers.test.ts` (adapter-level conflict scenarios).
+
+
 ### SSE parser splits an event when CRLF crosses network chunks
 - Reference — none identified upstream at the pinned Playground revision (framing
   is handled by the runtime's fetch-event-source layer, which may or may not
@@ -74,6 +110,7 @@ in this file has been sent upstream; the owner chooses what to share.
   incomplete fragment prefix that matches the final value must be completed
   by it, not rejected; (c) diagnostics must carry identifiers and lengths
   only, never raw argument values.
+
 - Upstream status — FILED: `HarvardMadSys/hybridInference#2533` (2026-12-24).
   Repair branch `bamn/fix/responses-final-arguments` (single commit
   `5b1997ad2` on `origin/dev` `91f17cb1a`): conflict calls are visible and
@@ -87,3 +124,25 @@ in this file has been sent upstream; the owner chooses what to share.
   maintainer reply, per HI CONTRIBUTING. Related HI issues #1504
   (requested vs served identity) and #2108 (effort mapping) are separate
   concerns; this candidate does not claim to address either.
+
+## Contribution backlog (updated 2026-12-27, upstream origin/dev `0d7dad75f`)
+
+Post-#2544 state verified: `applyToolDeltas` (playground `page.tsx`) keys by
+`output_index` only; `output_item.done` emits `{arguments, argumentsMode:
+'replace'}` with no identity checks. Executable repros against the VERBATIM
+dev function (tsx harness, `/tmp/repro-upstream.ts`, outputs recorded
+2026-12-27) — the scratch harness is disposable, re-derive with the git
+command in the lifecycle step 3 if needed.
+
+| Target | Reference | Defect | Evidence | Reproduction | Proposed fix | Upstream test | Effort | Status |
+|---|---|---|---|---|---|---|---|---|
+| hybridInference playground `applyToolDeltas` (page.tsx) | Noesis `ToolCallAccumulator.keyFor` + per-item rejection; invariant: two items sharing `output_index` must never merge | Two distinct `function_call` items on the same `output_index` silently overwrite: item A (tool_A, A-args) is REPLACED by item B (tool_B, B-args); A's call vanishes with no diagnostic | **Confirmed** — component-path repro on `0d7dad75` (tool row rendered `search`/`No matching MCP server`/B's args after the collision; A gone) | Worktree repro + the shipped regression tests | **PREPARED**: one-predicate fix in `applyToolDeltas` — index matches only when ids are compatible; a different id becomes its own call instead of overwriting | `page.test.tsx` ×2 new (collision keeps both; index-1 call unaffected) + all 56 existing pass; patch `~/Noesis-Reviews/HI-Upstream-Dec25/PR_READY-COLLISION/` | Low | **Validated, patch prepared — awaiting owner authorization** |
+| hybridInference playground `applyToolDeltas` | Same accumulator; invariant: `call_id` identifies exactly one invocation | Two items with the SAME `call_id` but different tool names both render → downstream `call_id` correlation (replay transcript) is ambiguous; mirrors Noesis finding D1. NOTE: the prepared index-collision patch leaves a same-id-at-different-index delta creating a second entry — unchanged by design | **Confirmed** — repro: two entries both carrying `id: "call_shared"` with names `tool_A`/`tool_B` | same harness, case C1 | Treat `id` as immutable once set — a delta with a different `id` for an already-`id`-bearing call is a conflict, not a rename | `page.test.tsx`: duplicate call_id with different names → single identity or explicit conflict | Low | Discovered — follow-up candidate, deliberately NOT in the prepared patch |
+| hybridInference playground (snapshot vs fragments) | Noesis `reconcileCompletion` (`jsonEquivalent`/`isPrefixOf`) | Snapshot silently overwrites disagreeing fragments (`C3`: streamed `{"q":"streamed"}` → snapshot `{"q":"snapshot"}` with no warning) | **Confirmed behavior, intentional upstream** — maintainer declined the warning in #2544 | same harness, case C3 | Only if maintainers ask: keep fragments visible + mismatch flag (the #2533 author's branch already had this) | n/a until requested | Medium | Declined upstream — do not submit |
+| hybridInference gateway translator (`ResponsesStreamTranslator`) | Noesis unit tests: identity-conflict, argument-conflict, duplicate-terminal, `function_call_arguments.done` non-sealing | Gateway always re-emits fragments + identical snapshot today, so #2533's defect is masked upstream-side; translator robustness for non-identical snapshots unverified | Hypothesis (no failing repro; translator not read this pass) | none yet | Read translator; port accumulator reconciliation only if it can emit conflicting snapshots | translator tests, if warranted | Medium | Hypothesis — investigate before any claim |
+| Noesis-side: `__malformed_raw` persisted in assistant message parts (500 chars) | D4 from the audit disposition | Malformed raw arguments ride persisted conversation data; log-redaction claims don't cover persistence/retention | Strong (source-level; `execute-turn.ts` assistant parts) | source inspection | Review exposure surfaces (conversation APIs, UI), retention coverage; consider redaction-at-rest | Noesis-side test asserting redaction | Medium | Discovered (internal, not upstream) |
+
+Not a defect — verified no-op: duplicate terminals (C5, idempotent), empty
+terminal arguments keeping fragments (C4, matches the 2544 contract). No
+upstream issue/PR has been filed or submitted from this backlog; both
+Confirmed rows need owner authorization first.

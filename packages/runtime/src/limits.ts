@@ -44,8 +44,13 @@ export function shouldStop(input: StopConditionInput): { stop: boolean; reason: 
   if (input.consecutiveNoProgressCycles >= 2) {
     return { stop: true, reason: "two consecutive cycles without new evidence or a resolved question" };
   }
+  // Audit Edit 1.3.2: the old branch returned { stop: false } here — both
+  // arms of the if were identical dead code, so a fully-answered frame
+  // never let the loop conclude on its own terms. When every open question
+  // from the frame has been answered by gathered evidence, the
+  // investigation is DONE: stop cleanly.
   if (input.openQuestions === 0 && input.answeredQuestions > 0) {
-    return { stop: false, reason: null };
+    return { stop: true, reason: "all discriminating checks resolved" };
   }
   return { stop: false, reason: null };
 }

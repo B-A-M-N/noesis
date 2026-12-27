@@ -1,13 +1,11 @@
 export { resolveReasoning, resolveForModel, toEffortSelection } from "./reasoning-resolver.js";
 export type { ResolverInput, Resolution, TaskCharacteristics } from "./reasoning-resolver.js";
+export { classifyTask } from "./task-classifier.js";
+export type { ClassifyTaskInput } from "./task-classifier.js";
 export { mapEffortToWire } from "./wire.js";
-export { buildContext, assembleRequest } from "./context.js";
-export type { ContextItem, BuildContextInput, BuiltContext, RequestAssemblyInput, AssembledRequest } from "./context.js";
-export { BudgetLedger, BudgetExhaustedError } from "./budget.js";
-export type { Reservation, LedgerState } from "./budget.js";
+export { assembleRequest, estimateMessagesTokens } from "./context.js";
+export type { RequestAssemblyInput, AssembledRequest } from "./context.js";
 export { defaultBudgetFor, checkLimits, shouldStop, systemClock } from "./limits.js";
 export type { Clock, RunLimits, StopConditionInput } from "./limits.js";
 export { TEMPLATES, PROMPT_VERSION, validateStructured, FrameOutput, EvidenceExtractionOutput, CritiqueOutput, SynthesisOutput, EditGenerationOutput, ComparisonOutput, CheckOutput } from "./prompts.js";
 export type { PromptTemplate, FrameOutput as FrameOutputType, EvidenceExtractionOutput as EvidenceExtractionOutputType, CritiqueOutput as CritiqueOutputType, SynthesisOutput as SynthesisOutputType, EditGenerationOutput as EditGenerationOutputType } from "./prompts.js";
-export { RunController } from "./run-controller.js";
-export type { RunRecord, AttemptRecord, StepRecord, EventRecord } from "./run-controller.js";

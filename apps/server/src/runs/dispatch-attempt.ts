@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import type { DispatchRequest, ProviderAdapter } from "@noesis/contracts";
-import { estimateTokens, newId } from "@noesis/sources/util";
+import { newId } from "@noesis/sources/util";
+import { estimateMessagesTokens } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import { computeCost, parsePricing, projectWorstCaseCost } from "./pricing.js";
 
@@ -229,10 +230,27 @@ export function reserveModelAttempt(
     const budget = JSON.parse(rootRun.budget_json) as RunBudget;
     const consumed = JSON.parse(rootRun.consumed_json) as RunConsumed;
 
-    // Wall-clock deadline check against root start time.
-    if (rootRun.started_at && budget.maxWallClockMs > 0) {
-      const elapsed = nowMs - new Date(rootRun.started_at).getTime();
-      if (elapsed >= budget.maxWallClockMs) {
+    // Active-time deadline check (audit Edit 0.4.1): the budget counts
+    // ACTIVE time, matching the executors' accounting (execute-turn /
+    // investigation persist run_control.active_elapsed_ms so paused time
+    // does not burn budget). Charging raw time since root started_at
+    // contradicted that: any run paused longer than maxWallClockMs failed
+    // with wall_clock_exceeded the moment it resumed. The check reads the
+    // durable active accumulator plus the current active segment; when no
+    // run_control row exists (legacy chat runs), started_at remains the
+    // conservative fallback.
+    if (budget.maxWallClockMs > 0) {
+      const controlRow = db
+        .prepare("SELECT active_elapsed_ms FROM run_control WHERE run_id = ?")
+        .get(rootRunId) as { active_elapsed_ms: number } | undefined;
+      const storedActiveMs = controlRow?.active_elapsed_ms ?? 0;
+      const activeElapsed =
+        controlRow != null
+          ? storedActiveMs
+          : rootRun.started_at
+            ? nowMs - new Date(rootRun.started_at).getTime()
+            : 0;
+      if (activeElapsed >= budget.maxWallClockMs) {
         return { ok: false, reason: "wall_clock_exceeded", message: "Active wall time limit reached" };
       }
     }
@@ -898,6 +916,8 @@ export interface StreamDispatchResult {
   ok: boolean;
   attemptId?: string;
   text: string;
+  /** Deliberation trace when the provider returned reasoning deltas (else ""). */
+  reasoningText: string;
   finishReason: string;
   usage: AttemptUsage | null;
   toolCalls: PendingToolCall[];
@@ -931,15 +951,18 @@ export async function dispatchModelStream(params: {
   /** Model context window; when known, input + reserved output must fit (§window). */
   windowTokens?: number | null;
   onDelta?: (text: string) => void;
+  /** Accumulated reasoning trace chunks (audit Edit 1.4.2); coalesced upstream. */
+  onReasoningDelta?: (text: string) => void;
 }): Promise<StreamDispatchResult> {
   if (params.signal.aborted) {
-    return { ok: false, text: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
+    return { ok: false, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
   }
 
   // Estimate input tokens conservatively from messages + tool definitions.
-  const estimatedInputTokens = estimateTokens(
-    JSON.stringify(params.request.messages) + (params.request.tools.length > 0 ? JSON.stringify(params.request.tools) : ""),
-  );
+  // Per-part aware: images count at the fixed vision estimate, never their
+  // base64 length (a 2 MB PNG serialized as text estimated ~675k tokens
+  // and produced false token_limit_exceeded refusals on multimodal turns).
+  const estimatedInputTokens = estimateMessagesTokens(params.request.messages, params.request.tools);
 
   // Look up provider model's max_output_tokens ceiling if known.
   let providerMaxOutputTokens: number | null = null;
@@ -968,6 +991,7 @@ export async function dispatchModelStream(params: {
     return {
       ok: false,
       text: "",
+      reasoningText: "",
       finishReason: reservation.reason,
       usage: null,
       toolCalls: [],
@@ -993,12 +1017,13 @@ export async function dispatchModelStream(params: {
   // Recheck abort BEFORE touching transport so a pre-dispatch cancel refunds cleanly.
   if (params.signal.aborted) {
     cancelPreDispatchAttempt(params.db, attemptId);
-    return { ok: false, attemptId, text: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
+    return { ok: false, attemptId, text: "", reasoningText: "", finishReason: "cancelled", usage: null, toolCalls: [], rejectedToolCalls: [], aborted: true };
   }
 
   markAttemptDispatched(params.db, attemptId);
 
   let text = "";
+  let reasoningText = "";
   let finishReason = "unknown";
   let usage: AttemptUsage | null = null;
   const pendingCalls = new Map<string, PendingToolCall>();
@@ -1014,7 +1039,11 @@ export async function dispatchModelStream(params: {
           params.onDelta?.(chunk.text);
           break;
         case "reasoning_delta":
-          // Reasoning deltas stay separate from visible answer text.
+          // Reasoning deltas stay separate from visible answer text; when
+          // the caller wants the trace it streams via onReasoningDelta
+          // (audit Edit 1.4.2) and the accumulated text rides the result.
+          reasoningText += chunk.text;
+          params.onReasoningDelta?.(chunk.text);
           break;
         case "usage":
           usage = chunk.usage;
@@ -1057,6 +1086,7 @@ export async function dispatchModelStream(params: {
       ok: !params.signal.aborted,
       attemptId,
       text,
+      reasoningText,
       finishReason: params.signal.aborted ? "cancelled" : finishReason,
       usage,
       toolCalls: [...pendingCalls.values()],
@@ -1070,6 +1100,7 @@ export async function dispatchModelStream(params: {
       ok: false,
       attemptId,
       text,
+      reasoningText,
       finishReason: params.signal.aborted ? "cancelled" : "error",
       usage,
       toolCalls: [],

@@ -56,11 +56,15 @@ const CRITIQUE = { independentFindings: [], strongestObjection: "n/a", disagreem
 const COMPARISON = { alternatives: [], recommendation: "keep current", rationale: "n/a" };
 const EDITS = { edits: [] };
 
-/** Exact stage sequences per workScope (frame/checks/evidence/comparison/synthesis/edits). */
+/** Exact stage sequences per workScope, mirroring the audit-Edit-1.3 pipelines:
+ * investigate = frame, checks, evidence, comparison, critique, synthesis
+ * (critique engaged by default in this fixture's comprehensive/unresolved
+ * detail); review gained synthesis; write = frame, evidence, comparison,
+ * synthesis, edits. */
 const stageSequences: Record<string, Array<Record<string, unknown>>> = {
   chat: [{ answer: "ok" }],
-  investigate: [{ ...FRAME }, CHECKS, EVIDENCE, COMPARISON, SYNTH],
-  review: [{ ...FRAME }, EVIDENCE, CRITIQUE],
+  investigate: [{ ...FRAME }, CHECKS, EVIDENCE, COMPARISON, CRITIQUE, SYNTH],
+  review: [{ ...FRAME }, EVIDENCE, CRITIQUE, SYNTH],
   write: [{ ...FRAME }, EVIDENCE, COMPARISON, SYNTH, EDITS],
 };
 

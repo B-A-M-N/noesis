@@ -118,18 +118,34 @@ function buildAnthropicBody(request: DispatchRequest): Record<string, unknown> {
 
   // Thinking budget mapping: NEVER raise max_tokens above request.maxOutputTokens (§2).
   // Fit thinking budget strictly inside the authorized allowance, reserving visible answer space.
+  // The resolver sizes request.maxOutputTokens as the TOTAL budget when
+  // reasoning shares the output ceiling (wireMaxOutputTokens: visible
+  // target + reasoning, clamped to the model allowance), so elevated
+  // effort EXPANDS max_tokens instead of starving the answer. The desired
+  // budget prefers the resolver's computed reasoningTokens, then the
+  // model's own numeric preset value, then the level map.
   const eff = request.effortSelection.effective;
   const wire = request.effortSelection.wire;
   if (wire && eff && eff !== "off") {
     const budgetMap: Record<string, number> = {
       low: 1024,
-      medium: 2048,
-      high: 4096,
-      max: 8192,
+      medium: 4096,
+      high: 10240,
+      max: 24576,
     };
-    const desiredBudget = typeof wire.value === "number" ? wire.value : budgetMap[eff];
+    const selectionBudget = request.effortSelection.reasoningTokens;
+    const desiredBudget =
+      typeof wire.value === "number"
+        ? wire.value
+        : selectionBudget != null && selectionBudget > 0
+          ? selectionBudget
+          : budgetMap[eff];
     if (desiredBudget && desiredBudget >= 1024) {
-      const minAnswerReserve = Math.min(1024, Math.max(256, Math.floor(maxTokens / 4)));
+      // Visible answer reserve: at least 1024 tokens, a quarter of the
+      // ceiling when that is larger. Only a user-pinned tiny output cap
+      // (frozen.maxOutputTokens) shrinks the reasoning budget below the
+      // resolver's target.
+      const minAnswerReserve = Math.max(1024, Math.floor(maxTokens / 8));
       const maxThinking = maxTokens - minAnswerReserve;
       if (maxThinking >= 1024) {
         body["thinking"] = { type: "enabled", budget_tokens: Math.min(desiredBudget, maxThinking) };

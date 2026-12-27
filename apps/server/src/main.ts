@@ -387,8 +387,12 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     mcp,
     vault,
     blobs,
-    enqueueRun: () => {
-      // The worker polls for queued runs; enqueue is a no-op signal.
+    enqueueRun: (runId) => {
+      // Event-driven worker wake (audit Edit 2.2) — assigned after the
+      // worker exists (see `wakeEnqueue` below); before wiring, the signal
+      // is buffered into the pending set so no early enqueue is lost.
+      pendingWakeRuns.add(runId);
+      drainPendingWakes();
     },
     cancelRun,
     backup: async (path) => {
@@ -411,6 +415,13 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   // registration invalidation hook above use the same instance, so an
   // endpoint replacement can never leave stale bytes in a second cache.
   const worker = new RunWorker({ ...ctx, toolResultCache });
+  // Event-driven wake wiring (audit Edit 2.2): every enqueue claims its run
+  // on the next setImmediate instead of waiting up to one poll interval.
+  const pendingWakeRuns = new Set<string>();
+  const drainPendingWakes = (): void => {
+    worker.wake();
+    pendingWakeRuns.clear();
+  };
 
   const app = Fastify({
     logger: { level: config.logLevel },

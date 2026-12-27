@@ -744,6 +744,15 @@ export async function acceptTurn(
     ((ctx.db.prepare("SELECT default_detail FROM settings WHERE user_id = ?").get(userId) as
       | { default_detail?: "adaptive" | "brief" | "standard" | "comprehensive" | null }
       | undefined)?.default_detail ?? "adaptive");
+  // Prior eligible turns on this branch feed the Auto complexity signal
+  // (audit Edit 1.1): a long branch with substantial evidence skews complex.
+  const priorTurnCount = (
+    ctx.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM messages WHERE branch_id = ? AND status = 'complete' AND role IN ('user','assistant')",
+      )
+      .get(branchId) as { n: number }
+  ).n;
   const effortRes = resolveModelEffort({
     db: ctx.db,
     connectionId,
@@ -755,6 +764,12 @@ export async function acceptTurn(
     workScope: body.workScope,
     responseAllowance: body.maxOutputTokens ?? null,
     evidenceInScope: dedupedSourceIds.length > 0,
+    // Auto task classification (audit Edit 1.1): the actual prompt text and
+    // conversation depth feed the deterministic classifier instead of
+    // hardcoded `false` characteristics. Prior turns on the branch = user
+    // + assistant messages already on it.
+    text: body.text,
+    historyTurns: priorTurnCount,
   });
   if (!effortRes.ok) {
     return {

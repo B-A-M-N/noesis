@@ -152,6 +152,50 @@ describe("AnthropicMessagesAdapter (§7)", () => {
     expect(chunks.find((c) => c.kind === "finish")).toEqual({ kind: "finish", reason: "tool_calls" });
   });
 
+  it("high and max produce DISTINCT thinking budgets (audit Edit 0.1)", async () => {
+    const capture = async (effort: string, reasoningTokens: number) => {
+      let capturedBody: Record<string, unknown> = {};
+      const adapter = createAdapter("anthropic_messages", {
+        baseUrl: "http://127.0.0.1:9999/v1",
+        fetchImpl: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      await adapter.stream(
+        baseRequest({
+          effortSelection: {
+            ...baseRequest().effortSelection,
+            requested: effort as "high",
+            effective: effort as "high",
+            wire: { field: "reasoning.effort", value: effort },
+            reasoningTokens,
+            wireMaxOutputTokens: 4096 + reasoningTokens,
+          },
+          maxOutputTokens: 4096 + reasoningTokens,
+        }),
+        new AbortController().signal,
+      );
+      return {
+        thinking: capturedBody["thinking"] as { type: string; budget_tokens: number } | undefined,
+        maxTokens: Number(capturedBody["max_tokens"]),
+      };
+    };
+    const high = await capture("high", 10240);
+    const max = await capture("max", 24576);
+    expect(high.thinking?.type).toBe("enabled");
+    expect(max.thinking?.type).toBe("enabled");
+    expect(high.thinking!.budget_tokens).toBe(10240);
+    expect(max.thinking!.budget_tokens).toBeLessThanOrEqual(max.maxTokens - 1024);
+    // high ≠ max on the wire: the old clamp collapsed both to the same value.
+    expect(high.thinking!.budget_tokens).not.toBe(max.thinking!.budget_tokens);
+    // The total ceiling EXPANDED with effort: max_tokens grows, visible
+    // reserve stays ≥1024 in both.
+    expect(max.maxTokens).toBeGreaterThan(high.maxTokens);
+    expect(high.maxTokens - high.thinking!.budget_tokens).toBeGreaterThanOrEqual(1024);
+    expect(max.maxTokens - max.thinking!.budget_tokens).toBeGreaterThanOrEqual(1024);
+  });
+
   it("maps HTTP 401 and unsupported thinking 400 to normalized ProviderError codes", async () => {
     const unauth = createAdapter("anthropic_messages", {
       baseUrl: "http://127.0.0.1:9999/v1",

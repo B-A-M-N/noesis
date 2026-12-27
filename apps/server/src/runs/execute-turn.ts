@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
 import type { ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
+import { estimateMessagesTokens } from "@noesis/runtime";
 import { estimateTokens } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
@@ -12,12 +13,71 @@ import { assembleTurnContext, type FrozenSourceRef, type FrozenAttachmentRef } f
 import type { ToolResultCache } from "./tool-cache.js";
 import { cropRegionPng } from "../storage/images.js";
 import type { LeaseToken, AttemptUsage } from "./dispatch-attempt.js";
+import { reserveToolRead, type PendingToolCall } from "./dispatch-attempt.js";
 import { routeModelForResponsibility, type RoutingResponsibility } from "../conversations/model-routing.js";
 import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { decodeAcceptedInput, type FrozenChildBinding } from "./accepted-input.js";
 import { resolveTurnTools, executeExternalToolCall, parseToolArguments, SPAWN_SUBAGENT_TOOL } from "./tools.js";
+import { executeSourceToolCall, materializeSourceFiles, SOURCE_TOOL_NAMES } from "./source-tools.js";
+import { isReadOnlyHint } from "./tool-cache.js";
+import type { MaterialFile } from "./evidence-store.js";
+import type { RemoteReceipt } from "./investigation-plan.js";
 import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
 import { runInvestigation } from "./investigation.js";
+
+/**
+ * Streaming-delta coalescer (audit Edit 2.1): the old path wrote ONE SQLite
+ * event row per token chunk (~400 write transactions/second under four
+ * concurrent 100 tok/s runs, all contending on the single WAL writer).
+ * Deltas buffer in memory and flush to `run_events` every 100 ms or 512
+ * chars (whichever first), plus mandatory flushes at terminal boundaries.
+ * SSE clients read the same events through their 250 ms poll — the extra
+ * latency of one coalescing window is invisible there.
+ */
+class DeltaCoalescer {
+  private buffer = "";
+  private timer: NodeJS.Timeout | null = null;
+  private closed = false;
+  constructor(
+    private readonly runId: string,
+    private readonly messageId: string,
+    private readonly append: (runId: string, type: string, payload: unknown) => void,
+  ) {}
+
+  push(text: string): void {
+    if (this.closed) return;
+    this.buffer += text;
+    if (this.buffer.length >= 512) {
+      this.flushNow();
+      return;
+    }
+    if (this.timer == null) {
+      this.timer = setTimeout(() => this.flushNow(), 100);
+      this.timer.unref?.();
+    }
+  }
+
+  private flushNow(): void {
+    if (this.timer != null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.buffer.length === 0) return;
+    const text = this.buffer;
+    this.buffer = "";
+    this.append(this.runId, "response.delta", { messageId: this.messageId, text });
+  }
+
+  /** Mandatory synchronous flush: tool calls, stage boundaries, finalize. */
+  flush(): void {
+    this.flushNow();
+  }
+
+  close(): void {
+    this.flushNow();
+    this.closed = true;
+  }
+}
 
 export interface ExecuteTurnDeps {
   db: Database.Database;
@@ -239,6 +299,28 @@ export async function executeClaimedRun(
       })()
     : signal;
 
+  // Chat-loop settle state, declared BEFORE the try/finally so the tail
+  // after the finally can read it (audit Edit 0.4.2).
+  let fullText = "";
+  let totalUsage: AttemptUsage | null = null;
+  let lastFinishReason: string | null = null;
+  let finalStatus: "complete" | "partial" | "cancelled" | "failed" = "partial";
+  let runError: string | null = null;
+  let reasoningPersisted = false;
+  // Streaming deltas coalesce into bounded SQLite writes (audit Edit 2.1);
+  // flushed synchronously before tool execution, stage boundaries, and the
+  // terminal finalize below.
+  const deltaCoalescer = new DeltaCoalescer(runId, assistantMessageId, (rid, type, payload) =>
+    repo.runs.appendEventAuto(rid, type, payload),
+  );
+
+  // Audit Edit 0.4.2: everything after timer creation lives in try/finally —
+  // the investigation branch returned early at "if (workScope !== 'chat')"
+  // and every lease-loss / abort exit skipped the bare clearTimeout at the
+  // chat tail, leaking an armed timer (up to the full wall-clock budget)
+  // holding closure references for the process lifetime.
+  try {
+
   // Model responsibility routing (cost workstream §4): the routing table
   // applies ONLY to the subtask responsibilities it names; a composer-pinned
   // model is an explicit user choice for the TURN itself and is never
@@ -288,12 +370,18 @@ export async function executeClaimedRun(
   const defaultDetailCap =
     effectiveDetail === "brief" ? 1024 : effectiveDetail === "standard" ? 2048 : 4096;
   // ONE output policy (audit effort): when the user did not pin an explicit
-  // cap, the resolved selection's responseTokens is the resolved target and
-  // must be what the adapter serializes — not a parallel silent 4096
-  // fallback. Explicit user values stay authoritative.
-  const resolvedResponseTokens =
-    (frozen.effortSelection as { responseTokens?: number } | undefined)?.responseTokens ?? null;
-  const effectiveMaxOutputTokens = frozen.maxOutputTokens ?? resolvedResponseTokens ?? defaultDetailCap;
+  // cap, the RESOLVED selection decides the wire ceiling — the total budget
+  // (wireMaxOutputTokens: visible target + reasoning) so elevated effort
+  // expands output instead of starving it, falling back to the visible
+  // target on legacy frozen rows. The local `effortSelection` is read, not
+  // `frozen.effortSelection`: scheduled runs freeze no selection, and the
+  // resolved local is exactly what this run will dispatch with.
+  // Explicit user values stay authoritative.
+  const effectiveMaxOutputTokens =
+    frozen.maxOutputTokens ??
+    effortSelection.wireMaxOutputTokens ??
+    effortSelection.responseTokens ??
+    defaultDetailCap;
 
   // Assemble authoritative chat context (shared with preview).
   let initialMessages: PortableMessage[];
@@ -316,6 +404,9 @@ export async function executeClaimedRun(
         modelId,
         detail: effectiveDetail,
         maxOutputTokens: effectiveMaxOutputTokens,
+        effort: effortSelection.effective ?? null,
+        evidenceInScope:
+          ((frozenSourceRefs as unknown[] | undefined)?.length ?? 0) + ((frozen.attachmentIds ?? []) as unknown[]).length > 0,
         userId,
         frozenInstructions: frozen.frozenInstructions as
           | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
@@ -359,6 +450,9 @@ export async function executeClaimedRun(
         modelId,
         detail: effectiveDetail,
         maxOutputTokens: effectiveMaxOutputTokens,
+        effort: effortSelection.effective ?? null,
+        evidenceInScope:
+          ((frozenSourceRefs as unknown[] | undefined)?.length ?? 0) + ((frozen.attachmentIds ?? []) as unknown[]).length > 0,
         userId,
         frozenInstructions: frozen.frozenInstructions as
           | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
@@ -470,6 +564,20 @@ export async function executeClaimedRun(
     Array.isArray(frozen.acceptedToolBindings)
       ? frozen.acceptedToolBindings.map((b) => ({ grantId: b.grantId, scope: b.scope, scopeId: b.scopeId, serverId: b.serverId, toolName: b.toolName, alias: b.alias, wireAlias: b.wireAlias }))
       : null;
+  // Built-in source tools (audit Edit 1.2): offered whenever the turn
+  // froze authorized source refs. Frozen pairs are strictly
+  // (sourceId, versionId) — the execution path has already failed closed
+  // on legacy shapes before this point.
+  const frozenSourcePairs = (frozenSourceRefs ?? []) as Array<{ sourceId?: unknown; versionId?: unknown }>;
+  const sourcesInScope =
+    frozenSourcePairs.length > 0 &&
+    frozenSourcePairs.every((r) => typeof r.sourceId === "string" && typeof r.versionId === "string");
+  // Files backing the built-in source tools: materialized ONCE per turn
+  // from the frozen snapshots (already liveness-checked at acceptance).
+  // Empty when no sources are in scope. Receipts gathered by source reads
+  // in this turn (per-turn state; investigation keeps its own).
+  const sourceToolFiles: MaterialFile[] = sourcesInScope ? materializeSourceFiles(deps.sources, frozenSourcePairs as Array<{ sourceId: string; versionId: string }>) : [];
+  const sourceToolReceipts: RemoteReceipt[] = [];
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },
     {
@@ -479,6 +587,13 @@ export async function executeClaimedRun(
       includeExternalTools: frozen.liveTools !== false && !toolsDeniedByCeiling,
       acceptedToolNames: acceptedToolCeiling ?? [],
       acceptedToolBindings: acceptedBindings ?? [],
+      sourceContext: sourcesInScope
+        ? {
+            db: deps.db,
+            sources: deps.sources,
+            sourceRefs: frozenSourceRefs as Array<{ sourceId: string; versionId: string }>,
+          }
+        : null,
     },
   );
 
@@ -516,11 +631,6 @@ export async function executeClaimedRun(
     chatWindowTokens = mRow?.context_tokens ?? null;
   }
   const convo: PortableMessage[] = [...initialMessages];
-  let fullText = "";
-  let totalUsage: AttemptUsage | null = null;
-  let lastFinishReason: string | null = null;
-  let finalStatus: "complete" | "partial" | "cancelled" | "failed" = "partial";
-  let runError: string | null = null;
   let childCount = 0;
   let rejectionCount = 0;
 
@@ -582,7 +692,7 @@ export async function executeClaimedRun(
       lease,
       onDelta: (delta) => {
         fullText += delta;
-        repo.runs.appendEventAuto(runId, "response.delta", { messageId: assistantMessageId, text: delta });
+        deltaCoalescer.push(delta);
       },
     });
 
@@ -611,6 +721,19 @@ export async function executeClaimedRun(
 
     if (round.finishReason && round.finishReason !== "unknown") {
       lastFinishReason = round.finishReason;
+    }
+
+    // Reasoning trace (audit Edit 1.4.2): persist a bounded summary so the
+    // run details show HOW elevated effort deliberated. Only the first
+    // round's trace is recorded — follow-up tool rounds re-deliberate the
+    // same grounding, and the durable record would drown in duplication.
+    if (round.reasoningText && !reasoningPersisted) {
+      reasoningPersisted = true;
+      repo.runs.appendEventAuto(runId, "reasoning.trace", {
+        messageId: assistantMessageId,
+        chars: round.reasoningText.length,
+        excerpt: round.reasoningText.slice(0, 8_000),
+      });
     }
 
     if (round.budgetExhausted) {
@@ -788,13 +911,64 @@ export async function executeClaimedRun(
       }
     }
 
+    // Durable checkpoint before any side effect: a coalesced delta window
+    // must not outlive a crash boundary (audit Edit 2.1).
+    deltaCoalescer.flush();
     // Execute external MCP tool calls sequentially with atomic `reserveToolRead`.
     let hadMalformed = false;
+    // Built-in source tools (audit Edit 1.2) run FIRST and locally: no MCP
+    // transport, no grant consumption. A read charged against maxToolReads
+    // like any other read; its receipt joins the run's receipt set so
+    // evidence validation can verify quotes against the exact lines read.
+    const sourceCalls = externalCalls.filter((ec) => SOURCE_TOOL_NAMES.includes(ec.name as never));
+    const mcpCalls = externalCalls.filter((ec) => !SOURCE_TOOL_NAMES.includes(ec.name as never));
+    if (sourceCalls.length > 0 && sourcesInScope) {
+      const sourceCtx = {
+        db: deps.db,
+        sources: deps.sources,
+        sourceRefs: frozenSourcePairs as Array<{ sourceId: string; versionId: string }>,
+        files: sourceToolFiles,
+      };
+      for (const sc of sourceCalls) {
+        if (signal.aborted) break;
+        // Charge the read against maxToolReads (same atomic accounting
+        // path as MCP reads; never against external MCP grants) BEFORE
+        // executing. A refused reservation leaves an error result.
+        const reserve = reserveToolRead(deps.db, run.root_run_id ?? runId, lease);
+        if (!reserve.ok) {
+          resultByCallId.set(sc.callId, {
+            content: reserve.message ?? "Tool read budget exhausted",
+            isError: true,
+          });
+          continue;
+        }
+        const parsed = parseToolArguments(sc.args);
+        if (!parsed.ok) {
+          resultByCallId.set(sc.callId, { content: parsed.error, isError: true });
+          hadMalformed = true;
+          continue;
+        }
+        const res = executeSourceToolCall(sourceCtx, sc.name, sc.callId, parsed.value);
+        resultByCallId.set(sc.callId, { content: res.content, isError: !res.ok });
+        if (res.receipt) sourceToolReceipts.push(res.receipt);
+        repo.runs.appendEventAuto(runId, "activity", {
+          summary: `source tool ${sc.name} → ${res.ok ? "ok" : "error"}`,
+          detail: { tool: sc.name, ok: res.ok },
+        });
+      }
+    } else if (sourceCalls.length > 0) {
+      for (const sc of sourceCalls) {
+        resultByCallId.set(sc.callId, { content: "No sources are authorized for this turn.", isError: true });
+      }
+    }
     // NO historic-revocation veto here either (§review round 3 item 2):
     // each call re-checks the CURRENT positive grant inside the manager's
     // per-call gate, immediately before the SDK effect.
-    for (const ec of externalCalls) {
-      if (signal.aborted) break;
+    // Read-only-partitioned execution (audit Edit 2.3.1): calls whose tool
+    // advertises readOnlyHint run with bounded concurrency (4); stateful
+    // or unhinted calls stay strictly sequential — a provider ordering
+    // guarantee is never assumed for writes.
+    const runOne = async (ec: PendingToolCall): Promise<void> => {
       const tr = await executeExternalToolCall({
         db: deps.db,
         mcp: deps.mcp,
@@ -812,6 +986,25 @@ export async function executeClaimedRun(
       });
       if (tr.malformedArgs) hadMalformed = true;
       resultByCallId.set(ec.callId, { content: tr.content, isError: tr.isError });
+    };
+    const readonlyCalls: PendingToolCall[] = [];
+    const statefulCalls: PendingToolCall[] = [];
+    for (const ec of mcpCalls) {
+      const entry = turnTools.aliasMap.get(ec.name);
+      // The alias map stores resolved MCP entries; the descriptor's
+      // annotations ride the entry when the server advertised them.
+      const annotations = (entry as { annotations?: Record<string, unknown> } | undefined)?.annotations;
+      if (isReadOnlyHint(annotations)) readonlyCalls.push(ec);
+      else statefulCalls.push(ec);
+    }
+    const READONLY_CONCURRENCY = 4;
+    for (let i = 0; i < readonlyCalls.length && !signal.aborted; i += READONLY_CONCURRENCY) {
+      const wave = readonlyCalls.slice(i, i + READONLY_CONCURRENCY);
+      await Promise.all(wave.map((ec) => runOne(ec)));
+    }
+    for (const ec of statefulCalls) {
+      if (signal.aborted) break;
+      await runOne(ec);
     }
 
     // Preserve exact original tool call order when appending tool results.
@@ -819,7 +1012,10 @@ export async function executeClaimedRun(
     // an oversized tool result must shrink with a visible truncation marker
     // so the follow-up round fits instead of silently overflowing the model
     // window. Required material stays; only the bounded result text is cut.
-    const assistantMsgEstimate = estimateTokens(JSON.stringify(convo)) + estimateTokens(JSON.stringify(turnTools.tools));
+    // Per-part estimate: image parts count at the fixed vision estimate, so
+    // a base64 image in `convo` cannot inflate the tool-output budget math
+    // (or starve every tool result) by its byte length.
+    const assistantMsgEstimate = estimateMessagesTokens(convo, turnTools.tools);
     const toolContentBudgetTokens =
       chatWindowTokens != null && chatWindowTokens > 0
         ? Math.max(0, Math.floor(chatWindowTokens) - assistantMsgEstimate - effectiveMaxOutputTokens - 128)
@@ -866,8 +1062,16 @@ export async function executeClaimedRun(
     }
   }
 
-  // Clear the armed deadline; the run is settling.
-  if (deadlineTimer) clearTimeout(deadlineTimer);
+  } finally {
+    // Durable tail: no buffered delta outlives the executor (audit Edit 2.1).
+    deltaCoalescer.close();
+    // Clear the armed deadline on EVERY exit path — early investigation
+    // return, lease loss, throw, and the normal chat tail alike. The
+    // non-null form satisfies the DOM lib typing (Timeout | null); Node
+    // no-ops on 0/undefined, and `deadlineTimer` is null exactly when no
+    // timer was armed (maxWallClockMs = 0).
+    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+  }
 
   // The deadline aborts the same composed signal as user cancellation;
   // distinguish them honestly: user cancellation keeps "cancelled", a wall

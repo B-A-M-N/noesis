@@ -1,5 +1,146 @@
 import type { ValidatedEvidencePacket } from "./evidence-store.js";
 
+/** Loose shapes of the structured stage records (parsed defensively). */
+interface SynthesisShape {
+  answer?: string;
+  strongestSupport?: string;
+  consequentialUncertainties?: string[];
+  conditions?: string[];
+  coverageSummary?: string;
+  reviewStatus?: "completed" | "failed" | "omitted";
+  observedFacts?: string[];
+  hypotheses?: string[];
+  userSelections?: string[];
+  recommendations?: string[];
+}
+interface ComparisonShape {
+  alternatives?: Array<{
+    name?: string;
+    userFacingBehavior?: string;
+    feasibility?: string;
+    existingConstraints?: string;
+    operationalBurden?: string;
+    failureRecovery?: string;
+    migration?: string | null;
+    reversalCondition?: string | null;
+  }>;
+  recommendation?: string;
+  rationale?: string;
+}
+interface CritiqueShape {
+  independentFindings?: string[];
+  strongestObjection?: string;
+  disagreementsResolved?: string[];
+  disagreementsUnresolved?: string[];
+  sameModelReview?: boolean;
+}
+interface EditShape {
+  id?: string;
+  requires?: string[];
+  targetPath?: string;
+  targetKind?: string;
+  symbol?: string | null;
+  anchor?: string | null;
+  currentBehavior?: string;
+  requiredChange?: string;
+  rationale?: string;
+  affectedCallers?: string[];
+  unchangedInvariants?: string[];
+  expectedFailureHandling?: string;
+  tests?: Array<{ id?: string; given?: string; when?: string; expect?: string }>;
+}
+type EditsShape = { edits?: EditShape[] };
+
+function parseOrNull<T>(raw: string | null | undefined): T | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as T;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** ComparisonOutput as a Markdown table plus per-option recovery/reversal rows. */
+function renderComparison(c: ComparisonShape): string {
+  const lines: string[] = [];
+  const alts = c.alternatives ?? [];
+  if (alts.length > 0) {
+    lines.push(
+      "## Comparison",
+      "",
+      "| Option | User-facing behavior | Feasibility | Constraints | Operational burden |",
+      "| --- | --- | --- | --- | --- |",
+    );
+    for (const a of alts) {
+      const cell = (s: string | undefined) => (s ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+      lines.push(`| ${cell(a.name)} | ${cell(a.userFacingBehavior)} | ${cell(a.feasibility)} | ${cell(a.existingConstraints)} | ${cell(a.operationalBurden)} |`);
+    }
+    lines.push("");
+    for (const a of alts) {
+      const details: string[] = [];
+      if (a.failureRecovery) details.push(`Failure recovery: ${a.failureRecovery}`);
+      if (a.migration) details.push(`Migration: ${a.migration}`);
+      if (a.reversalCondition) details.push(`Reversal condition: ${a.reversalCondition}`);
+      if (details.length > 0) lines.push(`**${a.name ?? "Option"}** — ${details.join(" · ")}`);
+    }
+    lines.push("");
+  }
+  if (c.recommendation) {
+    lines.push(`**Recommendation:** ${c.recommendation}`, "");
+  }
+  if (c.rationale) {
+    lines.push(c.rationale, "");
+  }
+  return lines.join("\n");
+}
+
+/** CritiqueOutput as structured sections with deterministic self-review disclosure. */
+function renderCritique(c: CritiqueShape): string {
+  const lines: string[] = ["## Independent review", ""];
+  if (c.independentFindings?.length) {
+    lines.push("### Findings", "", ...c.independentFindings.map((f) => `- ${f}`), "");
+  }
+  if (c.strongestObjection) {
+    lines.push("### Strongest objection", "", c.strongestObjection, "");
+  }
+  if (c.disagreementsResolved?.length) {
+    lines.push("### Resolved disagreements", "", ...c.disagreementsResolved.map((d) => `- ${d}`), "");
+  }
+  if (c.disagreementsUnresolved?.length) {
+    lines.push("### Unresolved disagreements", "", ...c.disagreementsUnresolved.map((d) => `- ${d}`), "");
+  }
+  lines.push(
+    c.sameModelReview
+      ? "_Self-review: the reviewer ran on the same connection/model as the answer; treat independence accordingly._"
+      : "_Independent review (different connection/model)._",
+    "",
+  );
+  return lines.join("\n");
+}
+
+/** EditGenerationOutput as dependency-ordered engineering change cards. */
+function renderEdits(edits: EditShape[]): string {
+  const lines: string[] = ["## Exact edits", ""];
+  edits.forEach((e, i) => {
+    lines.push(`### ${i + 1}. ${e.targetPath ?? "unknown path"}${e.symbol ? ` — \`${e.symbol}\`` : ""}`);
+    if (e.anchor) lines.push(`Anchor: \`${e.anchor}\``);
+    if (e.currentBehavior) lines.push(`Current: ${e.currentBehavior}`);
+    if (e.requiredChange) lines.push(`Change: ${e.requiredChange}`);
+    if (e.rationale) lines.push(`Rationale: ${e.rationale}`);
+    if (e.affectedCallers?.length) lines.push(`Affected callers: ${e.affectedCallers.join(", ")}`);
+    if (e.unchangedInvariants?.length) lines.push(`Unchanged invariants: ${e.unchangedInvariants.join("; ")}`);
+    if (e.expectedFailureHandling) lines.push(`Failure handling: ${e.expectedFailureHandling}`);
+    if (e.requires?.length) lines.push(`Depends on: ${e.requires.join(", ")}`);
+    if (e.tests?.length) {
+      lines.push("Verification:", ...e.tests.map((t) => `- Given ${t.given ?? ""} when ${t.when ?? ""} → expect ${t.expect ?? ""}`));
+    }
+    lines.push("");
+  });
+  return lines.join("\n");
+}
+
 /**
  * §4.3: shared pure coverage-summary formatter used by BOTH the assistant
  * response and the saved document, so a published document carries the same
@@ -45,46 +186,66 @@ export function renderInvestigationAnswer(
   stopReason: string | null,
   partial: boolean,
 ): string {
+  // Audit Edit 1.4: render every structured stage as human-readable
+  // Markdown. The old renderer dumped raw ```json fences for review,
+  // comparison and edits, and discarded 8 of 9 SynthesisOutput fields.
+  // Machine-readable records stay in the DB (steps, settings_json); the
+  // chat message is the deliverable.
+  const synth = parseOrNull<SynthesisShape>(parts.synthesisRaw);
+  const comparison = parseOrNull<ComparisonShape>(parts.comparisonJson);
+  const critique = parseOrNull<CritiqueShape>(parts.critiqueJson);
+  const edits = parseOrNull<EditsShape>(parts.editsRaw);
   const lines: string[] = [];
-  if (workScope === "review" && parts.critiqueJson) {
-    lines.push("## Independent review", "", "```json", parts.critiqueJson, "```");
-  } else if (workScope === "write") {
-    if (parts.synthesisRaw) {
-      try {
-        const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
-        if (synth.answer) lines.push(synth.answer, "");
-      } catch {
-        lines.push(parts.synthesisRaw, "");
-      }
-    }
-    if (parts.editsRaw) {
-      lines.push("## Exact edits", "", "```json", parts.editsRaw, "```", "");
-    }
-  } else if (parts.comparisonJson) {
-    lines.push("## Comparison", "", "```json", parts.comparisonJson, "```");
-    if (parts.synthesisRaw) {
-      try {
-        const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
-        if (synth.answer) lines.push("", synth.answer, "");
-      } catch {
-        /* keep comparison only */
-      }
-    }
-  } else if (parts.synthesisRaw) {
-    // §R06/§G honesty fix: an investigate run whose comparison stage did
-    // not verify must still render the synthesis ANSWER. The old branch
-    // gated the answer on comparison succeeding, so a valid synthesis was
-    // replaced by "No supported answer could be produced" even when the
-    // model produced one. Coverage limitations below still disclose the
-    // unverified stages.
-    try {
-      const synth = JSON.parse(parts.synthesisRaw) as { answer?: string };
-      if (synth.answer) lines.push(synth.answer, "");
-      else lines.push(parts.synthesisRaw, "");
-    } catch {
-      lines.push(parts.synthesisRaw, "");
-    }
+
+  if (synth?.answer) {
+    lines.push(synth.answer, "");
   }
+  if (synth?.observedFacts?.length) {
+    lines.push("## Observed facts", "", ...synth.observedFacts.map((f) => `- ${f}`), "");
+  }
+  if (synth?.hypotheses?.length) {
+    lines.push("## Hypotheses & working assumptions", "", ...synth.hypotheses.map((h) => `- ${h}`), "");
+  }
+  if (synth?.strongestSupport) {
+    lines.push("## Strongest support", "", synth.strongestSupport, "");
+  }
+  if (synth?.consequentialUncertainties?.length || synth?.conditions?.length) {
+    lines.push("## Uncertainties & conditions", "");
+    for (const u of synth.consequentialUncertainties ?? []) lines.push(`- ${u}`);
+    for (const c of synth.conditions ?? []) lines.push(`- Revisit if: ${c}`);
+    lines.push("");
+  }
+  if (synth?.recommendations?.length) {
+    lines.push("## Recommendations", "", ...synth.recommendations.map((r) => `- ${r}`), "");
+  }
+
+  // Comparison renders in investigate scope only: write already surfaces
+  // the design decision through the document sections, and the write test
+  // contract expects the raw comparison recommendation NOT to leak into
+  // the chat message.
+  if (comparison && workScope !== "write") {
+    lines.push(renderComparison(comparison));
+  }
+
+  if (critique) {
+    lines.push(renderCritique(critique));
+  }
+
+  if (workScope === "write" && edits?.edits?.length) {
+    lines.push(renderEdits(edits.edits));
+  }
+
+  // Review status disclosure (audit Edit 1.4.1): an omitted critique or a
+  // same-model review must stay visible next to the answer.
+  if (workScope !== "write" && parts.critiqueJson && !critique) {
+    lines.push("## Review status", "", "The critique stage ran but its output could not be parsed; see the run events for the raw record.", "");
+  }
+  if (synth?.reviewStatus === "omitted") {
+    lines.push("## Review status", "", "No independent critique ran for this investigation (effort/detail below the threshold, or the stage was skipped). The answer was not adversarially reviewed.", "");
+  } else if (critique?.sameModelReview) {
+    lines.push("## Review status", "", "The critique was produced by the SAME model that produced the answer (same connection and model); treat its independence accordingly.", "");
+  }
+
   if (parts.evidencePackets.length > 0) {
     lines.push(
       "",

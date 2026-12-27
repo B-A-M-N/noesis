@@ -44,6 +44,14 @@ export const EffortSelection = z.object({
   incompatible: z.string().nullable(),
   responseTokens: z.number().int().positive(),
   reasoningTokens: z.number().int().nonnegative().nullable(),
+  /** Total output budget the wire should carry when reasoning shares the
+   * provider's output ceiling (Anthropic thinking, OpenAI reasoning
+   * models): visible target + reasoning budget, clamped to the model's
+   * response allowance. Absent on legacy frozen selections (treat as
+   * responseTokens). Adapters that bill reasoning separately from
+   * max_output_tokens never see a difference — they serialize the visible
+   * target only. */
+  wireMaxOutputTokens: z.number().int().positive().optional(),
 });
 export type EffortSelection = z.infer<typeof EffortSelection>;
 

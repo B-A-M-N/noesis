@@ -88,9 +88,21 @@ function buildBody(request: DispatchRequest, baseUrl: string): Record<string, un
     }));
   }
   const wire = request.effortSelection.wire;
-  if (wire) {
-    // Reasoning effort travels as a top-level reasoning field on Responses.
-    body["reasoning"] = { effort: wire.value };
+  if (wire && typeof wire.value === "string") {
+    // Reasoning effort travels as a top-level reasoning field on Responses,
+    // and its value must be the enum string. A numeric_budget preset value
+    // (an integer) is protocol-invalid here and is withheld — the effort
+    // stays at the provider default rather than failing the whole request.
+    const reasoning: Record<string, unknown> = { effort: wire.value };
+    // Reasoning summaries ride only the official endpoint: verified
+    // Responses-compatible gateways reject unknown fields inside reasoning.
+    if (/(^|\.)openai\.com$/.test(host)) {
+      reasoning["summary"] =
+        request.effortSelection.effective === "high" || request.effortSelection.effective === "max"
+          ? "detailed"
+          : "auto";
+    }
+    body["reasoning"] = reasoning;
   }
   if (request.temperature != null) body["temperature"] = request.temperature;
   // Parity with the Chat Completions and Anthropic adapters: topP was the

@@ -33,10 +33,13 @@ function sseServer(observe?: (raw: string) => Promise<void>, withEvidence = fals
   // Structured-stage replies must satisfy each stage's schema so an ample
   // window genuinely completes (a schema-invalid reply is a partial for
   // different reasons than the fit rule under test).
+  // Review pipeline (audit Edit 1.3.3) now ends in a synthesis stage, so
+  // the ample-window fixture serves a valid synthesis after the critique.
   const stageReplies: Array<Record<string, unknown>> = [
     { question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null },
     { evidence: withEvidence ? [{ sourceLocator: "note.txt", excerpt: "BETWEENMARK027", claim: "The note contains BETWEENMARK027", claimType: "observation", supportsOrConflicts: "supports" }] : [], inaccessibleSources: [], coverageLimits: [] },
     { independentFindings: ["s"], strongestObjection: "none", disagreementsResolved: [], disagreementsUnresolved: [], sameModelReview: true },
+    { answer: "done", strongestSupport: "s", consequentialUncertainties: [], conditions: [], coverageSummary: "c", reviewStatus: "completed", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] },
   ];
   let n = 0;
   return createServer((req, res) => {
@@ -162,7 +165,9 @@ describe("acceptance round 2 contracts", () => {
       release();
       const readState = () => (handles.db.prepare("SELECT state FROM runs WHERE id=?").get(runId) as { state: string }).state;
       await expect.poll(readState, { timeout: 8000 }).toMatch(/^(completed|partial|failed|cancelled)$/);
-      expect(requests).toHaveLength(remove ? 1 : 3);
+      // remove=false: frame + evidence + critique + synthesis (audit Edit
+      // 1.3.3). remove=true: deletion stops after stage one → 1 round.
+      expect(requests).toHaveLength(remove ? 1 : 4);
       if (remove) expect(["partial", "failed"]).toContain(readState());
       else expect(readState()).toBe("completed");
     } finally {
@@ -339,7 +344,9 @@ describe("acceptance round 2 contracts", () => {
       handles.db.prepare("UPDATE models SET context_tokens = 560 WHERE id = ?").run(modelRef.id);
       const chat2Res = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "window tiny" }) });
       const chat2 = (await json(chat2Res)).chat as { id: string };
-      expect(seen).toHaveLength(3);
+      // Review pipeline (audit Edit 1.3.3): frame, evidence, critique,
+      // synthesis = 4 provider rounds.
+      expect(seen).toHaveLength(4);
       const before = seen.length;
       const tinyRes = await api(`/api/v1/chats/${chat2.id}/turns`, {
         method: "POST",
