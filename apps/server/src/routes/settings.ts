@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { Detail, EffortRequest, GrantRequest, PromptPresetRequest, SubagentPreferences } from "@noesis/contracts";
+import { BehavioralProfileId, Detail, EffortRequest, GrantRequest, PromptPresetRequest, SubagentPreferences } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
@@ -9,6 +9,7 @@ import { badRequest, forbidden, notFound, unprocessable, validate } from "./http
 import { resolveBackupDestination } from "../db/backup-service.js";
 import { join } from "node:path";
 import { lookupEffortPreference, writeUserDefaultEffort } from "../conversations/resolve-model-settings.js";
+import { readOwnerDefaultProfile } from "../behavioral/resolve.js";
 
 const SpendCap = z.object({
   /** Integer subunits of spendCapCurrency. */
@@ -21,6 +22,9 @@ const SettingsUpdate = z.object({
   personalInstructions: z.string().max(50_000).optional(),
   defaultEffort: EffortRequest.nullable().optional(),
   defaultDetail: Detail.optional(),
+  /** §behavioral: owner-level default profile. Explicit selection for a
+   * single turn rides the turn request, not this store. */
+  behavioralProfile: BehavioralProfileId.optional(),
   sendOnEnter: z.boolean().optional(),
   usageCapTokensPerDay: z.number().int().nonnegative().nullable().optional(),
   subagents: SubagentPreferences.optional(),
@@ -71,13 +75,20 @@ export function registerSettingsRoutes(
           modelRouting: row["routing_json"] ? JSON.parse(String(row["routing_json"])) : null,
           // Owner subagent default drives the composer toggle; not a secret.
           subagents: row["subagents_json"] ? JSON.parse(String(row["subagents_json"])) : null,
+          // §behavioral: owner default profile — normalized through the ONE
+          // shared reader below so the API reports the same effective default
+          // that turn resolution uses (review P2). Raw column here as base.
+          behavioralProfile: row["behavioral_profile"],
         }
-      : { subagents: null };
+      : { subagents: null, behavioralProfile: undefined };
     // One normalized owner default from the ONE shared reader: canonical
     // user-scope preference, falling back to the legacy column only when no
     // canonical row exists at all. Distinguishes missing/cleared/set and
     // keeps Settings in exact agreement with what turn resolution uses.
     settings["defaultEffort"] = lookupEffortPreference(ctx.db, { userId, chatId: null, connectionId: null, modelId: null });
+    // §behavioral (review P2): one normalized effective default from the
+    // shared reader — the API never diverges from turn resolution.
+    settings["behavioralProfile"] = readOwnerDefaultProfile(ctx.db, userId);
     return { settings };
   });
 
@@ -94,6 +105,9 @@ export function registerSettingsRoutes(
     // AFTER cap validation (round-3 P1): a 422 must leave the previous
     // effort in place, so the write is deferred to the end of the handler.
     if (body.defaultDetail != null) { fields.push("default_detail = ?"); values.push(body.defaultDetail); }
+    // §behavioral: owner default profile. A user with no settings row yet is
+    // handled in the transaction below.
+    if (body.behavioralProfile != null) { fields.push("behavioral_profile = ?"); values.push(body.behavioralProfile); }
     if (body.sendOnEnter != null) { fields.push("send_on_enter = ?"); values.push(body.sendOnEnter ? 1 : 0); }
     if (body.usageCapTokensPerDay !== undefined) { fields.push("usage_cap_tokens_per_day = ?"); values.push(body.usageCapTokensPerDay); }
     // Cap updates MERGE into the FINAL state first, then validate that state
@@ -197,6 +211,12 @@ export function registerSettingsRoutes(
     // AND the effort preference + mirror, so a failure anywhere rolls back
     // both (round-3 P1: rejection leaves all tables unchanged).
     const applyAll = ctx.db.transaction(() => {
+      // A user with no settings row yet (pre-behavioral install upgraded
+      // in place): create it so the UPDATE has something to hit.
+      const exists = ctx.db.prepare("SELECT 1 FROM settings WHERE user_id = ?").get(userId);
+      if (!exists) {
+        ctx.db.prepare("INSERT INTO settings (user_id, updated_at) VALUES (?, ?)").run(userId, now);
+      }
       ctx.db.prepare(`UPDATE settings SET ${fields.join(", ")} WHERE user_id = ?`).run(...values);
       if (body.defaultEffort !== undefined) {
         writeUserDefaultEffort(ctx.db, userId, body.defaultEffort, now);

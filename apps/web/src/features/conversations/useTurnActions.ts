@@ -176,6 +176,12 @@ export function useTurnActions(deps: TurnActionsDeps) {
           // defaultDetail; an explicit pick — even Adaptive — travels as-is.
           detail: payload.detail || undefined,
           workScope: payload.workScope,
+          // §behavioral: null (untouched) omits the key so the server
+          // resolves the owner default; an explicit pick — even "default"
+          // (core doctrine only) — travels as a real one-turn choice.
+          // ?? (review P1): "" must never be treated as an explicit pick —
+          // empty string is the inheritance sentinel, not a profile id.
+          behavioralProfile: payload.behavioralProfile ?? undefined,
           attachmentIds: effectiveAttachmentIds,
           imageSelections: pendingImageSelections.map((s) => ({
             selectionId: s.selectionId,

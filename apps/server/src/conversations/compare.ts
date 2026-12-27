@@ -6,6 +6,7 @@ import { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
 import { resolveFrozenSources } from "./submit-turn.js";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { resolveBehavioralPolicy } from "../behavioral/resolve.js";
 import { buildAcceptedInput } from "../runs/accepted-input.js";
 import { applicableInstructionParts, selectApplicablePins, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
 import { resolveTurnTools } from "../runs/tools.js";
@@ -270,6 +271,9 @@ export function submitCompareTurn(
           effortSelection: side.effortSelection,
           detail: side.resolution.effectiveDetail,
           workScope: "chat",
+          // §behavioral: both comparison sides run under the SAME resolved
+          // policy — a comparison must not differ by methodology.
+          behavioralPolicy: resolveBehavioralPolicy(ctx.db, userId, body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null).accepted,
           // Accepted tool ceiling (§review round 3 item 2): comparison
           // sides inherit the same selection rule as ordinary turns. An
           // explicit liveTools=false is an empty ceiling; otherwise the

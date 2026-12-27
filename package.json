@@ -22,6 +22,7 @@
     "verify:offline": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm test:integration && pnpm test:performance && pnpm test:restore && pnpm eval:reasoning && pnpm test:e2e",
     "test:live": "node --import tsx scripts/live.ts",
     "eval:reasoning": "node --import tsx scripts/eval-reasoning.ts",
+    "eval:behavior": "node --import tsx scripts/eval-behavior.ts",
     "db:migrate": "node --import tsx apps/server/src/cli/migrate.ts",
     "backup": "node --import tsx apps/server/src/cli/backup.ts",
     "restore": "node --import tsx apps/server/src/cli/restore.ts",

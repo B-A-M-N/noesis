@@ -3,6 +3,7 @@ import { ContextPreviewRequest, CompactionApplyRequest } from "@noesis/contracts
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { assembleTurnContext } from "../context/assemble-turn.js";
+import { resolveBehavioralPolicy } from "../behavioral/resolve.js";
 import { computeCost, parsePricing } from "../runs/pricing.js";
 import { resolveTurnImageSelections } from "../conversations/submit-turn.js";
 import { conflict, notFound, unprocessable, validate } from "./http.js";
@@ -105,6 +106,12 @@ export function registerContextRoutes(
     }
 
     try {
+      // §behavioral: ONE resolution shared by the assembled preview text and
+      // the preview's accepted-policy metadata (review P2).
+      const behavioral = resolveBehavioralPolicy(
+        ctx.db, userId,
+        body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null,
+      );
       const assembled = assembleTurnContext(
         { db: ctx.db, sources: ctx.sources, blobs: ctx.blobs },
         {
@@ -119,6 +126,10 @@ export function registerContextRoutes(
           modelId,
           maxOutputTokens: body.maxOutputTokens ?? null,
           userId,
+          // §behavioral: resolved ONCE below and shared with the preview
+          // metadata (review P2: one resolution, not two) — the preview
+          // describes ONE resolved policy.
+          behavioralPolicyText: behavioral.text,
         },
       );
       return {
@@ -138,6 +149,10 @@ export function registerContextRoutes(
           effectiveAttachmentIds: selRes.effectiveAttachmentIds,
           headMessageId: branch.head_message_id ?? null,
           report: assembled.report,
+          // §behavioral: which profile governs and what it composes, so the
+          // user can verify the effective policy without guessing. Same
+          // resolution object as the preview text above (review P2).
+          behavioralPolicy: behavioral.accepted,
           messageCount: assembled.messages.length,
           messages: assembled.messages.map((m) => ({
             role: m.role,

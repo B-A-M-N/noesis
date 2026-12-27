@@ -164,7 +164,10 @@ describe("functional audit b6f5f1e: acceptance, delivery, holds, effort, handoff
 
   it("deleting a conversation preserves its unpriced hold against the daily cap", async () => {
     try {
-    expect((await api("/settings", { usageCapTokensPerDay: 450 }, "PUT")).status).toBe(200);
+    // §behavioral: accepted turns carry the core-doctrine policy block in
+    // system context (~350 estimated input tokens) — the cap absorbs that
+    // real on-the-wire input. 450 was calibrated for a doctrine-free prompt.
+    expect((await api("/settings", { usageCapTokensPerDay: 1100 }, "PUT")).status).toBe(200);
     const conn = await link("hold-alpha");
     const original = await newChat("hold-original");
     const first = await send(original, conn, { maxOutputTokens: 256 });

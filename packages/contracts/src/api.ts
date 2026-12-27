@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Detail, EffortRequest, ID, ISO, WorkScope, WriteFormat } from "./enums.js";
+import { BehavioralProfileId } from "./behavioral.js";
 import { IdempotencyKey } from "./enums.js";
 
 export const CreateChatRequest = z.object({
@@ -149,6 +150,11 @@ export const TurnRequest = z.object({
       crossProviderConsent: z.boolean().optional(),
     })
     .optional(),
+  // §behavioral: per-turn behavioral profile override. Omitted = inherit the
+  // owner default; "default" = explicitly core-doctrine-only for this turn.
+  // Selection adjusts operating priorities only — never scope, detail,
+  // reasoning, tools, or authorization. Frozen at acceptance.
+  behavioralProfile: BehavioralProfileId.optional(),
   // §6 per-turn MCP selection from the composer (@mentions / toolbar).
   // Omitted = { mode: "default" }. Selection only ever narrows the offered
   // tool set; grants + approved tools still gate every invocation.
@@ -401,6 +407,8 @@ export const CompareRequest = z.object({
   modelBId: z.string(),
   effort: EffortRequest.optional(),
   detail: Detail.optional(),
+  // §behavioral: one profile for BOTH comparison sides (same methodology).
+  behavioralProfile: BehavioralProfileId.optional(),
   sourceScopeIds: z.array(ID).default([]),
   liveTools: z.boolean().default(false),
   idempotencyKey: IdempotencyKey,
@@ -462,6 +470,10 @@ export const ContextPreviewRequest = z.object({
   detail: Detail.optional(),
   workScope: WorkScope.default("chat"),
   maxOutputTokens: z.number().int().min(256).max(128_000).nullable().optional(),
+  // §behavioral: the SAME per-turn override the turn request accepts, so
+  // preview and dispatch resolve the policy through the ONE mechanism and
+  // can never disagree.
+  behavioralProfile: BehavioralProfileId.optional(),
 });
 export type ContextPreviewRequest = z.infer<typeof ContextPreviewRequest>;
 

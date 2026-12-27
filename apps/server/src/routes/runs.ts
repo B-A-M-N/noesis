@@ -21,7 +21,7 @@ function toRunView(runIn: unknown): Record<string, unknown> {
       return fallback;
     }
   };
-  return {
+  const view: Record<string, unknown> = {
     id: run.id,
     chatId: run.chat_id,
     branchId: run.branch_id,
@@ -43,6 +43,15 @@ function toRunView(runIn: unknown): Record<string, unknown> {
     objective: run.objective ?? null,
     resultExcerpt: run.result_excerpt ?? null,
   };
+  // §behavioral: the accepted policy snapshot — which profile governed the
+  // run, whether the user selected it, and the composed module list. Read
+  // from the frozen input; absent (null) on legacy runs.
+  const frozen = parseJson(run.frozen_input_json, null) as Record<string, unknown> | null;
+  const policy = frozen && typeof frozen === "object" && "behavioralPolicy" in frozen
+    ? frozen["behavioralPolicy"]
+    : null;
+  view["behavioralPolicy"] = policy ?? null;
+  return view;
 }
 
 app.get("/api/v1/runs/:id", async (request, reply) => {

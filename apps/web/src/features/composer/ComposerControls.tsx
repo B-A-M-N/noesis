@@ -32,6 +32,21 @@ const SCOPE_OPTIONS = [
   { value: "write", label: "Write" },
 ];
 
+/** §behavioral: value "" = INHERIT the owner default (§6 semantics, same as
+ * detail); value "default" = explicitly pick the core-doctrine-only profile
+ * for this turn (review P1: the two are distinct — an explicit "default" is
+ * recorded as a real selection, not an inheritance). The profile adjusts HOW
+ * the model works; any provider executes any profile. Names describe
+ * engineering emphasis, not model brands. */
+const PROFILE_OPTIONS = [
+  { value: "", label: "Inherit owner default" },
+  { value: "default", label: "Core doctrine only" },
+  { value: "engineering_standard", label: "Engineering Standard" },
+  { value: "evidence_first", label: "Evidence First" },
+  { value: "adversarial_review", label: "Adversarial Review" },
+  { value: "implementation_delivery", label: "Implementation Delivery" },
+];
+
 export interface ComposerControlsProps {
   effort: string;
   onEffortChange: (v: string) => void;
@@ -44,6 +59,11 @@ export interface ComposerControlsProps {
   onDetailChange: (v: string) => void;
   workScope: string;
   onWorkScopeChange: (v: string) => void;
+  /** §behavioral: null/"" = inherit the owner default. */
+  behavioralProfile: string | null;
+  onBehavioralProfileChange: (v: string) => void;
+  /** Owner default profile for the inheritance hint. */
+  ownerDefaultProfile?: string | null;
   subagentsAvailable: boolean;
   subagents: boolean;
   onToggleSubagents: () => void;
@@ -67,6 +87,9 @@ export function ComposerControls({
   onDetailChange,
   workScope,
   onWorkScopeChange,
+  behavioralProfile,
+  onBehavioralProfileChange,
+  ownerDefaultProfile,
   subagentsAvailable,
   subagents,
   onToggleSubagents,
@@ -78,6 +101,7 @@ export function ComposerControls({
   const [showReasoning, setShowReasoning] = useState(false);
   const [showScope, setShowScope] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
   const [presets, setPresets] = useState<Array<{ id: string; name: string; content: string }>>([]);
 
   useEffect(() => {
@@ -85,6 +109,7 @@ export function ComposerControls({
       setShowReasoning(false);
       setShowScope(false);
       setShowPresets(false);
+      setShowProfile(false);
     }
   }, [closePopoversSeq]);
 
@@ -94,6 +119,7 @@ export function ComposerControls({
       if (!target.closest(".reasoning-popover") && !target.closest(".reasoning-trigger")) setShowReasoning(false);
       if (!target.closest(".scope-popover") && !target.closest(".scope-trigger")) setShowScope(false);
       if (!target.closest(".presets-popover") && !target.closest(".presets-trigger")) setShowPresets(false);
+      if (!target.closest(".profile-popover") && !target.closest(".profile-trigger")) setShowProfile(false);
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
@@ -200,6 +226,30 @@ export function ComposerControls({
         </div>
       )}
 
+      {showProfile && (
+        <div className="popover profile-popover" role="dialog" aria-label="Behavioral profile">
+          <div className="popover-row">
+            <span className="popover-label">Profile</span>
+            <select value={behavioralProfile ?? ""} onChange={(e) => onBehavioralProfileChange(e.target.value)} aria-label="Behavioral profile">
+              {PROFILE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          {(behavioralProfile ?? "") === "" && (
+            <p style={{ fontSize: 12, margin: "8px 0 0" }}>
+              {/* Review P1: the inherited default is whatever the owner saved —
+              which may itself be the doctrine-only "default" profile, but is
+              not assumed to be. The label shows the actual profile. */}
+              Inherits the owner default{ownerDefaultProfile ? ` (${PROFILE_OPTIONS.find((o) => o.value === ownerDefaultProfile)?.label ?? ownerDefaultProfile})` : " (no owner default saved — the server resolves its effective default)"} until you pick one here.
+            </p>
+          )}
+          <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "8px 0 0" }}>
+            Adjusts how the model works — any model can run any profile. Work scope stays independent.
+          </p>
+        </div>
+      )}
+
       <div className="composer-controls">
         <button
           className="selector reasoning-trigger"
@@ -234,6 +284,24 @@ export function ComposerControls({
           aria-expanded={showScope}
         >
           {SCOPE_OPTIONS.find((o) => o.value === workScope)?.label ?? workScope}
+        </button>
+
+        <button
+          className="selector profile-trigger"
+          onClick={() => {
+            setShowProfile((v) => !v);
+            setShowReasoning(false);
+            setShowScope(false);
+            setShowPresets(false);
+          }}
+          aria-label={`Behavioral profile: ${behavioralProfile || "default"}`}
+          aria-expanded={showProfile}
+          title="How the model should work: methodology profile, independent of provider"
+        >
+          <span className="composer-label-full">Profile · </span>
+          {(behavioralProfile ?? "") === ""
+            ? "Default"
+            : PROFILE_OPTIONS.find((o) => o.value === behavioralProfile)?.label ?? behavioralProfile}
         </button>
 
         {subagentsAvailable && (

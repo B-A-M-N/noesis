@@ -4,6 +4,7 @@ import {
   decodeAcceptedInput,
   ACCEPTED_INPUT_VERSION,
 } from "../../apps/server/src/runs/accepted-input.js";
+import { compileBehavioralPolicy } from "@noesis/runtime";
 
 /**
  * AcceptedInputV2 contract (§A): one versioned, runtime-validated accepted
@@ -50,6 +51,42 @@ describe("AcceptedInputV2 contract", () => {
         expect(decoded.job.frozenInstructions).toEqual([]);
       }
     }
+  });
+
+  it("§behavioral: an accepted policy snapshot round-trips through the ONE decode path", () => {
+    // Build the snapshot from the compiler — the only shape the contract
+    // accepts (frozen text + per-module versions + digest).
+    const snapshot = compileBehavioralPolicy({ profileId: "evidence_first", explicitlySelected: true }).accepted;
+    const stored = buildAcceptedInput({
+      operation: "turn",
+      payload: { ...turnPayload, behavioralPolicy: snapshot },
+    });
+    const decoded = decodeAcceptedInput(JSON.stringify(stored));
+    expect(decoded.executable).toBe(true);
+    if (decoded.executable && decoded.job.operation === "turn") {
+      expect(decoded.job.behavioralPolicy).toEqual(snapshot);
+      // Content immutability survives the storage round-trip.
+      expect(decoded.job.behavioralPolicy!.policyText).toBe(snapshot.policyText);
+    }
+  });
+
+  it("§behavioral: a legacy row without a snapshot decodes with behavioralPolicy null", () => {
+    const stored = buildAcceptedInput({ operation: "turn", payload: { ...turnPayload } });
+    const decoded = decodeAcceptedInput(JSON.stringify(stored));
+    expect(decoded.executable).toBe(true);
+    if (decoded.executable && decoded.job.operation === "turn") {
+      expect(decoded.job.behavioralPolicy).toBeNull();
+    }
+  });
+
+  it("§behavioral: a corrupt snapshot decodes non-executable, never partially", () => {
+    const stored = buildAcceptedInput({
+      operation: "turn",
+      payload: { ...turnPayload, behavioralPolicy: { profileId: "evidence_first", moduleIds: "not-an-array" } },
+    });
+    const decoded = decodeAcceptedInput(JSON.stringify(stored));
+    // Fail closed: a snapshot that cannot be proven valid never executes.
+    expect(decoded.executable).toBe(false);
   });
 
   it("the factory refuses to build an unbound executable job (no destination revision)", () => {

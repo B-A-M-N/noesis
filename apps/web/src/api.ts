@@ -194,6 +194,8 @@ export interface TurnPostBody {
   effort?: string;
   detail?: string;
   workScope: string;
+  /** §behavioral: omitted = inherit owner default; explicit = one-turn choice. */
+  behavioralProfile?: string;
   attachmentIds: string[];
   imageSelections: Array<{ selectionId: string; revisionId: string; delivery: string }>;
   sourceScopeIds: string[];

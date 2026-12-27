@@ -264,9 +264,20 @@ describe("Aviarchy service integration", () => {
     const runRow = handles.db.prepare("SELECT binding_id, work_scope, frozen_input_json FROM runs WHERE id = ?").get(firstBody.runId) as { binding_id: string; work_scope: string; frozen_input_json: string };
     expect(runRow.binding_id).toBe(binding.id);
     expect(runRow.work_scope).toBe("investigate");
-    const frozen = JSON.parse(runRow.frozen_input_json) as { connectionConfigRevision?: number; aviarchy?: { bindingId?: string } };
+    const frozen = JSON.parse(runRow.frozen_input_json) as { connectionConfigRevision?: number; aviarchy?: { bindingId?: string }; behavioralPolicy?: { profileId: string; explicitlySelected: boolean; policyText: string; contentDigest: string; stagePolicies?: Array<{ stage: string }> } | null };
     expect(frozen.connectionConfigRevision).toBe(1);
     expect(frozen.aviarchy?.bindingId).toBe(binding.id);
+
+    // §behavioral (review test table, Aviarchy): the integration-created run
+    // carries the owner default's frozen policy snapshot. Machine principals
+    // do not choose methodology — the snapshot is resolved at acceptance
+    // (this submission is an investigate scope, so stage policies are frozen).
+    expect(frozen.behavioralPolicy).toBeDefined();
+    expect(frozen.behavioralPolicy!.explicitlySelected).toBe(false);
+    expect(typeof frozen.behavioralPolicy!.policyText).toBe("string");
+    expect(frozen.behavioralPolicy!.policyText.length).toBeGreaterThan(0);
+    expect(frozen.behavioralPolicy!.contentDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(frozen.behavioralPolicy!.stagePolicies?.length).toBeGreaterThan(0);
 
     // Idempotency: the exact retry replays; a different payload with the
     // same key conflicts — never a second run.

@@ -62,6 +62,8 @@ export interface ComposerProps {
   ownerDefaultEffort?: string | null;
   /** Saved default detail; "adaptive" stays an explicit choice (§6). */
   ownerDefaultDetail?: string | null;
+  /** §behavioral: owner default profile for the inheritance hint. */
+  ownerDefaultProfile?: string | null;
   /** Saved Enter-submits preference; Enter submits only when true (§6). */
   ownerSendOnEnter?: boolean;
   onStop: () => void;
@@ -110,6 +112,7 @@ export function Composer({
   subagentsDefaultEnabled = false,
   ownerDefaultEffort = null,
   ownerDefaultDetail = null,
+  ownerDefaultProfile = null,
   ownerSendOnEnter = false,
   draftSeed = null,
 }: ComposerProps) {
@@ -122,6 +125,9 @@ export function Composer({
   // explicit pick (even back to Adaptive) stops inheriting.
   const [detail, setDetail] = useState<string | null>(ownerDefaultDetail ?? null);
   const [workScope, setWorkScope] = useState("chat");
+  // §behavioral: "" inherits the owner default; an explicit pick (even back
+  // to Default) is a real one-turn choice, omitted otherwise.
+  const [behavioralProfile, setBehavioralProfile] = useState<string | null>(null);
   const [subagentsOverride, setSubagentsOverride] = useState<boolean | null>(null);
   const subagents = subagentsOverride ?? subagentsDefaultEnabled;
   const [closePopoversSeq, setClosePopoversSeq] = useState(0);
@@ -342,6 +348,7 @@ export function Composer({
       effort,
       detail,
       workScope,
+      behavioralProfile,
       attachmentIds,
       pickedSourceIds: pickedSourceIds ?? [],
       imageSelections: imageSelections.map((s) => ({
@@ -372,6 +379,7 @@ export function Composer({
       effort,
       detail,
       workScope,
+      behavioralProfile,
       attachmentIds,
       useSubagents,
       idempotencyKey,
@@ -396,6 +404,12 @@ export function Composer({
           // (this branch runs only on "accepted"), and only THIS draft's
           // choice is cleared — another chat's composer state is untouched.
           setEffort("default");
+          // §behavioral (review P1): the profile override is consumed the
+          // same way — only on ACCEPTED sends. Rejection/validation failure/
+          // retry keep the selection available. null = inherit (one-turn
+          // override semantics; the draft snapshot intentionally does not
+          // persist it).
+          setBehavioralProfile(null);
         }
       })
       .finally(() => setSubmitPending(false));
@@ -404,6 +418,7 @@ export function Composer({
     effort,
     detail,
     workScope,
+    behavioralProfile,
     isStreaming,
     disabled,
     submitPending,
@@ -643,6 +658,9 @@ export function Composer({
         onDetailChange={setDetail}
         workScope={workScope}
         onWorkScopeChange={setWorkScope}
+        behavioralProfile={behavioralProfile}
+        onBehavioralProfileChange={setBehavioralProfile}
+        ownerDefaultProfile={ownerDefaultProfile}
         subagentsAvailable={subagentsAvailable}
         subagents={subagents}
         onToggleSubagents={() => setSubagentsOverride(!subagents)}

@@ -137,6 +137,17 @@ describe("scheduled occurrence produces a complete transcript turn", () => {
         .prepare("SELECT head_message_id FROM branches WHERE id = ?")
         .get(String(runRow!["branch_id"])) as { head_message_id: string | null };
       expect(branch.head_message_id).toBe(String(runRow!["assistant_message_id"]));
+      // §behavioral (review test table, Automations): the occurrence run
+      // carries its own frozen policy snapshot, resolved at THIS occurrence's
+      // acceptance boundary. This schedule omitted behavioralProfile, so the
+      // snapshot reflects the owner default (inherited, not explicit).
+      const occFrozen = JSON.parse(String(runRow!["frozen_input_json"])) as {
+        behavioralPolicy?: { profileId: string; explicitlySelected: boolean; policyText: string; contentDigest: string } | null;
+      };
+      expect(occFrozen.behavioralPolicy).toBeDefined();
+      expect(occFrozen.behavioralPolicy!.explicitlySelected).toBe(false);
+      expect(occFrozen.behavioralPolicy!.policyText.length).toBeGreaterThan(0);
+      expect(occFrozen.behavioralPolicy!.contentDigest).toMatch(/^[0-9a-f]{64}$/);
       // Full transcript view returns both messages.
       const chatId = String(runRow!["chat_id"]);
       const view = await json(await api(`/chats/${chatId}`));

@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
-import type { DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import type { AcceptedBehavioralPolicy, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import { reconstructBehavioralText } from "@noesis/runtime";
 import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
@@ -96,6 +97,12 @@ export async function executeSubagentCall(params: {
   /** §6/§R02: the parent job's accepted grant identities. Children inherit
    * them; a fresh grant can never widen inherited authority. */
   parentAcceptedBindings?: Array<{ grantId: string; serverId: string; toolName: string; alias: string }>;
+  /** §behavioral (review P1-C): the parent's accepted policy snapshot. The
+   * child executes the same frozen methodology text in its system message.
+   * Instructions only — this NEVER widens the child's tools, permissions,
+   * provider access, or resource authority, and never carries parent
+   * conversation content (isolation boundary preserved). */
+  parentBehavioralPolicy?: AcceptedBehavioralPolicy;
 }): Promise<SubagentCallResult> {
   const repo = new Repository(params.db);
 
@@ -235,6 +242,10 @@ export async function executeSubagentCall(params: {
             ? params.childBinding.consentAtAcceptance
             : undefined,
         },
+        // §behavioral (review P1-C): auditable reference — the child record
+        // carries the parent's FULL frozen snapshot, so the exact policy that
+        // governed the child is reconstructible from the child run alone.
+        behavioralPolicy: params.parentBehavioralPolicy ?? null,
       }),
       JSON.stringify({ modelCalls: 0, toolReads: 0, activeWallClockMs: 0, inputTokens: 0, outputTokens: 0 }),
       parentRow?.lease_owner ?? null,
@@ -296,16 +307,21 @@ export async function executeSubagentCall(params: {
 
   try {
     // Child receives ONLY the task text + brief isolation instruction — NEVER parent transcript or credentials.
-    const childMessages: PortableMessage[] = [
+    // §behavioral: the parent's frozen policy text rides the system message
+    // so the child works with the same methodology (review P1-C). It is
+    // instruction-level only: no tools, permissions, or authority change.
+    const childSystemParts: PortableMessage["parts"] = [
       {
-        role: "system",
-        parts: [
-          {
-            kind: "text",
-            text: "You are a bounded subagent executing one isolated subtask. Return concise, factual findings, evidence references if available, uncertainties and limitations.",
-          },
-        ],
+        kind: "text",
+        text: "You are a bounded subagent executing one isolated subtask. Return concise, factual findings, evidence references if available, uncertainties and limitations.",
       },
+    ];
+    const parentPolicyText = params.parentBehavioralPolicy
+      ? reconstructBehavioralText(params.parentBehavioralPolicy)
+      : null;
+    if (parentPolicyText) childSystemParts.push({ kind: "text", text: parentPolicyText });
+    const childMessages: PortableMessage[] = [
+      { role: "system", parts: childSystemParts },
       { role: "user", parts: [{ kind: "text", text: task }] },
     ];
 

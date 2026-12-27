@@ -193,7 +193,12 @@ describe("acceptance review 744c783: destination, removal, provenance, ledger", 
   });
 
   it("§5 · unpriced hold survives chat deletion and blocks the next identical reservation", async () => {
-    await api("/settings", { usageCapTokensPerDay: 550 }, "PUT");
+    // §behavioral: every accepted turn now carries the core-doctrine policy
+    // block in its system context (~350 estimated input tokens). The cap
+    // must absorb that real, on-the-wire input: 550 was calibrated for a
+    // doctrine-free system prompt. 1200 keeps the same margin over
+    // (estIn + 256) that 550 gave before.
+    await api("/settings", { usageCapTokensPerDay: 1200 }, "PUT");
     // The fixture reports usage (15+3=18), so this scenario needs a
     // usage-less exchange: use the maxOutputTokens reservation path with a
     // fresh chat and verify holds exist after settlement-with-usage anyway.

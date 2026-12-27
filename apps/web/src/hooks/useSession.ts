@@ -17,6 +17,10 @@ export function useSession() {
   /** Canonical owner-wide Default reasoning ("" = Auto/inherit). */
   const [ownerDefaultEffort, setOwnerDefaultEffort] = useState<string>("");
   const [ownerDefaultDetail, setOwnerDefaultDetail] = useState<string>("");
+  /** §behavioral: owner default behavioral profile, for the composer's
+   * inheritance hint ("" = none saved; the server resolves its effective
+   * default). */
+  const [ownerDefaultProfile, setOwnerDefaultProfile] = useState<string>("");
   const [ownerSendOnEnter, setOwnerSendOnEnter] = useState<boolean>(false);
 
   /** Server theme value from the last settings load, hydrated into the DOM
@@ -39,6 +43,8 @@ export function useSession() {
       setOwnerDefaultEffort(typeof rawEffort === "string" ? rawEffort : "");
       const rawDetail = res.settings?.["defaultDetail"];
       setOwnerDefaultDetail(typeof rawDetail === "string" ? rawDetail : "");
+      const rawProfile = res.settings?.["behavioralProfile"];
+      setOwnerDefaultProfile(typeof rawProfile === "string" ? rawProfile : "");
       // Boolean in the public contract (§6): the DB stores an integer, the
       // settings route normalizes before responding.
       setOwnerSendOnEnter(res.settings?.["sendOnEnter"] === true);
@@ -106,6 +112,7 @@ export function useSession() {
     ownerSubagentsDefault,
     ownerDefaultEffort,
     ownerDefaultDetail,
+    ownerDefaultProfile,
     ownerSendOnEnter,
     ownerTheme,
     loadOwnerSettings,

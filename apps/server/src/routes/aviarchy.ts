@@ -11,6 +11,8 @@ import {
   type AviarchyServiceScope,
 } from "../auth/service-principals.js";
 import type { ConnectionKind } from "@noesis/contracts";
+import { INVESTIGATION_STAGES } from "@noesis/runtime";
+import { resolveBehavioralPolicy } from "../behavioral/resolve.js";
 import { buildAcceptedInput, decodeAcceptedInput } from "../runs/accepted-input.js";
 import { resolveFrozenSources } from "../conversations/submit-turn.js";
 import { assembleTurnContext } from "../context/assemble-turn.js";
@@ -812,6 +814,15 @@ export function registerAviarchyRoutes(
         // U-2: the resolved selection freezes — the worker re-resolves
         // nothing, so what Aviarchy accepted is exactly what runs.
         effortSelection: effortRes.selection,
+        // §behavioral: integration-created runs carry the owner default
+        // (review P1-A). Machine principals do not choose methodology; the
+        // resolved snapshot freezes here inside the acceptance transaction.
+        behavioralPolicy: resolveBehavioralPolicy(
+          db,
+          userId,
+          null,
+          INVESTIGATION_STAGES,
+        ).accepted,
         ...(body.writeFormat && body.workScope === "write" ? { writeFormat: body.writeFormat } : {}),
         ...(body.subagents ? { subagents: body.subagents } : {}),
         aviarchy: { bindingId: binding.id, principalId: principal.id },

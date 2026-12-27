@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { ServerContext } from "../context.js";
 import { badRequest, conflict, notFound, validate } from "./http.js";
 import { newId } from "@noesis/sources/util";
+import { BehavioralProfileId } from "@noesis/contracts";
 import {
   createSchedule,
   getSchedule,
@@ -38,6 +39,11 @@ const ScheduleCreate = z.object({
     modelRefId: z.string().min(1),
     detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).optional(),
     workScope: z.enum(["chat", "investigate", "review", "write"]).optional(),
+    /** §behavioral: the schedule's configured profile. Omitted = inherit the
+     * owner's CURRENT default at each occurrence's acceptance (review P1-B).
+     * The owner setting is never frozen into the schedule — inheritance is
+     * resolved per occurrence. */
+    behavioralProfile: BehavioralProfileId.optional(),
   }),
   maxModelCalls: z.number().int().positive().nullable().optional(),
   maxCostAmount: z.number().int().nonnegative().nullable().optional(),
@@ -59,6 +65,8 @@ const ScheduleUpdate = z.object({
       modelRefId: z.string().min(1).optional(),
       detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]).optional(),
       workScope: z.enum(["chat", "investigate", "review", "write"]).optional(),
+      /** §behavioral: same semantics as the create schema. */
+      behavioralProfile: BehavioralProfileId.optional(),
     })
     .optional(),
   maxModelCalls: z.number().int().positive().nullable().optional(),
@@ -76,6 +84,8 @@ interface ScheduleConfig {
   modelId?: string;
   detail?: string;
   workScope?: string;
+  /** §behavioral: the schedule's configured profile, if explicitly chosen. */
+  behavioralProfile?: string;
 }
 
 function scheduleConfig(job: { config_json: string }): ScheduleConfig {
@@ -186,6 +196,9 @@ export function registerAutomationRoutes(
         modelId: modelRow.model_id,
         detail: body.frozenInput.detail,
         workScope: body.frozenInput.workScope,
+        // §behavioral: the schedule's explicit profile choice (undefined =
+        // inherit the owner default per occurrence at acceptance).
+        behavioralProfile: body.frozenInput.behavioralProfile,
       },
       maxModelCalls: body.maxModelCalls ?? null,
       maxCostAmount: body.maxCostAmount ?? null,
@@ -229,6 +242,9 @@ export function registerAutomationRoutes(
         text: body.frozenInput.text ?? current.text ?? "",
         detail: body.frozenInput.detail ?? current.detail,
         workScope: body.frozenInput.workScope ?? current.workScope,
+        // §behavioral: explicit choice updates; omitting the key keeps the
+        // stored value (schedule configuration, not a per-run decision).
+        behavioralProfile: body.frozenInput.behavioralProfile ?? current.behavioralProfile,
       };
       if (body.frozenInput.modelRefId) {
         const modelRow = ctx.db

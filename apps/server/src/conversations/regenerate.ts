@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import type { ConnectionKind, EffortRequest, RegenerateRequest, WorkScope } from "@noesis/contracts";
+import { AcceptedBehavioralPolicy } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
@@ -183,6 +184,14 @@ export function submitRegenerateTurn(
         // operation over the SAME parent content, so it keeps the
         // original ceiling verbatim (null → fail closed per call).
         acceptedTools: originalAcceptedTools,
+        // §behavioral: regeneration keeps the original turn's frozen policy
+        // (spread via originalFrozen; legacy rows decode as null). Same
+        // straightforward pattern as continue.ts (review P2).
+        behavioralPolicy: AcceptedBehavioralPolicy.nullable().safeParse(
+          originalFrozen["behavioralPolicy"] ?? null,
+        ).success
+          ? (originalFrozen["behavioralPolicy"] ?? null)
+          : null,
       } }),
     });
     const assistantMessage = repo.conversations.appendMessage({

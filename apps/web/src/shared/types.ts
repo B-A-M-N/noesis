@@ -39,6 +39,9 @@ export interface ComposerSubmitPayload {
   /** null = untouched: the server resolves the saved default (§6). */
   detail: string | null;
   workScope: string;
+  /** §behavioral: null = untouched (inherit owner default); an explicit
+   * pick, including "default", is a real one-turn choice. */
+  behavioralProfile?: string | null;
   attachmentIds: string[];
   useSubagents: boolean;
   idempotencyKey: string;

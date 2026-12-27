@@ -13,6 +13,15 @@ const EFFORT_OPTIONS = [
   { value: "max", label: "Max" },
 ] as const;
 
+/** §behavioral: owner default profile options (composer mirrors these). */
+const PROFILE_OPTIONS = [
+  { value: "default", label: "Default (core doctrine only)" },
+  { value: "engineering_standard", label: "Engineering Standard" },
+  { value: "evidence_first", label: "Evidence First" },
+  { value: "adversarial_review", label: "Adversarial Review" },
+  { value: "implementation_delivery", label: "Implementation Delivery" },
+] as const;
+
 interface GeneralProps {
   onError: (msg: string | null) => void;
   onSettingsChanged?: () => void;
@@ -39,6 +48,9 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
   const [piSaved, setPiSaved] = useState("");
   const [defaultDetail, setDefaultDetail] = useState("adaptive");
   const [detailSaved, setDetailSaved] = useState("adaptive");
+  // §behavioral: owner default profile; "default" = core doctrine only.
+  const [behavioralProfile, setBehavioralProfile] = useState("default");
+  const [profileSaved, setProfileSaved] = useState("default");
   const [sendOnEnter, setSendOnEnter] = useState(true);
   const [enterSaved, setEnterSaved] = useState(true);
   const [usageCap, setUsageCap] = useState("");
@@ -60,6 +72,12 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
       const detail = detailRaw === "brief" || detailRaw === "standard" || detailRaw === "comprehensive" ? detailRaw : "adaptive";
       setDefaultDetail(detail);
       setDetailSaved(detail);
+      // §behavioral: unknown ids fall back to "default" (never crash on a
+      // registry the UI predates).
+      const profileRaw = res.settings?.["behavioralProfile"];
+      const profile = typeof profileRaw === "string" && PROFILE_OPTIONS.some((o) => o.value === profileRaw) ? profileRaw : "default";
+      setBehavioralProfile(profile);
+      setProfileSaved(profile);
       setSendOnEnter(res.settings?.["sendOnEnter"] !== false);
       setEnterSaved(res.settings?.["sendOnEnter"] !== false);
       const capRaw = res.settings?.["usageCapTokensPerDay"];
@@ -178,6 +196,29 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
           </select>{" "}
           <button className="btn primary" onClick={() => void saveField({ defaultDetail })} disabled={saving || defaultDetail === detailSaved}>
             Save detail
+          </button>
+
+          <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Behavioral profile</h2>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+            How models approach work — Noesis's methodology, independent of provider. The composer can override this per turn.
+          </p>
+          <select
+            aria-label="Default behavioral profile"
+            value={behavioralProfile}
+            onChange={(e) => setBehavioralProfile(e.target.value)}
+            disabled={saving}
+            style={{ minWidth: 240 }}
+          >
+            {PROFILE_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>{" "}
+          <button
+            className="btn primary"
+            onClick={() => void saveField({ behavioralProfile })}
+            disabled={saving || behavioralProfile === profileSaved}
+          >
+            Save profile
           </button>
 
           <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Composer</h2>

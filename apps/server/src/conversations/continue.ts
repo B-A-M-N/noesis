@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import type { ConnectionKind, ContinueRequest, EffortRequest } from "@noesis/contracts";
+import { AcceptedBehavioralPolicy } from "@noesis/contracts";
 import { defaultBudgetFor } from "@noesis/runtime";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
@@ -94,6 +95,15 @@ export function submitContinueTurn(
   const originalAcceptedTools = Array.isArray(originalFrozen["acceptedTools"])
     ? (originalFrozen["acceptedTools"] as string[])
     : null;
+  // §behavioral: a continuation of an accepted turn keeps THAT turn's frozen
+  // behavioral policy (spread via originalFrozen below); legacy rows decode
+  // as null and the executor applies the core doctrine alone.
+  const inheritedBehavioralPolicy = AcceptedBehavioralPolicy.nullable().safeParse(
+    originalFrozen["behavioralPolicy"] ?? null,
+  );
+  const behavioralPolicy = inheritedBehavioralPolicy.success
+    ? inheritedBehavioralPolicy.data
+    : null;
   const inheritedBudget = originalRun?.budget_json
     ? { ...defaultBudgetFor("chat"), ...(JSON.parse(originalRun.budget_json) as Record<string, unknown>) }
     : defaultBudgetFor("chat");
@@ -178,6 +188,7 @@ export function submitContinueTurn(
         // accepted ceiling. Continuation of an existing attempt keeps the
         // original authority; it never re-enumerates current rights.
         acceptedTools: originalAcceptedTools,
+        behavioralPolicy,
       } }),
     });
     const continueMessage = repo.conversations.appendMessage({

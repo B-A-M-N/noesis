@@ -4,6 +4,9 @@ import { executeClaimedRun } from "./runs/execute-turn.js";
 import { executeImageRun } from "./runs/execute-image.js";
 import { readAcceptedOperation, buildAcceptedInput } from "./runs/accepted-input.js";
 import { safeProviderError } from "./runs/dispatch-attempt.js";
+import { resolveBehavioralPolicy } from "./behavioral/resolve.js";
+import { INVESTIGATION_STAGES } from "@noesis/runtime";
+import { BehavioralProfileId } from "@noesis/contracts";
 import { ToolResultCache } from "./runs/tool-cache.js";
 import { tickScheduler, markOccurrenceQueued, markOccurrenceFinished, staleClaims, type ScheduledJobRow, getSchedule } from "./automations/scheduler.js";
 
@@ -141,6 +144,10 @@ export class RunWorker {
   private enqueueOccurrenceRun(store: { db: import("better-sqlite3").Database }, job: ScheduledJobRow, occurrence: Date): void {
     const repo = new Repository(this.ctx.db);
     const config = JSON.parse(job.frozen_input_json) as Record<string, unknown>;
+    // §behavioral: occurrences attribute to the owner (the bootstrap user),
+    // mirroring the aviarchy attribution rule.
+    const ownerRow = this.ctx.db.prepare("SELECT id FROM users ORDER BY created_at ASC LIMIT 1").get() as { id: string } | undefined;
+    const ownerUserId = ownerRow?.id ?? "unknown";
     const destConnectionId = (config["connectionId"] as string | null) ?? null;
     const destModelId = (config["modelId"] as string | null) ?? null;
     let revision: number | null = null;
@@ -166,6 +173,20 @@ export class RunWorker {
         liveTools: true,
         acceptedTools: [],
         acceptedToolBindings: [],
+        // §behavioral (review P1-B): each occurrence resolves its own policy
+        // snapshot at THIS acceptance boundary. A schedule-level explicit
+        // profile is the schedule's configured choice; an omitted profile
+        // inherits the owner's CURRENT default — the owner setting is never
+        // frozen into the schedule. The owner's default may legitimately
+        // change between occurrences; each run freezes what governed it.
+        behavioralPolicy: resolveBehavioralPolicy(
+          this.ctx.db,
+          ownerUserId,
+          config["behavioralProfile"] != null && BehavioralProfileId.safeParse(config["behavioralProfile"]).success
+            ? { profileId: BehavioralProfileId.parse(config["behavioralProfile"]) }
+            : null,
+          ((config["workScope"] as string) ?? "chat") === "chat" ? undefined : INVESTIGATION_STAGES,
+        ).accepted,
       },
     });
     // A chat-bound schedule continues its chat; otherwise each occurrence

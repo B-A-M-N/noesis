@@ -1,9 +1,9 @@
 import type Database from "better-sqlite3";
-import type { ContentPart, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
 import type { McpClientManager, SourceService } from "@noesis/sources";
 import { estimateTokens, newId, sha256 } from "@noesis/sources/util";
 import { cropRegionPng } from "../storage/images.js";
-import { TEMPLATES, validateStructured, shouldStop } from "@noesis/runtime";
+import { TEMPLATES, validateStructured, shouldStop, reconstructBehavioralText } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
@@ -93,6 +93,10 @@ export interface InvestigationFrozenInput {
   }>;
   /** Instruction/pin snapshot captured at acceptance (§3). */
   frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
+  /** §behavioral: policy snapshot frozen at acceptance. null = legacy row
+   * (core doctrine only). Every stage request receives the reconstructed
+   * text exactly once, ahead of the standing instructions. */
+  behavioralPolicy?: AcceptedBehavioralPolicy | null;
 }
 
 export interface RunInvestigationParams {
@@ -169,6 +173,17 @@ export async function runInvestigation(
   // (§3). Live resolution remains only for legacy runs without a snapshot.
   const frozenInstructions = (frozen as { frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }> | null })
     .frozenInstructions;
+  // §behavioral: the base policy text is FROZEN on the accepted snapshot
+  // (immutability by content). Each investigation stage receives its own
+  // frozen stage policy — frozen at acceptance alongside the base, never
+  // recomputed from live module definitions at dispatch (review P0).
+  const behavioralPolicyText = frozen.behavioralPolicy
+    ? reconstructBehavioralText(frozen.behavioralPolicy)
+    : null;
+  const behavioralStageTexts = new Map<string, string>(
+    (frozen.behavioralPolicy?.stagePolicies ?? []).map((sp) => [sp.stage, sp.text]),
+  );
+  const stagePolicyText = (stage: string): string | null => behavioralStageTexts.get(stage) ?? behavioralPolicyText;
   const standingInstructions: string[] = frozenInstructions
     ? [
         ...frozenInstructions.filter((i) => i.kind === "instruction").map((i) => i.text),
@@ -730,6 +745,7 @@ export async function runInvestigation(
       userId,
       chatId,
       standingInstructions,
+      behavioralPolicyText: stagePolicyText(stage),
       connectionId: stageConnectionId,
       modelId: stageModelId,
       adapter: stageAdapter,
@@ -1289,6 +1305,8 @@ async function runStage(params: {
   chatId: string;
   /** Applicable standing instructions, resolved once per run (D shared builder). */
   standingInstructions: string[];
+  /** §behavioral: the accepted policy text (null on legacy rows). */
+  behavioralPolicyText: string | null;
   connectionId: string | null;
   modelId: string | null;
   adapter: ProviderAdapter;
@@ -1345,7 +1363,11 @@ async function runStage(params: {
             // D: the same standing instructions the chat path and preview use
             // (personal, project, memories) accompany EVERY stage, validation
             // retry and follow-on request.
-            text: `${params.template.system}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
+            // §behavioral: the accepted policy (doctrine + composed modules)
+            // rides ahead of the standing instructions, exactly once per
+            // stage request — reconstructed from the frozen snapshot, never
+            // re-resolved from live configuration.
+            text: `${params.template.system}${params.behavioralPolicyText ? `\n\n${params.behavioralPolicyText}` : ""}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
           },
         ],
       },

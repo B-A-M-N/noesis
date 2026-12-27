@@ -22,6 +22,14 @@
  * - Runtime validation (never a TypeScript cast) at the trust boundary.
  */
 import { z } from "zod";
+// §behavioral: the frozen policy snapshot rides the accepted payload.
+// Immutability is by CONTENT (policyText is stored verbatim) — see the
+// contract docs. A MISSING/null `behavioralPolicy` (legacy rows accepted
+// before this layer existed) means LEGACY EXECUTION: no behavioral-policy
+// block is injected. It does NOT mean doctrine-only — that distinction
+// belongs to an accepted "default" profile, which DOES carry the doctrine
+// text (review P2).
+import { AcceptedBehavioralPolicy } from "@noesis/contracts";
 
 const positiveInt = z.number().int().positive();
 const nonNegativeInt = z.number().int().nonnegative();
@@ -137,6 +145,12 @@ const TurnJob = z.object({
   // outlive a model swap, so no wire parameter is frozen).
   effortSelection: z.unknown().optional(),
   detail: z.enum(["adaptive", "brief", "standard", "comprehensive"]),
+  // §behavioral: the accepted behavioral-policy snapshot, frozen at
+  // acceptance. Execution reads THIS — never live profile configuration —
+  // so a later profile edit cannot retroactively alter accepted work.
+  // null/absent = legacy row (pre-behavioral): the executor applies the
+  // core doctrine alone, which is exactly what those runs did.
+  behavioralPolicy: AcceptedBehavioralPolicy.nullable().default(null),
   // C6 provenance: the service-principal submission that created this job.
   // Carried through decode so the executor can attribute the run; stripped
   // never (it is part of the accepted contract, not an unknown key).

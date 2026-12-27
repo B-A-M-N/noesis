@@ -240,7 +240,7 @@ export default function App() {
   }, []);
 
   const session = useSession();
-  const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerSendOnEnter, ownerTheme, loadOwnerSettings } = session;
+  const { connected, setConnected, bootstrap, resolveSessionState, connectDismissed, dismissConnectScreen, reopenConnectScreen, ownerSubagentsDefault, ownerDefaultEffort, ownerDefaultDetail, ownerDefaultProfile, ownerSendOnEnter, ownerTheme, loadOwnerSettings } = session;
   // Theme: the hook adopts the SERVER value when owner settings load
   // (hydration, no write-back); localStorage stays the offline cache.
   // There is no shadowed `ownerTheme ?? localTheme` — that froze the toggle
@@ -878,6 +878,7 @@ export default function App() {
         ownerSubagentsDefault={ownerSubagentsDefault}
         ownerDefaultEffort={ownerDefaultEffort}
         ownerDefaultDetail={ownerDefaultDetail}
+        ownerDefaultProfile={ownerDefaultProfile}
         ownerSendOnEnter={ownerSendOnEnter}
         activeRunId={state.activeRunId}
         pendingImageSelections={images.pendingImageSelections}

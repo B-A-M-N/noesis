@@ -1,10 +1,11 @@
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
-import { defaultBudgetFor } from "@noesis/runtime";
+import { defaultBudgetFor, INVESTIGATION_STAGES } from "@noesis/runtime";
 import { McpAllowOnce, McpSelection } from "@noesis/contracts";
 import type { ConnectionKind, EffortRequest, TurnRequest } from "@noesis/contracts";
 import { createHash } from "node:crypto";
 import { lookupEffortPreference, resolveModelEffort } from "./resolve-model-settings.js";
+import { resolveBehavioralPolicy } from "../behavioral/resolve.js";
 import { applicableInstructionParts, selectApplicablePins } from "../context/assemble-turn.js";
 import { buildAcceptedInput } from "../runs/accepted-input.js";
 import { encodeToolAlias } from "@noesis/sources";
@@ -861,6 +862,18 @@ export async function acceptTurn(
         sourceRefs: frozenSourceRefs,
         sourceVersionIds: frozenSourceRefs.map((r) => r.versionId),
         effortSelection, detail: resolution.effectiveDetail, workScope: body.workScope,
+        // §behavioral: policy frozen at acceptance. Resolved by the ONE
+        // mechanism inside this transaction; execution never re-reads live
+        // profile configuration (a later profile edit cannot rewrite an
+        // accepted turn's methodology). Investigation work scopes freeze
+        // their per-stage policies INTO the snapshot here (review P0:
+        // stage emphasis is accepted content, not dispatch-time config).
+        behavioralPolicy: resolveBehavioralPolicy(
+          ctx.db,
+          userId,
+          body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null,
+          body.workScope === "chat" ? undefined : INVESTIGATION_STAGES,
+        ).accepted,
         writeFormat: body.writeFormat ?? null,
         temperature: body.temperature ?? null,
         topP: body.topP ?? null,

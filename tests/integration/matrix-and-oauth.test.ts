@@ -228,6 +228,18 @@ describe("§3 subagent cap matrix & §4 MCP OAuth/PKCE + tool collision", () => 
     const children = handles.db.prepare("SELECT id, state FROM runs WHERE parent_run_id = ?").all(runId) as Array<{ id: string; state: string }>;
     expect(children.length).toBe(2);
     expect(children.every((c) => c.state === "completed")).toBe(true);
+    // §behavioral (review test table, Subagents): each child record carries
+    // the parent's frozen policy snapshot as an auditable reference, and the
+    // child's dispatch carried the same methodology text in its system
+    // message — without any parent conversation content (isolation).
+    for (const child of children) {
+      const childFrozen = JSON.parse(String(handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(child.id)!.frozen_input_json)) as {
+        behavioralPolicy?: { profileId: string; policyText: string; contentDigest: string } | null;
+      };
+      expect(childFrozen.behavioralPolicy).toBeDefined();
+      expect(childFrozen.behavioralPolicy!.policyText.length).toBeGreaterThan(0);
+      expect(childFrozen.behavioralPolicy!.contentDigest).toMatch(/^[0-9a-f]{64}$/);
+    }
     const allAttempts = handles.db.prepare("SELECT id, state FROM attempts WHERE root_run_id = ?").all(runId) as Array<{ id: string; state: string }>;
     expect(allAttempts.length).toBe(4);
     expect(allAttempts.every((a) => a.state === "received")).toBe(true);

@@ -74,6 +74,13 @@ export interface AssembleTurnInput {
    * window includes the full eligible history. */
   assumeBudgetWindow?: boolean;
   userId?: string | null;
+  /** §behavioral: the EXACT frozen policy text from the accepted snapshot.
+   * Preview and dispatch pass the same string (resolved by the ONE resolver);
+   * execution passes the snapshot's stored `policyText` verbatim (review P0:
+   * never re-rendered from the module registry). Absent = LEGACY execution —
+   * no behavioral-policy block at all. This is distinct from an accepted
+   * "default" profile, which DOES inject the core doctrine. */
+  behavioralPolicyText?: string | null;
   /** §6 per-turn MCP selection (accepted snapshot): a concise instruction
    * describing the requested servers is derived from this at assembly. */
   mcpSelection?: { mode: "default" | "none" | "selected"; servers?: Array<{ serverId: string; name?: string; selectedToolNames?: string[] }> } | null;
@@ -274,6 +281,13 @@ export function assembleTurnContext(
     systemParts.push(
       "Analytical frame: distinguish clearly between what you observed in the provided material and what you infer or assume. Label assumptions as assumptions. If a claim about the material cannot be verified from what is present, say so explicitly instead of asserting it.",
     );
+  }
+  // §behavioral: the frozen (or preview-resolved) behavioral policy — core
+  // doctrine + profile modules. Injected verbatim, ONCE, ahead of the
+  // scope/effort blocks. Absent on legacy turns (no snapshot): those runs
+  // never had a policy block.
+  if (input.behavioralPolicyText) {
+    systemParts.push(input.behavioralPolicyText);
   }
   const effortLevel = input.effort ?? null;
   if (effortLevel === "high" || effortLevel === "max") {

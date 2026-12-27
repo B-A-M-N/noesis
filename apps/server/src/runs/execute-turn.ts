@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
-import type { ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
+import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
-import { estimateMessagesTokens } from "@noesis/runtime";
+import { estimateMessagesTokens, reconstructBehavioralText } from "@noesis/runtime";
 import { estimateTokens } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
@@ -97,6 +97,9 @@ interface FrozenTurnInput {
   connectionConfigRevision?: number | null;
   /** Instructions + pins frozen at acceptance (audit flow). */
   frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
+  /** §behavioral: policy snapshot frozen at acceptance. null = legacy row
+   * (core doctrine only — exactly what those runs did). */
+  behavioralPolicy?: AcceptedBehavioralPolicy | null;
   effortSelection?: unknown;
   detail?: string;
   workScope?: string;
@@ -205,6 +208,14 @@ export async function executeClaimedRun(
   }
   const job = decoded.job;
   const frozen = job as unknown as FrozenTurnInput;
+  // §behavioral: the EXACT bytes the provider received are frozen on the
+  // accepted snapshot (`policyText`) — execution never re-renders from the
+  // module registry, so later profile/module edits cannot rewrite accepted
+  // work (review P0). Legacy rows (null) predate the policy layer and render
+  // no policy block: legacy execution, not doctrine-only.
+  const behavioralPolicyText = frozen.behavioralPolicy
+    ? reconstructBehavioralText(frozen.behavioralPolicy)
+    : null;
 
   // C2: the connection must still be enabled and unmodified since the turn
   // was accepted. A disabled or reconfigured connection never receives I/O:
@@ -411,6 +422,7 @@ export async function executeClaimedRun(
         frozenInstructions: frozen.frozenInstructions as
           | Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>
           | undefined,
+        behavioralPolicyText,
       },
     );
     // History-only assembly: strip the synthetic empty user draft appended by assembleRequest
@@ -463,6 +475,7 @@ export async function executeClaimedRun(
         mcpServerNames: Object.fromEntries(
           deps.mcp.listConfigs().map((c) => [c.id, c.name]),
         ) as Record<string, string>,
+        behavioralPolicyText,
       },
     );
     initialMessages = assembled.messages;
@@ -902,6 +915,9 @@ export async function executeClaimedRun(
               // Child tools are bounded by the parent's accepted ceiling.
               parentAcceptedTools: acceptedToolCeiling ?? [],
               parentAcceptedBindings: acceptedBindings ?? [],
+              // §behavioral: the child executes the parent's frozen
+              // methodology (instructions only; isolation preserved).
+              parentBehavioralPolicy: frozen.behavioralPolicy ?? undefined,
             }),
           ),
         );

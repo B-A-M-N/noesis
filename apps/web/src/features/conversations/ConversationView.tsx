@@ -55,6 +55,8 @@ export interface ConversationViewProps {
   ownerDefaultEffort?: string | null;
   /** Saved default detail; the untouched composer inherits it (§6). */
   ownerDefaultDetail?: string | null;
+  /** §behavioral: owner default profile for the composer hint. */
+  ownerDefaultProfile?: string | null;
   /** Saved Enter-submits preference; Enter submits only when true (§6). */
   ownerSendOnEnter?: boolean;
   pendingImageSelections: PendingSelectionItem[];
@@ -181,6 +183,7 @@ export function ConversationView({
   ownerSubagentsDefault,
   ownerDefaultEffort,
   ownerDefaultDetail,
+  ownerDefaultProfile,
   ownerSendOnEnter,
   pendingImageSelections,
   computeEffectiveAttachmentIds,
@@ -889,6 +892,7 @@ export function ConversationView({
                 subagentsDefaultEnabled={ownerSubagentsDefault}
                 ownerDefaultEffort={ownerDefaultEffort}
                 ownerDefaultDetail={ownerDefaultDetail}
+                ownerDefaultProfile={ownerDefaultProfile}
                 ownerSendOnEnter={ownerSendOnEnter}
                 onStop={onStop}
                 isStreaming={runState === "running" && streamingMessageId != null}

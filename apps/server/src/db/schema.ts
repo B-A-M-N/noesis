@@ -1398,6 +1398,21 @@ export const MIGRATIONS: Migration[] = [
       db.exec("CREATE INDEX IF NOT EXISTS idx_project_bindings_project ON project_bindings(project_id)");
     },
   },
+  {
+    // Behavioral profiles (§behavioral): owner-level default profile lives in
+    // settings (forward-only column add; existing rows keep their defaults —
+    // "default" profile = core doctrine only, so legacy behavior is the
+    // documented default). Per-turn selection rides the turn request; the
+    // accepted snapshot is stored on runs.frozen_input_json by the acceptance
+    // path, so no separate snapshot table is needed.
+    version: 38,
+    up: (db) => {
+      const cols = db.prepare("PRAGMA table_info(settings)").all() as Array<{ name: string }>;
+      if (cols.length > 0 && !cols.some((c) => c.name === "behavioral_profile")) {
+        db.exec("ALTER TABLE settings ADD COLUMN behavioral_profile TEXT NOT NULL DEFAULT 'default'");
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */
