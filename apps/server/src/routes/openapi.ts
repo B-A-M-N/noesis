@@ -48,6 +48,7 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   "/api/v1/service-principals/{id}/revoke": { post: { summary: "Revoke a service principal", body: {} } },
   "/api/v1/integrations/aviarchy/project-bindings": {
     post: { summary: "Bind an Aviarchy project (one active binding per project)", body: {}, security: [servicePrincipalBearer] },
+    get: { summary: "List bindings for an Aviarchy project ref", security: [servicePrincipalBearer] },
   },
   "/api/v1/integrations/aviarchy/project-bindings/{id}": {
     get: { summary: "Binding status and receipt sequence", security: [servicePrincipalBearer] },
@@ -60,6 +61,21 @@ const PATHS: Record<string, Record<string, { summary: string; security?: unknown
   },
   "/api/v1/integrations/aviarchy/runs": {
     post: { summary: "Submit an investigation run under an active binding", body: {}, security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/catalog/models": {
+    get: { summary: "Catalog models on enabled connections", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/catalog/sources": {
+    get: { summary: "Binding-visible indexed sources", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs": {
+    get: { summary: "List runs for a binding", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}": {
+    get: { summary: "Run detail with the final assistant message", security: [servicePrincipalBearer] },
+  },
+  "/api/v1/integrations/aviarchy/bindings/{bindingId}/runs/{runId}/artifacts": {
+    get: { summary: "Run artifacts (document versions by origin_run_id)", security: [servicePrincipalBearer] },
   },
   "/api/v1/chats": {
     get: { summary: "List chats (archived filter)" },
