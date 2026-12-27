@@ -209,10 +209,16 @@ describe("functional audit b6f5f1e: acceptance, delivery, holds, effort, handoff
     expect(await waitTerminal(runId!)).toBe("completed");
     const wire = captured.at(-1)!.body as { max_tokens?: number; reasoning_effort?: string };
     expect(wire.reasoning_effort).toBe("high");
-    const frozen = JSON.parse(
+    const frozenInput = JSON.parse(
       (handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(runId!) as { frozen_input_json: string }).frozen_input_json,
-    ) as { effortSelection?: { responseTokens?: number } };
-    expect(wire.max_tokens).toBe(frozen.effortSelection?.responseTokens);
+    ) as { effortSelection?: { responseTokens?: number; wireMaxOutputTokens?: number } };
+    const frozenEffort = frozenInput.effortSelection;
+    // Sprint-1 Edit 0.1: elevated effort EXPANDS the total output ceiling.
+    // The wire carries the resolved TOTAL (wireMaxOutputTokens = visible
+    // target + reasoning budget, clamped to the model allowance), which is
+    // strictly larger than the visible target on a high-effort turn.
+    expect(wire.max_tokens).toBe(frozenEffort?.wireMaxOutputTokens);
+    expect(wire.max_tokens).toBeGreaterThan(frozenEffort?.responseTokens ?? 0);
   });
 
   it("deleted source refuses reads and stops queued use", async () => {

@@ -161,7 +161,42 @@ export async function executeSubagentCall(params: {
     }
   }
 
-  // 2. Create the durable child run row (inherits parent lease for crash recovery).
+  // 2. Authority gate BEFORE the durable child row (audit Edit 0.4.4): the
+  // binding is the immutable maximum scope, so a declined start never needs
+  // a runs row at all — no zombie 'running' child for lease-expiry to sweep.
+  // (assertChildAuthority is declared below; hoisting the declaration above
+  // the insert keeps the gate order literal: check → insert → transport.)
+  const assertChildAuthority = (): { ok: true } | { ok: false; reason: string } => {
+    const row = params.db
+      .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+      .get(params.userId) as { subagents_json: string | null } | undefined;
+    const live = row?.subagents_json
+      ? (JSON.parse(row.subagents_json) as { crossProviderConsent?: boolean; maxChildren?: number })
+      : {};
+    if (params.childBinding.crossProvider && !live.crossProviderConsent) {
+      return {
+        ok: false,
+        reason: "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.",
+      };
+    }
+    if ((live.maxChildren ?? 2) < 1) {
+      return { ok: false, reason: "Subagent delegation is disabled for this owner." };
+    }
+    return { ok: true };
+  };
+
+  const authorityAtStart = assertChildAuthority();
+  if (!authorityAtStart.ok) {
+    return {
+      callId: params.callId,
+      ok: false,
+      outcome: "declined",
+      content: `Subagent unavailable: ${authorityAtStart.reason}`,
+      isError: true,
+    };
+  }
+
+  // 3. Create the durable child run row (inherits parent lease for crash recovery).
   const childId = newId("run");
   const nowIso = new Date().toISOString();
   const parentRow = repo.runs.getRun(params.parentRunId);
@@ -225,40 +260,6 @@ export async function executeSubagentCall(params: {
 
   const startedMs = Date.now();
 
-  // Per-transport authority check (§review round 3 item 1): the accepted
-  // binding is the immutable MAXIMUM scope; each transport must confirm the
-  // current live consent and delegation allowance within it. Live state can
-  // only shrink authority — never expand or redirect it.
-  const assertChildAuthority = (): { ok: true } | { ok: false; reason: string } => {
-    const row = params.db
-      .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
-      .get(params.userId) as { subagents_json: string | null } | undefined;
-    const live = row?.subagents_json
-      ? (JSON.parse(row.subagents_json) as { crossProviderConsent?: boolean; maxChildren?: number })
-      : {};
-    if (params.childBinding.crossProvider && !live.crossProviderConsent) {
-      return {
-        ok: false,
-        reason: "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.",
-      };
-    }
-    if ((live.maxChildren ?? 2) < 1) {
-      return { ok: false, reason: "Subagent delegation is disabled for this owner." };
-    }
-    return { ok: true };
-  };
-
-  const authorityAtStart = assertChildAuthority();
-  if (!authorityAtStart.ok) {
-    return {
-      callId: params.callId,
-      ok: false,
-      outcome: "declined",
-      content: `Subagent unavailable: ${authorityAtStart.reason}`,
-      isError: true,
-    };
-  }
-
   repo.runs.appendEventAuto(params.rootRunId, "subagent.started", {
     callId: params.callId,
     objective: task.slice(0, 500),
@@ -321,8 +322,17 @@ export async function executeSubagentCall(params: {
     // withdrawn while the child's earlier transport was in flight. The
     // follow-up MUST NOT transmit tool output to the (other) provider once
     // authority shrank. This runs immediately before every child transport.
+    // First transport re-check: consent may have been withdrawn between the
+    // start gate and this dispatch. The already-inserted child row goes to
+    // a terminal state — never a zombie 'running' row (audit Edit 0.4.4).
     const authorityBeforeInitial = assertChildAuthority();
     if (!authorityBeforeInitial.ok) {
+      params.db
+        .prepare(
+          `UPDATE runs SET state = 'cancelled', state_version = state_version + 1, finished_at = ?,
+           error = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`,
+        )
+        .run(new Date().toISOString(), `Subagent declined: ${authorityBeforeInitial.reason}`, childId);
       return {
         callId: params.callId,
         ok: false,

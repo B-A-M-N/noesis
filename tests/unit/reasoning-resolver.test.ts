@@ -132,12 +132,57 @@ describe("reasoning resolver", () => {
 
   it("detail brief reduces response tokens", () => {
     const r = resolveReasoning(base({ detail: "brief" }));
-    expect(r.responseTokens).toBe(512);
+    expect(r.responseTokens).toBe(1024);
   });
 
   it("detail comprehensive increases response tokens", () => {
-    const r = resolveReasoning(base({ detail: "comprehensive" }));
-    expect(r.responseTokens).toBe(4096);
+    const r = resolveReasoning(base({ detail: "comprehensive", responseAllowance: 32_768 }));
+    expect(r.responseTokens).toBe(8192);
+  });
+
+  it("wire max output tokens scale monotonically across effort levels (audit Edit 0.1)", () => {
+    const withAllowance = { responseAllowance: 65_536 };
+    const low = resolveReasoning(base({ ...withAllowance, turnOverride: "low", detail: "standard" }));
+    const medium = resolveReasoning(base({ ...withAllowance, turnOverride: "medium", detail: "standard" }));
+    const high = resolveReasoning(base({ ...withAllowance, turnOverride: "high", detail: "standard" }));
+    const max = resolveReasoning(base({ ...withAllowance, turnOverride: "max", detail: "standard" }));
+    // Reasoning budgets distinct per level…
+    expect(low.reasoningTokens).toBe(1024);
+    expect(medium.reasoningTokens).toBe(4096);
+    expect(high.reasoningTokens).toBe(10240);
+    expect(max.reasoningTokens).toBe(24576);
+    // …and the total wire ceiling strictly monotonic low < medium < high < max.
+    expect(low.wireMaxOutputTokens).toBeLessThan(medium.wireMaxOutputTokens);
+    expect(medium.wireMaxOutputTokens).toBeLessThan(high.wireMaxOutputTokens);
+    expect(high.wireMaxOutputTokens).toBeLessThan(max.wireMaxOutputTokens);
+    // The wire ceiling is clamped to the model allowance.
+    expect(max.wireMaxOutputTokens).toBeLessThanOrEqual(65_536);
+  });
+
+  it("high effort never leaves smaller visible headroom than low (audit Edit 0.1)", () => {
+    const cases = (["adaptive", "standard", "comprehensive"] as const).map((detail) => {
+      const low = resolveReasoning(base({ responseAllowance: 32_768, turnOverride: "low", detail }));
+      const high = resolveReasoning(base({ responseAllowance: 32_768, turnOverride: "high", detail }));
+      // Visible target preserved inside the total: wireMax − reasoning ≥ low's visible target.
+      return high.wireMaxOutputTokens - (high.reasoningTokens ?? 0) >= low.responseTokens;
+    });
+    expect(cases.every(Boolean)).toBe(true);
+  });
+
+  it("high effort expands the wire ceiling instead of cannibalizing it (audit Edit 0.1)", () => {
+    // The old bug: default chat + high sent max_tokens 1024. Now the total
+    // must exceed the visible target of a low-effort turn.
+    const low = resolveReasoning(base({ responseAllowance: 32_768, turnOverride: "low" }));
+    const high = resolveReasoning(base({ responseAllowance: 32_768, turnOverride: "high" }));
+    expect(high.wireMaxOutputTokens).toBeGreaterThan(low.responseTokens);
+    // Brief detail keeps its own (small) target: user-pinned brevity wins.
+    const briefMax = resolveReasoning(base({ responseAllowance: 32_768, turnOverride: "max", detail: "brief" }));
+    expect(briefMax.responseTokens).toBe(1024);
+  });
+
+  it("allowance clamps the total ceiling (audit Edit 0.1)", () => {
+    const r = resolveReasoning(base({ responseAllowance: 8192, turnOverride: "max", detail: "comprehensive" }));
+    expect(r.wireMaxOutputTokens).toBeLessThanOrEqual(8192);
   });
 
   it("work scope does not change effort resolution", () => {

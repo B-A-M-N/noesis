@@ -51,6 +51,11 @@ export interface Resolution {
   incompatible: string | null;
   responseTokens: number;
   reasoningTokens: number | null;
+  /** Total output budget to serialize on the wire when reasoning shares the
+   * provider's output ceiling: visible target + reasoning budget, clamped
+   * to the response allowance. Equals responseTokens when no reasoning
+   * budget applies. */
+  wireMaxOutputTokens: number;
   /** Whether the Auto decision was overridden by an explicit choice. */
   autoResolved: boolean;
   /** Detail guidance actually applied after user-format precedence. */
@@ -59,14 +64,30 @@ export interface Resolution {
 }
 
 const DETAIL_TOKEN_TARGETS: Record<Detail, number> = {
-  brief: 512,
-  standard: 1024,
-  comprehensive: 4096,
-  adaptive: 1024,
+  // Visible-answer targets. Reasoning budgets are separate (see
+  // REASONING_TOKEN_TARGETS): elevated effort must EXPAND the total output
+  // ceiling, never cannibalize prose into a 1,024-token cap.
+  brief: 1024,
+  standard: 2560,
+  comprehensive: 8192,
+  adaptive: 3072,
 };
 
-function clampTokens(n: number): number {
-  return Math.max(256, Math.min(12_288, Math.round(n)));
+/**
+ * Reasoning budget targets by effort level. On providers where reasoning
+ * shares the output ceiling (Anthropic thinking, OpenAI reasoning models)
+ * this many tokens of the total output budget belong to deliberation; the
+ * visible answer target is preserved IN ADDITION via wireMaxOutputTokens.
+ */
+const REASONING_TOKEN_TARGETS: Record<"low" | "medium" | "high" | "max", number> = {
+  low: 1024,
+  medium: 4096,
+  high: 10_240,
+  max: 24_576,
+};
+
+function clampTokens(n: number, max: number): number {
+  return Math.max(256, Math.min(max, Math.round(n)));
 }
 
 /**
@@ -143,21 +164,43 @@ export function resolveReasoning(input: ResolverInput): Resolution {
   // Both branches returned input.detail — the user override flag is
   // reported for downstream UI, but there is nothing to switch here.
   const effectiveDetail: Detail = input.detail;
-  let responseTokens = DETAIL_TOKEN_TARGETS[input.detail] ?? 1024;
+  let responseTokens = DETAIL_TOKEN_TARGETS[input.detail] ?? 3072;
   if (input.detail === "adaptive") {
-    if (task.extraction) responseTokens = 512;
-    else if (task.complex || task.explicitDeep) responseTokens = 4096;
-    else responseTokens = 1024;
+    if (task.extraction) responseTokens = 1024;
+    else if (task.complex || task.explicitDeep) responseTokens = 8192;
+    else responseTokens = 3072;
   }
-  if (effective === "high" || effective === "max") {
-    responseTokens = Math.max(responseTokens, task.complex || task.explicitDeep ? 4096 : 1024);
+  // Elevated effort scales the VISIBLE answer up (never down): at least
+  // 1.5× floor 4096 for high, at least 2× floor 8192 for max — unless the
+  // user pinned the format/brevity themselves, in which case their explicit
+  // constraint wins over the scaling heuristic.
+  if (!detailOverriddenByUser && input.detail !== "brief") {
+    if (effective === "high") responseTokens = Math.max(Math.round(responseTokens * 1.5), 4096);
+    else if (effective === "max") responseTokens = Math.max(responseTokens * 2, 8192);
   }
-  responseTokens = clampTokens(Math.min(responseTokens, input.responseAllowance));
+  responseTokens = clampTokens(Math.min(responseTokens, input.responseAllowance), input.responseAllowance);
 
-  const reasoningTokens =
-    input.reasoningAllowance != null && effective != null
-      ? Math.min(input.reasoningAllowance, effective === "max" ? 8192 : effective === "high" ? 4096 : effective === "medium" ? 1024 : 256)
-      : null;
+  // Deterministic reasoning budget per effort level, clamped to any
+  // declared reasoning allowance. Numeric-budget capabilities express the
+  // budget in the model's own unit through the wire preset value instead.
+  const reasoningTokens = (() => {
+    if (effective == null || effective === "off") return null;
+    if (capability.kind === "numeric_budget") {
+      const preset = capability.presets.find((p) => p.effort === effective);
+      if (preset && Number.isFinite(preset.value) && preset.value > 0) return preset.value;
+    }
+    const target = REASONING_TOKEN_TARGETS[effective];
+    return input.reasoningAllowance != null ? Math.min(input.reasoningAllowance, target) : target;
+  })();
+
+  // Total output budget the wire carries when reasoning shares the output
+  // ceiling: visible target + reasoning, never above the model's response
+  // allowance. Without a reasoning budget the wire carries the visible
+  // target unchanged.
+  const wireMaxOutputTokens =
+    reasoningTokens != null
+      ? Math.min(input.responseAllowance, responseTokens + reasoningTokens)
+      : responseTokens;
 
   return {
     requested,
@@ -169,6 +212,7 @@ export function resolveReasoning(input: ResolverInput): Resolution {
     incompatible,
     responseTokens,
     reasoningTokens,
+    wireMaxOutputTokens,
     autoResolved,
     effectiveDetail,
     detailOverriddenByUser,
@@ -208,6 +252,7 @@ export function toEffortSelection(resolution: Resolution): EffortSelection {
     incompatible: resolution.incompatible,
     responseTokens: resolution.responseTokens,
     reasoningTokens: resolution.reasoningTokens,
+    wireMaxOutputTokens: resolution.wireMaxOutputTokens,
   };
 }
 

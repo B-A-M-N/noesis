@@ -7,7 +7,7 @@ import {
   type EffortSelection,
   type WorkScope,
 } from "@noesis/contracts";
-import { resolveReasoning, toEffortSelection, type Resolution } from "@noesis/runtime";
+import { resolveReasoning, toEffortSelection, classifyTask, type Resolution } from "@noesis/runtime";
 import { newId } from "@noesis/sources/util";
 
 export interface CatalogModelRow {
@@ -32,6 +32,10 @@ export interface ResolveModelEffortInput {
   workScope: WorkScope;
   responseAllowance?: number | null;
   evidenceInScope?: boolean;
+  /** Current request text — feeds the deterministic Auto task classifier. */
+  text?: string;
+  /** Prior conversation turns included in context (Auto complexity signal). */
+  historyTurns?: number;
   /**
    * True when `requestedEffort` came from a stored preference (inherited)
    * rather than an explicit per-turn choice. An inherited level that the
@@ -186,13 +190,12 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
       turnOverride: requested,
       workScope: input.workScope,
       detail: input.detail,
-      task: {
-        extraction: false,
-        explanation: false,
-        complex: input.workScope !== "chat",
-        explicitDeep: false,
+      task: classifyTask({
+        text: input.text ?? "",
+        workScope: input.workScope,
         evidenceInScope: input.evidenceInScope ?? false,
-      },
+        historyTurns: input.historyTurns ?? 0,
+      }),
       responseAllowance: effectiveAllowance,
     });
 
@@ -212,13 +215,12 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
         turnOverride: "auto",
         workScope: input.workScope,
         detail: input.detail,
-        task: {
-          extraction: false,
-          explanation: false,
-          complex: input.workScope !== "chat",
-          explicitDeep: false,
+        task: classifyTask({
+          text: input.text ?? "",
+          workScope: input.workScope,
           evidenceInScope: input.evidenceInScope ?? false,
-        },
+          historyTurns: input.historyTurns ?? 0,
+        }),
         responseAllowance: effectiveAllowance,
       });
       const autoSelection = toEffortSelection(autoResolution);
@@ -261,7 +263,12 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
       turnOverride: requested === "off" ? "auto" : "auto",
       workScope: input.workScope,
       detail: input.detail,
-      task: { complex: input.workScope !== "chat", evidenceInScope: input.evidenceInScope ?? false },
+      task: classifyTask({
+        text: input.text ?? "",
+        workScope: input.workScope,
+        evidenceInScope: input.evidenceInScope ?? false,
+        historyTurns: input.historyTurns ?? 0,
+      }),
       responseAllowance: effectiveAllowance,
     });
     const sel = toEffortSelection(resolution);
@@ -288,7 +295,12 @@ export function resolveModelEffort(input: ResolveModelEffortInput): ResolveModel
     turnOverride: requested,
     workScope: input.workScope,
     detail: input.detail,
-    task: { complex: input.workScope !== "chat", evidenceInScope: input.evidenceInScope ?? false },
+    task: classifyTask({
+      text: input.text ?? "",
+      workScope: input.workScope,
+      evidenceInScope: input.evidenceInScope ?? false,
+      historyTurns: input.historyTurns ?? 0,
+    }),
     responseAllowance: effectiveAllowance,
   });
   const selection = toEffortSelection(resolution);

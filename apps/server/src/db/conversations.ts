@@ -316,26 +316,24 @@ export class ConversationStore {
     const branch = this.getBranch(branchId);
     if (!branch) return [];
     const stopAt = upToMessageId ?? branch.head_message_id;
-    const visited = new Set<string>();
-    const chain: string[] = [];
-    let cursor: string | null = stopAt;
-    while (cursor && !visited.has(cursor)) {
-      visited.add(cursor);
-      chain.push(cursor);
-      const row = this.db.prepare("SELECT parent_message_id FROM messages WHERE id = ?").get(cursor) as { parent_message_id: string | null } | undefined;
-      if (!row) break;
-      cursor = row.parent_message_id;
-    }
-    if (chain.length === 0) return [];
-    const placeholders = chain.map(() => "?").join(",");
-    const rows = this.db.prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`).all(...chain) as MessageRow[];
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const ordered: MessageRow[] = [];
-    for (let i = chain.length - 1; i >= 0; i--) {
-      const m = byId.get(chain[i]!);
-      if (m) ordered.push(m);
-    }
-    return ordered;
+    // Single-query ancestry (audit Edit 2.3.2): the old per-message walk
+    // issued one SELECT per ancestor (N+1). The recursive CTE returns the
+    // chain with its depth in one round trip; the visited-guard becomes a
+    // LIMIT (any corrupt cycle clamps instead of looping forever).
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE chain(id, parent_message_id, depth) AS (
+           SELECT id, parent_message_id, 0 FROM messages WHERE id = ?
+           UNION ALL
+           SELECT m.id, m.parent_message_id, c.depth + 1
+           FROM messages m JOIN chain c ON m.id = c.parent_message_id
+           WHERE c.depth < 10_000
+         )
+         SELECT m.* FROM chain c JOIN messages m ON m.id = c.id
+         ORDER BY c.depth DESC`,
+      )
+      .all(stopAt) as MessageRow[];
+    return rows;
   }
 
   createBranch(chatId: string, parentId: string | null, headMessageId: string | null): BranchRow {

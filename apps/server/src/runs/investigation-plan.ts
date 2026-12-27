@@ -130,6 +130,23 @@ export function formatRemoteReceipts(receipts: RemoteReceipt[]): string {
     .join("\n\n");
 }
 
+/**
+ * Window-relative stage budgets (audit Edit 1.3.4): the old hardcoded
+ * 4k/2k/12k/8k character ceilings truncated ANY real engineering project
+ * and guaranteed `partial` runs. When the model window is known the
+ * essential material rides the window (output reserve minus headroom,
+ * ×~2.5 chars/token, capped at 160k chars); when unknown, a generous
+ * fallback replaces the old blind slices.
+ */
+function stageMaterialBudgetChars(stage: PromptTemplate["stage"], windowTokens: number | null, maxOutputTokens: number): number {
+  if (windowTokens != null && windowTokens > 0) {
+    const usable = Math.max(2_000, windowTokens - maxOutputTokens - 4_096);
+    return Math.min(160_000, Math.floor(usable * 2.5));
+  }
+  // Unknown window: conservative-ish but far above the old slices.
+  return stage === "checks" ? 32_000 : 48_000;
+}
+
 /** Pure stage planner: one bounded input per stage plus a truncation flag. */
 export function buildStageInput(
   stage: PromptTemplate["stage"],
@@ -138,26 +155,36 @@ export function buildStageInput(
     priorHistory: string;
     sourceMaterial: string;
     frameJson: string | null;
+    /** Discriminating checks chosen by the checks stage (audit Edit 1.3.1). */
+    checksJson?: string | null;
     evidencePackets: ValidatedEvidencePacket[];
     comparisonJson: string | null;
     critiqueJson: string | null;
     synthesisRaw?: string | null;
     /** Authorized tool receipts gathered in earlier stages (frame/checks). */
     remoteReceipts?: RemoteReceipt[];
+    /** Files backing the built-in noesis_source_* tools (audit Edit 1.2):
+     * the manifest ride-along for evidence when material is large. */
+    sourceToolFiles?: MaterialFile[];
+    /** Known model window tokens for the stage dispatch (null = unknown). */
+    windowTokens?: number | null;
+    /** Stage output reserve (wireMaxOutputTokens) for window math. */
+    maxOutputTokens?: number;
   },
 ): { input: Record<string, unknown>; truncated: boolean } {
   const evidenceText = formatEvidencePackets(ctx.evidencePackets);
   const questionWithHistory = ctx.priorHistory
     ? `Prior conversation constraints/context:\n${ctx.priorHistory}\n\nCurrent request:\n${ctx.question}`
     : ctx.question;
+  const budget = stageMaterialBudgetChars(stage, ctx.windowTokens ?? null, ctx.maxOutputTokens ?? 4_096);
 
   switch (stage) {
     case "frame": {
-      const b = boundedHeadTail(ctx.sourceMaterial, 4000);
+      const b = boundedHeadTail(ctx.sourceMaterial, budget);
       return { input: { question: questionWithHistory, context: b.text }, truncated: b.truncated };
     }
     case "checks": {
-      const b = boundedHeadTail(ctx.sourceMaterial, 2000);
+      const b = boundedHeadTail(ctx.sourceMaterial, budget);
       return { input: { framed: ctx.frameJson ?? questionWithHistory, sources: b.text }, truncated: b.truncated };
     }
     case "evidence": {
@@ -165,8 +192,21 @@ export function buildStageInput(
       const materialText = receiptsText
         ? `${ctx.sourceMaterial}${ctx.sourceMaterial ? "\n\n" : ""}=== Authorized tool receipts (run-local, from earlier stages) ===\n${receiptsText}`
         : ctx.sourceMaterial;
-      const b = boundedHeadTail(materialText, 12_000);
-      return { input: { question: questionWithHistory, content: b.text }, truncated: b.truncated };
+      // Manifest ride-along (audit Edit 1.2): when the inline material was
+      // truncated, the file/symbol manifest still tells the model WHAT
+      // exists so it can pull exact slices via noesis_source_read.
+      const b = boundedHeadTail(materialText, budget);
+      const manifest = b.truncated && ctx.sourceToolFiles && ctx.sourceToolFiles.length > 0
+        ? `\n\n=== File manifest (full files were truncated; use noesis_source_search / noesis_source_read for exact content) ===\n${ctx.sourceToolFiles.map((f) => `- ${f.path} (${f.content.length} bytes, ${f.content.split("\n").length} lines)`).join("\n")}`
+        : "";
+      return {
+        input: {
+          question: questionWithHistory,
+          content: b.text + manifest,
+          checks: ctx.checksJson ?? "",
+        },
+        truncated: b.truncated,
+      };
     }
     case "comparison":
       return { input: { question: questionWithHistory, evidence: evidenceText }, truncated: false };
@@ -178,7 +218,7 @@ export function buildStageInput(
         truncated: false,
       };
     case "edits": {
-      const b = boundedHeadTail(ctx.sourceMaterial, 8000);
+      const b = boundedHeadTail(ctx.sourceMaterial, budget);
       return { input: { design: ctx.synthesisRaw ?? ctx.comparisonJson ?? questionWithHistory, sources: b.text }, truncated: b.truncated };
     }
   }

@@ -27,9 +27,14 @@ export interface RunWorkerOptions {
  * verification, cancellation handles (root + child), and expired-lease recovery.
  * Delegates execution to `runs/execute-turn.ts`.
  */
+/** Maintenance cadence (audit Edit 2.2): lease recovery + automations. */
+const MAINTENANCE_INTERVAL_MS = 5_000;
+
 export class RunWorker {
   private running = false;
   private timer: NodeJS.Timeout | null = null;
+  private maintenanceTimer: NodeJS.Timeout | null = null;
+  private wakePending = false;
   private activeRuns = new Map<string, AbortController>();
   private activeTasks = new Set<Promise<void>>();
   /** Shared read-only tool result cache. When the server context supplies
@@ -66,7 +71,37 @@ export class RunWorker {
   start(): void {
     if (this.running) return;
     this.running = true;
+    // Decoupled maintenance passes (audit Edit 2.2): lease recovery and
+    // automations ran on the 500 ms claim loop, paying 2 self-join queries
+    // plus 3+ automation queries up to 10×/second while real work needed
+    // only the queue check. Each pass owns its interval; the claim loop
+    // stays cheap and event-driven wake handles the latency.
+    this.maintenanceTimer = setInterval(() => {
+      if (!this.running) return;
+      try {
+        this.recoverExpired();
+        this.tickAutomations();
+      } catch {
+        // Maintenance failure must not kill the interval.
+      }
+    }, MAINTENANCE_INTERVAL_MS);
+    this.maintenanceTimer.unref?.();
     void this.tick();
+  }
+
+  /**
+   * Event-driven wake (audit Edit 2.2): an enqueued run claims in
+   * milliseconds instead of waiting up to a full poll interval. Coalesced
+   * — bursts collapse into one setImmediate pass; the fallback poll
+   * remains the safety net for missed signals.
+   */
+  wake(): void {
+    if (!this.running || this.wakePending) return;
+    this.wakePending = true;
+    setImmediate(() => {
+      this.wakePending = false;
+      if (this.running) void this.tick();
+    });
   }
 
   /** Stop claiming new runs, abort in-flight work, and stop timers. */
@@ -75,6 +110,10 @@ export class RunWorker {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
     }
     for (const controller of this.activeRuns.values()) {
       controller.abort();
@@ -283,8 +322,13 @@ export class RunWorker {
   async tick(): Promise<void> {
     if (!this.running) return;
     try {
-      this.recoverExpired();
-      this.tickAutomations();
+      // Maintenance runs on its own interval (audit Edit 2.2); the claim
+      // loop only drains the queue. A tests/legacy direct tick() still
+      // performs one maintenance pass for parity.
+      if (!this.maintenanceTimer) {
+        this.recoverExpired();
+        this.tickAutomations();
+      }
       const capacity = Math.max(0, this.maxActiveRuns - this.activeTasks.size);
       if (capacity > 0) {
         const repo = new Repository(this.ctx.db);

@@ -751,10 +751,13 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
 
     const brief = await runScope("chat", "brief");
     const comp = await runScope("chat", "comprehensive");
-    // ONE output policy: the wire cap equals the RESOLVED detail target
-    // (brief=512, comprehensive=4096) — not a parallel 1024 fallback that
-    // contradicted the resolver (audit effort: resolved output and wire agree).
-    expect(brief.wire.at(-1)?.["max_tokens"]).toBe(512);
+    // ONE output policy: the wire cap equals the RESOLVED detail target —
+    // not a parallel fallback that contradicted the resolver. Sprint-1
+    // Edit 0.1 raised the targets (brief=1024, comprehensive=8192); the
+    // fixture declares no model row, so the unknown-model default
+    // allowance (4096) clamps the comprehensive visible target — the wire
+    // still equals the resolved value exactly.
+    expect(brief.wire.at(-1)?.["max_tokens"]).toBe(1024);
     expect(comp.wire.at(-1)?.["max_tokens"]).toBe(4096);
     expect(JSON.stringify(brief.wire.at(-1)?.["messages"])).not.toBe(JSON.stringify(comp.wire.at(-1)?.["messages"]));
 

@@ -4,6 +4,42 @@ Recorded per the assignment's incidental-contribution rule: Noesis-first, only
 items necessary here, passing local tests, and independently reusable. Nothing
 in this file has been sent upstream; the owner chooses what to share.
 
+## Contribution lifecycle (lightweight, 2026-12-27)
+
+No new subsystem — this is the working loop, reusing the assets below.
+
+1. **Discover.** Noesis subsystem with strong behavioral coverage (e.g.
+   `packages/providers` protocol handling, `tests/unit/sse-parser.test.ts`,
+   `ToolCallAccumulator`) maps to an upstream area. Record repo, subsystem,
+   upstream issue/PR/source location, the behavior Noesis expects, and why it
+   matters. Existing candidates live in the backlog table below.
+2. **Compare.** Read the upstream implementation AT ITS CURRENT HEAD (never a
+   stale report). A difference from Noesis is a candidate, not a verdict:
+   classify as already-fixed / intentional / architectural / defect.
+3. **Reproduce.** Run the verbatim upstream function against the suspect
+   input (tsx scratch harness, or a failing test in the upstream checkout at
+   `~/hi-work/hybridInference` — dev branch). Classify:
+   **Confirmed** (failing repro/test) > **Strong** (source-proven path) >
+   **Hypothesis**. No speculative fixes.
+4. **Isolate the invariant.** State the violated behavior
+   implementation-free (e.g. "distinct items must never merge because they
+   share an identifier").
+5. **Port.** Smallest native patch in the upstream checkout, upstream
+   conventions, no Noesis imports, no refactoring, focused regression test.
+6. **Validate.** New test + focused upstream suites + typecheck. Fixture
+   passes are NOT production qualification.
+7. **Prepare.** Title, problem, root cause, minimal fix, test explanation,
+   exact commands/results, limitations. NEVER submit without explicit owner
+   authorization (HI CONTRIBUTING requires holding pending maintainer reply).
+
+Reusable Noesis assets: `packages/providers/src/responses.ts`
+(`ToolCallAccumulator`, `jsonEquivalent`, `isPrefixOf`),
+`packages/providers/src/sse.ts` (CRLF-safe parser),
+`tests/integration/responses-conflict.test.ts` (real stdio MCP peer audit),
+`tests/integration/fixtures/mcp-stdio-server.mjs` (invocation-auditing peer),
+`tests/unit/providers.test.ts` (adapter-level conflict scenarios).
+
+
 ### SSE parser splits an event when CRLF crosses network chunks
 - Reference — none identified upstream at the pinned Playground revision (framing
   is handled by the runtime's fetch-event-source layer, which may or may not
@@ -74,6 +110,7 @@ in this file has been sent upstream; the owner chooses what to share.
   incomplete fragment prefix that matches the final value must be completed
   by it, not rejected; (c) diagnostics must carry identifiers and lengths
   only, never raw argument values.
+
 - Upstream status — FILED: `HarvardMadSys/hybridInference#2533` (2026-12-24).
   Repair branch `bamn/fix/responses-final-arguments` (single commit
   `5b1997ad2` on `origin/dev` `91f17cb1a`): conflict calls are visible and

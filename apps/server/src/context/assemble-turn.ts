@@ -59,6 +59,12 @@ export interface AssembleTurnInput {
    * personal instruction must not enter already-accepted queued work). */
   frozenInstructions?: Array<{ id: string | null; kind: "instruction" | "pin" | "memory"; text: string }>;
   maxOutputTokens?: number | null;
+  /** Effective reasoning level for this turn ("low"/"medium"/"high"/"max"/
+   * null). Drives the analytical posture block so elevated effort scales
+   * prompt depth, not just token budgets (audit Edit 1.1.3). */
+  effort?: string | null;
+  /** Whether sources or attachments carry evidence into scope. */
+  evidenceInScope?: boolean;
   /** Preview/compaction-only override of the model's context window (the
    * models row wins for real dispatch; tests and "what if" previews use
    * this to exercise small windows). Never persisted. */
@@ -258,6 +264,26 @@ export function assembleTurnContext(
     systemParts.push("Response detail: Comprehensive. Cover the causal chain, supporting evidence, consequential edge cases, tradeoffs, tests, and limitations where material.");
   }
 
+  // Analytical posture block (audit Edit 1.1.3): chat previously sent ZERO
+  // analytical guidance for adaptive/standard detail — raising reasoning
+  // from low to max changed token budgets but nothing about how the model
+  // reasons or what the answer must contain. The block scales with effort
+  // and detail; the base epistemic frame always applies (distinguish
+  // evidence from inference, disclose unverifiable claims).
+  if (input.evidenceInScope || input.detail === "comprehensive") {
+    systemParts.push(
+      "Analytical frame: distinguish clearly between what you observed in the provided material and what you infer or assume. Label assumptions as assumptions. If a claim about the material cannot be verified from what is present, say so explicitly instead of asserting it.",
+    );
+  }
+  const effortLevel = input.effort ?? null;
+  if (effortLevel === "high" || effortLevel === "max") {
+    systemParts.push(
+      effortLevel === "max"
+        ? "Depth instruction: reason at maximum depth. Surface second-order effects, failure modes, invariants that must not break, counterarguments and alternatives you rejected (with reasons), concrete citations to the attached sources, and the conditions under which the decision should be reversed. Prefer completeness over brevity."
+        : "Depth instruction: reason carefully. Where material, surface second-order effects, failure modes, and counterarguments or alternatives; cite the attached sources concretely.",
+    );
+  }
+
   // §6 selection hint: the user explicitly picked servers for THIS turn.
   // Inform the model of the intent and the exact tool set available so it
   // can choose an appropriate approved tool. Execution identity stays the
@@ -371,53 +397,17 @@ export function assembleTurnContext(
         `Frozen source version ${ref.versionId} for ${ref.sourceId} is unavailable; the run cannot proceed with silently different content`,
       );
     }
-    // P1-3 incremental analysis: "unchanged since last analysis" requires
-    // an earlier COMPLETED run on THIS branch to have actually dispatched
-    // this exact source version — not a coincidental content match in
-    // history text. The prior turn's user message must still be retained
-    // in the assembled history window; if budget or compaction dropped it,
-    // the model no longer has the material and the full file re-ships.
-    const priorDispatch = db
-      .prepare(
-        `SELECT id, parent_message_id FROM runs
-         WHERE branch_id = ? AND id != ? AND state IN ('completed','partial')
-           AND EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id AND a.state = 'received')
-           AND frozen_input_json LIKE ?
-         ORDER BY created_at DESC LIMIT 1`,
-      )
-      .get(input.branchId, input.runIdHint ?? "", `%${ref.versionId}%`) as
-      | { id: string; parent_message_id: string | null }
-      | undefined;
-    // Retention is judged conservatively here (this block runs BEFORE the
-    // budget windowing/compaction pass at the bottom of this function, so
-    // the final included-set is not known yet): the parent must still be in
-    // the candidate history, and no compaction summary may cover it. If a
-    // summary stands in for the parent turn, the model no longer has the
-    // original material and the full file re-ships. Conservative = at worst
-    // redundant bytes, never a silently missing source.
-    const parentCoveredBySummary = priorDispatch?.parent_message_id
-      ? db
-          .prepare(
-            `SELECT 1 FROM chat_summaries
-             WHERE branch_id = ? AND covers_to_message_id IS NOT NULL
-               AND (covers_to_message_id = ? OR covers_to_message_id IN (
-                 SELECT id FROM messages
-                 WHERE branch_id = ? AND created_at <= (SELECT created_at FROM messages WHERE id = ?)
-               ))
-             LIMIT 1`,
-          )
-          .get(input.branchId, priorDispatch.parent_message_id, input.branchId, priorDispatch.parent_message_id)
-      : undefined;
-    const priorTurnRetained =
-      priorDispatch?.parent_message_id != null &&
-      history.some((h) => h.messageId === priorDispatch.parent_message_id) &&
-      !parentCoveredBySummary;
+    // Multi-turn source elision REMOVED (audit Edit 0.2): the "# unchanged
+    // since last analysis" path replaced file contents on Turn 2+ even
+    // though Turn 1's sourceBlocks were injected ephemerally into the
+    // outbound request and NEVER persisted into messages.content — the
+    // model lost the actual source text while the wire claimed it was
+    // still in context. Until sources are either persisted as transcript
+    // context or reachable through built-in source read tools, every turn
+    // re-ships the full (excerpted) snapshot. The elision's prior-run
+    // lookup also scanned runs.frozen_input_json with an unindexed LIKE.
     for (const file of snap.files) {
       if (file.excluded) continue;
-      if (priorTurnRetained) {
-        sourceBlocks.push(`--- ${file.path} ---\n# unchanged since last analysis (hash ${file.hash.slice(0, 8)})`);
-        continue;
-      }
       if (file.content.length > MAX_EXCERPT_CHARS) {
         sourceTruncations.push({
           sourceId: ref.sourceId,
@@ -604,7 +594,10 @@ export function assembleTurnContext(
       const covered = ids.slice(0, count);
       const prefix = new Set(covered);
       const remaining = request.history.slice(count);
-      const essential = assembleRequest({ ...request, history: [] }).report.tokenEstimate;
+      // Essential cost from the FIRST pass's report (audit Edit 2.3.3): the
+      // old code re-ran the full assembly with empty history just to read
+      // this number — up to 3 full assembly passes per turn.
+      const essential = assembled.report.essentialTokens;
       if (newest && !prefix.has(newest) &&
           essential + tokens + overheadReserve + effectiveOutputReserve <= effectiveContextTokens) {
         const packed = assembleRequest({

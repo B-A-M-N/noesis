@@ -127,35 +127,26 @@ describe("source file dedup and incremental analysis", () => {
       .get(dedupSourceId) as { id: string };
     snap.versionId = latestVersion.id;
 
-    // P1-3 honest semantics: the marker requires a PRIOR COMPLETED run on
-    // this branch that actually dispatched this source version, and whose
-    // user turn is still retained in the assembled history window. A
-    // coincidental content match in history text no longer counts.
-    const runId = `run_dedup_${Date.now()}`;
-    // Dispatch stores the RESOLVED (sourceId, versionId) pairs in
-    // frozen_input_json (submit-turn.ts); the lookup matches on versionId.
+    // Audit Edit 0.2: multi-turn source elision was REMOVED. Turn 1's
+    // sourceBlocks were never persisted into messages.content, so the
+    // "# unchanged since last analysis" marker hid files the model no
+    // longer had — silent context loss. Even with a prior completed
+    // dispatch of this exact version on this branch, the full snapshot
+    // re-ships every turn until sources are persisted as transcript
+    // context or reachable through built-in read tools.
     handles.db
       .prepare(
         `INSERT INTO runs (id, chat_id, branch_id, parent_message_id, state, state_version, work_scope, budget_json, frozen_input_json, consumed_json, created_at)
          VALUES (?, ?, ?, ?, 'completed', 1, 'chat', '{}', ?, '{}', ?)`,
       )
       .run(
-        runId,
+        `run_dedup_${Date.now()}`,
         chat.id,
         branchId,
         user.id,
         JSON.stringify({ sourceRefs: [{ sourceId: snap.sourceId, versionId: snap.versionId }] }),
         new Date().toISOString(),
       );
-    // "Dispatched" means a received attempt exists: suppression also fires
-    // when a run settled without any provider round trip (connection
-    // disabled, budget refused) — the model never saw the file then.
-    handles.db
-      .prepare(
-        `INSERT INTO attempts (id, run_id, state, kind, created_at, dispatched_at, received_at)
-         VALUES ('att_dedup_1', ?, 'received', 'model', ?, ?, ?)`,
-      )
-      .run(runId, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
 
     const assembled = assembleTurnContext(
       { db: handles.db, sources: handles.sources, blobs: handles.blobs },
@@ -165,31 +156,7 @@ describe("source file dedup and incremental analysis", () => {
       .filter((m) => m.role === "user")
       .map((m) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join(" "))
       .find((t) => t.startsWith("Attached source material:"));
-    expect(sourceTurn).toContain("# unchanged since last analysis (hash ");
-    expect(sourceTurn).not.toContain("FILECONTENT_MARKER");
-
-    // Same fixture WITHOUT the prior dispatch: full content re-ships (the
-    // old content-equality shortcut no longer suppresses bytes).
-    const chat2 = repo.conversations.createChat("dedup2", null);
-    const branch2 = repo.conversations.listBranches(chat2.id)[0]!.id;
-    const user2 = repo.conversations.appendMessage({
-      chatId: chat2.id,
-      branchId: branch2,
-      parentMessageId: null,
-      role: "user",
-      content: fileContent,
-      status: "complete",
-    });
-    repo.conversations.setBranchHead(branch2, user2.id);
-    const assembled2 = assembleTurnContext(
-      { db: handles.db, sources: handles.sources, blobs: handles.blobs },
-      { chatId: chat2.id, branchId: branch2, includeHeadMessageId: user2.id, text: "what changed?", sourceScopeIds: [snap.sourceId], userId: null },
-    );
-    const sourceTurn2 = assembled2.messages
-      .filter((m) => m.role === "user")
-      .map((m) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join(" "))
-      .find((t) => t.startsWith("Attached source material:"));
-    expect(sourceTurn2).toContain("FILECONTENT_MARKER");
-    expect(sourceTurn2).not.toContain("# unchanged since last analysis");
+    expect(sourceTurn).toContain("FILECONTENT_MARKER");
+    expect(sourceTurn).not.toContain("# unchanged since last analysis");
   });
 });

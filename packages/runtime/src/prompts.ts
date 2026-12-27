@@ -152,8 +152,16 @@ export const TEMPLATES: Record<PromptTemplate["stage"], PromptTemplate> = {
     stage: "evidence",
     system:
       "You extract evidence from primary sources. Record the exact locator, excerpt, claim and whether it supports or conflicts. Distinguish released behavior, documentation, design proposals and observed results. Explicitly record inaccessible sources and scope limits. Never infer absence from a truncated search. Return only valid JSON.",
-    user: (input) =>
-      `Question:\n${String(input["question"] ?? "")}\n\nSource content:\n${String(input["content"] ?? "")}\n\nExtract evidence.`,
+    user: (input) => {
+      const checks = String(input["checks"] ?? "").trim();
+      const checksBlock = checks
+        ? `\n\nPrioritized discriminating checks (execute these FIRST against the source content; a check that cannot be executed from the available material stays an uncertainty):\n${checks}\n`
+        : "";
+      const toolsBlock = String(input["content"] ?? "").includes("noesis_source_search")
+        ? "\n\nThe file manifest above is the authoritative inventory. When inline content is truncated, locate the exact lines with noesis_source_search and read them with noesis_source_read before claiming anything about the missing middle."
+        : "";
+      return `Question:\n${String(input["question"] ?? "")}\n\nSource content:\n${String(input["content"] ?? "")}${checksBlock}${toolsBlock}\n\nExtract evidence.`;
+    },
     schema: EvidenceExtractionOutput,
   },
   comparison: {
