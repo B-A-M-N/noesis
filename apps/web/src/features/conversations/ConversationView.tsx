@@ -630,6 +630,7 @@ export function ConversationView({
           <ContextPanel
             chatId={activeChatId}
             branchId={activeBranchId}
+            activeRunId={activeRunId}
             refreshSignal={contextRefreshSignal}
             messages={messages}
             modelRefId={selectedModelRow?.id ?? null}

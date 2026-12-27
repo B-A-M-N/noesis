@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
 import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
-import { estimateMessagesTokens, reconstructBehavioralText } from "@noesis/runtime";
+import { estimateMessagesTokens, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
 import { estimateTokens } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
@@ -213,8 +213,20 @@ export async function executeClaimedRun(
   // module registry, so later profile/module edits cannot rewrite accepted
   // work (review P0). Legacy rows (null) predate the policy layer and render
   // no policy block: legacy execution, not doctrine-only.
+  // Review P1 (acceptance audit): integrity is ENFORCED here — a snapshot
+  // whose frozen text no longer hashes to its digest is rejected, never
+  // executed. The verification result (integrity + informational registry
+  // drift) is exposed to run metadata below.
+  const behavioralVerification = frozen.behavioralPolicy
+    ? verifyAcceptedPolicy(frozen.behavioralPolicy)
+    : null;
+  if (behavioralVerification && !behavioralVerification.intact) {
+    throw new Error(
+      `behavioral_policy_integrity_failed:${behavioralVerification.tampered}${behavioralVerification.tamperedStage ? `:${behavioralVerification.tamperedStage}` : ""}`,
+    );
+  }
   const behavioralPolicyText = frozen.behavioralPolicy
-    ? reconstructBehavioralText(frozen.behavioralPolicy)
+    ? frozenPolicyTextForExecution(frozen.behavioralPolicy)
     : null;
 
   // C2: the connection must still be enabled and unmodified since the turn

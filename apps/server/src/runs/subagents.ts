@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { AcceptedBehavioralPolicy, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
-import { reconstructBehavioralText } from "@noesis/runtime";
+import { frozenPolicyTextForExecution } from "@noesis/runtime";
 import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import { Repository } from "../db/repository.js";
@@ -316,9 +316,16 @@ export async function executeSubagentCall(params: {
         text: "You are a bounded subagent executing one isolated subtask. Return concise, factual findings, evidence references if available, uncertainties and limitations.",
       },
     ];
+    // Review P1 (acceptance audit): the child inherits the parent's FROZEN
+    // policy only after integrity verification — a corrupted parent
+    // snapshot fails the child dispatch instead of leaking modified
+    // instructions into an isolated context.
     const parentPolicyText = params.parentBehavioralPolicy
-      ? reconstructBehavioralText(params.parentBehavioralPolicy)
+      ? frozenPolicyTextForExecution(params.parentBehavioralPolicy)
       : null;
+    if (params.parentBehavioralPolicy && parentPolicyText === null) {
+      throw new Error("behavioral_policy_integrity_failed:base:subagent");
+    }
     if (parentPolicyText) childSystemParts.push({ kind: "text", text: parentPolicyText });
     const childMessages: PortableMessage[] = [
       { role: "system", parts: childSystemParts },

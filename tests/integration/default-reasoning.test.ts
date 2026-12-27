@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server as HttpServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 
 /**
  * Daily-use §3: persistent Default reasoning.
@@ -285,6 +285,82 @@ describe("persistent default reasoning", () => {
     expect(raw["runs"]).toBeTruthy();
     const rawModels = wireBodies.map((h) => (JSON.parse(h) as { model?: string }).model);
     expect(rawModels).toEqual(["shared-model", "shared-model"]);
+  });
+
+  it("compare: BOTH sides persist the SAME frozen behavioral snapshot (one resolution, real lifecycle)", async () => {
+    // Review P2 (acceptance audit): the previous cross-path test asserted a
+    // synthetic shared object. This drives the REAL /compare endpoint and
+    // compares the PERSISTED snapshots of both runs — by construction they
+    // must be identical (one resolution before the per-side loop), and
+    // explicitlySelected must reflect a real per-turn pick.
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ behavioralProfile: "evidence_first" }) });
+    const a = await makeConnection("cmp-policy-A");
+    const b = await makeConnection("cmp-policy-B");
+    const chatId = await newChat("compare policy");
+    const t = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "compare policy seed", workScope: "chat", connectionId: a.connectionId, modelRefId: a.modelRefId, idempotencyKey: "cmp-policy-seed" }),
+    });
+    expect(t.status).toBe(202);
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const run = handles.db.prepare("SELECT state FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { state: string };
+      if (run.state !== "queued" && run.state !== "running") break;
+    }
+    const msgs = handles.db.prepare("SELECT id, role FROM messages WHERE chat_id = ? ORDER BY created_at").all(chatId) as Array<{ id: string; role: string }>;
+    const userMsg = msgs.find((m) => m.role === "user")!;
+    const branchId = (handles.db.prepare("SELECT id FROM branches WHERE chat_id = ? LIMIT 1").get(chatId) as { id: string }).id;
+
+    // Explicit per-turn pick travels into BOTH sides:
+    const out = await waitCompare(userMsg.id, {
+      branchId,
+      text: "compare policy",
+      behavioralProfile: "adversarial_review",
+      connectionAId: a.connectionId,
+      modelAId: a.modelRefId,
+      connectionBId: b.connectionId,
+      modelBId: b.modelRefId,
+    });
+    expect(out["runs"]).toBeTruthy();
+    const runIds = (out["runs"] as Array<{ runId: string }>).map((r) => r.runId);
+    expect(runIds.length).toBe(2);
+    const frozen = runIds.map((id) => {
+      const row = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(id) as { frozen_input_json: string };
+      const parsed = JSON.parse(row.frozen_input_json) as { behavioralPolicy?: { profileId: string; explicitlySelected: boolean; policyText: string; contentDigest: string } };
+      expect(parsed.behavioralPolicy).toBeTruthy();
+      expect(parsed.behavioralPolicy!.profileId).toBe("adversarial_review");
+      expect(parsed.behavioralPolicy!.explicitlySelected).toBe(true);
+      return parsed.behavioralPolicy!;
+    });
+    // Same profile, same selection provenance, same frozen bytes:
+    expect(frozen[0]!.policyText).toBe(frozen[1]!.policyText);
+    expect(frozen[0]!.contentDigest).toBe(frozen[1]!.contentDigest);
+    // And the digests match the frozen texts (integrity holds at rest):
+    expect(frozen[0]!.contentDigest).toBe(createHash("sha256").update(frozen[0]!.policyText).digest("hex"));
+
+    // Inheritance: a compare WITHOUT a per-turn pick inherits the owner
+    // default on both sides (explicitlySelected false):
+    const out2 = await waitCompare(userMsg.id, {
+      branchId,
+      text: "compare policy inherit",
+      connectionAId: a.connectionId,
+      modelAId: a.modelRefId,
+      connectionBId: b.connectionId,
+      modelBId: b.modelRefId,
+    });
+    expect(out2["runs"]).toBeTruthy();
+    const runIds2 = (out2["runs"] as Array<{ runId: string }>).map((r) => r.runId);
+    const inherited = runIds2.map((id) => {
+      const row = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(id) as { frozen_input_json: string };
+      const parsed = JSON.parse(row.frozen_input_json) as { behavioralPolicy?: { profileId: string; explicitlySelected: boolean } };
+      return parsed.behavioralPolicy!;
+    });
+    expect(inherited[0]!.profileId).toBe("evidence_first");
+    expect(inherited[0]!.explicitlySelected).toBe(false);
+    expect(inherited[0]!.profileId).toBe(inherited[1]!.profileId);
+    expect(inherited[0]!.explicitlySelected).toBe(inherited[1]!.explicitlySelected);
+    // Clean up the owner default for later tests.
+    await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ behavioralProfile: "default" }) });
   });
 
   it("inherited incompatible preference degrades to supported Auto behavior; explicit still 422s; preference preserved", async () => {

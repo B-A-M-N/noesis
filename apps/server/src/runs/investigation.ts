@@ -3,7 +3,7 @@ import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSele
 import type { McpClientManager, SourceService } from "@noesis/sources";
 import { estimateTokens, newId, sha256 } from "@noesis/sources/util";
 import { cropRegionPng } from "../storage/images.js";
-import { TEMPLATES, validateStructured, shouldStop, reconstructBehavioralText } from "@noesis/runtime";
+import { TEMPLATES, validateStructured, shouldStop, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
 import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
@@ -177,8 +177,19 @@ export async function runInvestigation(
   // (immutability by content). Each investigation stage receives its own
   // frozen stage policy — frozen at acceptance alongside the base, never
   // recomputed from live module definitions at dispatch (review P0).
+  // Review P1 (acceptance audit): base AND every stage digest are verified
+  // BEFORE any model call; a tampered snapshot aborts the run instead of
+  // executing modified instructions.
+  const behavioralVerification = frozen.behavioralPolicy
+    ? verifyAcceptedPolicy(frozen.behavioralPolicy)
+    : null;
+  if (behavioralVerification && !behavioralVerification.intact) {
+    throw new Error(
+      `behavioral_policy_integrity_failed:${behavioralVerification.tampered}${behavioralVerification.tamperedStage ? `:${behavioralVerification.tamperedStage}` : ""}`,
+    );
+  }
   const behavioralPolicyText = frozen.behavioralPolicy
-    ? reconstructBehavioralText(frozen.behavioralPolicy)
+    ? frozenPolicyTextForExecution(frozen.behavioralPolicy)
     : null;
   const behavioralStageTexts = new Map<string, string>(
     (frozen.behavioralPolicy?.stagePolicies ?? []).map((sp) => [sp.stage, sp.text]),

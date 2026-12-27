@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
-import { RunActionRequest } from "@noesis/contracts";
+import { RunActionRequest, AcceptedBehavioralPolicy } from "@noesis/contracts";
+import { verifyAcceptedPolicy } from "@noesis/runtime";
 import { validate, notFound, conflict, unprocessable } from "./http.js";
 import { redactSecrets } from "../storage/vault.js";
 import type { Repository } from "../db/repository.js";
@@ -51,6 +52,22 @@ function toRunView(runIn: unknown): Record<string, unknown> {
     ? frozen["behavioralPolicy"]
     : null;
   view["behavioralPolicy"] = policy ?? null;
+  // Review P1 (acceptance audit): surface the integrity/drift verdict in run
+  // metadata. Integrity is the execution-boundary gate (a tampered snapshot
+  // never ran); registry drift is INFORMATIONAL — a legitimate module
+  // definition change does not invalidate an intact frozen snapshot.
+  const parsedPolicy = policy ? AcceptedBehavioralPolicy.safeParse(policy) : null;
+  if (parsedPolicy?.success) {
+    const verification = verifyAcceptedPolicy(parsedPolicy.data);
+    view["behavioralPolicyVerification"] = {
+      intact: verification.intact,
+      tampered: verification.tampered,
+      tamperedStage: verification.tamperedStage,
+      registryDrift: verification.registryDrift,
+    };
+  } else if (policy) {
+    view["behavioralPolicyVerification"] = { intact: false, tampered: "base", tamperedStage: null, registryDrift: false, structurallyInvalid: true };
+  }
   return view;
 }
 

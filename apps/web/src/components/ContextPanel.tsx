@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
+import { BehavioralPolicySection } from "./BehavioralPolicySection.js";
 import type { Message } from "@noesis/contracts";
 
 interface ContextPanelProps {
   chatId: string | null;
   branchId: string | null;
+  /** The run whose accepted policy should be displayed (review P2: run
+   * details expose the effective profile + integrity verdict). */
+  activeRunId?: string | null;
   messages: Message[];
   modelRefId: string | null;
   pickedSourceIds: string[];
@@ -43,6 +47,7 @@ interface PreviewData {
 export function ContextPanel({
   chatId,
   branchId,
+  activeRunId,
   messages,
   modelRefId,
   pickedSourceIds,
@@ -188,6 +193,11 @@ export function ContextPanel({
       ) : (
         <div className="side-panel-body">
           {error && <div className="error-banner" role="alert">{error}</div>}
+
+          {/* §behavioral (review P2): the effective policy + integrity verdict
+              for the active run, so the user can verify what actually went to
+              the model. */}
+          <BehavioralPolicySection runId={activeRunId ?? null} />
 
           <div className="field" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>

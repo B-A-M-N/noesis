@@ -167,4 +167,49 @@ export function reconstructBehavioralText(accepted: AcceptedBehavioralPolicy): s
   return accepted.policyText ?? renderPolicyText(accepted.profileId, accepted.moduleIds);
 }
 
+export interface BehavioralIntegrityResult {
+  /** All frozen texts (base + every stage) hash to their stored digests. */
+  intact: boolean;
+  /** Which frozen text failed, for run metadata. Null when intact. */
+  tampered: "base" | "stage" | null;
+  /** Stage id when `tampered === "stage"`. */
+  tamperedStage: string | null;
+  /** Informational registry drift: recomposing the accepted module set
+   * from CURRENT definitions no longer reproduces the frozen digest. A
+   * legitimate registry change must NOT invalidate an intact snapshot —
+   * this only reports that the live definitions have moved on. */
+  registryDrift: boolean;
+}
+
+/** Execution-boundary verification (review P1 acceptance audit): the
+ * executors call this instead of trusting a structurally-valid snapshot.
+ * Base text AND every frozen stage text are hash-verified; a corrupted
+ * snapshot is rejected rather than executed. Registry drift is computed
+ * separately and is purely informational. */
+export function verifyAcceptedPolicy(accepted: AcceptedBehavioralPolicy): BehavioralIntegrityResult {
+  if (accepted.policyText !== undefined && !verifyPolicyIntegrity(accepted)) {
+    return { intact: false, tampered: "base", tamperedStage: null, registryDrift: false };
+  }
+  const stages = accepted.stagePolicies ?? [];
+  for (const sp of stages) {
+    if (behavioralDigest(sp.text) !== sp.digest) {
+      return { intact: false, tampered: "stage", tamperedStage: sp.stage, registryDrift: false };
+    }
+  }
+  const frozenDigest = accepted.contentDigest;
+  const registryDrift = behavioralDigest(renderPolicyText(accepted.profileId, accepted.moduleIds)) !== frozenDigest;
+  return { intact: true, tampered: null, tamperedStage: null, registryDrift };
+}
+
+/** Gate for executors: returns the frozen text after verifying integrity,
+ * or null when the snapshot is corrupted (caller treats it as a rejected
+ * run input — never silently executes tampered instructions). Legacy
+ * snapshots without `policyText` fall back to the recipe render (pre-
+ * content-freeze acceptance era) and skip base verification. */
+export function frozenPolicyTextForExecution(accepted: AcceptedBehavioralPolicy): string | null {
+  const verification = verifyAcceptedPolicy(accepted);
+  if (!verification.intact && verification.tampered === "base") return null;
+  return reconstructBehavioralText(accepted);
+}
+
 export { CORE_DOCTRINE, DOCTRINE_VERSION, BEHAVIORAL_REGISTRY_VERSION };

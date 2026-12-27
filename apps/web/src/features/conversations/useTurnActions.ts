@@ -179,9 +179,11 @@ export function useTurnActions(deps: TurnActionsDeps) {
           // §behavioral: null (untouched) omits the key so the server
           // resolves the owner default; an explicit pick — even "default"
           // (core doctrine only) — travels as a real one-turn choice.
-          // ?? (review P1): "" must never be treated as an explicit pick —
-          // empty string is the inheritance sentinel, not a profile id.
-          behavioralProfile: payload.behavioralProfile ?? undefined,
+          // || (review P1): "" is the inheritance sentinel, never a profile
+          // id — normalize to omitted so the server resolves the owner
+          // default. The composer also normalizes at selection time; this
+          // boundary guard keeps the wire clean regardless of payload origin.
+          behavioralProfile: payload.behavioralProfile || undefined,
           attachmentIds: effectiveAttachmentIds,
           imageSelections: pendingImageSelections.map((s) => ({
             selectionId: s.selectionId,

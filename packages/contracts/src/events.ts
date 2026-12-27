@@ -172,6 +172,31 @@ export const RunView = z.object({
   startedAt: ISO.nullable(),
   finishedAt: ISO.nullable(),
   error: z.string().nullable().optional(),
+  // §behavioral (review P2): the effective policy for accepted runs —
+  // which profile governed it, whether the user selected it per-turn, and
+  // the composed module list. Null on legacy runs. The verification block
+  // reports the execution-boundary integrity gate plus informational
+  // registry drift.
+  behavioralPolicy: z
+    .object({
+      profileId: z.string(),
+      explicitlySelected: z.boolean(),
+      moduleIds: z.array(z.string()),
+      moduleVersions: z.array(z.string()).optional(),
+      policyText: z.string().optional(),
+      contentDigest: z.string(),
+    })
+    .nullable()
+    .optional(),
+  behavioralPolicyVerification: z
+    .object({
+      intact: z.boolean(),
+      tampered: z.string().nullable(),
+      tamperedStage: z.string().nullable(),
+      registryDrift: z.boolean(),
+      structurallyInvalid: z.boolean().optional(),
+    })
+    .optional(),
 });
 export type RunView = z.infer<typeof RunView>;
 

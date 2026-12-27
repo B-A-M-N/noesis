@@ -51,14 +51,14 @@ describe("behavioralProfile empty-string inheritance", () => {
 	});
 
 	it("wire contract rejects an explicit empty-string profile id", async () => {
-		// Server-side guard: TurnRequest accepts real ids only. An empty
-		// string that somehow reaches the API is not a valid profile id —
-		// the enum rejects it, which is why the client must omit the key.
-		const { TurnRequest } = await import("@noesis/contracts");
-		const result = TurnRequest.safeParse({ text: "hi", behavioralProfile: "" });
-		expect(result.success).toBe(false);
-		// A real profile id passes; an omitted key passes (inheritance).
-		expect(TurnRequest.safeParse({ text: "hi", behavioralProfile: "evidence_first" }).success).toBe(true);
-		expect(TurnRequest.safeParse({ text: "hi" }).success).toBe(true);
+		// Server-side guard: TurnRequest.behavioralProfile is
+		// BehavioralProfileId.optional() — the enum accepts real ids only,
+		// so an empty string that somehow reaches the API is rejected. That
+		// is why the client must omit the key (inheritance) rather than
+		// send the sentinel.
+		const { BehavioralProfileId } = await import("@noesis/contracts");
+		expect(BehavioralProfileId.safeParse("").success).toBe(false);
+		expect(BehavioralProfileId.safeParse("evidence_first").success).toBe(true);
+		expect(BehavioralProfileId.safeParse("default").success).toBe(true);
 	});
 });

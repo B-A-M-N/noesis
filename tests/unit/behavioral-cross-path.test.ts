@@ -39,26 +39,11 @@ describe("cross-path behavioral snapshot preservation", () => {
     expect(behavioralPolicy).toEqual(original);
   });
 
-  it("compare: both sides resolve to the SAME snapshot object (one resolver call)", () => {
-    // compare.ts:276 — a single resolveBehavioralPolicy result is assigned to
-    // both sides' frozen payloads. This pins the semantics: the resolution
-    // runs ONCE per compare request, so the two sides can never diverge.
-    const bodyProfile = { profileId: "evidence_first" as const };
-    // The single resolution:
-    const shared = compileBehavioralPolicy({ profileId: bodyProfile.profileId, explicitlySelected: true }).accepted;
-    // Both sides receive the same reference:
-    const left = shared;
-    const right = shared;
-    expect(left).toBe(right);
-    expect(left.policyText).toBe(right.policyText);
-  });
-
-  it("compare with no per-turn pick: inherited snapshot is identical for both sides", () => {
-    const shared = compileBehavioralPolicy({ profileId: "default", explicitlySelected: false }).accepted;
-    expect(shared.explicitlySelected).toBe(false);
-    expect(shared.profileId).toBe("default");
-  });
-
+  // Review P2 (acceptance audit): the synthetic both-sides tests were
+  // replaced by a REAL /compare lifecycle assertion in
+  // tests/integration/default-reasoning.test.ts ("compare: BOTH sides
+  // persist the SAME frozen behavioral snapshot") — it drives the actual
+  // endpoint and compares the persisted snapshots of both runs.
   it("legacy null snapshot: no policy text is derived (legacy execution preserved)", () => {
     // Review test table, Legacy: the execution path guards on
     // `frozen.behavioralPolicy` — a null/absent snapshot produces NO policy

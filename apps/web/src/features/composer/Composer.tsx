@@ -659,7 +659,7 @@ export function Composer({
         workScope={workScope}
         onWorkScopeChange={setWorkScope}
         behavioralProfile={behavioralProfile}
-        onBehavioralProfileChange={setBehavioralProfile}
+        onBehavioralProfileChange={(v) => setBehavioralProfile(v === "" ? null : v)}
         ownerDefaultProfile={ownerDefaultProfile}
         subagentsAvailable={subagentsAvailable}
         subagents={subagents}

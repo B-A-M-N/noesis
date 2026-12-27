@@ -227,6 +227,16 @@ export function submitCompareTurn(
     return { ok: false, outcome: "unprocessable", message: "Compare requires two distinct models" };
   }
 
+  // §behavioral (review P2 acceptance audit): resolve the comparison policy
+  // ONCE, before the per-side loop — both sides must run under the SAME
+  // frozen snapshot by construction, not by coincidence of two identical
+  // resolutions inside the loop.
+  const compareBehavioralPolicy = resolveBehavioralPolicy(
+    ctx.db,
+    userId,
+    body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null,
+  ).accepted;
+
   const tx = ctx.db.transaction(() => {
     const runs: Array<{ runId: string; messageId: string; branchId: string; connectionId: string; modelId: string }> = [];
     for (const side of resolvedSides) {
@@ -272,8 +282,9 @@ export function submitCompareTurn(
           detail: side.resolution.effectiveDetail,
           workScope: "chat",
           // §behavioral: both comparison sides run under the SAME resolved
-          // policy — a comparison must not differ by methodology.
-          behavioralPolicy: resolveBehavioralPolicy(ctx.db, userId, body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null).accepted,
+          // policy — a comparison must not differ by methodology (resolved
+          // once above, outside the per-side loop).
+          behavioralPolicy: compareBehavioralPolicy,
           // Accepted tool ceiling (§review round 3 item 2): comparison
           // sides inherit the same selection rule as ordinary turns. An
           // explicit liveTools=false is an empty ceiling; otherwise the
