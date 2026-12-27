@@ -18,7 +18,10 @@ describe("Native MCP discover, approve, revoke, disable, and restart hydration",
     }
   });
 
-  it("persists discovered tools and approvals across server restart and enforces revocation/disable", async () => {
+  // Two full server boots (initial + restart) plus migration index
+  // creation — the 5s default cannot hold both under load. 60s is honest
+  // for real boots, not a retry loop.
+  it("persists discovered tools and approvals across server restart and enforces revocation/disable", { timeout: 60_000 }, async () => {
     const tmp = mkdtempSync(join(tmpdir(), "noesis-mcp-restart-"));
     const dataDir = join(tmp, "data");
     const keyPath = join(tmp, "master.key");

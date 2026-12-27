@@ -21,7 +21,7 @@ import { submitRegenerateTurn } from "../conversations/regenerate.js";
 import { submitContinueTurn } from "../conversations/continue.js";
 import { validateAndOrderImport } from "../conversations/import-chat.js";
 import { badRequest, conflict, notFound, unprocessable, validate } from "./http.js";
-import { toMessageDTO } from "./message-dto.js";
+import { toMessageDTOs } from "./message-dto.js";
 
 function digest(obj: unknown): string {
   return createHash("sha256").update(JSON.stringify(obj)).digest("hex");
@@ -182,7 +182,7 @@ export function registerConversationRoutes(
       return {
         chat,
         branches,
-        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        messages: toMessageDTOs(page.messages, ctx.db),
         activeBranchId: beforeBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
@@ -208,7 +208,7 @@ export function registerConversationRoutes(
       return {
         chat,
         branches,
-        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        messages: toMessageDTOs(page.messages, ctx.db),
         activeBranchId: afterBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
@@ -228,7 +228,7 @@ export function registerConversationRoutes(
       return {
         chat,
         branches,
-        messages: page.messages.map((m) => toMessageDTO(m, ctx.db)),
+        messages: toMessageDTOs(page.messages, ctx.db),
         activeBranchId: hitBranch,
         headMessageId: meta.headMessageId,
         activeRun: meta.activeRun,
@@ -253,7 +253,7 @@ export function registerConversationRoutes(
         return {
           chat,
           branches,
-          messages: path.map((m) => toMessageDTO(m, ctx.db)),
+          messages: toMessageDTOs(path, ctx.db),
           activeBranchId: resolvedBranchId,
           headMessageId: meta.headMessageId,
           activeRun: meta.activeRun,
@@ -267,7 +267,7 @@ export function registerConversationRoutes(
       }
       if (query) return notFound(reply, "Branch not found");
     }
-    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map((m) => toMessageDTO(m, ctx.db));
+    const messages = toMessageDTOs(branches.flatMap((b) => repo.conversations.listMessages(b.id)), ctx.db);
     return { chat, branches, messages, activeBranchId: resolvedBranchId ?? null };
   });
 
@@ -353,7 +353,7 @@ export function registerConversationRoutes(
       reply.header("content-disposition", `attachment; filename="noesis-chat-${safeTitle}.md"`);
       return lines.join("\n");
     }
-    const messages = branches.flatMap((b) => repo.conversations.listMessages(b.id)).map((m) => toMessageDTO(m, ctx.db));
+    const messages = toMessageDTOs(branches.flatMap((b) => repo.conversations.listMessages(b.id)), ctx.db);
     const payload = {
       schemaVersion: 1,
       exportedAt: new Date().toISOString(),

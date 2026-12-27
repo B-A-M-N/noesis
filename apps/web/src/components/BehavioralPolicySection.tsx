@@ -67,7 +67,7 @@ export function BehavioralPolicySection({ runId, refreshSignal = 0 }: { runId: s
 					<>
 						<dt>Stage composition</dt>
 						<dd>
-							{policy.stagePolicies!.map((sp) => `${sp.stage}: +${sp.moduleIds.join(", +")}`).join(" · ")}
+							{policy.stagePolicies!.map((sp) => (sp.moduleIds.length > 0 ? `${sp.stage}: +${sp.moduleIds.join(", +")}` : `${sp.stage}: base`)).join(" · ")}
 						</dd>
 					</>
 				)}

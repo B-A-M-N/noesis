@@ -46,9 +46,22 @@ export interface EvidenceRecord extends Evidence {
  * In-memory source registry with immutable versioning. Content is stored as
  * text; the server persists blobs to the content-addressed store separately.
  */
+/** Snapshot LRU bound: full historical hydration previously held every
+ * version of every source in the heap forever (audit Perf-2). 64 snapshots
+ * covers the active working set of a session; older versions reload on
+ * demand through the injected loader. */
+const SNAPSHOT_LRU_MAX = 64;
+
 export class SourceService {
+  /** Injected by the server's store hydration: reads a version's blob and
+   * parses it. Absent (tests, default) = no lazy reload; eviction still
+   * bounds memory but a miss simply returns undefined, matching the
+   * pre-existing missing-blob behavior. */
+  snapshotLoader?: (versionId: string) => SourceSnapshot | undefined;
   private sources = new Map<string, SourceRecord>();
   private snapshots = new Map<string, SourceSnapshot>();
+  /** LRU order for eviction: most-recently-used LAST. */
+  private snapshotLru: string[] = [];
   private evidence = new Map<string, EvidenceRecord>();
   /** source id -> most recently INGESTED version id. `newId()` produces
    * random hex that does not sort monotonically, so "latest" by
@@ -214,6 +227,8 @@ export class SourceService {
       truncated,
     };
     this.snapshots.set(versionId, snapshot);
+    this.touchSnapshot(versionId);
+    this.evictSnapshotsIfNeeded();
     this.latestVersionBySource.set(input.sourceId, versionId);
     source.updatedAt = nowIso();
     if (input.revision != null) source.revision = input.revision;
@@ -221,7 +236,31 @@ export class SourceService {
   }
 
   getSnapshot(versionId: string): SourceSnapshot | undefined {
-    return this.snapshots.get(versionId);
+    let snap = this.snapshots.get(versionId);
+    if (snap == null && this.snapshotLoader != null) {
+      const loaded = this.snapshotLoader(versionId);
+      if (loaded != null) {
+        this.snapshots.set(versionId, loaded);
+        this.touchSnapshot(versionId); // register BEFORE eviction (audit P0-1: off-by-one leak)
+        this.evictSnapshotsIfNeeded();
+        snap = loaded;
+      }
+    }
+    if (snap != null) this.touchSnapshot(versionId);
+    return snap;
+  }
+
+  private touchSnapshot(versionId: string): void {
+    const idx = this.snapshotLru.indexOf(versionId);
+    if (idx >= 0) this.snapshotLru.splice(idx, 1);
+    this.snapshotLru.push(versionId);
+  }
+
+  private evictSnapshotsIfNeeded(): void {
+    while (this.snapshotLru.length > SNAPSHOT_LRU_MAX) {
+      const evicted = this.snapshotLru.shift();
+      if (evicted != null) this.snapshots.delete(evicted);
+    }
   }
 
   latestSnapshot(sourceId: string): SourceSnapshot | undefined {
@@ -230,7 +269,10 @@ export class SourceService {
     // version ~50% of the time and refresh diffs compared a snapshot
     // against itself.
     const vid = this.latestVersionBySource.get(sourceId);
-    return vid ? this.snapshots.get(vid) : undefined;
+    if (!vid) return undefined;
+    // Lazy reload for an evicted latest version (audit P0-1: restore-hydration
+    // eviction used to leave latestSnapshot() undefined after a boot cycle).
+    return this.getSnapshot(vid);
   }
 
   search(sourceId: string, query: string, limit = 50): SearchHit[] {
@@ -356,6 +398,10 @@ export class SourceService {
     sources: SourceRecord[];
     snapshots: SourceSnapshot[];
     evidence: EvidenceRecord[];
+    /** Authoritative latest-version pointer per source; callers that hydrate
+     * only a bounded subset of snapshots MUST pass this so every source's
+     * latest stays resolvable (lazily reloaded on first access). */
+    latestVersions?: ReadonlyArray<{ sourceId: string; versionId: string }>;
   }): void {
     for (const s of input.sources) this.sources.set(s.id, s);
     for (const snap of input.snapshots) this.snapshots.set(snap.versionId, snap);
@@ -366,6 +412,19 @@ export class SourceService {
     for (const snap of input.snapshots) {
       this.latestVersionBySource.set(snap.sourceId, snap.versionId);
     }
+    // An explicit latestVersions map wins: it covers sources whose snapshot
+    // was not hydrated (beyond the boot cap) but must still resolve lazily.
+    if (input.latestVersions) {
+      for (const { sourceId, versionId } of input.latestVersions) {
+        this.latestVersionBySource.set(sourceId, versionId);
+      }
+    }
+    // Restored snapshots must be LRU-tracked like everything else, or they
+    // could never be evicted (audit P0-1: unbounded boot-hydration heap).
+    for (const snap of input.snapshots) {
+      if (this.snapshots.has(snap.versionId)) this.touchSnapshot(snap.versionId);
+    }
+    this.evictSnapshotsIfNeeded();
   }
 }
 

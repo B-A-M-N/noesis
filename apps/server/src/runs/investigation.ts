@@ -9,6 +9,7 @@ import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import type { SecretVault } from "../storage/vault.js";
 import { applicableInstructionParts, selectApplicablePins, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
+import { DeltaCoalescer } from "./execute-turn.js";
 import type { ConnectionKind } from "@noesis/contracts";
 import { createAdapter } from "@noesis/providers";
 import type { LeaseToken } from "./dispatch-attempt.js";
@@ -749,6 +750,18 @@ export async function runInvestigation(
           | { context_tokens: number | null }
           | undefined)?.context_tokens ?? null
       : windowTokens;
+    // Stage lifecycle events (audit P1-2): clients see progress at every
+    // stage boundary instead of silence. Live token streaming rides ONLY
+    // the synthesis stage — the terminal narrative — via a per-stage
+    // coalescer; on lease loss its buffer is DISCARDED (never flushed into
+    // a run the new owner now controls), mirroring execute-turn P0-1.
+    repo.runs.appendEventAuto(runId, "stage.started", { stage, orderIndex: stages.indexOf(stage) + 1, totalStages: stages.length });
+    // Investigation stages produce no chat-message rows, so the delta
+    // events carry a stage-tagged pseudo message id; SSE consumers render
+    // the text stream and the stage events give the boundaries.
+    const stageCoalescer = stage === "synthesis"
+      ? new DeltaCoalescer(runId, `synthesis:${runId}`, (rid, type, payload) => repo.runs.appendEventAuto(rid, type, payload))
+      : null;
     const result = await runStage({
       db,
       mcp,
@@ -775,9 +788,15 @@ export async function runInvestigation(
       imageParts: stageImageParts,
       stageWindowTokens: stageWindow,
       resourceDeps,
+      onDelta: stageCoalescer ? (text) => stageCoalescer.push(text) : undefined,
     });
 
-    if (result.leaseLost) return undefined;
+    if (result.leaseLost) {
+      if (stageCoalescer) stageCoalescer.discard();
+      return undefined;
+    }
+    stageCoalescer?.close();
+    repo.runs.appendEventAuto(runId, "stage.completed", { stage, ok: result.ok });
 
     // Rejected provider tool calls are a safe, bounded limitation to record:
     // the stage cannot treat them as evidence and the run keeps partial state.
@@ -1342,6 +1361,13 @@ async function runStage(params: {
   /** Known model context window for the final-payload fit rule (null = unknown). */
   stageWindowTokens: number | null;
   /**
+   * Live streaming sink for this stage's text (audit P1-2): wired only on
+   * terminal narrative stages so users see progress instead of an empty
+   * screen during 30-90s multi-stage runs. The caller owns lease-loss
+   * handling — buffered text is discarded, not flushed, on fence loss.
+   */
+  onDelta?: (text: string) => void;
+  /**
    * Resource identities whose bytes ride every stage request (audit
    * between): validated against live SQL at each dispatch transition, so
    * deletion after preparation stops later requests instead of replaying
@@ -1431,6 +1457,7 @@ async function runStage(params: {
         adapter: params.adapter,
         signal: params.signal,
         lease: params.lease,
+        onDelta: params.onDelta,
       });
 
       if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };

@@ -34,7 +34,7 @@ import { runInvestigation } from "./investigation.js";
  * SSE clients read the same events through their 250 ms poll — the extra
  * latency of one coalescing window is invisible there.
  */
-class DeltaCoalescer {
+export class DeltaCoalescer {
   private buffer = "";
   private timer: NodeJS.Timeout | null = null;
   private closed = false;
@@ -75,6 +75,20 @@ class DeltaCoalescer {
 
   close(): void {
     this.flushNow();
+    this.closed = true;
+  }
+
+  /**
+   * Fenced-out shutdown: drop buffered text WITHOUT writing it. A worker that
+   * lost its lease must not flush stale deltas into the run now owned by
+   * another worker (they would corrupt the new owner's event stream).
+   */
+  discard(): void {
+    if (this.timer != null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.buffer = "";
     this.closed = true;
   }
 }
@@ -342,6 +356,7 @@ export async function executeClaimedRun(
   // and every lease-loss / abort exit skipped the bare clearTimeout at the
   // chat tail, leaking an armed timer (up to the full wall-clock budget)
   // holding closure references for the process lifetime.
+  let leaseLost = false;
   try {
 
   // Model responsibility routing (cost workstream §4): the routing table
@@ -602,6 +617,18 @@ export async function executeClaimedRun(
   // Empty when no sources are in scope. Receipts gathered by source reads
   // in this turn (per-turn state; investigation keeps its own).
   const sourceToolFiles: MaterialFile[] = sourcesInScope ? materializeSourceFiles(deps.sources, frozenSourcePairs as Array<{ sourceId: string; versionId: string }>) : [];
+  // Chronology for SOURCE_DIFF ordering: observed_at straight from
+  // source_versions (the same ordering the store itself uses), never the
+  // random UUID string comparison the tool previously used.
+  const sourceVersionTimestamps = sourcesInScope
+    ? deps.db
+        .prepare(
+          `SELECT id AS versionId, source_id AS sourceId, observed_at AS observedAt
+           FROM source_versions WHERE id IN (${frozenSourcePairs.map(() => "?").join(", ")})
+           ORDER BY observed_at ASC, rowid ASC`,
+        )
+        .all(...frozenSourcePairs.map((r) => r.versionId)) as Array<{ sourceId: string; versionId: string; observedAt: string }>
+    : [];
   const sourceToolReceipts: RemoteReceipt[] = [];
   const turnTools = resolveTurnTools(
     { db: deps.db, mcp: deps.mcp },
@@ -723,6 +750,7 @@ export async function executeClaimedRun(
 
     if (round.leaseLost) {
       // Lost lease: abort immediately without touching terminal state or message.
+      leaseLost = true;
       return;
     }
 
@@ -956,6 +984,8 @@ export async function executeClaimedRun(
         sources: deps.sources,
         sourceRefs: frozenSourcePairs as Array<{ sourceId: string; versionId: string }>,
         files: sourceToolFiles,
+        // Chronology for SOURCE_DIFF ordering (observed_at, not UUID order).
+        versionTimestamps: sourceVersionTimestamps,
       };
       for (const sc of sourceCalls) {
         if (signal.aborted) break;
@@ -1091,8 +1121,12 @@ export async function executeClaimedRun(
   }
 
   } finally {
-    // Durable tail: no buffered delta outlives the executor (audit Edit 2.1).
-    deltaCoalescer.close();
+    // Durable tail: no buffered delta outlives the executor (audit Edit 2.1) —
+    // EXCEPT after lease loss, where buffered text must be discarded without
+    // writing: the run now belongs to another worker and flushing stale
+    // deltas would corrupt the new owner's event stream.
+    if (leaseLost) deltaCoalescer.discard();
+    else deltaCoalescer.close();
     // Clear the armed deadline on EVERY exit path — early investigation
     // return, lease loss, throw, and the normal chat tail alike. The
     // non-null form satisfies the DOM lib typing (Timeout | null); Node

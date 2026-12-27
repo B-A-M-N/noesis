@@ -36,6 +36,12 @@ export interface SourceToolContext {
   sourceRefs: Array<{ sourceId: string; versionId: string }>;
   /** Files materialized from those refs (already liveness-checked). */
   files: MaterialFile[];
+  /**
+   * Chronology for the versions in sourceRefs: (sourceId, versionId,
+   * observedAt). Diff ordering uses THIS, not versionId string comparison —
+   * version ids are random UUIDs whose lexicographic order is meaningless.
+   */
+  versionTimestamps: Array<{ sourceId: string; versionId: string; observedAt: string }>;
 }
 
 export function sourceToolDefinitions(): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> {
@@ -264,6 +270,15 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       }
       let regex: RegExp | null = null;
       if (mode === "regex") {
+        // Synchronous ReDoS guard: the model supplies this pattern and it
+        // runs on the event loop over every line of every file. Reject the
+        // classic catastrophic shapes (nested quantifiers, backreferences,
+        // bounded-nested repetition) before compiling — a rejected pattern
+        // is a clean tool error; a hostile one would freeze the server,
+        // worker ticks, and lease heartbeats indefinitely.
+        if (/(?:[+*?}]\??\)|\)\??[+*{])/.test(query) || /\\[1-9]/.test(query)) {
+          return fail(callId, "Regular expression rejected: nested quantifiers and backreferences are not supported (catastrophic backtracking risk). Rewrite as a literal or simpler pattern.");
+        }
         try {
           regex = new RegExp(query);
         } catch {
@@ -275,7 +290,7 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       for (const f of ctx.files) {
         const lines = f.content.split("\n");
         for (let i = 0; i < lines.length && results.length < limit; i++) {
-          const line = lines[i]!;
+          const line = lines[i]!.slice(0, 4096);
           if (regex ? regex.test(line) : line.toLowerCase().includes(q)) {
             results.push(`${f.path}:${i + 1}: ${line.trim().slice(0, 240)}`);
           }
@@ -302,13 +317,22 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       if (offset > totalLines) {
         return fail(callId, `Offset ${offset} is past the end of ${path} (${totalLines} lines).`);
       }
-      let slice = lines.slice(offset - 1, offset - 1 + limit);
-      let content = slice.join("\n");
+      // Line-boundary slicing: accumulate whole lines until adding the next
+      // one would exceed the char cap. A mid-line cut previously dropped the
+      // remainder of the sliced line permanently — the next read started on
+      // the FOLLOWING line, violating the receipt's own line contract.
+      const slice: string[] = [];
+      let content = "";
       let truncatedByChars = false;
-      if (content.length > MAX_READ_CHARS) {
-        content = content.slice(0, MAX_READ_CHARS);
-        truncatedByChars = true;
-        slice = content.split("\n");
+      for (let i = offset - 1; i < Math.min(offset - 1 + limit, totalLines); i++) {
+        const line = lines[i]!;
+        const candidate = slice.length === 0 ? line : content + "\n" + line;
+        if (slice.length > 0 && candidate.length > MAX_READ_CHARS) {
+          truncatedByChars = true;
+          break;
+        }
+        slice.push(line);
+        content = candidate;
       }
       const returnedLines = slice.length;
       const lastLine = offset - 1 + returnedLines;
@@ -330,11 +354,22 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
         return fail(callId, `Only one frozen version of "${sourceId}" is in scope; there is nothing to diff.`);
       }
       const lines: string[] = [];
+      // Chronological order from versionTimestamps (observed_at), NOT the
+      // random UUID string comparison — and deduplicate by path so each
+      // file's diff appears once, not once per version iteration.
+      const observedOf = new Map(ctx.versionTimestamps.map((v) => [v.versionId, v.observedAt]));
+      const versionOrder = new Map(ctx.versionTimestamps.map((v, i) => [v.versionId, i]));
+      const seenPaths = new Set<string>();
       for (const file of ctx.files.filter((f) => f.sourceId === sourceId)) {
+        if (seenPaths.has(file.path)) continue;
         const counterpart = ctx.files.find((f) => f.sourceId === sourceId && f.path === file.path && f.versionId !== file.versionId);
         if (!counterpart) continue;
+        seenPaths.add(file.path);
+        const orderOf = (id: string | null) => observedOf.get(id ?? "") ?? `${versionOrder.get(id ?? "") ?? 0}`;
+        const fileTime = Date.parse(orderOf(file.versionId) || "0") || 0;
+        const counterpartTime = Date.parse(orderOf(counterpart.versionId) || "0") || 0;
         const [older, newer] =
-          (file.versionId ?? "") < (counterpart.versionId ?? "") ? [file, counterpart] : [counterpart, file];
+          fileTime <= counterpartTime ? [file, counterpart] : [counterpart, file];
         const d = diffContents(older.content, newer.content);
         if (d.same) {
           lines.push(`${file.path}: identical across versions`);

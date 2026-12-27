@@ -46,6 +46,10 @@ export class RunWorker {
    * replacement leave stale bytes in the worker's copy (round-3 P0 §3).
    * Without one (tests), lazily constructed for isolation. */
   private _toolResultCache?: ToolResultCache;
+  /** One Repository for the worker's lifetime (audit Perf-5): the former
+   * per-tick/per-call `new Repository(this.ctx.db)` allocations only added
+   * garbage — the object is a thin facade over the same Database. */
+  private readonly repo: Repository;
   private readonly workerId: string;
   private readonly leaseMs: number;
   private readonly pollMs: number;
@@ -63,6 +67,7 @@ export class RunWorker {
     this.maxActiveRuns = options.maxActiveRuns ?? DEFAULT_MAX_ACTIVE;
     this.pollBatchSize = options.pollBatchSize ?? DEFAULT_POLL_BATCH;
     this.now = options.now ?? (() => Date.now());
+    this.repo = new Repository(this.ctx.db);
   }
 
   /** Context-supplied shared cache when present; lazily created otherwise. */
@@ -142,7 +147,7 @@ export class RunWorker {
    * composer turn receives; a missing/disabled destination fails the
    * occurrence with a typed error instead of enqueueing a doomed run. */
   private enqueueOccurrenceRun(store: { db: import("better-sqlite3").Database }, job: ScheduledJobRow, occurrence: Date): void {
-    const repo = new Repository(this.ctx.db);
+    const repo = this.repo;
     const config = JSON.parse(job.frozen_input_json) as Record<string, unknown>;
     // §behavioral: occurrences attribute to the owner (the bootstrap user),
     // mirroring the aviarchy attribution rule.
@@ -352,7 +357,7 @@ export class RunWorker {
       }
       const capacity = Math.max(0, this.maxActiveRuns - this.activeTasks.size);
       if (capacity > 0) {
-        const repo = new Repository(this.ctx.db);
+        const repo = this.repo;
         const queued = repo.runs.listQueuedRuns(Math.min(this.pollBatchSize, capacity));
         for (const run of queued) {
           if (!this.running || this.activeTasks.size >= this.maxActiveRuns) break;
@@ -399,7 +404,7 @@ export class RunWorker {
            )`,
       )
       .all(nowMs) as Array<{ id: string }>;
-    const repo = new Repository(this.ctx.db);
+    const repo = this.repo;
     for (const child of orphanedChildren) {
       // Conditional child recovery: eligibility (own expired lease vs parent
       // terminal) and the write are rechecked transactionally in the store, so
@@ -454,7 +459,7 @@ export class RunWorker {
     if (trace) console.log(`[worker-trace] claim ${runId} at ${t0}`);
     const controller = new AbortController();
     this.activeRuns.set(runId, controller);
-    const repo = new Repository(this.ctx.db);
+    const repo = this.repo;
     const lease = { owner: this.workerId, fencingGeneration };
 
     // Automations bookkeeping: the run is now actively executing, so its

@@ -94,8 +94,23 @@ export function hydrateSources(db: Database.Database, blobs: BlobStore, sources:
     updatedAt: r["updated_at"] as string,
   }));
 
+  // Perf-2: hydrate ONLY the newest snapshot per source at boot — the
+  // working set a session actually touches. Full historical hydration read
+  // every version of every source synchronously on every server start and
+  // held all of it in the heap forever. Older versions load lazily through
+  // the service's injected loader (same blob path, same parse).
+  const latestBySource = new Map<string, SourceVersionRow>();
+  for (const v of versionRows) latestBySource.set(v.source_id, v); // rows are observation-ordered: last wins
+  // Audit P0-1: hydrate at most the 64 newest snapshots at boot; older
+  // sources load lazily on first access via the service's snapshotLoader.
+  const hydrateCap = 64;
+  const latestEntries = Array.from(latestBySource.values());
+  const hydrated = latestEntries.slice(-hydrateCap);
+  // Every source still registers its latest version id; the snapshot itself
+  // stays lazy for anything beyond the hydration cap.
+  const latestVersionMap = latestEntries.map((v) => ({ sourceId: v.source_id, versionId: v.id }));
   const snapshots: SourceSnapshot[] = [];
-  for (const v of versionRows) {
+  for (const v of hydrated) {
     const content = blobs.getText(v.blob_ref);
     if (content == null) continue; // blob missing; skip this version
     try {
@@ -122,7 +137,20 @@ export function hydrateSources(db: Database.Database, blobs: BlobStore, sources:
     page: (r["page"] as number | null) ?? undefined,
   }));
 
-  sources.restore({ sources: records, snapshots, evidence: evidenceRecords });
+  sources.restore({ sources: records, snapshots, evidence: evidenceRecords, latestVersions: latestVersionMap });
+  // Lazy reload for evicted/older versions: same blob path, same parse,
+  // guarded against corrupt/missing blobs exactly like boot hydration.
+  sources.snapshotLoader = (versionId: string): SourceSnapshot | undefined => {
+    const row = db.prepare("SELECT blob_ref FROM source_versions WHERE id = ?").get(versionId) as { blob_ref: string } | undefined;
+    if (!row) return undefined;
+    const content = blobs.getText(row.blob_ref);
+    if (content == null) return undefined;
+    try {
+      return JSON.parse(content) as SourceSnapshot;
+    } catch {
+      return undefined; // corrupt blob
+    }
+  };
   return { sources: records.length, versions: snapshots.length, evidence: evidenceRecords.length };
 }
 

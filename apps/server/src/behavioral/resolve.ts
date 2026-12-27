@@ -75,15 +75,3 @@ export function resolveBehavioralPolicy(
   }
   return { text: compiled.text, accepted: compiled.accepted, stageTexts };
 }
-
-/** Snapshot integrity: the frozen text must hash to its stored digest. */
-export function snapshotIntegrity(accepted: AcceptedBehavioralPolicy): boolean {
-  return accepted.policyText !== undefined && behavioralDigest(accepted.policyText) === accepted.contentDigest;
-}
-
-/** Verify a stored snapshot against the current registry. A digest mismatch
- * after a registry bump means the accepted text would differ today; the run
- * still executes its frozen text — this check is observability, not a gate. */
-export function snapshotMatchesRegistry(accepted: AcceptedBehavioralPolicy): boolean {
-  return acceptedPolicyDigest(accepted) === accepted.contentDigest;
-}

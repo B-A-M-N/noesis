@@ -39,7 +39,43 @@ export class FencedRollbackError extends Error {
   }
 }
 
+/**
+ * In-process notification bus (audit Perf-4): SSE streams subscribe per
+ * runId and flush immediately when an event commits, instead of polling
+ * SQLite every 250 ms (~8 queries/sec per connected stream). Zero deps —
+ * a keyed Set of listeners; exceptions in a listener never break the
+ * writer that notified it.
+ */
+export class RunEventBus {
+  private listeners = new Map<string, Set<() => void>>();
+  subscribe(runId: string, notify: () => void): () => void {
+    let set = this.listeners.get(runId);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(runId, set);
+    }
+    set.add(notify);
+    return () => {
+      set.delete(notify);
+      if (set.size === 0) this.listeners.delete(runId);
+    };
+  }
+  emit(runId: string): void {
+    const set = this.listeners.get(runId);
+    if (!set) return;
+    for (const notify of set) {
+      try {
+        notify();
+      } catch {
+        // Listener disconnects are expected; never propagate into writes.
+      }
+    }
+  }
+}
+
 export class RunStore {
+  /** Fired AFTER an appendEventAuto transaction commits, for SSE wake-ups. */
+  readonly eventBus = new RunEventBus();
   constructor(
     private readonly db: Database.Database,
     private readonly conversations: Pick<ConversationStore, "updateMessageContent" | "appendMessageSettings" | "updateMessageUsage">,
@@ -428,7 +464,9 @@ export class RunStore {
       );
       return seq;
     });
-    return tx();
+    const seq = tx();
+    if (seq !== null) this.eventBus.emit(runId); // SSE wake-up after commit (Perf-4)
+    return seq;
   }
 
   appendEvent(runId: string, seq: number, type: string, payload: unknown): void {

@@ -238,27 +238,37 @@ export class ConversationStore {
     const branch = this.getBranch(branchId);
     if (!branch) return { messages: [], headId: null, truncated: false };
     const stopAt = upToMessageId ?? branch.head_message_id;
-    const visited = new Set<string>();
-    const chain: string[] = [];
-    let cursor: string | null = stopAt;
-    while (cursor && !visited.has(cursor) && chain.length < limit) {
-      visited.add(cursor);
-      chain.push(cursor);
-      const row = this.db.prepare("SELECT parent_message_id FROM messages WHERE id = ?").get(cursor) as { parent_message_id: string | null } | undefined;
-      if (!row) break;
-      cursor = row.parent_message_id;
-    }
-    if (chain.length === 0) return { messages: [], headId: stopAt, truncated: false };
-    const truncated = cursor != null && cursor !== chain[0];
-    const placeholders = chain.map(() => "?").join(",");
-    const rows = this.db.prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`).all(...chain) as MessageRow[];
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const ordered: MessageRow[] = [];
-    for (let i = chain.length - 1; i >= 0; i--) {
-      const m = byId.get(chain[i]!);
-      if (m) ordered.push(m);
-    }
-    return { messages: ordered, headId: stopAt, truncated };
+    if (!stopAt) return { messages: [], headId: null, truncated: false };
+    // ONE recursive CTE replaces the former per-message parent-walk loop
+    // (up to 80 sequential queries on EVERY chat open). We fetch limit + 1
+    // rows so `truncated` is computed from the same single query. SQLite
+    // recursive CTEs terminate a row source at LIMIT, so the cycle risk of
+    // the while-loop form is bounded identically.
+    // Single CTE fetch: `limit + 1` depth levels in one query. The extra
+    // level proves truncation: if a parent exists at depth `limit`, older
+    // rows exist beyond the page (matching the former loop's
+    // `cursor != null && cursor !== chain[0]` semantics exactly).
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE chain(id, depth) AS (
+           SELECT ?, 0
+           UNION ALL
+           SELECT m.parent_message_id, c.depth + 1
+           FROM chain c JOIN messages m ON m.id = c.id
+           WHERE m.parent_message_id IS NOT NULL AND c.depth <= ?
+         )
+         SELECT msg.*, c.depth AS __depth FROM chain c JOIN messages msg ON msg.id = c.id
+         WHERE c.depth <= ?
+         ORDER BY c.depth DESC`,
+      )
+      .all(stopAt, limit, limit) as Array<MessageRow & { __depth: number }>;
+    if (rows.length === 0) return { messages: [], headId: stopAt, truncated: false };
+    // A row at depth == limit exists ⇒ an ancestor beyond the page exists.
+    const truncated = rows.some((r) => r.__depth >= limit);
+    const messages = rows
+      .filter((r) => r.__depth < limit)
+      .map(({ __depth: _d, ...m }) => m);
+    return { messages, headId: stopAt, truncated };
   }
 
   /**
