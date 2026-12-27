@@ -14,6 +14,11 @@ export function openDatabase(path: string): DbHandle {
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   db.pragma("synchronous = NORMAL");
+  // Perf-5: keep temp structures (CTE recursion, sorts, DISTINCT) in RAM
+  // and enlarge the page cache to ~16 MB — the ~2 MB default forces page
+  // evictions on realistic databases.
+  db.pragma("temp_store = MEMORY");
+  db.pragma("cache_size = -16000");
   return { db, path };
 }
 
@@ -1410,6 +1415,56 @@ export const MIGRATIONS: Migration[] = [
       const cols = db.prepare("PRAGMA table_info(settings)").all() as Array<{ name: string }>;
       if (cols.length > 0 && !cols.some((c) => c.name === "behavioral_profile")) {
         db.exec("ALTER TABLE settings ADD COLUMN behavioral_profile TEXT NOT NULL DEFAULT 'default'");
+      }
+    },
+  },
+  {
+    // Perf-5: composite indexes for the four hottest unindexed production
+    // queries — lastRunId on every chat open, queued-run scan every 500 ms,
+    // branch meta on every chat open, and Aviarchy catalog/source scoping.
+    // Guarded with sqlite_master checks for D1 historical-layout
+    // compatibility (same convention as migration 37).
+    version: 39,
+    up: (db) => {
+      // Column-level guards (D1 historical layouts have `runs`/`messages`
+      // without later columns — the audit's migration convention requires
+      // convergence over ANY recorded layout, so a missing column must skip
+      // only the index that needs it, not fail the whole ladder).
+      const has = (table: string) =>
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+      const colsOf = (table: string) =>
+        db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (has("runs")) {
+        const runCols = new Set(colsOf("runs").map((c) => c.name));
+        if (runCols.has("parent_run_id")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_runs_chat_branch_created ON runs(chat_id, branch_id, parent_run_id, created_at DESC)");
+        }
+        if (runCols.has("state")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_runs_state_created ON runs(state, created_at)");
+        }
+        // PERF-1 (audit): the binding-scoped Aviarchy list/join queries
+        // filter runs by (binding_id, chat_id) and order by created_at.
+        if (runCols.has("chat_id")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_runs_binding_chat_created ON runs(binding_id, chat_id, created_at DESC)");
+        }
+      }
+      // PERF-1 (audit): document lookups by producing run (artifacts route).
+      if (has("document_versions")) {
+        const dvCols = new Set(colsOf("document_versions").map((c) => c.name));
+        if (dvCols.has("origin_run_id")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_document_versions_origin_run ON document_versions(origin_run_id)");
+        }
+      }
+      if (has("messages")) {
+        const msgCols = new Set(colsOf("messages").map((c) => c.name));
+        if (msgCols.has("branch_id") && msgCols.has("role")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_messages_branch_role_created ON messages(branch_id, role, created_at DESC)");
+        }
+      }
+      if (has("sources")) {
+        if (colsOf("sources").some((c) => c.name === "project_id")) {
+          db.exec("CREATE INDEX IF NOT EXISTS idx_sources_project ON sources(project_id) WHERE project_id IS NOT NULL");
+        }
       }
     },
   },
