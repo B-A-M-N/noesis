@@ -580,15 +580,29 @@ export function registerAviarchyRoutes(
       // P0-E: a disconnected SSE client must not leave the poll timer alive.
       if (closeTimer) clearTimeout(closeTimer);
     });
-    const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
-      reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
+    // PERF-2 (audit): a stalled consumer must not buffer unboundedly —
+    // refuse writes to a destroyed/ended socket and await drain when the
+    // kernel buffer is full (bounded by the close handler).
+    const sendFrame = async (seq: number, type: string, at: string, payload: unknown): Promise<void> => {
+      if (closed || reply.raw.destroyed || reply.raw.writableEnded) return;
+      const frame = `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`;
+      if (!reply.raw.write(frame)) {
+        await new Promise<void>((resolve) => {
+          const onDrain = (): void => {
+            reply.raw.off("drain", onDrain);
+            resolve();
+          };
+          reply.raw.on("drain", onDrain);
+          request.raw.once("close", onDrain);
+        });
+      }
     };
     const flush = async (): Promise<void> => {
       for (;;) {
         if (closed) return;
         const events = repo.runs.listEvents(runId, cursor);
         if (events.length === 0) return;
-        for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
+        for (const e of events) await sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
         cursor = events[events.length - 1]!.seq;
         if (events.length >= 500) await new Promise((r) => setImmediate(r));
       }
