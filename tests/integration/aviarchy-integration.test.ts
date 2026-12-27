@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { AviarchyRunView, AviarchyRunDetailView } from "@noesis/contracts";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { Repository } from "../../apps/server/src/db/repository.js";
@@ -224,7 +225,7 @@ describe("Aviarchy service integration", () => {
       method: "POST",
       body: JSON.stringify({
         name: "Aviarchy run submitter",
-        scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit"],
+        scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit", "aviarchy:runs:read"],
       }),
     });
     const { servicePrincipal, token } = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
@@ -275,6 +276,21 @@ describe("Aviarchy service integration", () => {
     const conflict = await submit({ objective: "Different objective entirely" });
     expect(conflict.status).toBe(409);
 
+    // P0-3: the detail route's response MUST parse against the published
+    // contract views — the raw SQLite row shape (created_at) once leaked
+    // through assistantMessage. (Before revocation: revoked bindings
+    // refuse reads too.)
+    const detail = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/runs/${firstBody.runId}`, { headers: auth });
+    expect(detail.status).toBe(200);
+    const detailBody = await detail.json();
+    expect(() => AviarchyRunDetailView.parse(detailBody)).not.toThrow();
+    const list = await api(`/api/v1/integrations/aviarchy/bindings/${binding.id}/runs`, { headers: auth });
+    expect(list.status).toBe(200);
+    const listBody = await list.json() as { runs: unknown[] };
+    for (const run of listBody.runs) expect(() => AviarchyRunView.parse(run)).not.toThrow();
+    // camelCase on the wire, never the SQLite row shape.
+    expect(JSON.stringify(detailBody)).not.toContain("created_at");
+
     // A revoked binding refuses new runs outright (403), and the binding
     // cannot be re-forged by the client.
     // A bodyless POST must NOT carry the JSON content-type: Fastify answers
@@ -295,6 +311,7 @@ describe("Aviarchy service integration", () => {
       body: JSON.stringify({ bindingId: "bind_does_not_exist", objective: "x", workScope: "investigate", modelRefId, idempotencyKey: "run-submit-key-3" }),
     });
     expect(unknownBinding.status).toBe(404);
+
   });
 
   it("deletes a chat whose document_versions carry provenance (origin_run_id RESTRICT)", async () => {

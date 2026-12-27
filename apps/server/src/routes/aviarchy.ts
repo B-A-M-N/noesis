@@ -385,7 +385,9 @@ export function registerAviarchyRoutes(app: FastifyInstance, ctx: Pick<ServerCon
     const assistantMessageId = run["assistant_message_id"];
     if (typeof assistantMessageId === "string") {
       const row = db.prepare("SELECT id, content, status, created_at FROM messages WHERE id = ?").get(assistantMessageId) as Record<string, unknown> | undefined;
-      if (row) assistantMessage = row;
+      // Contract shape (AviarchyRunDetailView.assistantMessage): the view
+      // is camelCase; the raw SQLite row must not leak `created_at`.
+      if (row) assistantMessage = { id: row["id"], content: row["content"], status: row["status"], createdAt: row["created_at"] };
     }
     return {
       run: {

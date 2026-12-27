@@ -87,3 +87,45 @@ in this file has been sent upstream; the owner chooses what to share.
   maintainer reply, per HI CONTRIBUTING. Related HI issues #1504
   (requested vs served identity) and #2108 (effort mapping) are separate
   concerns; this candidate does not claim to address either.
+
+### Playground: conflicting output-index registrations silently overwrite a tool call (HI candidate)
+
+- Where — HI Playground `apps/frontend/src/app/dashboard/(console)/playground/page.tsx`,
+  `applyToolDeltas` (matched calls by `output_index` alone); base revalidated on
+  current `origin/dev` `0d7dad75` (post-#2544).
+- Noesis reference — `packages/providers/src/responses.ts` `ToolCallAccumulator.keyFor`:
+  identity lookup never merges two distinct items merely because they share an
+  index or correlation id; conflicts are fenced per item.
+- Defect — two distinct `function_call` items claiming the same `output_index`:
+  the second silently replaced the first (component-path repro: item A
+  `get_weather`/`{"city":"Paris"}` at index 0, then item B
+  `search`/`{"q":"docs"}` at index 0 → tool row rendered `search` with B's
+  arguments and `No matching MCP server`; A gone, no diagnostic).
+- Evidence — Confirmed (reproduced through the real Playground component in an
+  isolated worktree at `0d7dad75`).
+- Resolution — identity policy "preserve-both": a call merges into an existing
+  entry only when the index matches and the `call_id`s are compatible
+  (`call_id` is the discriminator the parser supplies; the item `id` is not
+  propagated). A different `call_id` at a taken index becomes its own call.
+  Documented limitation: argument-delta events carry no id, so mid-stream
+  fragments are index-matched; terminal snapshots (`argumentsMode: 'replace'`)
+  supply final arguments. Deliberately preserve-both rather than
+  reject-and-diagnose (no protocol-error channel for mid-stream calls; the
+  execution path already gates each call behind MCP server + user Run).
+- Upstream tests — `page.test.tsx`: collision keeps both rows with their own
+  arguments and runs the first with `{"city":"Paris"}`; colliding index does
+  not stop a distinct third call (`fc_3`/`c3`) at index 1 (executes with
+  `{"city":"London"}`); full file 56/56.
+- Validation — isolated worktree `/tmp/hi-collision-fix` at `0d7dad75`:
+  focused file 56/56, all playground suites 119/119, `npm run lint` exit 0,
+  `npm run type-check` exit 0, `git diff --check` clean. Independent review
+  corrections (both-rows assertions, distinct third identity, policy doc,
+  README precision) applied.
+- Patch — `~/Noesis-Reviews/HI-Upstream-Dec25/PR_READY-COLLISION/`
+  (`0001-playground-output-index-collision.patch` + README). Two files:
+  `page.tsx` (+19/−2) and `page.test.tsx` (+129). Not committed, not pushed.
+- Upstream status — Validated — upstream patch prepared; review corrections
+  applied; not submitted (awaiting maintainer authorization, per HI
+  CONTRIBUTING). Follow-up candidate (deliberately out of this patch):
+  duplicate `call_id` across distinct items still creates a second entry
+  sharing that id.
