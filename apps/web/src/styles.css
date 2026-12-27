@@ -1518,7 +1518,7 @@ button {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--muted, #888);
+  color: var(--text-muted);
   margin: 10px 8px 4px;
 }
 .settings-nav-list {
@@ -1543,7 +1543,7 @@ button {
 }
 .settings-nav-item:hover { background: color-mix(in srgb, var(--fg, #333) 6%, transparent); }
 .settings-nav-item.active { background: color-mix(in srgb, var(--fg, #333) 10%, transparent); font-weight: 600; }
-.settings-nav-item .settings-nav-group { font-size: 11px; color: var(--muted, #888); }
+.settings-nav-item .settings-nav-group { font-size: 11px; color: var(--text-muted); }
 .settings-overview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
@@ -1561,98 +1561,7 @@ button {
 }
 .settings-overview-card:hover { border-color: var(--fg, #333); }
 .settings-overview-value { font-size: 16px; font-weight: 600; }
-.settings-overview-label { font-size: 12px; color: var(--muted, #888); margin-top: 2px; }
-.link-btn {
-  background: none;
-  border: none;
-  color: var(--fg);
-  text-decoration: underline;
-  cursor: pointer;
-  font-size: inherit;
-  padding: 0;
-}
-.settings-mobile-nav-toggle { display: none; }
-
-@media (max-width: 720px) {
-  .settings-nav {
-    display: none;
-    position: absolute;
-    top: 52px;
-    left: 0;
-    bottom: 0;
-    width: 260px;
-    background: var(--surface, #fff);
-    z-index: 5;
-    border-right: 1px solid var(--border, #ddd);
-  }
-  .settings-sidebar.open .settings-nav { display: block; }
-  .settings-sidebar { position: relative; }
-  .settings-mobile-nav-toggle { display: inline-block; }
-}
-
-/* Settings workspace (audit phase 1): full-viewport shell, grouped left
-   navigation, search, overview cards, lazy-mounted sections. */
-.settings-nav {
-  width: 240px;
-  border-right: 1px solid var(--border, #ddd);
-  padding: 12px 8px;
-  overflow-y: auto;
-}
-.settings-nav-search {
-  width: 100%;
-  box-sizing: border-box;
-  margin-bottom: 10px;
-  padding: 6px 8px;
-  font-size: 13px;
-}
-.settings-nav-group-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted, #888);
-  margin: 10px 8px 4px;
-}
-.settings-nav-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.settings-nav-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
-  width: 100%;
-  text-align: left;
-  background: none;
-  border: none;
-  color: var(--fg);
-  cursor: pointer;
-  padding: 6px 8px;
-  font-size: 13px;
-  border-radius: 6px;
-}
-.settings-nav-item:hover { background: color-mix(in srgb, var(--fg, #333) 6%, transparent); }
-.settings-nav-item.active { background: color-mix(in srgb, var(--fg, #333) 10%, transparent); font-weight: 600; }
-.settings-nav-item .settings-nav-group { font-size: 11px; color: var(--muted, #888); }
-.settings-overview-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 10px;
-  margin: 12px 0;
-}
-.settings-overview-card {
-  text-align: left;
-  border: 1px solid var(--border, #ddd);
-  border-radius: 8px;
-  background: var(--surface, #fff);
-  color: var(--fg);
-  cursor: pointer;
-  padding: 10px 12px;
-}
-.settings-overview-card:hover { border-color: var(--fg, #333); }
-.settings-overview-value { font-size: 16px; font-weight: 600; }
-.settings-overview-label { font-size: 12px; color: var(--muted, #888); margin-top: 2px; }
+.settings-overview-label { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 .link-btn {
   background: none;
   border: none;

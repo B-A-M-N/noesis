@@ -72,7 +72,7 @@ export function PromptLibrary({ onError }: PromptLibraryProps) {
   return (
     <div>
       <h2 style={{ margin: "0 0 4px" }}>Prompt library</h2>
-      <p style={{ marginTop: 0, color: "var(--muted, #888)", fontSize: 13 }}>
+      <p style={{ marginTop: 0, color: "var(--text-muted)", fontSize: 13 }}>
         Reusable prompts inserted into any draft on demand — from the composer's Prompts control or by copying here.
         They are never added to context automatically.
       </p>
@@ -112,7 +112,7 @@ export function PromptLibrary({ onError }: PromptLibraryProps) {
       />
 
       {visible.length === 0 ? (
-        <p style={{ color: "var(--muted, #888)", fontSize: 13 }}>
+        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>
           {presets.length === 0 ? "No saved prompts yet — create your first one above." : "No prompts match this search."}
         </p>
       ) : (
@@ -162,24 +162,39 @@ function PresetRowView({ preset, onReload, onError, onDuplicate }: { preset: Pre
         <>
           <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
             <strong style={{ fontSize: 13 }}>{preset.name}</strong>
-            <span style={{ fontSize: 11, color: "var(--muted, #888)" }}>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               updated {new Date(preset.updated_at).toLocaleDateString()}
             </span>
             <div style={{ flex: 1 }} />
-            <button className="icon-btn" aria-label={`Edit prompt ${preset.name}`} onClick={() => setEditing(true)}>✎</button>
+            <button
+              className="icon-btn"
+              aria-label={`Edit prompt ${preset.name}`}
+              onClick={() => {
+                // Sync from props so editing reflects the row's current
+                // content, not a stale value from a previous attempt.
+                setName(preset.name);
+                setContent(preset.content);
+                setEditing(true);
+              }}
+            >✎</button>
             <button className="icon-btn" aria-label={`Duplicate prompt ${preset.name}`} title="Duplicate" onClick={onDuplicate}>⧉</button>
             <button
               className="icon-btn"
               aria-label={`Delete prompt ${preset.name}`}
               onClick={async () => {
-                await api.deletePromptPreset(preset.id);
-                await onReload();
+                try {
+                  await api.deletePromptPreset(preset.id);
+                  await onReload();
+                  onError(null);
+                } catch (err) {
+                  onError(String(err));
+                }
               }}
             >
               ✕
             </button>
           </div>
-          <div style={{ fontSize: 12, color: "var(--muted, #888)", marginTop: 2 }}>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
             {preset.content.length > 140 ? `${preset.content.slice(0, 140)}…` : preset.content}
           </div>
         </>

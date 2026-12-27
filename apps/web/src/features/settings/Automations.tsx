@@ -460,7 +460,7 @@ export function Automations({ onError, onOpenChat }: { onError: (msg: string | n
                     )}
                   </select>
                   {maxCostAmount.trim() !== "" && currencyOptions.length === 0 && (
-                    <span style={{ display: "block", fontSize: 12, color: "var(--muted, #888)" }}>
+                    <span style={{ display: "block", fontSize: 12, color: "var(--text-muted)" }}>
                       Model has no pricing currency on record — set the model's pricing or enter a 3-letter code manually.
                     </span>
                   )}

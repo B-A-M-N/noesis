@@ -263,6 +263,14 @@ export function registerProjectAndMemoryRoutes(
         .all(q.scope, q.scopeId);
       return { pins: rows };
     }
+    // Scope-only listing: bounded recent view of one scope without requiring
+    // a specific scopeId (settings pin manager).
+    if (q.scope && ["project", "chat", "branch"].includes(q.scope)) {
+      const rows = ctx.db
+        .prepare("SELECT * FROM pins WHERE scope = ? ORDER BY created_at DESC LIMIT 100")
+        .all(q.scope);
+      return { pins: rows };
+    }
     return { pins: ctx.db.prepare("SELECT * FROM pins ORDER BY created_at DESC LIMIT 100").all() };
   });
 

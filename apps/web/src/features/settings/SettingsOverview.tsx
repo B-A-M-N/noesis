@@ -1,40 +1,97 @@
-import { useSession } from "../../hooks/useSession.js";
+import { useEffect, useState } from "react";
+import { api } from "../../api.js";
 import { sectionMeta, type SettingsSection } from "./types.js";
 
 interface SettingsOverviewProps {
   onNavigate: (id: SettingsSection) => void;
+  /** Increments whenever General/Instructions save, forcing a re-read. */
+  settingsVersion: number;
 }
 
 /**
  * Settings overview (audit phase 1): a few useful summaries with direct
- * navigation — never a dump of every control. Reads the session hook's
- * owner-settings state; it is the same source General.tsx edits.
+ * navigation — never a dump of every control.
+ *
+ * Fetches live settings itself (mount + on every settingsVersion bump) so the
+ * cards always reflect actual persisted state instead of a fresh useSession()
+ * instance that never loaded anything (P0 fake-defaults fix).
  */
-export function SettingsOverview({ onNavigate }: SettingsOverviewProps) {
-  const session = useSession();
+export function SettingsOverview({ onNavigate, settingsVersion }: SettingsOverviewProps) {
+  const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoaded(false);
+    void (async () => {
+      try {
+        const res = await api.getSettings();
+        if (cancelled) return;
+        setSettings(res.settings ?? {});
+        setLoaded(true);
+      } catch {
+        if (cancelled) return;
+        // Keep the previous values on failure; mark loaded so we don't
+        // render a permanent Loading state over stale-but-real data.
+        setSettings((prev) => prev ?? {});
+        setLoaded(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsVersion]);
+
+  // Keys match the actual settings store (General.tsx + useSession load).
+  const effort = settings?.["defaultEffort"];
+  const detail = settings?.["defaultDetail"];
+  const profile = settings?.["behavioralProfile"];
+  const sendOnEnter = settings?.["sendOnEnter"];
   const items: Array<{ section: SettingsSection; label: string; value: string }> = [
-    { section: "general", label: "Default reasoning", value: session.ownerDefaultEffort === "" ? "Auto (inherit)" : session.ownerDefaultEffort },
-    { section: "general", label: "Response detail", value: session.ownerDefaultDetail === "" ? "Adaptive" : session.ownerDefaultDetail },
-    { section: "general", label: "Behavioral profile", value: session.ownerDefaultProfile === "" ? "Inherit (core doctrine)" : session.ownerDefaultProfile },
-    { section: "general", label: "Enter submits message", value: session.ownerSendOnEnter ? "On" : "Off" },
+    {
+      section: "general",
+      label: "Default reasoning",
+      value: typeof effort === "string" && effort !== "" ? effort : "Auto (inherit)",
+    },
+    {
+      section: "general",
+      label: "Response detail",
+      value: typeof detail === "string" && detail !== "" ? detail : "Adaptive",
+    },
+    {
+      section: "general",
+      label: "Behavioral profile",
+      value: typeof profile === "string" && profile !== "" ? profile : "Inherit (core doctrine)",
+    },
+    {
+      section: "general",
+      label: "Enter submits message",
+      value: sendOnEnter === true ? "On" : "Off",
+    },
   ];
   return (
     <div>
       <h2 style={{ margin: "0 0 4px" }}>Overview</h2>
-      <p style={{ marginTop: 0, color: "var(--muted, #888)" }}>{sectionMeta("overview").description}</p>
-      <div className="settings-overview-grid">
-        {items.map((it) => (
-          <button key={it.label} className="settings-overview-card" onClick={() => onNavigate(it.section)}>
-            <div className="settings-overview-value">{it.value}</div>
-            <div className="settings-overview-label">{it.label}</div>
-          </button>
-        ))}
-      </div>
-      <p style={{ color: "var(--muted, #888)" }}>
-        Persistent instructions, memories and reusable prompts live under{" "}
-        <button className="link-btn" onClick={() => onNavigate("instructions")}>Instructions &amp; memory</button> and{" "}
-        <button className="link-btn" onClick={() => onNavigate("prompts")}>Prompt library</button>.
-      </p>
+      <p style={{ marginTop: 0, color: "var(--text-muted)" }}>{sectionMeta("overview").description}</p>
+      {!loaded ? (
+        <p style={{ color: "var(--text-muted)" }}>Loading…</p>
+      ) : (
+        <>
+          <div className="settings-overview-grid">
+            {items.map((it) => (
+              <button key={it.label} className="settings-overview-card" onClick={() => onNavigate(it.section)}>
+                <div className="settings-overview-value">{it.value}</div>
+                <div className="settings-overview-label">{it.label}</div>
+              </button>
+            ))}
+          </div>
+          <p style={{ color: "var(--text-muted)" }}>
+            Persistent instructions, memories and reusable prompts live under{" "}
+            <button className="link-btn" onClick={() => onNavigate("instructions")}>Instructions &amp; memory</button> and{" "}
+            <button className="link-btn" onClick={() => onNavigate("prompts")}>Prompt library</button>.
+          </p>
+        </>
+      )}
     </div>
   );
 }

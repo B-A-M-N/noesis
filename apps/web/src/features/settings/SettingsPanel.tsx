@@ -35,6 +35,15 @@ interface SettingsPanelProps {
  * edits — the old `hidden`-all-tabs behavior is preserved per-section via
  * the visited set.
  */
+const FOCUSABLE =
+  "a[href], input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+function getVisibleFocusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => !el.closest("[hidden]") && el.offsetParent !== null,
+  );
+}
+
 export function SettingsPanel({
   onOpenChat, onClose, onModelsChanged, onSettingsChanged, initialTab, autoOpenMcpDialog }: SettingsPanelProps) {
   const [section, setSection] = useState<SettingsSection>(initialTab ?? "overview");
@@ -42,6 +51,12 @@ export function SettingsPanel({
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelRows, setModelRows] = useState<Array<Record<string, unknown>>>([]);
+  // Bumped whenever any section saves, so the overview re-reads live state.
+  const [settingsVersion, setSettingsVersion] = useState(0);
+  const handleSettingsChanged = () => {
+    setSettingsVersion((v) => v + 1);
+    onSettingsChanged?.();
+  };
 
   const handleError = useCallback((msg: string | null) => setError(msg), []);
 
@@ -68,11 +83,22 @@ export function SettingsPanel({
 
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
-    const first = workspaceRef.current?.querySelector<HTMLElement>(
-      "input, select, textarea, button, [tabindex]:not([tabindex='-1'])",
-    );
-    first?.focus();
-    return () => opener?.focus();
+    const workspace = workspaceRef.current;
+    if (workspace) {
+      // Prefer the search field when it is actually visible (desktop layout);
+      // fall back to the first visible focusable otherwise. The mobile nav
+      // toggle is display:none on desktop, so a naive first-query would target
+      // an unfocusable element and silently no-op.
+      const search = workspace.querySelector<HTMLElement>(".settings-nav-search");
+      const first =
+        search && search.offsetParent !== null
+          ? search
+          : getVisibleFocusables(workspace)[0];
+      first?.focus();
+    }
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
   }, []);
 
   useEffect(() => {
@@ -80,15 +106,19 @@ export function SettingsPanel({
       if (e.key !== "Tab") return;
       const workspace = workspaceRef.current;
       if (!workspace) return;
-      const focusables = Array.from(
-        workspace.querySelectorAll(
-          "input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex='-1'])",
-        ),
-      ).filter((el): el is HTMLElement => el instanceof HTMLElement && el.offsetParent !== null);
+      const focusables = getVisibleFocusables(workspace);
       if (focusables.length === 0) return;
       const first = focusables[0]!;
       const last = focusables[focusables.length - 1]!;
       const active = document.activeElement;
+      // Focus outside the workspace (e.g. it never entered, or a programmatic
+      // focus landed elsewhere): pull it back in instead of letting Tab
+      // escape the modal.
+      if (!workspace.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
       if (e.shiftKey && active === first) {
         e.preventDefault();
         last.focus();
@@ -104,9 +134,9 @@ export function SettingsPanel({
   const renderSection = (id: SettingsSection) => {
     switch (id) {
       case "overview":
-        return <SettingsOverview onNavigate={select} />;
+        return <SettingsOverview onNavigate={select} settingsVersion={settingsVersion} />;
       case "general":
-        return <General onError={handleError} onSettingsChanged={onSettingsChanged} />;
+        return <General onError={handleError} onSettingsChanged={handleSettingsChanged} />;
       case "instructions":
         return (
           <>
@@ -120,9 +150,9 @@ export function SettingsPanel({
       case "connections":
         return <Connections onModelsChanged={onModelsChanged} onError={handleError} onModelRowsLoaded={setModelRows} />;
       case "subagents":
-        return <Subagents modelRows={modelRows} onSettingsChanged={onSettingsChanged} onError={handleError} />;
+        return <Subagents modelRows={modelRows} onSettingsChanged={handleSettingsChanged} onError={handleError} />;
       case "routing":
-        return <ModelRouting onError={handleError} onSettingsChanged={onSettingsChanged} />;
+        return <ModelRouting onError={handleError} onSettingsChanged={handleSettingsChanged} />;
       case "mcp":
         return <MCP onError={handleError} autoOpenDialog={autoOpenMcpDialog} />;
       case "sources":
@@ -177,7 +207,7 @@ export function SettingsPanel({
             ☰
           </button>
           <h1 style={{ margin: 0, fontSize: 18 }}>Settings</h1>
-          <span style={{ color: "var(--muted, #888)", fontSize: 14 }}>· {meta.label}</span>
+          <span style={{ color: "var(--text-muted)", fontSize: 14 }}>· {meta.label}</span>
           <div style={{ flex: 1 }} />
           <button className="icon-btn" onClick={onClose} aria-label="Close settings">✕</button>
         </header>

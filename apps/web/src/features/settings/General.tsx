@@ -134,13 +134,13 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
   return (
     <div>
       <h2 style={{ fontSize: 16, margin: "0 0 4px" }}>Default reasoning</h2>
-      <p style={{ margin: "0 0 12px", color: "var(--muted, #9a9a9a)", fontSize: 13 }}>
+      <p style={{ margin: "0 0 12px", color: "var(--text-muted)", fontSize: 13 }}>
         Applies when the composer is left on <strong>Default</strong>. A chat-specific or model-specific preference, or an
         explicit choice for one message, always wins. Higher effort allows deeper analysis; simple questions can still get
         concise answers.
       </p>
       {!loaded ? (
-        <p style={{ color: "var(--muted, #9a9a9a)", fontSize: 13 }}>Loading…</p>
+        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Loading…</p>
       ) : (
         <>
           <label htmlFor="default-effort-select" style={{ display: "block", marginBottom: 4, fontSize: 13 }}>
@@ -175,11 +175,11 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
               Reset to Auto
             </button>
           </div>
-          {!dirty && saved !== "" && <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--muted, #9a9a9a)" }}>Saved: {saved}</p>}
+          {!dirty && saved !== "" && <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--text-muted)" }}>Saved: {saved}</p>}
           {saving && <p style={{ margin: "8px 0 0", fontSize: 12 }} role="status">Saving…</p>}
 
           <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Response detail</h2>
-          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>Default response length for plain sends (adaptive lets the model decide).</p>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-muted)" }}>Default response length for plain sends (adaptive lets the model decide).</p>
           <select
             aria-label="Default response detail"
             value={defaultDetail}
@@ -197,7 +197,7 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
           </button>
 
           <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Behavioral profile</h2>
-          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
             How models approach work — Noesis's methodology, independent of provider. The composer can override this per turn.
           </p>
           <select
@@ -233,19 +233,38 @@ export function General({ onError, onSettingsChanged }: GeneralProps) {
           </button>
 
           <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Daily token cap</h2>
-          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+          <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
             Owner-wide daily input-token cap enforced from UTC midnight. Empty = no cap.
           </p>
+          {/* text + inputMode, NOT type=number: malformed number input reports
+              "" which would silently send null (cap wipe). Errors surface via
+              onError instead. */}
           <input
-            type="number"
-            min={0}
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
             aria-label="Daily token cap"
             placeholder="no cap"
             value={usageCap}
             onChange={(e) => setUsageCap(e.target.value)}
             style={{ width: 160, marginRight: 8 }}
           />
-          <button className="btn primary" onClick={() => void saveField({ usageCapTokensPerDay: usageCap.trim() === "" ? null : Number(usageCap) })} disabled={saving || usageCap === capSaved}>
+          <button
+            className="btn primary"
+            onClick={() => {
+              const trimmed = usageCap.trim();
+              if (trimmed === "") {
+                void saveField({ usageCapTokensPerDay: null });
+                return;
+              }
+              if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(Number(trimmed))) {
+                onError("Daily token cap must be a whole non-negative number, or empty for no cap.");
+                return;
+              }
+              void saveField({ usageCapTokensPerDay: Number(trimmed) });
+            }}
+            disabled={saving || usageCap === capSaved}
+          >
             Save cap
           </button>
 

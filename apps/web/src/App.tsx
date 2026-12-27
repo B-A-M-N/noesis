@@ -13,7 +13,7 @@ import { useTurnActions } from "./features/conversations/useTurnActions.js";
 import { useImageWorkspace } from "./features/images/useImageWorkspace.js";
 import { ConversationView } from "./features/conversations/ConversationView.js";
 import { SettingsPanel } from "./features/settings/SettingsPanel.js";
-import type { SettingsSection } from "./features/settings/types.js";
+import { sectionFromLegacyTab, type SettingsSection } from "./features/settings/types.js";
 import { Sidebar, type ProjectSummary } from "./components/Sidebar.js";
 import { SetupScreen } from "./components/SetupScreen.js";
 import { ConnectModelScreen } from "./components/ConnectModelScreen.js";
@@ -967,7 +967,7 @@ export default function App() {
             setState((s) => ({ ...s, showSettings: false, settingsInitialTab: null }));
             void loadChatForUser(cid, bid);
           }}
-          initialTab={state.settingsInitialTab ?? undefined}
+          initialTab={sectionFromLegacyTab(state.settingsInitialTab)}
           autoOpenMcpDialog={state.settingsInitialTab === "mcp"}
           onModelsChanged={() => void loadModelPicker()}
           onSettingsChanged={() => void loadOwnerSettings()}

@@ -1154,6 +1154,11 @@ export async function executeClaimedRun(
     // no-ops on 0/undefined, and `deadlineTimer` is null exactly when no
     // timer was armed (maxWallClockMs = 0).
     if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    // Detach the lease-loss abort listener on every exit path — { once: true
+    // } only self-removes after firing; an executor that exits without an
+    // abort would otherwise leak the closure (and its coalescer reference)
+    // for the lifetime of the signal.
+    signal.removeEventListener("abort", onLeaseLostAbort);
   }
 
   // The deadline aborts the same composed signal as user cancellation;

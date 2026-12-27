@@ -706,13 +706,12 @@ export function registerAviarchyRoutes(
     ).get(runId, bindingId, principal.id) as { id: string; state: string; state_version: number } | undefined;
     if (!run) return sendError(reply, 404, "run_not_found", "The referenced run does not exist for this binding");
     // Revocation policy: resume/steer are new work on existing runs — a
-    // revoked binding cannot drive the run forward. Cancel and pause stay
-    // available as emergency stops. (See requiresActiveBinding above.)
-    if (action === "pause" || action === "cancel") {
-      // pause/cancel only make sense on an active run — no active-binding
-      // check needed for state transitions that stop work.
-    } else if (!runControlAllowed(bindingId, principal.id, action)) {
-      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; only cancel or pause is available");
+    // revoked binding cannot drive the run forward. Cancel remains the only
+    // emergency stop; pause is a control action a revoked binding must not
+    // exercise on a run it can no longer resume (runControlAllowed contract
+    // at the predicate definition is authoritative — no per-route exceptions).
+    if (!runControlAllowed(bindingId, principal.id, action)) {
+      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; only cancel is available");
     }
     if (action === "pause") {
       if (run.state !== "running" && run.state !== "queued") {
@@ -1146,6 +1145,11 @@ export function registerAviarchyRoutes(
     const principal = requireScope(request, reply, "aviarchy:runs:submit");
     if (!principal) return;
     const { bindingId, documentId } = request.params as { bindingId: string; documentId: string };
+    // Document mutation is new work: a revoked binding cannot append
+    // revisions (same policy class as new runs/receipts).
+    if (!requiresActiveBinding(bindingId, principal.id)) {
+      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; document edits are refused");
+    }
     const doc = db.prepare("SELECT * FROM documents WHERE id = ?").get(documentId) as Record<string, unknown> | undefined;
     if (!doc || !bindingOwnsChat(bindingId, principal.id, doc["chat_id"] as string)) return sendError(reply, 404, "document_not_found", "The referenced document does not exist under this binding");
     const parsed = AviarchyDocumentRevisionRequest.safeParse(request.body);
@@ -1209,6 +1213,10 @@ export function registerAviarchyRoutes(
     const principal = requireScope(request, reply, "aviarchy:runs:submit");
     if (!principal) return;
     const { bindingId, branchId, decisionId } = request.params as { bindingId: string; branchId: string; decisionId: string };
+    // Reversal is new work: a revoked binding cannot change decisions.
+    if (!requiresActiveBinding(bindingId, principal.id)) {
+      return sendError(reply, 403, "binding_revoked", "The referenced binding is revoked; decision reversals are refused");
+    }
     const branch = db.prepare("SELECT chat_id FROM branches WHERE id = ?").get(branchId) as { chat_id: string } | undefined;
     if (!branch || !bindingOwnsChat(bindingId, principal.id, branch.chat_id)) return sendError(reply, 404, "branch_not_found", "The referenced branch does not exist under this binding");
     const original = db.prepare("SELECT * FROM decisions WHERE id = ?").get(decisionId) as Record<string, unknown> | undefined;

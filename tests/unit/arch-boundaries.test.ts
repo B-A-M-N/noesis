@@ -456,7 +456,11 @@ export async function rogue(db, conn) {
     expect(repoSrc).not.toMatch(/\.prepare\s*\(/);
 
     // 3. Frontend Settings tabs do not cross-import each other (strict tab isolation).
-    const settingsTabs = ["Connections.tsx", "Subagents.tsx", "Memory.tsx", "MCP.tsx", "Usage.tsx"];
+    const settingsTabs = [
+      "Connections.tsx", "Subagents.tsx", "MCP.tsx", "Usage.tsx", "General.tsx",
+      "Instructions.tsx", "MemoryManager.tsx", "PromptLibrary.tsx", "Security.tsx",
+      "SettingsOverview.tsx", "SettingsNavigation.tsx",
+    ];
     for (const tab of settingsTabs) {
       const file = join(ROOT, "apps/web/src/features/settings", tab);
       for (const spec of extractImportSpecifiers(readFileSync(file, "utf8"))) {

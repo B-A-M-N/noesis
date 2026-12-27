@@ -18,6 +18,7 @@ export function MemoryManager({ onError }: MemoryManagerProps) {
   const [scopeFilter, setScopeFilter] = useState<"all" | "global" | "project" | "chat">("all");
   const [memories, setMemories] = useState<MemoryRow[]>([]);
   const [projects, setProjects] = useState<Array<Record<string, unknown>>>([]);
+  const [chats, setChats] = useState<Array<{ id: string; title: string }>>([]);
   const [newText, setNewText] = useState("");
   const [newScope, setNewScope] = useState<"global" | "project" | "chat">("global");
   const [newScopeId, setNewScopeId] = useState("");
@@ -43,8 +44,9 @@ export function MemoryManager({ onError }: MemoryManagerProps) {
   useEffect(() => {
     void (async () => {
       try {
-        const pr = await api.listProjects(true);
+        const [pr, cr] = await Promise.all([api.listProjects(true), api.listChats()]);
         setProjects(pr.projects);
+        setChats(cr.chats);
       } catch {
         // Project list is only needed for the create-form selector.
       }
@@ -71,7 +73,7 @@ export function MemoryManager({ onError }: MemoryManagerProps) {
   return (
     <div>
       <h2 style={{ margin: "0 0 4px" }}>Memories</h2>
-      <p style={{ marginTop: 0, color: "var(--muted, #888)", fontSize: 13 }}>
+      <p style={{ marginTop: 0, color: "var(--text-muted)", fontSize: 13 }}>
         Saved facts retrieved according to their scope. Global memories reach ordinary conversations; project memories
         apply within their project; chat memories within their chat. Temporary chats exclude saved memories — but your
         account-wide instructions still apply there.
@@ -98,7 +100,12 @@ export function MemoryManager({ onError }: MemoryManagerProps) {
           </select>
         )}
         {newScope === "chat" && (
-          <input value={newScopeId} onChange={(e) => setNewScopeId(e.target.value)} placeholder="chat id" aria-label="Memory chat id" style={{ width: 240 }} />
+          <select value={newScopeId} onChange={(e) => setNewScopeId(e.target.value)} aria-label="Memory chat" style={{ width: 240 }}>
+            <option value="">Select a chat…</option>
+            {chats.map((c) => (
+              <option key={c.id} value={c.id}>{c.title || c.id}</option>
+            ))}
+          </select>
         )}
       </div>
       <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
@@ -167,8 +174,13 @@ function MemoryRowView({ memory, onReload, onError }: { memory: MemoryRow; onRel
         className="icon-btn"
         aria-label="Delete memory"
         onClick={async () => {
-          await api.deleteMemory(memory.id);
-          await onReload();
+          try {
+            await api.deleteMemory(memory.id);
+            await onReload();
+            onError(null);
+          } catch (err) {
+            onError(String(err));
+          }
         }}
       >
         ✕

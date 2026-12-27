@@ -16,7 +16,7 @@ export function Security({ onError }: SecurityProps) {
   return (
     <div>
       <h2 style={{ margin: "0 0 4px" }}>Security &amp; access</h2>
-      <p style={{ marginTop: 0, color: "var(--muted, #888)", fontSize: 13 }}>
+      <p style={{ marginTop: 0, color: "var(--text-muted)", fontSize: 13 }}>
         Bearer tokens for headless access and the devices currently signed in to this account.
       </p>
       <TokensSection />
@@ -71,7 +71,7 @@ export function TokensSection() {
   return (
     <>
       <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>API tokens</h2>
-      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
         Bearer tokens for headless access: <code>Authorization: Bearer npat_…</code>. The secret is shown once at creation — store it immediately.
       </p>
       {createdSecret && (
@@ -96,8 +96,8 @@ export function TokensSection() {
       {tokens?.map((t) => (
         <div key={String(t["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
           <span style={{ flex: 1 }}>{String(t["name"])}</span>
-          <code style={{ color: "var(--muted, #9a9a9a)" }}>{String(t["prefix"])}…</code>
-          <span style={{ color: "var(--muted, #9a9a9a)" }}>
+          <code style={{ color: "var(--text-muted)" }}>{String(t["prefix"])}…</code>
+          <span style={{ color: "var(--text-muted)" }}>
             {typeof t["lastUsedAt"] === "string" ? `last used ${new Date(t["lastUsedAt"] as string).toLocaleDateString()}` : "never used"}
           </span>
           <button type="button" onClick={() => void revoke(String(t["id"]))} aria-label={`Revoke token ${String(t["name"])}`}>
@@ -143,25 +143,42 @@ export function SessionsSection({ onError }: { onError: (msg: string | null) => 
   return (
     <>
       <h2 style={{ fontSize: 16, margin: "20px 0 4px" }}>Active sessions</h2>
-      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--muted, #9a9a9a)" }}>
+      <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
         Signed-in devices for this account. Revoking a session signs that device out (revoking the current one signs you out here).
       </p>
       {sessions === null && <p role="status">Loading…</p>}
       {sessions?.length === 0 && <p style={{ fontSize: 13 }}>No active sessions.</p>}
-      {sessions?.map((s) => (
-        <div key={String(s["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
-          <span style={{ flex: 1 }}>
-            {String(s["label"] ?? s["userAgent"] ?? s["id"])}
-            {s["current"] === true && <span style={{ color: "var(--muted, #9a9a9a)" }}> (this device)</span>}
-          </span>
-          {typeof s["createdAt"] === "string" && (
-            <span style={{ color: "var(--muted, #9a9a9a)" }}>since {new Date(s["createdAt"] as string).toLocaleDateString()}</span>
-          )}
-          <button type="button" onClick={() => void revoke(String(s["id"]))} aria-label="Revoke session">
-            Revoke
-          </button>
-        </div>
-      ))}
+      {/* Contract: the endpoint returns raw DB row fields — id, created_at,
+          last_used_at, expires_at, user_agent, revoked_at (auth.ts). The
+          endpoint does not expose which row is the CURRENT session, so the UI
+          does not claim to identify it. */}
+      {sessions?.map((s) => {
+        const revoked = typeof s["revoked_at"] === "string" && s["revoked_at"] !== "";
+        const agent = typeof s["user_agent"] === "string" && s["user_agent"] !== "" ? s["user_agent"] : String(s["id"]);
+        return (
+          <div key={String(s["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0", opacity: revoked ? 0.55 : undefined }}>
+            <span style={{ flex: 1 }}>
+              {agent}
+              {revoked && <span style={{ color: "var(--text-muted)" }}> (revoked)</span>}
+            </span>
+            {typeof s["created_at"] === "string" && (
+              <span style={{ color: "var(--text-muted)" }}>since {new Date(s["created_at"] as string).toLocaleDateString()}</span>
+            )}
+            {typeof s["last_used_at"] === "string" && (
+              <span style={{ color: "var(--text-muted)" }}>last used {new Date(s["last_used_at"] as string).toLocaleDateString()}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => void revoke(String(s["id"]))}
+              aria-label={revoked ? "Session already revoked" : "Revoke session"}
+              disabled={revoked}
+              title={revoked ? "This session is already revoked" : "Revoke session"}
+            >
+              Revoke
+            </button>
+          </div>
+        );
+      })}
       {error && <div className="error-banner" role="alert">{error}</div>}
     </>
   );

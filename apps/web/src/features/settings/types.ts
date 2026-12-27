@@ -14,7 +14,7 @@
 export type LegacyTab = "general" | "connections" | "subagents" | "mcp" | "sources" | "routing" | "automations" | "usage";
 
 /** Legacy-only tab ids accepted at the conversion boundary. */
-export type LegacyTabInput = LegacyTab | "memory";
+export type LegacyTabInput = LegacyTab | "memory" | SettingsSection;
 
 /** Full settings workspace sections: overview + legacy tabs + new sections. */
 export type SettingsSection =

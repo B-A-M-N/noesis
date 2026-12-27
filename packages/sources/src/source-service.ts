@@ -429,7 +429,6 @@ export class SourceService {
     // otherwise keep all 70 resident until unrelated reads triggered
     // eviction (audit round-3).
     this.evictSnapshotsIfNeeded();
-    this.evictSnapshotsIfNeeded();
   }
 }
 

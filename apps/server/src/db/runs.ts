@@ -479,7 +479,6 @@ export class RunStore {
     // nests via savepoints, so this.txDepth === 1 means the commit is
     // durable. Emitting inside a nested transaction would wake readers for
     // an event that an outer rollback could still erase.
-    const txDepthBefore = this.txDepth;
     const tx = this.db.transaction(() => {
       if (type === "terminal") {
         const existing = this.db.prepare("SELECT seq FROM events WHERE run_id = ? AND type = 'terminal' LIMIT 1").get(runId) as { seq: number } | undefined;

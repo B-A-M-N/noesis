@@ -550,8 +550,10 @@ export const api = {
     request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }),
   deleteMemory: (id: string) => request<{ ok: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  listAllPins: () =>
-    request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>("/pins"),
+  listAllPins: (scope?: "branch" | "chat" | "project") =>
+    request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>(
+      scope ? `/pins?scope=${encodeURIComponent(scope)}` : "/pins",
+    ),
   listPins: (scope: "branch" | "chat" | "project", scopeId: string) =>
     request<{ pins: Array<{ id: string; scope: string; scope_id: string; text: string; created_at: string }> }>(
       `/pins?scope=${encodeURIComponent(scope)}&scopeId=${encodeURIComponent(scopeId)}`,

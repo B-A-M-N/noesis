@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type UsageResponse } from "../../api.js";
+import { unitsToSubunits, isValidCurrencyCode } from "./money.js";
 
 /** Spending-cap editor state: per-window amount (integer subunits, the
  * backend's native accounting unit — no float rounding can drift the stored
@@ -25,22 +26,6 @@ function capsFromSettings(settings: Record<string, unknown> | null | undefined):
   return draft;
 }
 
-/** Currency units → integer subunits at the API boundary. Zero stays a
- * meaningful block-all value; blank stays "no cap". */
-function unitsToSubunits(units: string): number | null {
-  const trimmed = units.trim();
-  if (trimmed === "") return null;
-  // Reject anything the money format cannot express exactly: non-numeric
-  // input, negatives, more than two decimal places (a value like 1.239
-  // previously SILENTLY rounded to 124 subunits), and magnitudes beyond
-  // the safe-integer range once converted to subunits.
-  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) return NaN;
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || value < 0) return NaN;
-  const sub = Math.round(value * 100);
-  if (!Number.isSafeInteger(sub)) return NaN;
-  return sub;
-}
 
 /** Integer subunits → familiar currency units for display (cents for USD). */
 function subunitsToUnits(sub: number | null | undefined): string {
@@ -87,6 +72,11 @@ function SpendingLimits() {
     try {
       const patch: Record<string, unknown> = {};
       const currency = draft.currency.trim().toUpperCase();
+      if (!isValidCurrencyCode(currency)) {
+        setMessage("Currency must be a 3-letter ISO code (e.g. USD, EUR).");
+        setSaving(false);
+        return;
+      }
       for (const window of ["daily", "weekly", "monthly"] as const) {
         const key = `spendCap${window[0]!.toUpperCase()}${window.slice(1)}`;
         const trimmed = draft[window].trim();
@@ -138,11 +128,15 @@ function SpendingLimits() {
       {(["daily", "weekly", "monthly"] as const).map((window) => (
         <div className="field" key={window} style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <label style={{ minWidth: 70, textTransform: "capitalize" }} htmlFor={`cap-${window}`}>{window}</label>
+          {/* text + inputMode, NOT type=number: a malformed number input
+              reports "" and the save handler would treat that as an explicit
+              "no cap" — silently wiping the stored cap. Malformed strings
+              must reach unitsToSubunits() to surface a real error. */}
           <input
             id={`cap-${window}`}
-            type="number"
-            min={0}
-            step="0.01"
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
             placeholder="no cap"
             value={draft[window]}
             onChange={(e) => setDraft((d) => ({ ...d, [window]: e.target.value }))}
