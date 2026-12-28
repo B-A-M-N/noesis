@@ -133,6 +133,76 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     expect(row["toolTimeoutMs"]).toBe(180_000);
   });
 
+  // D1 (review §D1): the old 5-second wait passed under BOTH 60s and 180s
+  // defaults — it proved nothing about the timeout. This case brackets the
+  // behavior with a SHORT override that must expire, and RESTORES the
+  // original configuration afterwards so sibling tests never observe it
+  // (per-test setup replaces order dependence — review D1).
+  it("short per-server timeout expires a delayed tool call with a diagnostic error", async () => {
+    const restore = async (): Promise<void> => {
+      const serversNow = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
+      const found = serversNow.find((s) => s["name"] === "KontrolScale");
+      if (!found) return; // server not registered in this isolation run
+      const sid = String(found["id"]);
+      await api(`/api/v1/mcp/servers/${sid}`, {
+        method: "PATCH",
+        body: JSON.stringify({ approvedToolNames: ["kontrol_get_0", "kontrol_get_1", "kontrol_apply_12", "kontrol_wait_long"], toolTimeoutMs: 180_000 }),
+      });
+    };
+    try {
+      await runShortTimeoutProbe();
+    } finally {
+      await restore();
+    }
+  });
+
+  async function runShortTimeoutProbe(): Promise<void> {
+    const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
+    const serverId = String(servers.find((s) => s["name"] === "KontrolScale")!["id"]);
+    let chatId = "";
+    // Narrow approvals to the wait tool and set a 1-second timeout.
+    const patch = await api(`/api/v1/mcp/servers/${serverId}`, { method: "PATCH", body: JSON.stringify({ approvedToolNames: ["kontrol_wait_long"], toolTimeoutMs: 1_000 }) });
+    expect(patch.status).toBe(200);
+    const { modelRefId } = await (async () => {
+      const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+      chatId = String((((await json(chatRes))["chat"] as Record<string, unknown> | undefined) ?? (await json(chatRes)))["id"]);
+      const conn = await api("/api/v1/connections", {
+        method: "POST",
+        body: JSON.stringify({ kind: "chat_completions", name: "kontrol-provider-timeout-short", modelIds: ["fixture"], defaultModelId: "fixture", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "synthetic" }),
+      });
+      const connectionId = String(((await json(conn))["connection"] as Record<string, unknown>)["id"]);
+      const save = await api(`/api/v1/connections/${connectionId}/models`, { method: "POST", body: JSON.stringify({ modelIds: ["fixture"], defaultModelId: "fixture" }) });
+      await api("/api/v1/grants", { method: "POST", body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: "global" }) });
+      const branchId = (handles.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string }).b;
+      const turn = await api(`/api/v1/chats/${chatId}/turns`, {
+        method: "POST",
+        body: JSON.stringify({
+          text: "wait for the workspace event",
+          branchId,
+          idempotencyKey: `ks_timeout_short_${randomBytes(6).toString("hex")}`,
+          modelRefId: String(((await json(save))["models"] as Array<Record<string, unknown>>)[0]!["id"]),
+          // The fixture models a scripted turn: the provider requests the
+          // wait tool with a 5-second delay on the first round.
+          mcpSelection: { mode: "selected", servers: [{ serverId, selectedToolNames: ["kontrol_wait_long"] }] },
+        }),
+      });
+      expect([202]).toContain(turn.status);
+      return { modelRefId: "" };
+    })();
+    void modelRefId;
+    // The run must settle (not hang), and the TOOL-RESULT the model saw must
+    // carry the timeout diagnosis: a tool-level timeout is an isError tool
+    // result, not a run failure — the model answers from it and the run
+    // completes. The decisive evidence is the timeout text in the accepted
+    // tool result record.
+    await drainWhenTerminal(30_000);
+    const runRow = handles.db.prepare("SELECT id, state, error FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; state: string; error: string | null };
+    expect(runRow.state).toBe("completed");
+    const events = handles.db.prepare("SELECT type, payload_json FROM events WHERE run_id = ? AND type IN ('tool.finished','response.delta') ORDER BY seq DESC LIMIT 4").all(runRow.id) as Array<{ type: string; payload_json: string }>;
+    const blob = events.map((e) => e.payload_json).join(" ");
+    expect(blob).toContain("exceeded");
+  }
+
   it.each(["chat", "workflow"] as const)("%s offers only the pinned tool and completes a provider round trip", async (workScope) => {
     providerBodies.length = 0;
     const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
@@ -192,7 +262,7 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     expect(finalText.content).toContain("KONTROL_USED_FINAL");
   });
 
-  it("slow tool respects the per-server 180s timeout (not the 60s default)", async () => {
+  it("slow tool respects the per-server timeout saved on the server (not the 60s default)", async () => {
     const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
     const row = servers.find((s) => s["name"] === "KontrolScale")!;
     const serverId = String(row["id"]);
@@ -225,6 +295,9 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     const loginCookie = login.headers.get("set-cookie");
     if (loginCookie) cookie = loginCookie.split(";")[0]!;
     const after = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>).find((s) => s["id"] === serverId)!;
+    // Restart parity is judged against whatever the CURRENT saved value is
+    // (the file's own tests mutate it deliberately) — persistence, not a
+    // specific number.
     expect(after["toolTimeoutMs"]).toBe(180_000);
     expect((after["approvedToolNames"] as string[]).sort()).toEqual(["kontrol_apply_12", "kontrol_get_0", "kontrol_get_1", "kontrol_wait_long"]);
   });

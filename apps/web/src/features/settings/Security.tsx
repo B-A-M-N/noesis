@@ -21,6 +21,86 @@ export function Security({ onError }: SecurityProps) {
       </p>
       <TokensSection />
       <SessionsSection onError={onError} />
+      <GrantsSection onError={onError} />
+    </div>
+  );
+}
+
+/** D1 (review §D1): the previously referenced "grant management surface"
+ * did not exist. MCP tool-authority grants are listed here with their
+ * subject, scope and revocation — the one authoritative manager for the
+ * rows the composer's permission dialog creates. */
+function GrantsSection({ onError }: { onError: (msg: string | null) => void }) {
+  const [grants, setGrants] = useState<Array<Record<string, unknown>> | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = (): void => {
+    void api
+      .listGrants()
+      .then((res) => setGrants(res.grants))
+      .catch((err: unknown) => onError(err instanceof Error ? err.message : "Could not load grants"));
+  };
+  useEffect(load, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const revoke = async (id: string): Promise<void> => {
+    setBusy(true);
+    try {
+      await api.revokeGrant(id);
+      load();
+    } catch (err: unknown) {
+      onError(err instanceof Error ? err.message : "Revoke failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const scopeLabel = (g: Record<string, unknown>): string => {
+    const scope = String(g["scope"] ?? "?");
+    if (scope === "global") return "global";
+    if (scope === "turn") return `turn (run ${String(g["scope_id"] ?? "").slice(0, 12)})`;
+    return `${scope} · ${String(g["scope_id"] ?? "")}`;
+  };
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <h3 style={{ marginBottom: 4 }}>MCP tool grants</h3>
+      <p style={{ marginTop: 0, color: "var(--text-muted)", fontSize: 13 }}>
+        Server-level tool authority created from the composer's permission dialog. Revoking a standing grant takes effect immediately — accepted runs keep their frozen authority.
+      </p>
+      {grants === null ? (
+        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Loading…</p>
+      ) : grants.length === 0 ? (
+        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>No grants yet. Approving a tool in a chat creates one here.</p>
+      ) : (
+        <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
+          <thead>
+            <tr style={{ textAlign: "left", color: "var(--text-muted)" }}>
+              <th style={{ padding: "4px 8px 4px 0" }}>Server</th>
+              <th style={{ padding: "4px 8px" }}>Scope</th>
+              <th style={{ padding: "4px 8px" }}>Granted</th>
+              <th style={{ padding: "4px 8px" }}>Note</th>
+              <th style={{ padding: "4px 8px" }}></th>
+            </tr>
+          </thead>
+          <tbody>
+            {grants
+              .filter((g) => g["revoked_at"] == null)
+              .map((g) => (
+                <tr key={String(g["id"])} style={{ borderTop: "1px solid var(--border)" }}>
+                  <td style={{ padding: "6px 8px 6px 0" }}>{String(g["subject_id"] ?? "")}</td>
+                  <td style={{ padding: "6px 8px" }}>{scopeLabel(g)}</td>
+                  <td style={{ padding: "6px 8px" }}>{String(g["granted_at"] ?? "").slice(0, 19).replace("T", " ")}</td>
+                  <td style={{ padding: "6px 8px", color: "var(--text-muted)" }}>{String(g["note"] ?? "")}</td>
+                  <td style={{ padding: "6px 8px" }}>
+                    <button type="button" className="btn ghost" disabled={busy} onClick={() => void revoke(String(g["id"]))}>
+                      Revoke
+                    </button>
+                  </td>
+                </tr>
+              ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }

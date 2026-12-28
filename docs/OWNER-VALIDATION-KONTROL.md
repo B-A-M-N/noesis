@@ -18,8 +18,8 @@ Everything below is owner-executed; none of it was live-verified by the agent. D
 
 | # | Step | Expected | Pass |
 |---|------|----------|------|
-| 5 | New chat; type `@kontrol` in the composer | Permission dialog opens (no standing grant for this chat): **185 approved · N selected**, searchable tool list | ☐ |
-| 6 | Search and tick exactly ONE read-only tool (e.g. a single `kontrol_get_*`-equivalent), then **Allow once (this turn)** | Chip appears with `· 1 tool`; no grant row created for scope global | ☐ |
+| 5 | New chat; type `@kontrol` in the composer | Permission dialog opens (no standing grant for this chat): **D discovered · A approved · 0 selected**, searchable tool list. Record the ACTUAL D and A — the catalog is live, do not assume 185 | ☐ |
+| 6 | Click **Select none** (the dialog may preselect the whole approved set), then tick exactly ONE read-only tool (e.g. a single `kontrol_get_*`-equivalent), then **Allow once (this turn)** | Chip appears with `· 1 tool`; Settings → Security & access → MCP tool grants shows NO new row (allow-once mints nothing) | ☐ |
 | 7 | Send: "List <that thing> using the mentioned tool" | Turn completes; the answer reflects the tool result; run state `completed` | ☐ |
 | 8 | Send a second message WITHOUT re-consenting | The tool is NOT offered again (allow-once consumed); model answers from text only | ☐ |
 
@@ -27,7 +27,7 @@ Everything below is owner-executed; none of it was live-verified by the agent. D
 
 | # | Step | Expected | Pass |
 |---|------|----------|------|
-| 9 | Mention Kontrol again; choose **Allow for this chat** (chat-scoped) | Grant visible in Settings → Security & access (scope `chat`); chip has no `needs permission` suffix on later turns | ☐ |
+| 9 | Mention Kontrol again; choose **Allow for this chat** (chat-scoped) | Grant visible in **Settings → Security & access → MCP tool grants** (scope `chat`, with Revoke available); chip has no `needs permission` suffix on later turns | ☐ |
 | 10 | Send another tool question | Tool offered and executes without a consent prompt | ☐ |
 
 ## Stage C-4 — Workflow loop feasibility (budget check)
@@ -45,6 +45,6 @@ Everything below is owner-executed; none of it was live-verified by the agent. D
 
 ## Failure triage
 
-- Tool call returns "not authorized…": check grant scope in Settings → Security & access, and that the tool is in the approved list (Stage C-1 #4).
+- Tool call returns "not authorized…": check the grant in **Settings → Security & access → MCP tool grants** (revoke there if needed), and that the tool is in the approved list (Stage C-1 #4).
 - Provider `EPROTO`/TLS text: per `PRODUCTION-AUDIT.md` appendix, capture the emitting process first (`journalctl -t`) — the Dec 26 occurrence was external tooling against LongCat, retried automatically, not reproducible today.
-- Timeout on long waits: Kontrol's per-server timeout is set to 180 s (Settings → Tools & connectors → Kontrol → Tool call timeout). Raise it there if a workflow needs longer; restart is not required.
+- Timeout on long waits: the per-server timeout is whatever is SAVED in Settings → Tools & connectors → Kontrol → Tool call timeout — verify the actual value there, do not assume 180 s. Raise it if a workflow needs longer; restart is not required (the PATCH re-registers the client in place).
