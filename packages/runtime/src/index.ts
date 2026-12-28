@@ -8,6 +8,8 @@ export type { RequestAssemblyInput, AssembledRequest } from "./context.js";
 export { defaultBudgetFor, checkLimits, shouldStop, systemClock } from "./limits.js";
 export type { Clock, RunLimits, StopConditionInput } from "./limits.js";
 export { TEMPLATES, PROMPT_VERSION, validateStructured, outputContract, FrameOutput, EvidenceExtractionOutput, CritiqueOutput, SynthesisOutput, EditGenerationOutput, ComparisonOutput, CheckOutput } from "./prompts.js";
+export { validateEditPlan } from "./edit-plan.js";
+export type { EditPlanValidation, ValidatedEdit, EditPlanIssue, EditPlanEdit } from "./edit-plan.js";
 export type { InvestigationOutcome } from "./outcome.js";
 export { CORE_DOCTRINE, DOCTRINE_VERSION, BEHAVIORAL_REGISTRY_VERSION, compileBehavioralPolicy, acceptedPolicyDigest, behavioralDigest, renderModules, reconstructBehavioralText, verifyPolicyIntegrity, stagePolicyIntegrity, verifyAcceptedPolicy, frozenPolicyTextForExecution, INVESTIGATION_STAGES } from "./behavioral/compile.js";
 export type { CompileBehavioralPolicyInput, CompiledBehavioralPolicy, InvestigationStage, BehavioralIntegrityResult } from "./behavioral/compile.js";

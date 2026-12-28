@@ -9,7 +9,9 @@ import type { EffortSelection, ProviderAdapter } from "@noesis/contracts";
 import type { SourceService } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import type { InvestigationOutcome } from "@noesis/runtime";
-import { renderInvestigationAnswer, formatCoverageSummary } from "../investigation-report.js";
+import { validateEditPlan } from "@noesis/runtime";
+import { EditGenerationOutput } from "@noesis/runtime";
+import { renderInvestigationAnswer, formatCoverageSummary, renderEdits } from "../investigation-report.js";
 import { Repository } from "../../db/repository.js";
 import type { LeaseToken } from "../dispatch-attempt.js";
 import { readResourceKey, type RemoteReceipt } from "../investigation-plan.js";
@@ -177,7 +179,34 @@ export function settleInvestigation(
     try {
       const synth = state.synthesisRaw ? (JSON.parse(state.synthesisRaw) as { answer?: string; supportedByEvidence?: string[] }) : null;
       const editsObj = state.editsRaw ? (JSON.parse(state.editsRaw) as { edits?: unknown[] }) : null;
-      const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
+      const rawEditRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
+      // B2 (review §B2): the model-authored plan is VALIDATED before it can
+      // reach a persisted document — duplicate IDs, dangling edges, cycles,
+      // invented observed-tests and unbindable targets are surfaced (and
+      // cycle edges cut), and any "observed" test status is demoted to
+      // proposed. The document carries the human-readable validated cards;
+      // the raw JSON dump is gone (the machine-readable records live in
+      // edit_records_json, which is the one durable copy).
+      const editParse = EditGenerationOutput.safeParse({ edits: rawEditRecords });
+      let editRecords: unknown[] = [];
+      let editPlanSection: string | null = null;
+      if (editParse.success) {
+        const plan = validateEditPlan(editParse.data);
+        editRecords = plan.edits;
+        if (plan.issues.length > 0) {
+          // Validation findings are executor-owned facts: a plan with
+          // unresolved issues marks the run partial — the deliverable is
+          // not silently presented as clean.
+          state.partial = true;
+          const issueLines = plan.issues.map((i) => `- [${i.kind}] ${i.message}`);
+          editPlanSection = ["## Edit plan validation", ...issueLines].join("\n");
+        }
+      } else {
+        // Unparseable plan: keep the raw records for durability, mark partial.
+        editRecords = rawEditRecords;
+        state.partial = true;
+        editPlanSection = "## Edit plan validation\n- Edit plan output failed schema validation; records retained unvalidated.";
+      }
       // Explicit citation mapping (§F): the synthesis names the evidence IDs
       // that substantiate the answer. Unknown IDs (not among THIS run's
       // accepted packets) are rejected — the mapping cannot invent support.
@@ -196,9 +225,15 @@ export function settleInvestigation(
       );
       const sections: Array<{ id: string; title: string; text: string }> = [];
       if (synth?.answer) sections.push({ id: newId("sec"), title: "Synthesis", text: synth.answer });
-      // §5: an empty edits array carries no content — skip the section instead
-      // of publishing a fenced JSON shell.
-      if (editsObj && editRecords.length > 0) sections.push({ id: newId("sec"), title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
+      // §5/B2: the fenced-JSON dump is gone. The document carries the same
+      // human-readable cards the chat renders (renderEdits), driven by the
+      // VALIDATED records. An empty edits array carries no section.
+      if (editsObj && editRecords.length > 0) {
+        sections.push({ id: newId("sec"), title: "Exact edits", text: renderEdits(editRecords as never) });
+      }
+      if (editPlanSection) {
+        sections.push({ id: newId("sec"), title: "Edit plan validation", text: editPlanSection });
+      }
       const design = state.comparisonJson ? (JSON.parse(state.comparisonJson) as { recommendation?: string; rationale?: string }) : null;
       if (design?.recommendation) sections.push({ id: newId("sec"), title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
       // §4.3: share the limitations disclosure between chat and document. A

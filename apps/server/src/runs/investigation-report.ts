@@ -121,7 +121,7 @@ function renderCritique(c: CritiqueShape): string {
 }
 
 /** EditGenerationOutput as dependency-ordered engineering change cards. */
-function renderEdits(edits: EditShape[]): string {
+export function renderEdits(edits: EditShape[]): string {
   const lines: string[] = ["## Exact edits", ""];
   edits.forEach((e, i) => {
     lines.push(`### ${i + 1}. ${e.targetPath ?? "unknown path"}${e.symbol ? ` — \`${e.symbol}\`` : ""}`);
