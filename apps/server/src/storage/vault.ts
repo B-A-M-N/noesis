@@ -55,7 +55,15 @@ export function redactSecrets(obj: unknown): unknown {
       lower.includes("apikey") ||
       lower.includes("token") ||
       lower.includes("credential") ||
-      lower.includes("authorization")
+      lower.includes("authorization") ||
+      // Audit F-5: additional credential-bearing key names not covered by
+      // the original blocklist (e.g. PEM material, bearer headers, OAuth
+      // client credentials).
+      lower.includes("private_key") ||
+      lower.includes("privatekey") ||
+      lower.includes("bearer") ||
+      lower.includes("client_secret") ||
+      lower.includes("clientsecret")
     ) {
       out[key] = "[redacted]";
     } else {

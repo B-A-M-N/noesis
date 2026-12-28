@@ -127,7 +127,7 @@ export async function registerApiRoutes(app: FastifyInstance, ctx: ServerContext
   // discover the surface (it contains no secrets).
   registerOpenApiRoute(app);
 
-  registerAuthRoutes(app, ctx, repo, currentUser);
+  registerAuthRoutes(app, ctx, repo, currentUser, ctx.trustProxy);
   registerConversationRoutes(app, ctx, repo, currentUser);
   registerCompareRoutes(app, ctx, currentUser);
   registerSettingsRoutes(app, ctx, repo, currentUser);

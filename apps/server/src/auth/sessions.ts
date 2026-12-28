@@ -49,24 +49,39 @@ export function revokeAllSessions(db: Database.Database, userId: string): void {
   db.prepare("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(new Date().toISOString(), userId);
 }
 
-export function setSessionCookie(reply: FastifyReply, token: string, expiresAt: string): void {
+/**
+ * Cookie `Secure` is derived from deployment configuration, never left to a
+ * second, easily-missed env var: a trust-proxy deployment serves browsers
+ * through TLS-terminating infrastructure, so its cookies must be `Secure`.
+ * NOESIS_SECURE_COOKIES=1 still forces it on for direct-HTTPS (no proxy)
+ * deployments; an explicit NOESIS_SECURE_COOKIES=0 opts out (loopback HTTP
+ * testing) — the previous implicit default is preserved only there.
+ */
+export function cookieSecureFlag(opts: { trustProxy?: boolean; env?: NodeJS.ProcessEnv }): boolean {
+  const env = opts.env ?? process.env;
+  const forced = env["NOESIS_SECURE_COOKIES"];
+  if (forced === "0") return false;
+  return forced === "1" || opts.trustProxy === true;
+}
+
+export function setSessionCookie(reply: FastifyReply, token: string, expiresAt: string, trustProxy: boolean): void {
   (reply as FastifyReply & { setCookie: (name: string, value: string, opts: Record<string, unknown>) => void }).setCookie(COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env["NOESIS_SECURE_COOKIES"] === "1",
+    secure: cookieSecureFlag({ trustProxy }),
     path: "/",
     expires: new Date(expiresAt),
   });
 }
 
-export function clearSessionCookie(reply: FastifyReply): void {
+export function clearSessionCookie(reply: FastifyReply, trustProxy: boolean): void {
   // Mirror the set flags: some browsers treat a clearing cookie whose
   // attributes differ from the set cookie as a NEW cookie rather than a
   // deletion, leaving the session alive.
   (reply as FastifyReply & { clearCookie: (name: string, opts: Record<string, unknown>) => void }).clearCookie(COOKIE_NAME, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env["NOESIS_SECURE_COOKIES"] === "1",
+    secure: cookieSecureFlag({ trustProxy }),
     path: "/",
   });
 }

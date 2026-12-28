@@ -61,6 +61,7 @@ export function registerAuthRoutes(
   ctx: Pick<ServerContext, "db" | "dataDir">,
   repo: Repository,
   currentUser: (request: FastifyRequest) => string,
+  trustProxy: boolean,
 ): void {
   app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.owner.isBootstrapped(), version: "0.1.0" }));
 
@@ -136,7 +137,7 @@ export function registerAuthRoutes(
       // File already absent; the hash check above still gates bootstrap.
     }
     const { token, expiresAt } = createSession(ctx.db, userId, request.headers["user-agent"] ?? null);
-    setSessionCookie(reply, token, expiresAt);
+    setSessionCookie(reply, token, expiresAt, trustProxy);
     return reply.code(201).send({ ok: true, userId });
   });
 
@@ -162,7 +163,7 @@ export function registerAuthRoutes(
     }
     clearLoginFailures(ctx.db, identity);
     const { token, expiresAt } = createSession(ctx.db, user.id, request.headers["user-agent"] ?? null);
-    setSessionCookie(reply, token, expiresAt);
+    setSessionCookie(reply, token, expiresAt, trustProxy);
     return { ok: true, userId: user.id };
   });
 
@@ -172,7 +173,7 @@ export function registerAuthRoutes(
       const s = resolveSession(ctx.db, token);
       if (s) revokeSession(ctx.db, s.sessionId);
     }
-    clearSessionCookie(reply);
+    clearSessionCookie(reply, trustProxy);
     return { ok: true };
   });
 

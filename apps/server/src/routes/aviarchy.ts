@@ -131,7 +131,26 @@ export function registerAviarchyRoutes(
 
   // Owner/session-authenticated service-principal management. The credential
   // is returned once; the database stores only its SHA-256 digest.
-  app.get("/api/v1/service-principals", async () => {
+  // Defense in depth (audit F-2): these routes mint and revoke long-lived
+  // machine credentials, so each asserts human-owner identity EXPLICITLY
+  // rather than relying on the global preHandler hook. A future refactor of
+  // that hook cannot silently expose principal lifecycle operations. Machine
+  // principals (nsp_ bearers) are already excluded globally — this also pins
+  // that no machine principal can mint or revoke its own kind.
+  const assertOwnerSession = (request: FastifyRequest, reply: FastifyReply): string | null => {
+    // request.user is populated only by the global auth hook (session or
+    // PAT). Tolerate its absence defensively: this guard's whole purpose is
+    // to stay correct even if that hook's coverage drifts (audit F-2).
+    const user = (request as FastifyRequest & { user?: { id?: string } }).user;
+    const userId = typeof user?.id === "string" && user.id.length > 0 ? user.id : null;
+    if (!userId) {
+      sendError(reply, 401, "unauthorized", "An authenticated owner session is required");
+      return null;
+    }
+    return userId;
+  };
+  app.get("/api/v1/service-principals", async (request, reply) => {
+    if (!assertOwnerSession(request, reply)) return;
     const rows = db.prepare(
       "SELECT id,name,token_prefix,scopes_json,created_at,last_used_at,expires_at,revoked_at FROM service_principals ORDER BY created_at DESC",
     ).all() as Array<Record<string, unknown>>;
@@ -150,6 +169,7 @@ export function registerAviarchyRoutes(
   });
 
   app.post("/api/v1/service-principals", async (request, reply) => {
+    if (!assertOwnerSession(request, reply)) return;
     const parsed = CreatePrincipal.safeParse(request.body);
     if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
     const body = parsed.data;
@@ -170,6 +190,7 @@ export function registerAviarchyRoutes(
   });
 
   app.post("/api/v1/service-principals/:id/revoke", async (request, reply) => {
+    if (!assertOwnerSession(request, reply)) return;
     const { id } = request.params as { id: string };
     const now = new Date().toISOString();
     const revoke = db.transaction(() => {

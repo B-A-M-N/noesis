@@ -162,7 +162,7 @@ Do not mount the Docker socket or the user's home directory. A tool allowlist ca
 | `NOESIS_WEB_ROOT` | auto-detected | Compiled web client directory. |
 | `NOESIS_LOG_LEVEL` | `info` | Logging verbosity. |
 | `NOESIS_TRUST_PROXY` | `0` | Trust `X-Forwarded-*` headers. Enable only behind a proxy you control. |
-| `NOESIS_SECURE_COOKIES` | `0` | Mark session cookies `Secure`. Enable over HTTPS. |
+| `NOESIS_SECURE_COOKIES` | auto | Session-cookie `Secure` flag. Auto: derived from `NOESIS_TRUST_PROXY` (proxy deployments serve over TLS, so cookies are `Secure`). `1` forces it for direct-HTTPS; `0` opts out for loopback HTTP. |
 
 See `.env.example` for a complete template.
 
