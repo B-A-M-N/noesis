@@ -52,11 +52,12 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     if (hasTouch) await settingsBtn.tap();
     else await settingsBtn.click();
     await selectSettingsSection(page, "General");
-    const select = page.locator("#default-effort-select");
+    // P3 autosave UX: General has no Save button any more — selecting High
+    // persists immediately (inline "Saved ✓" flashes; no dirty gating).
+    const select = page.getByLabel("Default reasoning effort");
     await select.waitFor({ state: "visible", timeout: 10_000 });
-    // Retry-safety: a previous attempt already saved High, so selecting
-    // "high" again would be a no-op (dirty=false) and Save stays disabled.
-    // Reset through the API first so this attempt starts from Auto.
+    // Retry-safety: a previous attempt already saved High. Reset through the
+    // API first so this attempt starts from Auto.
     await page.request.put("/api/v1/settings", { data: { defaultEffort: null } }).catch(() => {});
     await page.reload();
     await openSidebarIfNeeded(page);
@@ -64,8 +65,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await selectSettingsSection(page, "General");
     await select.waitFor({ state: "visible", timeout: 10_000 });
     await select.selectOption("high");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.locator("#default-effort-select")).toHaveValue("high");
+    await expect(page.getByLabel("Default reasoning effort")).toHaveValue("high");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
 
@@ -80,7 +80,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     if (hasTouch2) await settingsBtn2.tap();
     else await settingsBtn2.click();
     await selectSettingsSection(page, "General");
-    await expect(page.locator("#default-effort-select")).toHaveValue("high");
+    await expect(page.getByLabel("Default reasoning effort")).toHaveValue("high");
     await page.keyboard.press("Escape");
 
     // Select THIS run's model in the composer picker, then open a new chat.
@@ -200,9 +200,11 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     const hasTouch3 = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch3) await settingsBtn3.tap();
     else await settingsBtn3.click();
+    // P3 autosave UX: "Reset to Auto" is the "Auto (no saved default)"
+    // select option now — the selection persists immediately.
     await selectSettingsSection(page, "General");
-    await page.getByRole("button", { name: "Reset to Auto" }).click();
-    await expect(page.locator("#default-effort-select")).toHaveValue("", { timeout: 10_000 });
+    await page.getByLabel("Default reasoning effort").selectOption("");
+    await expect(page.getByLabel("Default reasoning effort")).toHaveValue("", { timeout: 10_000 });
     await page.keyboard.press("Escape");
     await textarea.fill("after reset");
     await textarea.press("Enter");

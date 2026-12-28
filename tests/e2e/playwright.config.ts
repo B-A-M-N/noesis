@@ -16,7 +16,7 @@ const masterKeyPath = process.env.NOESIS_E2E_MASTER_KEY;
 // server). Direct `playwright test` runs are already refused below for
 // missing fixture env; this default only matters when launched via the
 // script without an explicit NOESIS_E2E_PORT.
-const e2ePort = Number(process.env.NOESIS_E2E_PORT ?? "8799");
+const e2ePort = Number(process.env.NOESIS_E2E_PORT ?? "8842");
 if (!e2eDataDir || !masterKeyPath) {
   throw new Error("Run e2e tests through scripts/e2e-launch.mjs so the fixture directory and port are shared across webServer and workers");
 }

@@ -7,21 +7,26 @@
  * as search text.
  */
 
-/** Runtime tabs that already exist behind the old 640px dialog. "memory"
- * is deliberately absent from the ACTIVE union: the old Memory tab was
- * replaced by the dedicated "instructions" and "prompts" sections. It
- * remains a valid INPUT to sectionFromLegacyTab for old callers/URL state. */
-export type LegacyTab = "general" | "connections" | "subagents" | "mcp" | "sources" | "routing" | "automations" | "usage";
+/** Runtime tabs that already existed behind the old 640px dialog. These ids
+ * are LEGACY-ONLY at the conversion boundary now: the P3 UX consolidation
+ * merged "routing" into "connections", "sources" into "mcp" (Tools &
+ * connectors) and "prompts" into "instructions". They remain valid INPUTS
+ * to sectionFromLegacyTab for old callers/URL state. */
+export type LegacyTab = "general" | "connections" | "subagents" | "mcp" | "sources" | "routing" | "automations" | "usage" | "prompts";
 
 /** Legacy-only tab ids accepted at the conversion boundary. */
 export type LegacyTabInput = LegacyTab | "memory" | SettingsSection;
 
-/** Full settings workspace sections: overview + legacy tabs + new sections. */
+/** Full settings workspace sections (P3 consolidation: 12 -> 8). */
 export type SettingsSection =
   | "overview"
-  | LegacyTab
+  | "general"
   | "instructions"
-  | "prompts"
+  | "connections"
+  | "subagents"
+  | "mcp"
+  | "automations"
+  | "usage"
   | "security";
 
 export interface SettingsSectionMeta {
@@ -56,18 +61,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     keywords: ["prompt", "pin", "memory", "project instructions", "personal instructions"],
   },
   {
-    id: "prompts",
-    label: "Prompt library",
-    group: "Personalization",
-    description: "Reusable prompt templates inserted into any draft on demand.",
-    keywords: ["preset", "template", "snippet", "presets"],
-  },
-  {
     id: "connections",
     label: "Models & connections",
     group: "Workspace",
-    description: "Providers, model catalog, capabilities and defaults.",
-    keywords: ["provider", "api key", "model", "endpoint"],
+    description: "Providers, model catalog, defaults and stage routing (which connection handles review and synthesis).",
+    keywords: ["provider", "api key", "model", "endpoint", "routing", "review model", "synthesis model"],
   },
   {
     id: "subagents",
@@ -77,25 +75,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     keywords: ["delegation", "child", "parallel"],
   },
   {
-    id: "routing",
-    label: "Routing",
-    group: "Workspace",
-    description: "Which connection handles architectural review and final synthesis.",
-    keywords: ["model routing", "review model", "synthesis model"],
-  },
-  {
     id: "mcp",
-    label: "MCP servers",
+    label: "Tools & connectors",
     group: "Workspace",
-    description: "Model Context Protocol servers, tools and connection status.",
-    keywords: ["tools", "integration", "server", "grants"],
-  },
-  {
-    id: "sources",
-    label: "Sources",
-    group: "Workspace",
-    description: "Uploaded documents, ingested snapshots and evidence corpora.",
-    keywords: ["files", "documents", "uploads", "corpus"],
+    description: "MCP servers, tools, grants and attached local sources.",
+    keywords: ["tools", "integration", "server", "grants", "sources", "attachments", "files"],
   },
   {
     id: "automations",
@@ -138,10 +122,20 @@ export function searchSections(query: string): SettingsSectionMeta[] {
   );
 }
 
-/** Map a legacy tab (old callers/URL state) onto the new section space.
- * "memory" -> "instructions": the old combined Memory & Presets tab now
- * lives under Instructions & memory (prompt presets live under "prompts"). */
+/** Map a legacy tab (old callers/URL state) onto the current section space.
+ * P3 consolidation: "memory" and "prompts" -> "instructions" (prompts render
+ * inside Instructions & memory), "routing" -> "connections", "sources" ->
+ * "mcp" (Tools & connectors). */
 export function sectionFromLegacyTab(tab: LegacyTabInput | null | undefined): SettingsSection {
-  if (tab === "memory") return "instructions";
-  return tab ?? "overview";
+  switch (tab) {
+    case "memory":
+    case "prompts":
+      return "instructions";
+    case "routing":
+      return "connections";
+    case "sources":
+      return "mcp";
+    default:
+      return tab ?? "overview";
+  }
 }

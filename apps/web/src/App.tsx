@@ -981,7 +981,7 @@ export default function App() {
           { id: "create-image", label: "🖼 Create image", keywords: "generate draw picture", run: images.openCreateImage },
           { id: "settings", label: "Settings", keywords: "connections models preferences", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: null })) },
           { id: "settings-instructions", label: "Open Instructions & memory", keywords: "instructions pins memories", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "instructions" })) },
-          { id: "settings-prompts", label: "Open Prompt library", keywords: "presets templates prompts", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "prompts" })) },
+          { id: "settings-prompts", label: "Open Prompt library", keywords: "presets templates prompts", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "instructions" })) },
           { id: "settings-models", label: "Open Models & connections", keywords: "providers api keys models", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "connections" })) },
           { id: "settings-usage", label: "Open Usage & limits", keywords: "tokens spend budget", run: () => setState((s) => ({ ...s, showSettings: true, settingsInitialTab: "usage" })) },
         ]}

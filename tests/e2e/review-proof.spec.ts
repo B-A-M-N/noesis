@@ -117,7 +117,7 @@ test('review: connect uses newly registered id, reports discovery failure',async
  expect(a.status()).toBe(201)
  const old=(await a.json()).server.id
  await page.getByRole('button',{name:'Settings',exact:true}).click()
- await selectSettingsSection(page, "MCP servers");
+ await selectSettingsSection(page, "Tools & connectors");
  await page.getByRole('button',{name:/Add MCP/}).click()
  await page.locator('#mcp-d-endpoint').fill(url)
  await page.locator('#mcp-d-name').fill('New')

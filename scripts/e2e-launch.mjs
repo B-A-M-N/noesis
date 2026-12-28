@@ -22,7 +22,7 @@ writeFileSync(masterKeyPath, "e2e-master-key-32-characters-long!!", { mode: 0o60
 // both fights it for the bind and — worse — its teardown sweeps have
 // repeatedly SIGTERM'd the live server (three exit-143s on 2026-12-27).
 // Set NOESIS_E2E_PORT explicitly to override.
-const port = process.env.NOESIS_E2E_PORT ?? "8799";
+const port = process.env.NOESIS_E2E_PORT ?? "8842";
 const env = {
   ...process.env,
   NOESIS_E2E_DATA_DIR: dataDir,

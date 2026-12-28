@@ -143,20 +143,28 @@ export function SettingsPanel({
             <Instructions onError={handleError} />
             <hr style={{ border: "none", borderTop: "1px solid var(--border, #ddd)", margin: "20px 0" }} />
             <MemoryManager onError={handleError} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border, #ddd)", margin: "20px 0" }} />
+            <PromptLibrary onError={handleError} />
           </>
         );
-      case "prompts":
-        return <PromptLibrary onError={handleError} />;
       case "connections":
-        return <Connections onModelsChanged={onModelsChanged} onError={handleError} onModelRowsLoaded={setModelRows} />;
+        return (
+          <>
+            <Connections onModelsChanged={onModelsChanged} onError={handleError} onModelRowsLoaded={setModelRows} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border, #ddd)", margin: "20px 0" }} />
+            <ModelRouting onError={handleError} onSettingsChanged={handleSettingsChanged} />
+          </>
+        );
       case "subagents":
         return <Subagents modelRows={modelRows} onSettingsChanged={handleSettingsChanged} onError={handleError} />;
-      case "routing":
-        return <ModelRouting onError={handleError} onSettingsChanged={handleSettingsChanged} />;
       case "mcp":
-        return <MCP onError={handleError} autoOpenDialog={autoOpenMcpDialog} />;
-      case "sources":
-        return <Sources onError={handleError} />;
+        return (
+          <>
+            <MCP onError={handleError} autoOpenDialog={autoOpenMcpDialog} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border, #ddd)", margin: "20px 0" }} />
+            <Sources onError={handleError} />
+          </>
+        );
       case "automations":
         return <Automations onError={handleError} onOpenChat={onOpenChat} />;
       case "usage":

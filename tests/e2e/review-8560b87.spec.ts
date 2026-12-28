@@ -238,12 +238,14 @@ test.describe("8560b87 review E2E regressions", () => {
     await page.getByRole("button", { name: "Save subagent preferences", exact: true }).click();
     await page.getByText("Subagent preferences saved.", { exact: true }).waitFor({ state: "visible" });
     await page.locator("#sub-max").selectOption("1");
-    await selectSettingsSection(page, "Prompt library");
+    await selectSettingsSection(page, "Instructions & memory");
     const pName = `IsoPreset_${randomUUID().slice(0, 6)}`;
     await page.getByLabel("Prompt name").fill(pName);
     await page.getByLabel("Prompt content").fill("ISO_CONTENT");
     await page.getByRole("button", { name: "Save prompt", exact: true }).click();
     await page.getByRole("button", { name: `Delete prompt ${pName}`, exact: true }).waitFor({ state: "visible" });
+    // Tab isolation after consolidation: Subagents state survives visiting
+    // the merged Instructions & memory section.
     await selectSettingsSection(page, "Subagents");
     await expect(page.locator("#sub-max")).toHaveValue("1");
     await page.getByRole("button", { name: "Close settings", exact: true }).click();

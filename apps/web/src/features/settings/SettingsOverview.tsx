@@ -47,6 +47,45 @@ export function SettingsOverview({ onNavigate, settingsVersion }: SettingsOvervi
   const detail = settings?.["defaultDetail"];
   const profile = settings?.["behavioralProfile"];
   const sendOnEnter = settings?.["sendOnEnter"];
+
+  // P3: live provider / MCP / spend status (UI audit P3: the overview only
+  // mirrored four General fields and said nothing about the rest of the
+  // installation).
+  const [live, setLive] = useState<{
+    connectionsEnabled: number;
+    connectionsTotal: number;
+    mcpEnabled: number;
+    mcpTotal: number;
+    capValue: number | null;
+    todayTokens: number;
+  } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [conns, mcps, usage] = await Promise.all([api.listConnections(), api.listMcpServers(), api.getUsage()]);
+        if (cancelled) return;
+        const connRows = conns.connections ?? [];
+        const mcpRows = mcps.servers ?? [];
+        const capRaw = settings?.["usageCapTokensPerDay"];
+        setLive({
+          connectionsEnabled: connRows.filter((c) => c["enabled"] === 1 || c["enabled"] === true).length,
+          connectionsTotal: connRows.length,
+          mcpEnabled: mcpRows.filter((s) => s["enabled"] === 1 || s["enabled"] === true).length,
+          mcpTotal: mcpRows.length,
+          capValue: typeof capRaw === "number" ? capRaw : null,
+          todayTokens: usage.usage?.inputTokens ?? 0,
+        });
+      } catch {
+        if (cancelled) return;
+        setLive(null); // status cards are best-effort; never block the overview
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsVersion, settings]);
+
   const items: Array<{ section: SettingsSection; label: string; value: string }> = [
     {
       section: "general",
@@ -68,6 +107,22 @@ export function SettingsOverview({ onNavigate, settingsVersion }: SettingsOvervi
       label: "Enter submits message",
       value: sendOnEnter === true ? "On" : "Off",
     },
+    // Live installation status (best-effort fetch above).
+    {
+      section: "connections",
+      label: "Provider connections",
+      value: live ? `${live.connectionsEnabled}/${live.connectionsTotal} enabled` : "—",
+    },
+    {
+      section: "mcp",
+      label: "MCP servers",
+      value: live ? `${live.mcpEnabled}/${live.mcpTotal} enabled` : "—",
+    },
+    {
+      section: "usage",
+      label: "Tokens today (input)",
+      value: live ? (live.capValue !== null ? `${live.todayTokens.toLocaleString()} / ${live.capValue.toLocaleString()} cap` : live.todayTokens.toLocaleString()) : "—",
+    },
   ];
   return (
     <div>
@@ -87,8 +142,7 @@ export function SettingsOverview({ onNavigate, settingsVersion }: SettingsOvervi
           </div>
           <p style={{ color: "var(--text-muted)" }}>
             Persistent instructions, memories and reusable prompts live under{" "}
-            <button className="link-btn" onClick={() => onNavigate("instructions")}>Instructions &amp; memory</button> and{" "}
-            <button className="link-btn" onClick={() => onNavigate("prompts")}>Prompt library</button>.
+            <button className="link-btn" onClick={() => onNavigate("instructions")}>Instructions &amp; memory</button>.
           </p>
         </>
       )}
