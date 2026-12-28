@@ -142,7 +142,29 @@ shows a stuck active run: reload; if it persists, the run settles to
 and attachments survive restart per branch; a draft whose branch was deleted
 is refused (never resurrected).
 
-## 9. First-use safety checklist
+## 9. Event-log housekeeping (optional)
+
+Per-run execution history (stream coalesces, status transitions, terminal
+markers) lives in the `events` table for live replay and debugging. It is
+small (~10 rows per run) and dies with chat deletion via cascade; purging is
+only useful for long-lived installs with many never-deleted chats.
+
+```bash
+# See what would go (deletes nothing):
+NOESIS_DATA_DIR=~/.noesis-data pnpm events:purge --older-than 90d --dry-run
+
+# Purge events of terminal runs finished before the cutoff:
+NOESIS_DATA_DIR=~/.noesis-data pnpm events:purge --older-than 90d
+
+# Reclaim disk space (server must be stopped — VACUUM needs exclusive access):
+NOESIS_DATA_DIR=~/.noesis-data pnpm db:vacuum
+```
+
+Events of non-terminal runs are never touched, so live replay cannot break.
+Messages, runs, and usage/cost records are never touched. Durations accept
+`d`/`h`/`m` (e.g. `90d`, `12h`).
+
+## 10. First-use safety checklist
 
 - [ ] master key file outside the data volume, mode 0600
 - [ ] `setup-secret` consumed after bootstrap (file gone)
