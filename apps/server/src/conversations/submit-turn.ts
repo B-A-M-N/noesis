@@ -364,6 +364,26 @@ export async function acceptTurn(
         };
       }
     }
+    // Review A2.2: when BOTH the selection and the allow-once decision
+    // narrow to tool names, they must agree. Disagreement is a typed
+    // unprocessable rejection BEFORE a run is reserved — never a silent
+    // widening from either side.
+    for (const a of allowParsed.data.servers) {
+      const sel = selection.servers.find((s) => s.serverId === a.serverId);
+      if (sel?.selectedToolNames && a.selectedToolNames) {
+        const selSet = new Set(sel.selectedToolNames);
+        const aSet = new Set(a.selectedToolNames);
+        const same =
+          selSet.size === aSet.size && [...aSet].every((t) => selSet.has(t));
+        if (!same) {
+          return {
+            outcome: "unprocessable",
+            message: `allowOnce tool list for "${sel.serverId}" disagrees with the submitted selection; review and resend`,
+            details: { serverId: a.serverId },
+          };
+        }
+      }
+    }
     allowOnce = allowParsed.data.servers;
   }
 
@@ -386,6 +406,21 @@ export async function acceptTurn(
           message: `Selected MCP server "${config.name}" is disabled; enable it in Settings → MCP or remove the chip`,
           details: { serverId: s.serverId },
         };
+      }
+      // Review A2.2: an explicit narrowed list must reference tools that
+      // actually exist and are approved on that server NOW. A stale draft
+      // referencing a removed/renamed tool is rejected with an actionable
+      // message instead of silently offering nothing (or widening).
+      if (s.selectedToolNames) {
+        const approved = new Set(ctx.mcp.approvedTools(config.id).map((t) => t.name));
+        const unknown = s.selectedToolNames.filter((t) => !approved.has(t));
+        if (unknown.length > 0) {
+          return {
+            outcome: "unprocessable",
+            message: `Selected tool(s) no longer exist or are not approved on "${config.name}"; review the selection and resend`,
+            details: { serverId: s.serverId, unknownTools: unknown },
+          };
+        }
       }
     }
   }

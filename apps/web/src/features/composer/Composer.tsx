@@ -272,10 +272,19 @@ export function Composer({
       }
       const servers = (selection as { servers?: Array<{ serverId: string; selectedToolNames?: string[] }> } | null)?.servers ?? [];
       if (servers.length === 0) return;
+      // A2.3: pin the generation captured at hydration start; a branch
+      // switch or a later hydration invalidates this response. The captured
+      // selection identity also discards a stale response that would
+      // otherwise resurrect a selection the user already changed.
+      const generation = selectionGenerationRef.current;
+      const hydratingSelection = servers;
       void mentions.refreshCatalog().then((catalog) => {
+        if (selectionGenerationRef.current !== generation) return; // late response
+        const current = mentions.selected;
+        if (current.some((cur) => hydratingSelection.some((h) => h.serverId === cur.serverId)) && current.length > hydratingSelection.length) return; // user edited meanwhile
         mentions.setSelected(
-          servers
-            .filter((s) => !mentions.selected.some((cur) => cur.serverId === s.serverId))
+          hydratingSelection
+            .filter((s) => !current.some((cur) => cur.serverId === s.serverId))
             .map((s) => {
               const c = catalog.find((m) => m.serverId === s.serverId);
               return {
@@ -292,6 +301,13 @@ export function Composer({
   });
 
   const prevScopeBranchRef = useRef<string | null | undefined>(branchId);
+  // Review A2.3: the async catalog refresh inside onHydrateMcpSelection
+  // resolves AFTER branch switches. A late `setSelected` from the previous
+  // branch's selection must never land on the new branch's composer state.
+  const selectionGenerationRef = useRef(0);
+  useEffect(() => {
+    selectionGenerationRef.current += 1;
+  }, [branchId]);
   useEffect(() => {
     const prev = prevScopeBranchRef.current;
     prevScopeBranchRef.current = branchId;

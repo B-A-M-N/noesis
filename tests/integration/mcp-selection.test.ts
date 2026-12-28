@@ -306,6 +306,48 @@ describe("MCP per-turn selection boundaries", () => {
     void s2; void s3;
   });
 
+  test("R: narrowed selection referencing an unapproved tool is rejected before any run", async () => {
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+    const chatId = String(((await json(chatRes))["chat"] as Record<string, unknown>)["id"]);
+    const { modelRefId: mrefR } = await makeProviderConnection("stale-fixture");
+    const sR = await registerMcp("Stale", "stale");
+    await discoverAndApprove(sR, ["echo"]);
+    await grantOnce(sR);
+    const before = await activeGrantIds();
+
+    const res = await submitTurn(chatId, {
+      modelRefId: mrefR,
+      mcpSelection: { mode: "selected", servers: [{ serverId: sR, selectedToolNames: ["echo", "ghost_tool"] }] },
+    });
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(res.body)).toContain("no longer exist or are not approved");
+
+    // No run was reserved for the rejected request.
+    const runs = handles.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE chat_id = ?").get(chatId) as { n: number };
+    expect(runs.n).toBe(0);
+    // No grant churn: rejection is read-only.
+    expect(await activeGrantIds()).toEqual(before);
+  });
+
+  test("S: allowOnce tool list disagreeing with the selection is rejected", async () => {
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+    const chatId = String(((await json(chatRes))["chat"] as Record<string, unknown>)["id"]);
+    const { modelRefId: mrefS } = await makeProviderConnection("disagree-fixture");
+    const sS = await registerMcp("Disagree", "disagree");
+    await discoverAndApprove(sS, ["echo"]);
+
+    const res = await submitTurn(chatId, {
+      modelRefId: mrefS,
+      mcpSelection: { mode: "selected", servers: [{ serverId: sS, selectedToolNames: ["echo"] }] },
+      allowOnce: { servers: [{ serverId: sS, selectedToolNames: ["echo", "other"] }] },
+    });
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(res.body)).toContain("disagrees with the submitted selection");
+
+    const runs = handles.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE chat_id = ?").get(chatId) as { n: number };
+    expect(runs.n).toBe(0);
+  });
+
   test("K: selectedToolNames narrows a multi-tool server to exactly the confirmed subset", async () => {
     const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
     const chatId = String(((await json(chatRes))["chat"] as Record<string, unknown> | undefined ?? (await json(chatRes)))["id"]);
