@@ -140,3 +140,18 @@ convergence guards — 13/13 pass. The live database was migrated `v30 → v40` 
 | Live-provider qualification | ✅ 9/9 live passes across usable providers (OpenCode 403 & NIM llama-3.3-70b 410 are upstream states, not Noesis faults) |
 | Scratch rollout rehearsal | ✅ full pass incl. live turn on the restored copy |
 | Live cutover (`noesis-live` switchover + real-DB migration) | ✅ COMPLETED 2026-12-28 (see above) |
+| Immutable release layout (P2-02) | ✅ COMPLETED 2026-12-28 — see below |
+
+## Immutable release layout — migration & rollback rehearsal (P2-02, 2026-12-28)
+
+| Step | Command / action | Observed result |
+|---|---|---|
+| Package | `scripts/release-pack.sh d4c85e1` from clean tree `d4c85e1` | staging build → `~/noesis-releases/d4c85e1` (`.release-commit` written, tree locked `a-w`, atomic `current` swap) |
+| Switch rehearsal | `scripts/release-use.sh d4c85e1 --data-dir /tmp/noesis-rehearsal/data --port 8899 --unit noesis-rehearsal.service` | isolated copy (integrity ok, v41, 3 chats) served `bootstrapped: true`; wrong-password login → 401; write to release tree → EACCES; journal 0 errors |
+| Broken-release drill | worktree build with `main.js` corrupted (`process.exitCode = 1`), packed as `broken-rehearsal`, switched | service crashloops, health unreachable (expected) |
+| Rollback | `scripts/release-use.sh d4c85e1 --data-dir /tmp/noesis-rehearsal/data --port 8899 --unit noesis-rehearsal.service` | one command back to healthy `bootstrapped: true`, `integrity_check ok` — data dir untouched |
+| Backup/restore parity | `backup.ts --path …` then `restore.ts --path … --data-dir …` against the rehearsal copy | manifest + db restored, integrity ok, 3 chats; master-key-outside-data warning printed as designed |
+| Live cutover | pre-cutover snapshot `~/noesis-backups/noesis-data-pre-releaselayout-20261228-083229`, then `release-use.sh d4c85e1` (live data, :8787) | `bootstrapped: true`; unit: `WorkingDirectory=~/noesis-releases/current`, `ReadWritePaths=~/.noesis` only; release tree write-rejected; 30 s durability check passed |
+
+Cleanup after rehearsal: rehearsal unit + broken release removed; isolated copy retained at
+`/tmp/noesis-rehearsal/` for forensics only (never mounted by any service).

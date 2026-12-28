@@ -1,10 +1,18 @@
 # Noesis — Production Readiness (2026-12-28)
 
-**Deployed variant (D3, observed 2026-12-28):** local source checkout `/home/bamn/Noesis`
-serving from `apps/server/dist/` under the user unit `noesis.service` (WorkingDirectory
-`/home/bamn/Noesis`, data dir `/home/bamn/.noesis`, web root `apps/web/dist`). This is NOT an
-immutable release directory — a proper release layout (immutable build dir + separate data dir
-+ matched snapshot) remains a stated deployment prerequisite, not an observed fact.
+**Deployed variant (D3, observed 2026-12-28, immutable release layout live):** the user unit
+`noesis.service` serves the immutable release `~/noesis-releases/d4c85e1` through the atomic
+symlink `~/noesis-releases/current` (WorkingDirectory = the symlink; `ReadWritePaths=~/.noesis`
+only; build tree verified write-rejected). Data dir `~/.noesis` and master key
+`~/.noesis-master.key` live outside the release tree. Tooling: `scripts/release-pack.sh <name>`
+(builds in staging, never in the service tree; writes `.release-commit`; locks the tree
+read-only; atomic `current` swap) and `scripts/release-use.sh <name>` (unit regeneration +
+restart + health check; supports isolated `--data-dir/--port/--unit` rehearsal mode).
+Verified 2026-12-28: packaging from a clean tree, switch rehearsal on an isolated data copy
+(port 8899, separate unit), a broken-release crashloop followed by one-command rollback to
+healthy `bootstrapped: true`, backup/restore compatibility, then the live cutover with a
+30-second durability check. Pre-cutover snapshot: `~/noesis-backups/noesis-data-pre-releaselayout-20261228-083229`.
+Rollback: `scripts/release-use.sh <previous-release>` (atomic, data untouched).
 
 Schema version: **41** (`apps/server/src/db/schema.ts:1487`; migration 41 exists in this
 tree — earlier references to "migration 40" described the pre-cutover state).
