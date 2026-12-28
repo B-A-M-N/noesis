@@ -360,8 +360,11 @@ export function registerDocumentRoutes(
     if (evidenceRows.length > 0 || sectionClaimRows.length > 0) {
       lines.push("---", "## Evidence & dependencies", "");
       for (const e of evidenceRows) {
+        // B4 parity: the JSON export keys evidence by `evidenceId`; the
+        // Markdown carries the same identifier so a reader can correlate
+        // packets across both formats without the application.
         lines.push(
-          `- [${e.relation}] "${e.excerpt}" — ${e.locator} (source ${e.source_id} @ ${e.source_version_id}${e.truncated ? ", truncated" : ""}) substantiates: "${e.statement}" [${e.claim_id}]`,
+          `- [${e.relation}] evidence ${e.id}: "${e.excerpt}" — ${e.locator} (source ${e.source_id} @ ${e.source_version_id}${e.truncated ? ", truncated" : ""}) substantiates: "${e.statement}" [claim ${e.claim_id}]`,
         );
       }
       for (const sc of sectionClaimRows) {

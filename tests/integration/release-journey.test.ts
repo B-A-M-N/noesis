@@ -34,7 +34,14 @@ let providerBodies: Array<Record<string, unknown>> = [];
 /** P2-01: when armed, the NEXT synthesis stage payload carries a MIXED
  * supportedByEvidence mapping (real packet + invented ID) and then the
  * override disarms itself. */
-let citationOverride: { answer: string; ids: string[] } | null = null;
+// The citation override resolves IDs at synthesis time via a callback: the
+// valid ID must belong to the CURRENT investigation (its evidence stage runs
+// moments earlier and emits evidence.added with the real packet ID). A
+// pre-computed ID from a previous run is rejected by the executor — which is
+// exactly the bug the audit caught (both citations correctly discarded).
+// The callback reads the newest evidence.added event, which during a live
+// synthesis call is necessarily from the run currently in flight.
+let citationOverride: (() => string[]) | null = null;
 /** Scenario the scripted provider is serving; tests switch it explicitly. */
 let scenario: "journey" | "degraded" | "chat" = "journey";
 let dir = "";
@@ -106,9 +113,10 @@ beforeAll(async () => {
       // P2-01 one-shot: the synthesis stage is index 3 (frame/evidence/
       // comparison/synthesis). When armed, serve the mixed-citation payload.
       if (citationOverride && idx === 3) {
+        const ids = citationOverride();
         const payload = JSON.stringify({
-          answer: citationOverride.answer, strongestSupport: "the cited excerpt", consequentialUncertainties: [], conditions: [], coverageSummary: "complete", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [],
-          supportedByEvidence: citationOverride.ids,
+          answer: "Cited answer body", strongestSupport: "the cited excerpt", consequentialUncertainties: [], conditions: [], coverageSummary: "complete", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [],
+          supportedByEvidence: ids,
         });
         citationOverride = null;
         res.end(sseResponse([withUsage({ choices: [{ delta: { content: payload } }, { delta: {}, finish_reason: "stop" }] }), "data: [DONE]\n\n"]));
@@ -185,6 +193,7 @@ async function awaitTerminal(runId: string, timeoutMs = 45_000): Promise<string>
 describe("release journey (Spec.md §82–91)", () => {
   let chatId = "";
   let journeySourceId = "";
+  let journeyDocId: string | undefined;
 
   it("bootstraps and configures the scripted provider", async () => {
     const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: issuedSetupSecret(), password: "journey-password-123" }) });
@@ -263,6 +272,7 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(["completed", "partial"]).toContain(state);
     const doc = handles.db.prepare("SELECT id, format FROM documents WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; format: string } | undefined;
     expect(doc).toBeDefined();
+    journeyDocId = doc!.id;
     // JSON export carries the validated edit records and is JSON-parseable
     // outside the app (review D2.4: reopen without Noesis).
     const exp = await api(`/api/v1/documents/${doc!.id}/export?format=json`);
@@ -352,20 +362,33 @@ describe("release journey (Spec.md §82–91)", () => {
   });
 
   it("4c · Markdown and JSON exports carry equivalent provenance (B4)", async () => {
-    // Reuse the write document from scenario 4 (evidence-backed revision).
-    const doc = handles.db
-      .prepare("SELECT id FROM documents WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
-      .get(chatId) as { id: string } | undefined;
-    expect(doc).toBeDefined();
-    const json = await api(`/api/v1/documents/${doc!.id}/export?format=json`);
+    // Correlate by content identity, never by "newest row" (audit finding:
+    // 4c once compared the scoped-regen doc — zero evidence, zero claims —
+    // so both loops executed zero times and passed vacuously). The scenario-4
+    // deliverable is the one whose initial revision carries the exact-edits
+    // records AND binds this chat's journey source evidence.
+    const owned = handles.db
+      .prepare(
+        `SELECT DISTINCT dv.document_id AS id FROM document_versions dv
+         JOIN document_versions dv0 ON dv0.document_id = dv.document_id AND dv0.revision = 1
+         WHERE dv0.edit_records_json != '[]' AND dv0.origin_run_id IN (SELECT id FROM runs WHERE chat_id = ?)`,
+      )
+      .all(chatId) as Array<{ id: string }>;
+    expect(owned.length).toBeGreaterThan(0);
+    const journeyDocId = owned[0]!.id;
+    const json = await api(`/api/v1/documents/${journeyDocId}/export?format=json`);
     expect(json.status).toBe(200);
     const jsonBody = (await jsonOf(json)) as Record<string, unknown>;
-    const md = await api(`/api/v1/documents/${doc!.id}/export?format=markdown`);
+    const md = await api(`/api/v1/documents/${journeyDocId}/export?format=markdown`);
     expect(md.status).toBe(200);
     const mdText = await md.text();
     // Failing-before (B4): the old Markdown rendered titles + text only —
     // no evidence locators, no claim IDs, no section attribution.
     const evidenceIds = ((jsonBody["evidence"] as Array<Record<string, unknown>>) ?? []).map((e) => String(e["evidenceId"]));
+    // Cardinality before iteration: an empty evidence set makes the loops
+    // vacuous. The scenario-4 write run accepted a verified packet, so the
+    // export must be nonempty.
+    expect(evidenceIds.length).toBeGreaterThan(0);
     for (const eid of evidenceIds) expect(mdText).toContain(eid);
     const sectionClaims = ((jsonBody["sectionClaims"] as Array<Record<string, unknown>>) ?? []) as Array<Record<string, unknown>>;
     for (const sc of sectionClaims) {
@@ -377,14 +400,16 @@ describe("release journey (Spec.md §82–91)", () => {
   it("4d · mixed valid+invented citations disclose the gap and settle partial (P2-01)", async () => {
     scenario = "journey";
     providerBodies.length = 0;
-    // The real packet ID comes from the write run's verified evidence stage
-    // (scenario 4): the packet exists because the excerpt was verbatim-checked.
-    const evRow = handles.db
-      .prepare("SELECT payload_json FROM events WHERE type = 'evidence.added' ORDER BY seq DESC LIMIT 1")
-      .get() as { payload_json: string } | undefined;
-    expect(evRow).toBeDefined();
-    const realId = String((JSON.parse(evRow!.payload_json) as { evidenceId: string }).evidenceId);
-    citationOverride = { answer: "Cited answer body", ids: [realId, "ev_invented_000"] };
+    // The real ID comes from the CURRENT synthesis input itself (audit:
+    // "capture a real evidence ID from the current synthesis input"). The
+    // executor renders accepted packets as "[ev_...] locator (kind, rel):"
+    // lines, so the fixture extracts them from the request it actually
+    // received — no cross-run event queries, no ordering assumptions.
+    citationOverride = () => {
+      const synthesisBody = JSON.stringify(providerBodies[providerBodies.length - 1] ?? {});
+      const packets = [...(synthesisBody.matchAll(/\[(ev_[0-9a-f]+)\] /g) ?? [])].map((m) => m[1]!);
+      return packets.length > 0 ? [packets[0]!, "ev_invented_000"] : ["ev_invented_000"];
+    };
     const turn = await submitTurn(chatId, { text: "cited answer with mixed citations", workScope: "write", writeFormat: "exact_edits", sourceScopeIds: [journeySourceId] });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
@@ -396,6 +421,24 @@ describe("release journey (Spec.md §82–91)", () => {
     ) as { investigationOutcome?: { limitations?: string[] } };
     const limits = consumed.investigationOutcome?.limitations ?? [];
     expect(limits.some((l) => l.includes("Citation gap"))).toBe(true);
+    // The gap must name the invented ID and ONLY the invented ID — the run's
+    // own accepted packet is deliberately NOT in the gap (it survived).
+    const gapLine = limits.find((l) => l.includes("Citation gap"))!;
+    expect(gapLine).toContain("ev_invented_000");
+    expect(gapLine).not.toContain("ev_invented_000\"},");
+    expect((gapLine.match(/"/g) ?? []).length).toBe(2); // exactly one cited ID in the gap
+    // Exactly the real ID survived as a bound section claim (audit: "assert
+    // that exactly one survives and only the invented one is reported").
+    const docRow = handles.db
+      .prepare("SELECT id FROM documents WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(chatId) as { id: string } | undefined;
+    expect(docRow).toBeDefined();
+    const claims = handles.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM section_claims sc JOIN document_versions dv ON dv.id = sc.version_id WHERE dv.document_id = ?",
+      )
+      .get(docRow!.id) as { n: number };
+    expect(claims.n).toBe(1);
   });
 
   it("5 · degraded paths disclose limits instead of inventing success", async () => {
