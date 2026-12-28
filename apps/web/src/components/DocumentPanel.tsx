@@ -168,6 +168,10 @@ export function DocumentPanel({
   const downloadExport = async (format: "markdown" | "json") => {
     if (!activeDoc) return;
     const docId = String(activeDoc["id"]);
+    // B4: exporting while the editor holds unsaved changes would silently
+    // export a revision that does not match what the user sees. Offer the
+    // same explicit choice the discard guard uses — never a silent mismatch.
+    if (dirty && !window.confirm(`You have unsaved changes. Export the SAVED revision r${viewingRev} without them?`)) return;
     try {
       const { blob, filename } = await api.exportDocumentBlob(docId, format, viewingRev);
       const url = URL.createObjectURL(blob);

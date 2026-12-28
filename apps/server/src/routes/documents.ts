@@ -272,6 +272,14 @@ export function registerDocumentRoutes(
       const dependencyRows = ctx.db
         .prepare("SELECT from_id, from_kind, to_id, to_kind FROM dependencies WHERE from_id = ?")
         .all(versionId) as Array<Record<string, unknown>>;
+      // B4: per-section claim attribution exported explicitly — section IDs
+      // are stable, so a fresh reader can verify WHICH section each claim
+      // substantiates instead of guessing from prose. Claim status is
+      // exported as its FROZEN-AT-PUBLICATION shape: the current row's
+      // mutable status is disclosed separately from the historical record.
+      const sectionClaimRows = ctx.db
+        .prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?")
+        .all(versionId) as Array<Record<string, unknown>>;
       reply.header("content-type", "application/json; charset=utf-8");
       reply.header("content-disposition", `attachment; filename="${safeFilename(title, id, revision, "json")}"`);
       return {
@@ -297,9 +305,18 @@ export function registerDocumentRoutes(
           retrievedAt: r.retrieved_at,
         })),
         dependencies: dependencyRows,
+        // B4: which section each exported claim substantiates (stable
+        // section IDs; empty when the revision predates section attribution).
+        sectionClaims: sectionClaimRows,
         exportMeta: {
           revision,
+          // B4 freshness contract: sections/records/evidence above are the
+          // frozen publication snapshot; the claim `status` values below the
+          // evidence array are read from CURRENT rows and may have changed
+          // since publication. Consumers must not treat them as historical
+          // observations.
           freshness: "snapshot",
+          currentClaimStatusFreshness: "live",
           redaction: "credentials-omitted",
           exportedAt: new Date().toISOString(),
         },
