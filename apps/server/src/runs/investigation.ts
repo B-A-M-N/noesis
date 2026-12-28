@@ -31,6 +31,21 @@ import {
 } from "./investigation-plan.js";
 import type { MaterialFile } from "./evidence-store.js";
 
+// G-1 decomposition: settlement (coverage §3.3/§4.2 + executor-owned outcome +
+// document publish + fenced finalization), stage execution, and helper
+// modules extracted verbatim under investigation/. The facade keeps
+// runInvestigation's exact signature plus the primary and follow-up loops
+// (they mutate ~10 run accumulators and read ~20 closure bindings; a
+// context-object contract there adds regression risk on the lease-fencing
+// path for zero behavior gain).
+import { collectFollowUps } from "./investigation/follow-ups.js";
+export { collectFollowUps };
+import { runStage, writeFormatInstructions } from "./investigation/stage-runner.js";
+import { settleInvestigation } from "./investigation/settlement.js";
+import { safeParseArgs, terminatesAtLineBoundary } from "./investigation/coverage.js";
+import { elapsedMs } from "./investigation/stage-runner.js";
+
+
 /**
  * Prove that joining page segments with "\n" reproduces line-exact source
  * text: every page must end exactly where the next begins (contiguous
@@ -38,26 +53,8 @@ import type { MaterialFile } from "./evidence-store.js";
  * through the whole set — the tool contract's own continuity statement.
  * Without that, separator semantics are unknown and segments stay separate.
  */
-function terminatesAtLineBoundary(ordered: RemoteReceipt[]): boolean {
-  for (let i = 1; i < ordered.length; i++) {
-    const prev = ordered[i - 1]!;
-    const cur = ordered[i]!;
-    const prevEnd =
-      prev.readMeta.returnedLines != null ? prev.readMeta.requestedOffset + prev.readMeta.returnedLines : null;
-    if (prev.readMeta.nextOffset !== prevEnd || cur.readMeta.requestedOffset !== prevEnd) return false;
-  }
-  return true;
-}
 
 /** Parse a stored canonical stable-args JSON string; malformed input yields a marker object. */
-function safeParseArgs(raw: string): Record<string, unknown> {
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return v != null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { __malformed: true };
-  } catch {
-    return { __malformed: true };
-  }
-}
 import { renderInvestigationAnswer, formatCoverageSummary } from "./investigation-report.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 
@@ -1244,407 +1241,45 @@ export async function runInvestigation(
     });
   }
 
-  // §3.3: only an omission at an authoritative coverage stage (evidence; edits for write)
-  // means full file coverage is incomplete. Planning-summary truncation alone (frame/checks
-  // windows are smaller by design) does not taint the run's coverage claim.
-  const evidenceOmitted = stageWindows.evidence === true;
-  const editsOmitted = stageWindows.edits === true;
-  if ((evidenceOmitted || editsOmitted) && stopReason !== "cancelled") {
-    const msg = "One or more scoped files exceeded the stage context window and had omitted middle sections; full file coverage is incomplete.";
-    if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-    partial = true;
-    stopReason = stopReason ?? "Scoped source truncated (middle omitted)";
-  }
-
-  // §4.2: peer-truncated reads resolve per pagination chain, not per receipt.
-  // A chain (same resource, same execution, offsets chaining through
-  // nextOffset) is closed only when some authorized response in the run covers
-  // the advertised next position. Anything else — missing page, cycle, overlap
-  // hiding a gap, conflicting revisions/peers, failed read, host clipping —
-  // stays an unresolved coverage limit. Host-window cuts alone stay silent.
-  if (stopReason !== "cancelled") {
-    type Page = { receipt: RemoteReceipt; start: number | null; end: number | null; truncated: boolean };
-    // Group by resource identity (source/version/peer/tool/stable-args). Pages
-    // of one resource read in one run-stage stream chain across tool rounds;
-    // a page served by a different peer, produced by a different tool, or
-    // carrying different stable arguments (e.g. a different ref) is a
-    // different resource and can neither close another read's continuation
-    // nor share its chain. The path for user-facing text comes from the
-    // receipt, never from parsing an internal group key.
-    const groups = new Map<string, Page[]>();
-    for (const r of remoteReceipts) {
-      const m = r.readMeta;
-      const key = readResourceKey({
-        sourceId: r.sourceId,
-        versionId: r.versionId,
-        serverId: m.serverId,
-        toolName: m.toolName,
-        args: safeParseArgs(m.resourceArgsKey),
-      });
-      const start = m.returnedLines != null && m.requestedOffset >= 0 ? m.requestedOffset : null;
-      const end = start != null && m.returnedLines != null ? start + m.returnedLines : null;
-      const list = groups.get(key) ?? [];
-      list.push({ receipt: r, start, end, truncated: m.peerTruncated || m.hostTruncated });
-      groups.set(key, list);
-    }
-    for (const [, pages] of groups) {
-      const path = pages[0]?.receipt.path ?? "unknown source";
-      // Each truncated receipt carries its own continuation duty. A later
-      // receipt for another operation can never close an earlier obligation.
-      for (const page of pages) {
-        const meta = page.receipt.readMeta;
-        if (meta.hostTruncated || (meta.nonLineOffset && meta.peerTruncated)) {
-          const msg = meta.hostTruncated
-            ? `Authorized tool read of ${path} was clipped locally. Full coverage is unverified.`
-            : `Authorized tool read of ${path} used non-line offsets. Full coverage is unverified.`;
-          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-          partial = true;
-          stopReason = stopReason ?? msg;
-          continue;
-        }
-        if (!meta.peerTruncated) continue;
-        const next = page.receipt.readMeta.nextOffset;
-        if (next == null) {
-          // Truncated but the peer advertised no continuation position: unknown
-          // semantics — cannot prove coverage.
-          const msg = `Authorized tool read of ${path} was truncated and advertised no continuation position; coverage of the remainder is unknown.`;
-          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-          partial = true;
-          stopReason = stopReason ?? `Tool read truncated for ${path}`;
-          continue;
-        }
-        // The advertised position is covered only when a compatible page in
-        // this chain STARTS exactly there. Follow that page's own continuation
-        // transitively: page two advertising page three keeps the run partial
-        // until page three is actually read.
-        // Offsets refer to numbered lines here. A peer cannot certify an omitted line.
-        let expected: number | null = page.end === next && page.start != null && next > page.start ? next : null;
-        const seen = new Set<number>();
-        let resolved = false;
-        while (expected != null && !seen.has(expected)) {
-          seen.add(expected);
-          const covering = pages.find((p) => p.start === expected);
-          if (!covering) break;
-          resolved = !covering.receipt.readMeta.peerTruncated;
-          expected = covering.receipt.readMeta.nextOffset;
-        }
-        if (expected != null && seen.has(expected)) {
-          // Cursor cycle: unknown semantics — cannot prove coverage.
-          resolved = false;
-        }
-        if (!resolved) {
-          const msg = `Authorized tool read of ${path} returned truncated content (returnedLines=${page.receipt.readMeta.returnedLines ?? "unknown"}, nextOffset=${next}); the remainder was not fetched in this run.`;
-          if (!coverageLimits.includes(msg)) coverageLimits.push(msg);
-          partial = true;
-          stopReason = stopReason ?? `Tool read truncated for ${path}`;
-        }
-      }
-      // Chain closed: no coverage limit; the continuation was actually read.
-    }
-  }
-
-  let documentId: string | null = null;
-  let pendingDoc: {
-    docId: string;
-    sections: Array<{ id: string; title: string; text: string }>;
-    /** Section ID ← claim (evidence packet) that substantiates it, from the
-     * synthesis's EXPLICIT supportedByEvidence mapping — never inferred. */
-    sectionClaims: Array<{ sectionId: string; claimId: string; relation: string; packetId?: string }>;
-    editRecords: unknown[];
-  } | null = null;
-  // D: honor the explicitly requested write format (frozen at acceptance)
-  // instead of always creating markdown. Unknown values fall back
-  // conservatively to markdown.
-  const requestedWriteFormat = (frozen.writeFormat as string | null) ?? null;
-  const documentFormat = ["design", "decision_record", "implementation_brief", "exact_edits", "custom"].includes(requestedWriteFormat ?? "")
-    ? (requestedWriteFormat as string)
-    : "markdown";
-  if (workScope === "write" && (synthesisRaw || editsRaw)) {
-    try {
-      const synth = synthesisRaw ? (JSON.parse(synthesisRaw) as { answer?: string; supportedByEvidence?: string[] }) : null;
-      const editsObj = editsRaw ? (JSON.parse(editsRaw) as { edits?: unknown[] }) : null;
-      const editRecords = Array.isArray(editsObj?.edits) ? editsObj.edits : Array.isArray(editsObj) ? editsObj : [];
-      // Explicit citation mapping (§F): the synthesis names the evidence IDs
-      // that substantiate the answer. Unknown IDs (not among THIS run's
-      // accepted packets) are rejected — the mapping cannot invent support.
-      // This mapping — not substring matching — decides which sections bind
-      // which claims.
-      // §F: a MAPPING with only invalid IDs is not an empty claim — the
-      // synthesis asserted ownership it cannot hold. That output is not
-      // silently re-scoped: the run settles partial so the gap is explicit.
-      const requestedEvidenceIds = Array.isArray(synth?.supportedByEvidence) ? synth!.supportedByEvidence : [];
-      const unknownEvidenceIds = requestedEvidenceIds.filter((eid) => !evidencePackets.some((p) => p.id === eid));
-      if (requestedEvidenceIds.length > 0 && unknownEvidenceIds.length === requestedEvidenceIds.length && evidencePackets.length > 0) {
-        partial = true;
-      }
-      const citedEvidenceIds = new Set(
-        requestedEvidenceIds.filter((eid) => evidencePackets.some((p) => p.id === eid)),
-      );
-      const sections: Array<{ id: string; title: string; text: string }> = [];
-      if (synth?.answer) sections.push({ id: newId("sec"), title: "Synthesis", text: synth.answer });
-      // §5: an empty edits array carries no content — skip the section instead
-      // of publishing a fenced JSON shell.
-      if (editsObj && editRecords.length > 0) sections.push({ id: newId("sec"), title: "Exact edits", text: "```json\n" + JSON.stringify(editRecords, null, 2) + "\n```" });
-      const design = comparisonJson ? (JSON.parse(comparisonJson) as { recommendation?: string; rationale?: string }) : null;
-      if (design?.recommendation) sections.push({ id: newId("sec"), title: "Design", text: `${design.recommendation}\n\n${design.rationale ?? ""}`.trim() });
-      // §4.3: share the limitations disclosure between chat and document. A
-      // partial document publishes its gaps; a document with nothing useful and
-      // nothing supported is withheld entirely.
-      const coverageSummary = formatCoverageSummary({
-        inaccessibleSources,
-        coverageLimits,
-        stopReason,
-        partial,
-      });
-      if (coverageSummary.trim().length > 0) {
-        sections.push({ id: newId("sec"), title: "Limitations", text: coverageSummary });
-      }
-      const hasSupportedContent = sections.some(
-        (s) => s.title !== "Limitations" && s.text.trim().length > 0,
-      );
-      // §5: a source-dependent run whose every evidence proposal failed must
-      // NOT publish an automatic document. A generic synthesis string cannot
-      // establish support, so with zero accepted evidence there is no
-      // independently supported content by definition. Withhold entirely (no
-      // shell/version/edit records/success event); the chat keeps the partial
-      // explanation. Runs without source context publish as before, and an
-      // explicitly requested manual save is unaffected (separate route).
-      const withholdUnsupported = sourceDependent && allProposalsRejected && acceptedEvidenceCount === 0;
-      if (withholdUnsupported) {
-        pendingDoc = null;
-        documentId = null;
-      } else if (sections.length > 0 && (hasSupportedContent || !partial)) {
-        // Section→claim edges come ONLY from the explicit citation mapping
-        // (§F): a cited packet's claim binds the Synthesis section that the
-        // answer substantiates. No substring inference — an unrelated
-        // editorial insertion can never fabricate attribution, and a
-        // paraphrased restatement still binds through the explicit ID.
-        pendingDoc = {
-          docId: newId("doc"),
-          sections,
-          sectionClaims: [...citedEvidenceIds].map((eid) => {
-            const packet = evidencePackets.find((p) => p.id === eid)!;
-            const synthesisSection = sections.find((s) => s.title === "Synthesis");
-            return { sectionId: synthesisSection?.id ?? "", claimId: "", relation: packet.supportsOrConflicts, packetId: eid };
-          }).filter((sc) => sc.sectionId !== ""),
-          editRecords,
-        };
-        documentId = pendingDoc.docId;
-      } else if (!hasSupportedContent) {
-        // Withhold: nothing useful supported content — do not fabricate a document.
-        pendingDoc = null;
-        documentId = null;
-      }
-    } catch {
-      // Malformed synthesis/edits JSON should not crash settlement.
-    }
-  }
-
-  // Phase 3 (reviewer §6): executor-owned investigation outcome. The model's
-  // reviewStatus self-report is NOT authoritative — the executor derives the
-  // operational facts from what it can PROVE: which stages ran and completed
-  // (steps rows), whether the critique destination differed from the synthesis
-  // destination, which sources were actually inspected vs. inaccessible or
-  // truncated (evidence collector + coverage arrays). Persisted in
-  // consumed_json so every consumer (chat, document, Aviarchy export) reads
-  // one executor-owned record instead of re-deriving from model claims.
-  const stepRows = db
-    .prepare("SELECT kind, status FROM steps WHERE run_id = ? ORDER BY order_index")
-    .all(runId) as Array<{ kind: string; status: string }>;
-  const critiqueStep = stepRows.find((s) => s.kind === "critique");
-  const synthesisStep = stepRows.find((s) => s.kind === "synthesis");
-  const critiqueRan = critiqueStep != null;
-  const critiqueCompleted = critiqueStep?.status === "complete";
-  const plannedCritique = stages.includes("critique");
-  const reviewOutcome: InvestigationOutcome["review"] = {
-    status: !plannedCritique ? "skipped" : critiqueCompleted ? "completed" : critiqueRan ? "partial" : "failed",
-    independence: !critiqueRan
-      ? "none"
-      : routedCritiqueIdentity != null && (routedCritiqueIdentity.connectionId !== connectionId || routedCritiqueIdentity.modelId !== modelId)
-        ? "different-model"
-        : "same-model",
-    completedChecks: stepRows.filter((s) => s.status === "complete").map((s) => s.kind),
-    unresolvedObjections: (() => {
-      try {
-        return critiqueJson ? ((JSON.parse(critiqueJson) as { disagreementsUnresolved?: string[] }).disagreementsUnresolved ?? []) : [];
-      } catch {
-        return [];
-      }
-    })(),
-  };
-  const inspectedSourceCount = evidencePackets.length + remoteReceipts.length;
-  const investigationOutcome: InvestigationOutcome = {
-    status: partial ? (stopReason === "cancelled" ? "cancelled" : "partial") : "completed",
-    review: reviewOutcome,
-    coverage: {
-      requestedSources: material.files.length,
-      inspectedSources: inspectedSourceCount,
-      inaccessibleSources: [...inaccessibleSources],
-      truncatedSources: [...coverageLimits],
-    },
-    limitations: [
-      ...(stopReason ? [stopReason] : []),
-      ...(inaccessibleSources.length > 0 ? inaccessibleSources.map((s) => `inaccessible: ${s}`) : []),
-      ...(allProposalsRejected ? [`all ${validatedRejectedCount} proposed evidence items were rejected`] : []),
-      ...(synthesisStep?.status !== "complete" ? ["synthesis did not complete with validated output"] : []),
-    ],
-  };
-  repo.runs.updateRunConsumed(runId, {
-    ...JSON.parse(repo.runs.getRun(runId)?.consumed_json ?? "{}"),
-    investigationOutcome,
-  });
-  repo.runs.appendEventAuto(runId, "activity", {
-    summary: `outcome: ${investigationOutcome.status}; review ${reviewOutcome.status} (${reviewOutcome.independence}); ${inspectedSourceCount} sources inspected`,
-    detail: { investigationOutcome },
-  });
-
-  // §4.3: one shared pure coverage-summary formatter for the assistant response
-  // and the saved document, so a published document carries the same limitations
-  // disclosure the chat shows (or is withheld when nothing supported survives).
-  const answer = renderInvestigationAnswer(
-    workScope,
+  // G-1: settlement (coverage resolution §3.3/§4.2, executor-owned outcome,
+  // document publish, fenced finalization) extracted verbatim to
+  // investigation/settlement.ts. `material`/`runRow` bind by value here;
+  // every other binding is passed by reference (state) or as ctx.
+  const settlement = settleInvestigation(
     {
-      question,
-      evidenceJson,
-      evidencePackets,
+      db, repo, runId, chatId, branchId, assistantMessageId, userId, sources,
+      connectionId, modelId, adapter, effortSelection, workScope, frozen, signal,
+      lease, question, stages, budget, startedAt, priorActiveMs, hasDeadline,
+      materialFileCount: material.files.length,
+      bindingId: runRow?.binding_id ?? null,
+    },
+    {
+      remoteReceipts,
       inaccessibleSources,
       coverageLimits,
+      evidenceJson,
+      evidencePackets,
+      sourceDependent,
+      allProposalsRejected,
+      acceptedEvidenceCount,
+      validatedRejectedCount,
+      routedCritiqueIdentity,
       comparisonJson,
       critiqueJson,
       frameJson,
       synthesisRaw,
       editsRaw,
-      // Phase 3: executor-owned facts take precedence over the synthesis's
-      // own reviewStatus claim in the renderer.
-      outcome: investigationOutcome,
+      checksJson,
+      consecutiveNoProgress,
+      lastEvidenceCount,
+      partial,
+      stopReason,
+      stageWindows,
     },
-    stopReason,
-    partial,
   );
-
-  // A wall-clock deadline abort is NOT a user cancellation: the probe showed
-  // a 500 ms budget settling "cancelled", which falsely implies the owner
-  // stopped the run. The deadline timer fires before the run can finish, so
-  // when the composed signal aborted with no other stop reason recorded and
-  // the loop reached finalization mid-stage, classify it as a timeout
-  // (partial), not a user stop. An explicit user stop passes stopReason
-  // "cancelled" only when the worker or cancel route aborted first AND the
-  // run row already left the running set — the loop check above catches
-  // that case at the next stage boundary. Here, an abort with no recorded
-  // owner cancellation and a pending stage means time ran out.
-  const runCancelled = repo.runs.getRun(runId)?.state === "cancelled";
-  const timedOut = hasDeadline && signal.aborted && !runCancelled;
-  const terminalState = timedOut ? "partial" : stopReason === "cancelled" ? "cancelled" : partial ? "partial" : "completed";
-  if (timedOut && stopReason === "cancelled") stopReason = "active wall time limit reached";
-  repo.runs.finalizeRunFenced({
-    runId,
-    state: terminalState,
-    error: stopReason,
-    leaseOwner: lease?.owner,
-    fencingGeneration: lease?.fencingGeneration,
-    nowMs: Date.now(),
-    assistantMessageId,
-    finalContent: answer,
-    messageStatus: partial ? "partial" : "complete",
-    settingsPatch: { model: modelId, connectionId, workScope, effort: effortSelection.effective ?? null },
-    terminalPayload: { documentId, stopReason },
-    onAuthorized: pendingDoc
-      ? () => {
-          const now = new Date().toISOString();
-          db.prepare(
-            "INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-          ).run(pendingDoc!.docId, chatId, branchId, `Write — ${question.slice(0, 60)}`, documentFormat, now, now);
-          const versionId = newId("dv");
-          // Artifact provenance: the generated revision records the run that
-          // produced it and the binding under which that run executed — a
-          // chat may hold runs under different authorities, so the version,
-          // not the document, is the provenance unit (contract §3).
-          db.prepare(
-            "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at, origin_run_id, binding_id) VALUES (?, ?, 1, 'model', 0, ?, ?, 'Initial generated revision', ?, ?, ?)",
-          ).run(
-            versionId,
-            pendingDoc!.docId,
-            JSON.stringify(pendingDoc!.sections),
-            JSON.stringify(pendingDoc!.editRecords),
-            now,
-            runId,
-            runRow?.binding_id ?? null,
-          );
-          // Bind the citation anchor AFTER the version row exists (FK):
-          // citations on the producing answer must resolve through THIS
-          // version, not "the first document on the branch" (§4, provenance).
-          db.prepare("UPDATE runs SET generated_document_version_id = ? WHERE id = ?").run(versionId, runId);
-          // Evidence → claims → deliverable (audit handoff): every validated
-          // packet becomes a typed claim row linked to its excerpt, and the
-          // decision/document version records a dependency edge on each
-          // supporting claim. The exported revision can then name the exact
-          // evidence and its frozen source version — a fresh reader no longer
-          // needs the original session to verify what the answer relied on.
-          for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
-            const claimId = newId("claim");
-            // Section-level attribution (§F): ONLY the synthesis's explicit
-            // supportedByEvidence mapping binds claims to sections — never
-            // substring inference. An unrelated editorial insertion cannot
-            // fabricate attribution; a paraphrased answer still binds through
-            // the named evidence ID.
-            const cited = pendingDoc!.sectionClaims.find((sc) => (sc as { packetId?: string }).packetId === packet.id);
-            if (cited) {
-              cited.claimId = claimId;
-            }
-            db.prepare(
-              "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
-            ).run(claimId, branchId, packet.claim, packet.claimType, JSON.stringify([packet.id]), packet.supportsOrConflicts === "conflicts" ? "disputed" : "supported", now);
-            db.prepare(
-              "INSERT INTO claim_evidence (claim_id, evidence_id, relation) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            ).run(claimId, packet.id, packet.supportsOrConflicts);
-            // Message-level link independent of any document (audit
-            // restore-links): the reopened ANSWER must resolve its own
-            // citations even when the run produced no deliverable.
-            db.prepare(
-              "INSERT OR IGNORE INTO message_claims (message_id, claim_id, relation) VALUES (?, ?, ?)",
-            ).run(assistantMessageId, claimId, packet.supportsOrConflicts);
-            db.prepare(
-              "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
-            ).run(newId("dep"), versionId, claimId, now);
-            const excerptRow = db.prepare("SELECT source_version_id FROM excerpts WHERE id = ?").get(packet.id) as { source_version_id: string } | undefined;
-            if (excerptRow) {
-              db.prepare(
-                "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'claim', ?, 'source_version', ?)",
-              ).run(newId("dep"), claimId, excerptRow.source_version_id, now);
-            }
-          }
-          // Seed the section→claim map for revision 1 (§append): the
-          // revision writer copies per section from here.
-          for (const sc of pendingDoc!.sectionClaims) {
-            db.prepare(
-              "INSERT OR IGNORE INTO section_claims (version_id, section_id, claim_id, relation) VALUES (?, ?, ?, ?)",
-            ).run(versionId, sc.sectionId, sc.claimId, sc.relation);
-          }
-          repo.runs.appendEventAuto(runId, "document.revised", { documentId: pendingDoc!.docId, revision: 1 });
-        }
-      : // No document produced: evidence-backed answers still publish their
-        // claims with message-level links (§5 handoff) so the reopened
-        // answer can cite what substantiates it.
-        evidencePackets.length > 0
-          ? () => {
-              const now = new Date().toISOString();
-              for (const packet of evidencePackets.filter((p) => db.prepare("SELECT 1 FROM excerpts WHERE id = ?").get(p.id))) {
-                const claimId = newId("claim");
-                db.prepare(
-                  "INSERT INTO claims (id, branch_id, statement, type, supporting_evidence_json, conflicting_evidence_json, dependencies_json, status, created_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
-                ).run(claimId, branchId, packet.claim, packet.claimType, JSON.stringify([packet.id]), packet.supportsOrConflicts === "conflicts" ? "disputed" : "supported", now);
-                db.prepare(
-                  "INSERT INTO claim_evidence (claim_id, evidence_id, relation) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                ).run(claimId, packet.id, packet.supportsOrConflicts);
-                db.prepare(
-                  "INSERT OR IGNORE INTO message_claims (message_id, claim_id, relation) VALUES (?, ?, ?)",
-                ).run(assistantMessageId, claimId, packet.supportsOrConflicts);
-              }
-            }
-          : undefined,
-  });
+  const { answer, terminalState, documentId, stopReason: settlementStopReason } = settlement;
+  return { stopReason: settlementStopReason ?? undefined, partial };
 }
-
 /**
  * Phase 4: extract follow-up questions from the checks record. Each check
  * already names its uncertainty and exit condition; a check whose
@@ -1653,22 +1288,7 @@ export async function runInvestigation(
  * not the model — decides which candidates actually run (budget, round
  * cap, no-progress).
  */
-function collectFollowUps(checksJson: string | null): string[] {
-  if (!checksJson) return [];
-  try {
-    const parsed = JSON.parse(checksJson) as { checks?: Array<{ uncertainty?: string; expectedSource?: string; boundedAction?: string }> };
-    return (parsed.checks ?? [])
-      .map((c) => [c.uncertainty, c.expectedSource, c.boundedAction].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join(" — "))
-      .filter((s) => s.length > 0)
-      .slice(0, 4);
-  } catch {
-    return [];
-  }
-}
 
-function elapsedMs(startedAt: number, priorActiveMs: number): number {
-  return priorActiveMs + (Date.now() - startedAt);
-}
 
 /**
  * Phase 6 (reviewer §5.2): format-specific requirements for Write mode.
@@ -1677,268 +1297,3 @@ function elapsedMs(startedAt: number, priorActiveMs: number): number {
  * acceptance tests, exact edits need verified anchors. Unknown formats fall
  * back to no extra instruction (the generic prompts still apply).
  */
-function writeFormatInstructions(format: string): string[] {
-  switch (format) {
-    case "design":
-      return [
-        "DELIVERABLE FORMAT — Design document: state the chosen approach first, then each alternative that was seriously considered with why it was rejected, explicit trade-offs, and the conditions under which the design should be revisited.",
-      ];
-    case "decision_record":
-      return [
-        "DELIVERABLE FORMAT — Decision record: state the decision, the alternatives evaluated, the constraints honored, the REVERSAL CONDITIONS (what future evidence would overturn this decision), and any decision this one supersedes or depends on.",
-      ];
-    case "implementation_brief":
-      return [
-        "DELIVERABLE FORMAT — Implementation brief: scope and non-goals, constraints and dependencies, a step-ordered implementation outline, and ACCEPTANCE TESTS that a reviewer can execute to verify completion.",
-      ];
-    case "exact_edits":
-      return [
-        "DELIVERABLE FORMAT — Exact edits: every edit must cite a verified existing path (or mark proposed), a symbol or unambiguous anchor, current behavior, required change, affected callers, invariants that must NOT change, and the failure behavior when the edit is applied to a moved or refactored target.",
-      ];
-    default:
-      return [];
-  }
-}
-
-async function runStage(params: {
-  db: Database.Database;
-  mcp?: McpClientManager;
-  runId: string;
-  userId: string;
-  chatId: string;
-  /** Applicable standing instructions, resolved once per run (D shared builder). */
-  standingInstructions: string[];
-  /** §behavioral: the accepted policy text (null on legacy rows). */
-  behavioralPolicyText: string | null;
-  connectionId: string | null;
-  modelId: string | null;
-  adapter: ProviderAdapter;
-  effortSelection: EffortSelection;
-  detail: "adaptive" | "brief" | "standard" | "comprehensive";
-  maxOutputTokens: number;
-  tools: DispatchRequest["tools"];
-  aliasMap: Map<string, ResolvedToolEntry>;
-  remoteReceipts: RemoteReceipt[];
-  template: PromptTemplate;
-  input: Record<string, unknown>;
-  /** Stage name for diagnostics in the final-payload fit refusal. */
-  stage: string;
-  signal: AbortSignal;
-  lease?: LeaseToken;
-  /** Revision captured at acceptance, for the per-request reservation recheck. */
-  acceptedConnectionRevision?: number | null;
-  /** Frozen image attachments authorized at acceptance (audit modes): the
-   * stage that examines the material must actually receive the pixels, not
-   * a text-only placeholder while the preview showed an image. */
-  imageParts: ContentPart[];
-  /** Known model context window for the final-payload fit rule (null = unknown). */
-  stageWindowTokens: number | null;
-  /**
-   * Live streaming sink for this stage's text (audit P1-2): wired only on
-   * terminal narrative stages so users see progress instead of an empty
-   * screen during 30-90s multi-stage runs. The caller owns lease-loss
-   * handling — buffered text is discarded, not flushed, on fence loss.
-   */
-  onDelta?: (text: string) => void;
-  /**
-   * Resource identities whose bytes ride every stage request (audit
-   * between): validated against live SQL at each dispatch transition, so
-   * deletion after preparation stops later requests instead of replaying
-   * prepared material.
-   */
-  resourceDeps: Array<{ kind: "attachment"; id: string } | { kind: "source"; id: string }>;
-}): Promise<{ ok: boolean; raw: string; leaseLost?: boolean; hadToolCalls?: boolean; rejectedToolCalls?: string[] }> {
-  let feedback: string | null = null;
-  let lastRaw = "";
-  let hadToolCalls = false;
-
-  const detailGuidance =
-    params.detail === "brief"
-      ? "\n\nResponse detail: Brief. Keep findings and explanations concise and direct."
-      : params.detail === "comprehensive"
-        ? "\n\nResponse detail: Comprehensive. Include causal trace, supporting evidence, edge cases, tradeoffs, tests, and limitations where material."
-        : "";
-
-  for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
-    const baseUserPrompt = params.template.user(params.input);
-    const userPrompt = feedback
-      ? `${baseUserPrompt}\n\nPrevious output failed schema validation: ${feedback.slice(0, 600)}. Return ONLY valid JSON matching the required schema.`
-      : baseUserPrompt;
-    const messages: PortableMessage[] = [
-      {
-        role: "system",
-        parts: [
-          {
-            kind: "text",
-            // D: the same standing instructions the chat path and preview use
-            // (personal, project, memories) accompany EVERY stage, validation
-            // retry and follow-on request.
-            // §behavioral: the accepted policy (doctrine + composed modules)
-            // rides ahead of the standing instructions, exactly once per
-            // stage request — reconstructed from the frozen snapshot, never
-            // re-resolved from live configuration.
-            // Phase 2 (reviewer §5): the output contract is DERIVED from the
-            // stage's Zod schema — required fields, types and enum values are
-            // stated explicitly instead of inferred from prose. Same source of
-            // truth as validateStructured, so prompt and validator cannot drift.
-            text: `${params.template.system}\n\n${outputContract(params.template.schema)}${params.behavioralPolicyText ? `\n\n${params.behavioralPolicyText}` : ""}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
-          },
-        ],
-      },
-      // Authorized image parts ride on the SAME final user turn as the stage
-      // prompt (audit modes: non-chat wires carried zero images while the
-      // preview showed them). Crop-only suppression and revision checks
-      // already happened at acceptance; execution cannot widen it.
-      { role: "user", parts: [...(params.imageParts.length > 0 ? params.imageParts : []), { kind: "text", text: userPrompt }] },
-    ];
-
-    // Bounded external read-tool rounds within this stage (separate from JSON validation retry).
-    for (let toolRound = 0; toolRound < 4; toolRound++) {
-      // Final-payload fit rule (audit window): estimate the ACTUAL messages
-      // about to be serialized (plus tool schemas and the requested output
-      // cap) against the model's known window. The pre-loop estimate covers
-      // standing material; this check catches per-stage template growth and
-      // feedback so an impossible request is refused before transport with
-      // the exact shortfall instead of silently overflowing.
-      if (params.stageWindowTokens != null) {
-        const finalEstimate =
-          estimateTokens(JSON.stringify(messages)) +
-          estimateTokens(JSON.stringify(params.tools)) +
-          params.maxOutputTokens;
-        if (finalEstimate > params.stageWindowTokens) {
-          throw new Error(
-            `Structured stage "${params.stage}" does not fit the model window: final request ~${finalEstimate} tokens, available ${params.stageWindowTokens} (output reserve ${params.maxOutputTokens}).` +
-              ` Narrow the instructions or attached material before sending.`,
-          );
-        }
-      }
-      const request: DispatchRequest = {
-        messages,
-        tools: params.tools,
-        model: params.modelId ?? params.runId,
-        effortSelection: params.effortSelection,
-        detail: params.detail,
-        maxOutputTokens: params.maxOutputTokens,
-      };
-
-      const res = await dispatchPrepared(params.db, prepareRequest({
-        request,
-        executingRunId: params.runId,
-        connectionId: params.connectionId,
-        modelId: params.modelId,
-        acceptedConnectionRevision: params.acceptedConnectionRevision ?? null,
-        resourceDeps: params.resourceDeps,
-        windowTokens: params.stageWindowTokens ?? null,
-      }), {
-        userId: params.userId,
-        adapter: params.adapter,
-        signal: params.signal,
-        lease: params.lease,
-        onDelta: params.onDelta,
-      });
-
-      if (res.leaseLost) return { ok: false, raw: lastRaw, leaseLost: true, hadToolCalls };
-      if (!res.ok) return { ok: false, raw: res.text || lastRaw, hadToolCalls };
-
-      // Rejected provider tool calls are not evidence: if the round offered
-      // no executable call and no usable text, stop instead of letting an
-      // empty response flow into structured validation.
-      if (res.toolCalls.length === 0 && res.rejectedToolCalls.length > 0 && !res.text.trim()) {
-        return {
-          ok: false,
-          raw: lastRaw,
-          hadToolCalls,
-          rejectedToolCalls: res.rejectedToolCalls.map((r) => r.reason),
-        };
-      }
-
-      if (res.toolCalls.length > 0 && params.mcp && params.aliasMap.size > 0) {
-        hadToolCalls = true;
-        const assistantParts: Array<Record<string, unknown>> = [
-          ...(res.text ? [{ kind: "text", text: res.text }] : []),
-          ...res.toolCalls.map((tc) => {
-            const parsed = parseToolArguments(tc.args);
-            return {
-              kind: "tool_call",
-              id: tc.callId,
-              name: tc.name,
-              arguments: parsed.ok ? parsed.value : { __malformed_raw: tc.args.slice(0, 500) },
-            };
-          }),
-        ];
-        messages.push({ role: "assistant", parts: assistantParts as PortableMessage["parts"] });
-
-        for (const tc of res.toolCalls) {
-          const toolRes = await executeExternalToolCall({
-            origin: "structured",
-            db: params.db,
-            mcp: params.mcp,
-            rootRunId: params.runId,
-            runId: params.runId,
-            userId: params.userId,
-            callId: tc.callId,
-            rawName: tc.name,
-            rawArgs: tc.args,
-            aliasMap: params.aliasMap,
-            signal: params.signal,
-            lease: params.lease,
-          });
-          if (toolRes.ok && toolRes.rawText) {
-            const parsedArgs = parseToolArguments(tc.args);
-            const pathArg =
-              parsedArgs.ok && typeof parsedArgs.value["path"] === "string"
-                ? parsedArgs.value["path"]
-                : tc.name;
-            // §4.1: retain the structured read metadata (§3 in tools.ts) with the
-            // receipt so later stages and the coverage summary see the actual
-            // read limitation. The raw excerpt stays the only validation source.
-            const requestedOffset =
-              parsedArgs.ok && typeof parsedArgs.value["offset"] === "number" && Number.isSafeInteger(parsedArgs.value["offset"])
-                ? parsedArgs.value["offset"]
-                : 0;
-            params.remoteReceipts.push({
-              sourceId: null,
-              versionId: null,
-              path: pathArg,
-              content: toolRes.rawText,
-              // §4.2: pagination-chain identity — same resource read within this
-              // execution merges only when offsets line up; distinct executions
-              // (different tool rounds/stages) never corroborate each other.
-              readMeta: {
-                serverId: toolRes.serverId ?? "",
-                toolName: tc.name,
-                resourceArgsKey: stableResourceArgs(parsedArgs.ok ? parsedArgs.value : { __malformed_raw: tc.args.slice(0, 500) }),
-                peerTruncated: toolRes.peerTruncated === true,
-                hostTruncated: toolRes.hostTruncated === true,
-                nonLineOffset: toolRes.nonLineOffset === true,
-                returnedLines: toolRes.returnedLines ?? null,
-                nextOffset: toolRes.nextOffset ?? null,
-                requestedOffset,
-                callId: tc.callId,
-              },
-            });
-          }
-          messages.push({
-            role: "tool",
-            parts: [
-              {
-                kind: "tool_result",
-                callId: tc.callId,
-                content: toolRes.content,
-                isError: toolRes.isError,
-              },
-            ],
-          });
-        }
-        continue;
-      }
-
-      lastRaw = res.text;
-      const check = validateStructured(params.template.schema, res.text);
-      if (check.ok) return { ok: true, raw: res.text, hadToolCalls };
-      feedback = check.feedback;
-      break;
-    }
-  }
-  return { ok: false, raw: lastRaw, hadToolCalls };
-}
