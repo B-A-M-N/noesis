@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 
-/** Routable responsibilities with operator-facing labels. WIRED lists the
- * ones the runtime actually consumes today (investigation stages, audit
- * P1); the rest are stored but inert — shown disabled with a note rather
- * than as a placebo selector. */
+/** C4 (review §C4): ONE capability list shared with the runtime. `wired`
+ * names the responsibilities the executor actually dispatches today
+ * (investigation stages map architecturalReview/finalSynthesis; see
+ * runs/investigation.ts stageResponsibility). The rest are stored but
+ * inert — shown disabled with a note rather than as a placebo selector.
+ * No paid title/classification calls are added just to light up rows. */
 const RESPONSIBILITIES = [
-  { key: "title", label: "Chat title generation", wired: false },
-  { key: "summarization", label: "Summarization", wired: false },
-  { key: "fileClassification", label: "File classification", wired: false },
-  { key: "evidenceExtraction", label: "Evidence extraction", wired: false },
-  { key: "reasoning", label: "Reasoning support", wired: false },
-  { key: "architecturalReview", label: "Architectural review stage", wired: true },
-  { key: "finalSynthesis", label: "Final synthesis stage", wired: true },
+  { key: "title", label: "Chat title generation", wired: false, note: "Titles derive from the turn model; routing not consumed by any stage yet." },
+  { key: "summarization", label: "Summarization", wired: false, note: "Compaction uses the turn model; routing not consumed yet." },
+  { key: "fileClassification", label: "File classification", wired: false, note: "Classification is deterministic today; routing not consumed yet." },
+  { key: "evidenceExtraction", label: "Evidence extraction", wired: false, note: "Extraction uses the turn model; route only if a measured quality/cost benefit justifies the extra paid calls." },
+  { key: "reasoning", label: "Reasoning support", wired: false, note: "Reasoning rides the turn destination; routing not consumed yet." },
+  { key: "architecturalReview", label: "Architectural review stage", wired: true, note: "Consumed by the investigation critique stage." },
+  { key: "finalSynthesis", label: "Final synthesis stage", wired: true, note: "Consumed by every investigation scope's synthesis stage (C1: this is the author the review-independence check compares against)." },
 ] as const;
 
 type ResponsibilityKey = (typeof RESPONSIBILITIES)[number]["key"];
@@ -108,7 +110,11 @@ export function ModelRouting({ onError, onSettingsChanged }: { onError: (msg: st
         const value = entry ? `${entry.connectionId}::${entry.modelId}` : "";
         return (
           <div className="field" key={r.key} style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <label style={{ flex: 1 }} htmlFor={`route-${r.key}`}>{r.label}{!r.wired && <span style={{ fontSize: 11, color: "var(--text-muted)" }}> (not yet enforced at runtime)</span>}</label>
+            <label style={{ flex: 1 }} htmlFor={`route-${r.key}`}>
+              {r.label}
+              {!r.wired && <span style={{ fontSize: 11, color: "var(--text-muted)" }}> (not yet enforced at runtime)</span>}
+            </label>
+            {r.note && <p style={{ fontSize: 11, color: "var(--text-muted)", margin: "2px 0 0", gridColumn: "2 / 3" }}>{r.note}</p>}
             <select
               id={`route-${r.key}`}
               value={value}
