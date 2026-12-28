@@ -87,14 +87,19 @@ test("removing a chip removes that server from the selection without broadening"
   await page.locator(".mention-picker").getByText("@kontrol").first().click();
   const dialog = page.locator(".permission-dialog");
   await expect(dialog).toBeVisible({ timeout: 5_000 });
-  // "Allow once" adds the chip without writing any grant.
+  // "Allow once" adds the chip and mints a run-bound TURN grant (§7: grants
+  // created at acceptance, scope 'turn', bound to the run ID) — never a
+  // standing grant. Durable scopes (global/project/chat) must stay at zero.
   await dialog.getByRole("button", { name: "Allow once (this turn)" }).click();
   const chips = page.locator("[data-testid='mcp-chips']");
   await expect(chips).toContainText("Kontrol");
-  const grantCount = await page.evaluate(() =>
-    fetch("/api/v1/grants").then((r) => r.json()).then((j) => (j.grants as Array<{ revoked_at: string | null }>).filter((g) => g.revoked_at == null).length),
-  );
-  expect(grantCount).toBe(0);
+  // Suites share the e2e backend directory: scope the assertion to THIS
+  // server and exclude the turn grants other suites' chat grants don't touch.
+  const serverId = String(((await (await page.request.get("/api/v1/mcp/servers")).json()) as { servers: Array<{ id: string; name: string }> }).servers.find((s) => s.name === "Kontrol")!.id);
+  const standingForServer = await page.evaluate((sid) =>
+    fetch("/api/v1/grants").then((r) => r.json()).then((j) => (j.grants as Array<{ revoked_at: string | null; scope: string; subject_id: string }>).filter((g) => g.revoked_at == null && g.scope !== "turn" && g.subject_id === sid).length),
+  serverId);
+  expect(standingForServer).toBe(0);
 
   // Remove the chip: the selection narrows; nothing else changes.
   await chips.getByRole("button", { name: /Remove mention/ }).click();

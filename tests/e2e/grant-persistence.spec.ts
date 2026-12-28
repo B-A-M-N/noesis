@@ -80,11 +80,24 @@ test("chat-scope grant survives reload and stays out of unrelated chats (real ba
   for (let attempt = 0; attempt < 3 && !chatButtonVisible; attempt++) {
     if (test.info().project.name === "mobile") await composer.tap();
     await composer.fill(`@${serverName.toLowerCase()}`);
-    const option = page.locator(".mention-option").first();
+    // .mention-option ALSO matches the "＋ Add MCP…" row — target the
+    // server row explicitly, or a momentarily-empty catalog "passes" by
+    // clicking into Settings instead.
+    const option = page.locator(".mention-option:not(.mention-add)").first();
     // Deterministic wait: the picker rows render after the catalog resolves;
     // an explicit bounded wait beats a flaky click-stability race.
-    await option.waitFor({ state: "visible", timeout: 8000 });
-    await option.click({ force: true, timeout: 15000 });
+    try {
+      await option.waitFor({ state: "visible", timeout: 8000 });
+    } catch (err) {
+      if (attempt === 2) {
+        const pickerHtml = await page.locator(".mention-picker").innerHTML({ timeout: 3000 }).catch(() => "(no picker)");
+        const mentionsApi = await page.request.get(`${base}/api/v1/mcp/mentions`).then((r) => r.text()).catch((e) => `ERR ${String(e)}`);
+        throw new Error(`PICKER-DEBUG: picker: ${pickerHtml.slice(0, 400)} | mentions API: ${mentionsApi.slice(0, 500)} | original: ${String(err)}`);
+      }
+      throw err;
+    }
+    if (test.info().project.name === "mobile") await option.tap({ force: true, timeout: 15000 });
+    else await option.click({ force: true, timeout: 15000 });
     await expect(dialog).toBeVisible({ timeout: 15000 });
     // Selection setup is best-effort: with a single approved tool the dialog
     // may preselect it (no Select-none to clear). The assertion target is the
@@ -127,10 +140,24 @@ test("chat-scope grant survives reload and stays out of unrelated chats (real ba
   await page.getByRole("button", { name: "+ New chat" }).click();
   const composer2 = page.locator("textarea[aria-label='Message input']");
   await composer2.waitFor({ timeout: 15000 });
-  await composer2.fill(`@${serverName.toLowerCase()}`);
-  const option2 = page.locator(".mention-option").first();
-  if (test.info().project.name === "mobile") await option2.tap();
-  else await option2.click();
+  // Same churn handling as the first dialog: the catalog re-fetch triggered
+  // by openPicker races the composer state on a loaded suite — retry the
+  // mention open until the option renders (bounded, deterministic).
+  let option2Ready = false;
+  for (let attempt2 = 0; attempt2 < 3 && !option2Ready; attempt2++) {
+    await composer2.fill(`@${serverName.toLowerCase()}`);
+    const option2 = page.locator(".mention-option:not(.mention-add)").first();
+    try {
+      await option2.waitFor({ state: "visible", timeout: 8000 });
+      option2Ready = true;
+      if (test.info().project.name === "mobile") await option2.tap({ force: true, timeout: 15000 });
+      else await option2.click({ force: true, timeout: 15000 });
+    } catch {
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(600);
+    }
+  }
+  expect(option2Ready, "mention option must render for the unrelated chat").toBe(true);
   // In the unrelated chat the chat-scope button must be present again — the
   // grant did not leak across chats.
   const dialog2 = page.locator(".permission-dialog");
