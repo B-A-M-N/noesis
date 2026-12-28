@@ -133,12 +133,13 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     expect(row["toolTimeoutMs"]).toBe(180_000);
   });
 
-  it("per-tool narrowed selection exposes ONLY the pinned tool to the provider and the round-trip completes", async () => {
+  it.each(["chat", "workflow"] as const)("%s offers only the pinned tool and completes a provider round trip", async (workScope) => {
+    providerBodies.length = 0;
     const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
     const chatId = String((((await json(chatRes))["chat"] as Record<string, unknown> | undefined) ?? (await json(chatRes)))["id"]);
     const conn = await api("/api/v1/connections", {
       method: "POST",
-      body: JSON.stringify({ kind: "chat_completions", name: "kontrol-provider", modelIds: ["fixture"], defaultModelId: "fixture", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "synthetic" }),
+      body: JSON.stringify({ kind: "chat_completions", name: `kontrol-provider-${workScope}`, modelIds: ["fixture"], defaultModelId: "fixture", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "synthetic" }),
     });
     expect(conn.status).toBe(201);
     const connectionId = String(((await json(conn))["connection"] as Record<string, unknown>)["id"]);
@@ -159,6 +160,7 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
       method: "POST",
       body: JSON.stringify({
         text: "inspect kontrol",
+        workScope,
         branchId,
         idempotencyKey: `kontrol_${randomBytes(6).toString("hex")}`,
         modelRefId: mref,
@@ -170,6 +172,12 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
 
     const runRow = handles.db.prepare("SELECT id, state, error FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; state: string; error: string | null };
     expect(runRow.state).toBe("completed");
+    expect(providerBodies).toHaveLength(2);
+    const persisted = handles.db.prepare("SELECT work_scope, budget_json FROM runs WHERE id = ?").get(runRow.id) as { work_scope: string; budget_json: string };
+    expect(persisted.work_scope).toBe(workScope);
+    if (workScope === "workflow") {
+      expect(JSON.parse(persisted.budget_json)).toMatchObject({ maxModelCalls: 24, maxToolReads: 60 });
+    }
     // Provider saw exactly ONE tool definition.
     const offered = ((providerBodies[0]!["tools"] as Array<{ function?: { name?: string } }>) ?? []).map((t) => t.function?.name ?? "");
     expect(offered).toHaveLength(1);

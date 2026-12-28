@@ -190,7 +190,7 @@ export function Composer({
     // narrows to exactly what was reviewed, for turn consent AND grants.
     const decided: McpMentionOption = {
       ...permissionTarget,
-      ...(selectedToolNames !== undefined ? { selectedToolNames: [...selectedToolNames] } : {}),
+      selectedToolNames: selectedToolNames?.slice(),
     };
     if (scope === "turn") {
       // P0 §1.2: no grant is written here. The DECISION is recorded and
@@ -214,6 +214,7 @@ export function Composer({
       scopeId,
       note: `Granted from composer (@${permissionTarget.alias})`,
     });
+    allowOnceRef.current.delete(permissionTarget.serverId);
     standingGrantsRef.current = await api_listGrantsSafe();
     mentions.select(decided);
     setPermissionTarget(null);

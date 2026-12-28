@@ -29,7 +29,7 @@ import { z } from "zod";
 // block is injected. It does NOT mean doctrine-only — that distinction
 // belongs to an accepted "default" profile, which DOES carry the doctrine
 // text (review P2).
-import { AcceptedBehavioralPolicy } from "@noesis/contracts";
+import { AcceptedBehavioralPolicy, WorkScope } from "@noesis/contracts";
 
 const positiveInt = z.number().int().positive();
 const nonNegativeInt = z.number().int().nonnegative();
@@ -137,7 +137,7 @@ const CommonCore = {
 const TurnJob = z.object({
   ...CommonCore,
   operation: z.literal("turn"),
-  workScope: z.enum(["chat", "investigate", "review", "write"]),
+  workScope: WorkScope,
   text: z.string().max(2_000_000),
   parentMessageId: z.string().nullable().optional(),
   expectedHeadMessageId: z.string().nullable().optional(),

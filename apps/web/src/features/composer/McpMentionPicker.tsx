@@ -90,7 +90,7 @@ export function McpMentionPicker({ open, query, anchorTop, selectedServerIds, on
       aria-expanded
       aria-haspopup="listbox"
       aria-label="Mention an MCP server"
-      style={{ top: anchorTop }}
+      style={{ bottom: `calc(100% + ${Math.abs(anchorTop)}px)` }}
     >
       {(state.status === "loading" || (usingShared && !itemsReady)) && <div className="mention-picker-empty">Loading MCP servers…</div>}
       {state.status === "error" && <div className="mention-picker-empty">Could not load MCP servers.</div>}

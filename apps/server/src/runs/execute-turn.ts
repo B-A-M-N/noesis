@@ -5,7 +5,7 @@ import { persistMessageParts, appendMessageParts } from "./turn/message-parts.js
 export { DeltaCoalescer };
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
-import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ConnectionKind } from "@noesis/contracts";
+import type { WorkScope, AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
 import { estimateMessagesTokens, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
 import { estimateTokens } from "@noesis/sources/util";
@@ -228,7 +228,7 @@ export async function executeClaimedRun(
   const apiKey = connection["secret_ref"] ? deps.vault.decrypt(String(connection["secret_ref"])) : undefined;
   const adapter = createAdapter(kind, { baseUrl, apiKey }, run.chat_id);
 
-  const workScope = (frozen.workScope as "chat" | "investigate" | "review" | "write") ?? "chat";
+  const workScope = (frozen.workScope as WorkScope | undefined) ?? "chat";
   const modelId = run.model_id ?? "default";
 
   let effortSelection: EffortSelection;
@@ -334,7 +334,8 @@ export async function executeClaimedRun(
     routeModelForResponsibility(deps.db, routingJson, responsibility, { connectionId: connectionId!, modelId, userId });
 
   // Delegate non-chat scopes to the persisted investigation pipeline.
-  if (workScope !== "chat") {
+  // Workflow uses the conversational tool loop with its own accepted budget.
+  if (workScope !== "chat" && workScope !== "workflow") {
     await runInvestigation({
       routeFor,
       vault: deps.vault,

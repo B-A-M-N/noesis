@@ -97,8 +97,15 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   const select = useCallback((option: McpMentionOption) => {
     setExplicitNone(false);
     setSelected((prev) => {
-      if (prev.some((s) => s.serverId === option.serverId)) return prev; // dedup
-      return [...prev, { serverId: option.serverId, alias: option.alias, name: option.name }];
+      const item: SelectedMcp = {
+        serverId: option.serverId,
+        alias: option.alias,
+        name: option.name,
+        ...(option.selectedToolNames === undefined ? {} : { selectedToolNames: [...option.selectedToolNames] }),
+      };
+      return prev.some((s) => s.serverId === item.serverId)
+        ? prev.map((s) => s.serverId === item.serverId ? item : s)
+        : [...prev, item];
     });
     setPickerOpen(false);
     tokenRef.current = null;
@@ -118,7 +125,7 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   const toggleServer = useCallback((option: McpMentionOption) => {
     setSelected((prev) => {
       const has = prev.some((s) => s.serverId === option.serverId);
-      const next = has ? prev.filter((s) => s.serverId !== option.serverId) : [...prev, { serverId: option.serverId, alias: option.alias, name: option.name }];
+      const next = has ? prev.filter((s) => s.serverId !== option.serverId) : [...prev, { serverId: option.serverId, alias: option.alias, name: option.name, selectedToolNames: option.selectedToolNames?.slice() }];
       if (next.length === 0) setExplicitNone(true);
       else setExplicitNone(false);
       return next;
