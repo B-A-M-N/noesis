@@ -8,7 +8,8 @@ import type { Chat, Message } from "@noesis/contracts";
 import { Composer, type ComposerDraftSnapshot } from "../composer/Composer.js";
 import type { ComposerSubmitPayload, ComposerSubmitResult, ConversationError } from "../../shared/types.js";
 import { MessageView } from "../../components/MessageView.js";
-import { RidgeIllustration } from "../../components/RidgeIllustration.js";
+import { EmptyState } from "./EmptyState.js";
+import { SteerBox } from "./SteerBox.js";
 import { ContextPanel } from "../../components/ContextPanel.js";
 import { DocumentPanel } from "../../components/DocumentPanel.js";
 import { DecisionsPanel } from "../../components/DecisionsPanel.js";
@@ -136,26 +137,6 @@ export interface ConversationViewProps {
   onLoadNewer: () => Promise<void>;
 }
 
-function EmptyState({ projectName, onExample }: { projectName: string | null; onExample: (text: string) => void }) {
-  const examples = [
-    "Review this code for edge cases",
-    "Help me rewrite this for clarity",
-    "Help me plan an implementation",
-  ];
-  return (
-    <div className="empty-state">
-      <RidgeIllustration />
-      <h1>{projectName ? `Project · ${projectName}` : "What are you working on?"}</h1>
-      <div className="examples">
-        {examples.map((ex) => (
-          <button key={ex} className="example-chip" onClick={() => onExample(ex)}>
-            {ex}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
 
 /**
  * Owns the active conversation surface: header bar, auto-scrolling transcript,
@@ -953,33 +934,3 @@ export function ConversationView({
 /** Inline steering input for an active investigation/write run. Enter or
  * the Steer button queues the command; the executor applies it once at the
  * next eligible stage boundary. */
-function SteerBox({ onSteer }: { onSteer: (text: string) => void }) {
-  const [text, setText] = useState("");
-  return (
-    <>
-      <input
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder="Steer the run…"
-        aria-label="Steer the run"
-        maxLength={4000}
-        style={{ flex: 1, fontSize: 12, padding: "4px 6px" }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && text.trim()) {
-            onSteer(text);
-            setText("");
-          }
-        }}
-      />
-      <button
-        type="button"
-        style={{ fontSize: 12 }}
-        onClick={() => { if (text.trim()) { onSteer(text); setText(""); } }}
-        disabled={text.trim() === ""}
-        aria-label="Send steering"
-      >
-        Steer
-      </button>
-    </>
-  );
-}

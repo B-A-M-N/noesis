@@ -1,4 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useViewportWidth } from "./hooks/useViewportWidth.js";
+import { useCommandPaletteHotkey } from "./hooks/useCommandPaletteHotkey.js";
+import { useUrlNavigation } from "./hooks/useUrlNavigation.js";
 import { api, ApiError, toConversationError } from "./api.js";
 import type { ConversationError } from "./shared/types.js";
 import type { Chat, Message } from "@noesis/contracts";
@@ -132,14 +135,7 @@ export default function App() {
   // React preference state commits once at release via layout.update.
   const shellVarsRef = useRef<HTMLDivElement>(null);
   // Transient responsive overrides (NOT persisted): pane clamp + auto rail.
-  const [availableWidth, setAvailableWidth] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1440,
-  );
-  useEffect(() => {
-    const onResize = () => setAvailableWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+  const availableWidth = useViewportWidth();
   const paneOpen = state.sidePanel !== null;
   const CHAT_MIN = 520;
   const NAV_RAIL_WIDTH = 56;
@@ -494,24 +490,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    const onPop = () => {
-      const { project, chat, branch } = readUrl();
-      // History traversal restores a prior entry: begin a foreground navigation
-      // (invalidating every outstanding token) but never push another history
-      // entry. The URL is the source of truth here.
-      const token = nav.begin();
-      setState((s) => ({ ...s, activeProjectId: project }));
-      if (chat) void loadChat(chat, branch ?? undefined, false, token);
-      else {
-        streamCleanup.current?.();
-        streamCleanup.current = null;
-        setState((s) => ({ ...s, activeChatId: null, activeBranchId: null, activeBranchModelRefId: null, branches: [], messages: [] }));
-      }
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [loadChat, nav, streamCleanup, readUrl]);
+  useUrlNavigation({
+    readUrl,
+    nav,
+    loadChat,
+    streamCleanup,
+    setActiveProjectId: (project) => setState((s) => ({ ...s, activeProjectId: project })),
+    clearActiveChat: () =>
+      setState((s) => ({ ...s, activeChatId: null, activeBranchId: null, activeBranchModelRefId: null, branches: [], messages: [] })),
+  });
 
   useEffect(() => {
     // Queued and paused runs still own the stream. Reloading here would
@@ -539,16 +526,7 @@ export default function App() {
 
   useEffect(() => () => streamCleanup.current?.(), [streamCleanup]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  useCommandPaletteHotkey(setPaletteOpen);
 
   const patchState = useCallback(
     (updater: Parameters<typeof useTurnActions>[0]["patchState"] extends (u: infer U) => void ? U : never) => {
