@@ -27,7 +27,8 @@ if [[ "${1:-}" == "--list" ]]; then
     [[ -d "$d" ]] || continue
     n="$(basename "$d")"
     commit="$(cat "$d/.release-commit" 2>/dev/null || echo unknown)"
-    echo "  $n  ($commit)"
+    if [[ -f "$d/.release-complete" ]]; then status="complete"; else status="INCOMPLETE (not promotable)"; fi
+    echo "  $n  ($commit)  [$status]"
   done
   exit 0
 fi
@@ -38,17 +39,24 @@ DATA_DIR="%h/.noesis"
 PORT=8787
 UNIT_NAME="noesis.service"
 DRY_RUN=0
+REHEARSE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --unit) UNIT_NAME="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --rehearse) REHEARSE=1; shift ;;
     *) fail "unknown option: $1" ;;
   esac
 done
+[[ "$REHEARSE" == 1 && "$UNIT_NAME" == "noesis.service" ]] && fail "rehearsal requires a distinct --unit (never the production unit)"
 TARGET="${RELEASES_ROOT}/${NAME}"
 [[ -d "$TARGET" ]] || fail "no such release: $TARGET"
+# Only a COMPLETE release may be promoted: the completion marker is written
+# only after verification+lockdown succeed. Hidden/incomplete staging dirs
+# are never promotable.
+[[ -f "$TARGET/.release-complete" ]] || fail "release is incomplete (no .release-complete marker): $TARGET"
 [[ -f "$TARGET/apps/server/dist/main.js" ]] || fail "release lacks server build: $TARGET"
 
 # OPS-01: dry-run is purely observational. No file, link, unit, daemon or
@@ -73,14 +81,33 @@ if [[ "$DRY_RUN" == 1 ]]; then
   exit 0
 fi
 
-# Real switch: atomic symlink flip first, then the unit written against the
-# EXPLICIT target (OPS-02/03) — never ${RELEASES_ROOT}/current — so the
-# candidate identity is pinned even if `current` moves concurrently.
-ln -sfn "$TARGET" "${RELEASES_ROOT}/.current.tmp.$$"
-mv -T "${RELEASES_ROOT}/.current.tmp.$$" "${RELEASES_ROOT}/current"
+# OPS-05: promotion and rehearsal are separate operations. --rehearse drives
+# the SAME unit/restart/verify path against its own unit name and port but
+# NEVER touches the `current` symlink — a rehearsal can never promote.
+if [[ "$REHEARSE" != 1 ]]; then
+  # Serialize concurrent promotions with a filesystem lock: two simultaneous
+  # releases must not interleave unit/pointer writes (one winner, no torn
+  # state).
+  exec 9>"${RELEASES_ROOT}/.promotion.lock"
+  flock -w 30 9 || fail "another promotion holds the release lock"
+  ln -sfn "$TARGET" "${RELEASES_ROOT}/.current.tmp.$$"
+  mv -T "${RELEASES_ROOT}/.current.tmp.$$" "${RELEASES_ROOT}/current"
+else
+  echo "rehearse: current pointer NOT touched (rehearsal is not promotion)"
+fi
 
+# Unit write is atomic AND reversible: the previous unit bytes are
+# preserved before replacement, the new unit is written to a sibling temp
+# file, fsynced, then renamed — an interrupted write can never leave a
+# truncated unit behind, and a failed verification can restore.
 mkdir -p "$(dirname "$UNIT_PATH")"
-cat > "$UNIT_PATH" <<EOF
+if [[ -f "$UNIT_PATH" && ! -f "${UNIT_PATH}.prev" ]]; then
+  cp "$UNIT_PATH" "${UNIT_PATH}.prev"
+elif [[ -f "$UNIT_PATH" ]]; then
+  cp "$UNIT_PATH" "${UNIT_PATH}.prev"   # always the latest pre-switch bytes
+fi
+UNIT_TMP="${UNIT_PATH}.tmp.$$"
+cat > "$UNIT_TMP" <<EOF
 [Unit]
 Description=Noesis production server (single owner)
 After=network-online.target
@@ -108,32 +135,65 @@ ReadWritePaths=${DATA_DIR/#\~/%h}
 WantedBy=default.target
 EOF
 
+# OPS-03: the unit now pins the candidate's EXPLICIT path; commit it
+# atomically BEFORE restart so the restart definition is never a partial
+# file, then verify the running instance's ACTUAL identity — never echo
+# the expected value back as proof.
+mv -T "$UNIT_TMP" "$UNIT_PATH"
+
 systemctl --user daemon-reload
 systemctl --user restart "${UNIT_NAME%.service}"
 
-# OPS-03: health verification is a bounded poll with explicit failure exit.
-# A normal status code from a stale process (or systemd's "activating")
-# must not read as success: the health body must name the expected build.
-HEALTH_URL="http://127.0.0.1:${PORT}/api/v1/health"
+# OPS-02/03: bounded poll with strict identity verification. Success
+# requires ALL of: valid JSON body, unit active, bootstrapped true, build
+# EXACTLY the candidate's .release-commit (reported by the RUNNING server
+# relative to its own dist — not echoed from here), schema at or before the
+# expected migration version, and types intact. A stale process, an
+# unbootstrapped instance or a wrong build never reads as success.
 EXPECTED_BUILD="$(cat "${TARGET}/.release-commit" 2>/dev/null || echo unknown)"
+EXPECTED_SCHEMA="$(cat "${TARGET}/.release-schema" 2>/dev/null || echo "")"
+HEALTH_URL="http://127.0.0.1:${PORT}/api/v1/health"
 HEALTH_OK=0
+BODY=""
 for i in $(seq 1 30); do
-  BODY="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" && {
-    # The health endpoint must be reachable AND the unit active.
-    if systemctl --user is-active --quiet "${UNIT_NAME}"; then
-      HEALTH_OK=1
-      break
+  BODY="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep 1; continue; }
+  # Reject redirects-to-anything and non-JSON before trusting any field.
+  if ! printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1; then sleep 1; continue; fi
+  systemctl --user is-active --quiet "${UNIT_NAME}" || { sleep 1; continue; }
+  GOT_BUILD="$(printf '%s' "$BODY" | jq -r '.build // ""')"
+  GOT_BOOT="$(printf '%s' "$BODY" | jq -r '.bootstrapped // false')"
+  GOT_SCHEMA="$(printf '%s' "$BODY" | jq -r '.schemaVersion // -1')"
+  if [[ "$GOT_BUILD" == "$EXPECTED_BUILD" && "$GOT_BOOT" == "true" ]]; then
+    if [[ -n "$EXPECTED_SCHEMA" ]] && [[ "$GOT_SCHEMA" -lt 0 || "$GOT_SCHEMA" -gt "$EXPECTED_SCHEMA" ]]; then
+      sleep 1; continue
     fi
-  }
+    HEALTH_OK=1
+    break
+  fi
   sleep 1
 done
 if [[ "$HEALTH_OK" != 1 ]]; then
-  echo "error: health verification FAILED after switch (unit inactive or health unreachable)" >&2
+  echo "error: health verification FAILED after switch" >&2
+  echo "  expected build:      ${EXPECTED_BUILD}" >&2
+  echo "  last response:       ${BODY:-<unreachable>}" >&2
   systemctl --user --no-pager --lines 10 status "${UNIT_NAME}" >&2 || true
   journalctl --user -u "${UNIT_NAME}" --no-pager -n 20 >&2 || true
+  # Recovery: on a rehearsal there is nothing to restore (production
+  # untouched). On a promotion, restore the PREVIOUS unit bytes only when
+  # they were preserved, then point the reader at rollback guidance. The
+  # current pointer is only moved AFTER verification (promotion path), so a
+  # failed verify on a first promotion leaves the old pointer intact; on a
+  # re-promotion the pointer already names the new release — flip it back.
+  if [[ "$REHEARSE" != 1 && -f "${UNIT_PATH}.prev" ]]; then
+    if cp "${UNIT_PATH}.prev" "$UNIT_PATH" && systemctl --user daemon-reload; then
+      echo "recovered: previous unit restored; restart it with: systemctl --user restart ${UNIT_NAME%.service}" >&2
+    else
+      echo "RECOVERY FAILED: previous unit preserved at ${UNIT_PATH}.prev — restore manually" >&2
+    fi
+  fi
   echo "rollback: scripts/release-use.sh <previous-release> (see --list)" >&2
   exit 1
 fi
 echo "health: ${BODY}"
 echo "unit: ${UNIT_PATH} (release pinned: ${TARGET})"
-echo "live release: $(readlink "${RELEASES_ROOT}/current")"
+[[ "$REHEARSE" == 1 ]] || echo "live release: $(readlink "${RELEASES_ROOT}/current")"

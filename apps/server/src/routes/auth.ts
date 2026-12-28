@@ -5,6 +5,10 @@ import { hashPatToken, resolvePatToken } from "../auth/api-tokens.js";
 import { timingSafeEqual } from "node:crypto";
 import { BootstrapRequest, LoginRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { SCHEMA_VERSION } from "../db/schema.js";
 import type { ServerContext } from "../context.js";
 import type { Repository } from "../db/repository.js";
 import { redactSecrets } from "../storage/vault.js";
@@ -12,7 +16,6 @@ import { hashPassword, verifyPassword, hashSetupSecret } from "../auth/password.
 import { createSession, resolveSession, revokeSession, setSessionCookie, clearSessionCookie, getSessionToken } from "../auth/sessions.js";
 import { conflict, forbidden, notFound, unauthorized, validate } from "./http.js";
 import { unlinkSync } from "node:fs";
-import { join } from "node:path";
 
 /** Failed-login policy (auth hardening): persistent per-identity cooldowns.
  * Escalating windows keep a brute-force loop slow without a permanent lockout
@@ -63,7 +66,34 @@ export function registerAuthRoutes(
   currentUser: (request: FastifyRequest) => string,
   trustProxy: boolean,
 ): void {
-  app.get("/api/v1/health", async () => ({ status: "ok", bootstrapped: repo.owner.isBootstrapped(), version: "0.1.0" }));
+  // Release identity (OPS-02/03): the server reports the build it is
+  // ACTUALLY running — resolved relative to this dist file, never from a
+  // caller-supplied value — plus the live database schema version, so a
+  // promotion can verify identity/schema instead of a reachable socket.
+  // Dev checkouts have no release marker and report "dev".
+  let buildId = "dev";
+  try {
+    const releaseRoot = resolve(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".."));
+    const marker = join(releaseRoot, ".release-commit");
+    if (existsSync(marker)) buildId = readFileSync(marker, "utf8").trim();
+  } catch {
+    /* dev checkout or unreadable path — identity stays "dev" */
+  }
+  let dbSchemaVersion: number | null = null;
+  try {
+    const row = ctx.db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number | null } | undefined;
+    dbSchemaVersion = row?.v ?? null;
+  } catch {
+    /* before migrations — null is honest */
+  }
+  app.get("/api/v1/health", async () => ({
+    status: "ok",
+    bootstrapped: repo.owner.isBootstrapped(),
+    version: "0.1.0",
+    build: buildId,
+    schemaVersion: dbSchemaVersion,
+    expectedSchemaVersion: SCHEMA_VERSION,
+  }));
 
   // P1 §5.1 (session transition): the ONE authenticated probe the shell
   // awaits before mounting the workspace. Health only reports installation

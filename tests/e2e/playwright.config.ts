@@ -26,16 +26,12 @@ const webRoot = join(repoRoot, "apps", "web", "dist");
 export default defineConfig({
   testDir: ".",
   timeout: 60_000,
-  // Local runs are deterministic (full suite green repeatedly); GitHub
-  // runners are shared and slow — a stub-provider SSE turn occasionally
-  // misses its window. One CI retry absorbs that without masking real
-  // regressions (a genuine break fails both attempts).
-  retries: process.env.CI ? 1 : 0,
+  retries: 0,
   workers: 1,
   fullyParallel: false,
   use: {
     baseURL: `http://127.0.0.1:${e2ePort}`,
-    trace: "on-first-retry",
+    trace: "retain-on-failure",
     // Custom key: workers read it via test.info().project.use.
     e2eDataDir: e2eDataDir,
   } as unknown as PlaywrightTestOptions,
@@ -78,16 +74,16 @@ export default defineConfig({
     // that the critical paths render and stream on the other engines.
     // Enabled when NOESIS_E2E_EXTRA_BROWSERS is set (CI nightly), not on
     // every push — the extra two engines roughly triple e2e wall time.
-    ...((process.env.NOESIS_E2E_EXTRA_BROWSERS ?? "") !== "" ? [
+    ...(process.env.NOESIS_E2E_EXTRA_BROWSERS === "1" ? [
       {
         name: "firefox-core",
         testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
-        use: { viewport: { width: 1280, height: 800 } },
+        use: { browserName: "firefox", viewport: { width: 1280, height: 800 } },
       },
       {
         name: "webkit-core",
         testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
-        use: { viewport: { width: 1280, height: 800 } },
+        use: { browserName: "webkit", viewport: { width: 1280, height: 800 } },
       },
     ] : []),
   ],

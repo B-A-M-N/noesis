@@ -16,7 +16,7 @@
  *  5. degraded paths: unavailable MCP, withdrawn consent, missing symbol,
  *     exhausted budget — explicit limitations, no invented success
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -168,6 +168,67 @@ async function newChat(title: string): Promise<string> {
   return String(((await jsonOf(res))["chat"] as Record<string, unknown>)["id"]);
 }
 
+/**
+ * P0 (release review): every scenario must run INDEPENDENTLY. Scenarios
+ * previously depended on the bootstrap test's cookie and on chatId /
+ * journeySourceId set by earlier scenarios, so any single-scenario run
+ * (`vitest -t`) failed 401 and the acceptance claim was only true in one
+ * ordering. These helpers make each scenario establish its own preconditions.
+ */
+
+/** Ensure the instance is bootstrapped and this test holds a session cookie. */
+async function ensureSession(): Promise<void> {
+  const health = (await jsonOf(await fetch(`${baseUrl}/api/v1/health`))) as { bootstrapped?: boolean };
+  if (!health.bootstrapped) {
+    const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: issuedSetupSecret(), password: "journey-password-123" }) });
+    expect([201, 409]).toContain(res.status);
+    const setCookie = res.headers.get("set-cookie");
+    if (setCookie) cookie = setCookie.split(";")[0]!;
+  }
+  if (cookie) {
+    const me = await api("/api/v1/session");
+    if (me.status === 200) return;
+  }
+  const login = await api("/api/v1/login", { method: "POST", body: JSON.stringify({ password: "journey-password-123" }) });
+  expect(login.status).toBe(200);
+  cookie = (login.headers.get("set-cookie") ?? "").split(";")[0]!;
+}
+
+/**
+ * Ensure the scripted provider connection exists; return its id.
+ * Only the FIRST connection carries a default model: two defaults make the
+ * turn route ambiguous (422 "select a model for this turn").
+ */
+async function ensureProviderConnection(name: string, modelId: string, withDefault = true): Promise<string> {
+  const list = await api("/api/v1/connections");
+  const connections = ((await jsonOf(list))["connections"] ?? []) as Array<Record<string, unknown>>;
+  const found = connections.find((c) => c["name"] === name);
+  if (found) return String(found["id"]);
+  const conn = await api("/api/v1/connections", {
+    method: "POST",
+    body: JSON.stringify({ kind: "chat_completions", name, modelIds: [modelId], ...(withDefault ? { defaultModelId: modelId } : {}), baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "sk-journey" }),
+  });
+  expect(conn.status).toBe(201);
+  return String(((await jsonOf(conn))["connection"] as Record<string, unknown>)["id"]);
+}
+
+/** Ensure the sample repository source exists (and is indexed); return its id. */
+async function ensureJourneySource(): Promise<string> {
+  const list = await api("/api/v1/sources");
+  const sources = ((await jsonOf(list))["sources"] ?? []) as Array<Record<string, unknown>>;
+  const found = sources.find((s) => s["title"] === "retry.ts");
+  if (found) return String(found["id"]);
+  const srcRes = await api("/api/v1/sources", {
+    method: "POST",
+    body: JSON.stringify({ kind: "code", title: "retry.ts", path: "src/retry.ts", text: SAMPLE_REPO_FILES["src/retry.ts"] }),
+  });
+  expect(srcRes.status).toBe(201);
+  const sourceId = String(((await jsonOf(srcRes))["source"] as Record<string, unknown>)["id"]);
+  const ingest = await handles.sources.ingest({ sourceId, text: SAMPLE_REPO_FILES["src/retry.ts"]! });
+  expect(ingest.extractionStatus).toBe("indexed");
+  return sourceId;
+}
+
 async function submitTurn(chatId: string, body: Record<string, unknown>): Promise<{ runId: string; status: number; body: Record<string, unknown> }> {
   const res = await api(`/api/v1/chats/${chatId}/turns`, {
     method: "POST",
@@ -198,16 +259,31 @@ describe("release journey (Spec.md §82–91)", () => {
   let journeyDocId: string | undefined;
   let conn2Id = "";
 
+  // P0 (release review): each scenario is independently runnable. This hook
+  // establishes every precondition a scenario may need — session, provider
+  // connections, the indexed source, and a chat — so `-t "<scenario>"` passes
+  // exactly as the full ordered run does.
+  beforeEach(async () => {
+    await ensureSession();
+    await ensureProviderConnection("journey-provider", "journey-model");
+    conn2Id = await ensureProviderConnection("journey-provider-b", "journey-model-b", false);
+    journeySourceId = await ensureJourneySource();
+    if (!chatId) chatId = await newChat("journey");
+  });
+
   it("bootstraps and configures the scripted provider", async () => {
-    const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: issuedSetupSecret(), password: "journey-password-123" }) });
-    expect(res.status).toBe(201);
-    cookie = (res.headers.get("set-cookie") ?? "").split(";")[0]!;
-    const conn = await api("/api/v1/connections", {
-      method: "POST",
-      body: JSON.stringify({ kind: "chat_completions", name: "journey-provider", modelIds: ["journey-model"], defaultModelId: "journey-model", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "sk-journey" }),
-    });
-    expect(conn.status).toBe(201);
-    void ((await jsonOf(conn))["connection"] as Record<string, unknown>)["id"];
+    // The beforeEach hook has already bootstrapped on demand, so the flow
+    // under test is: a fresh instance bootstraps once, rejects a second
+    // bootstrap, and the configured provider answers.
+    const health = (await jsonOf(await fetch(`${baseUrl}/api/v1/health`))) as { bootstrapped?: boolean };
+    expect(health.bootstrapped).toBe(true);
+    // The setup secret file is removed by a successful bootstrap, so a second
+    // attempt is rejected on state — any secret value will do.
+    const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: "already-consumed", password: "journey-password-123" }) });
+    expect(res.status).toBe(409);
+    const conns = await api("/api/v1/connections");
+    const connections = ((await jsonOf(conns))["connections"] ?? []) as Array<Record<string, unknown>>;
+    expect(connections.some((c) => c["name"] === "journey-provider")).toBe(true);
   });
 
   it("1 · chat + source + failure-window citation", async () => {
@@ -250,7 +326,7 @@ describe("release journey (Spec.md §82–91)", () => {
     conn2Id = String(((await jsonOf(conn2))["connection"] as Record<string, unknown>)["id"]);
 
     const turn = await submitTurn(chatId, { text: "hypothetical: what if retries duplicated?", workScope: "investigate" });
-    expect(turn.status).toBe(202);
+    expect(turn.status, JSON.stringify(turn.body)).toBe(202);
     const runId = turn.runId;
 
     // awaitTerminal stops the worker on terminal, so restart it for this
@@ -332,7 +408,18 @@ describe("release journey (Spec.md §82–91)", () => {
 
   it("3 · decision + sibling fork + reversal — the sibling stays intact", async () => {
     const branchId = (handles.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string }).b;
-    const runRow = handles.db.prepare("SELECT id FROM runs WHERE chat_id = ? ORDER BY created_at LIMIT 1").get(chatId) as { id: string };
+    // A decision needs an authorizing turn; create one when this scenario runs
+    // standalone instead of inheriting an earlier scenario's run row.
+    let runRow = handles.db.prepare("SELECT id FROM runs WHERE chat_id = ? ORDER BY created_at LIMIT 1").get(chatId) as { id: string } | undefined;
+    if (!runRow) {
+      scenario = "chat";
+      const seedTurn = await submitTurn(chatId, { text: "authorizing turn" });
+      expect(seedTurn.status).toBe(202);
+      await awaitTerminal(seedTurn.runId);
+      scenario = "journey";
+      runRow = handles.db.prepare("SELECT id FROM runs WHERE chat_id = ? ORDER BY created_at LIMIT 1").get(chatId) as { id: string } | undefined;
+    }
+    expect(runRow).toBeDefined();
     const decRes = await api("/api/v1/decisions", {
       method: "POST",
       body: JSON.stringify({ branchId, selectedOption: "retain", rationale: "journey decision", authorizingTurnId: runRow.id, alternatives: [], constraints: [], affectedClaims: [], reversalConditions: [] }),
@@ -373,6 +460,15 @@ describe("release journey (Spec.md §82–91)", () => {
       .prepare("SELECT COUNT(*) AS n FROM decisions WHERE branch_id = ?")
       .get(branchId) as { n: number };
     expect(originDecisions.n).toBeGreaterThanOrEqual(1);
+
+    // REL-11 (second reviewer): the reversal is reconstructable from the
+    // public decisions API alone — both the original and the superseding
+    // record are visible with no application session.
+    const decisions = await api("/api/v1/decisions");
+    expect(decisions.status).toBe(200);
+    const decisionBody = (await jsonOf(decisions)) as { decisions: Array<Record<string, unknown>> };
+    expect(decisionBody.decisions.length).toBeGreaterThan(0);
+    expect(decisionBody.decisions.some((d) => d["supersededBy"] !== null && d["supersededBy"] !== undefined)).toBe(true);
   });
 
   it("4 · exact-edits write → revision → export both formats reopenable", async () => {
@@ -421,14 +517,6 @@ describe("release journey (Spec.md §82–91)", () => {
       expect(Array.isArray(rec["blockedBy"])).toBe(true);
     }
     expect(sawProposedTest).toBe(true);
-    const decisions = await api("/api/v1/decisions");
-    expect(decisions.status).toBe(200);
-    const decisionBody = (await jsonOf(decisions)) as { decisions: Array<Record<string, unknown>> };
-    // Scenario 3 created a decision and reversed it; a fresh reviewer reads
-    // BOTH the original and the superseding record (supersededBy), so the
-    // reversal is reconstructable from the API alone.
-    expect(decisionBody.decisions.length).toBeGreaterThan(0);
-    expect(decisionBody.decisions.some((d) => d["supersededBy"] !== null && d["supersededBy"] !== undefined)).toBe(true);
   });
 
   it("4b · scoped regeneration preserves untouched sections and rejects out-of-scope edits", async () => {
@@ -508,13 +596,23 @@ describe("release journey (Spec.md §82–91)", () => {
     // so both loops executed zero times and passed vacuously). The scenario-4
     // deliverable is the one whose initial revision carries the exact-edits
     // records AND binds this chat's journey source evidence.
-    const owned = handles.db
-      .prepare(
-        `SELECT DISTINCT dv.document_id AS id FROM document_versions dv
-         JOIN document_versions dv0 ON dv0.document_id = dv.document_id AND dv0.revision = 1
-         WHERE dv0.edit_records_json != '[]' AND dv0.origin_run_id IN (SELECT id FROM runs WHERE chat_id = ?)`,
-      )
-      .all(chatId) as Array<{ id: string }>;
+    const findOwned = () =>
+      handles.db
+        .prepare(
+          `SELECT DISTINCT dv.document_id AS id FROM document_versions dv
+           JOIN document_versions dv0 ON dv0.document_id = dv.document_id AND dv0.revision = 1
+           WHERE dv0.edit_records_json != '[]' AND dv0.origin_run_id IN (SELECT id FROM runs WHERE chat_id = ?)`,
+        )
+        .all(chatId) as Array<{ id: string }>;
+    let owned = findOwned();
+    if (owned.length === 0) {
+      // Standalone run: this scenario creates its own deliverable instead of
+      // inheriting scenario 4's document.
+      const seedTurn = await submitTurn(chatId, { text: "produce exact edits", workScope: "write", writeFormat: "exact_edits", sourceScopeIds: [journeySourceId] });
+      expect(seedTurn.status).toBe(202);
+      await awaitTerminal(seedTurn.runId);
+      owned = findOwned();
+    }
     expect(owned.length).toBeGreaterThan(0);
     const journeyDocId = owned[0]!.id;
     const json = await api(`/api/v1/documents/${journeyDocId}/export?format=json`);

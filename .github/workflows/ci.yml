@@ -12,9 +12,6 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
-    env:
-      # Set on scheduled/manual runs only: per-push CI stays Chromium-only.
-      CROSS_BROWSER: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,28 +67,21 @@ jobs:
         run: pnpm test:e2e
 
       - name: Install cross-browser engines (Firefox/WebKit)
-        if: env.CROSS_BROWSER == '1'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: pnpm exec playwright install --with-deps firefox webkit
 
       - name: E2E cross-browser core journeys
-        if: env.CROSS_BROWSER == '1'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           NOESIS_E2E_EXTRA_BROWSERS: "1"
-        run: pnpm test:e2e
+        run: pnpm test:e2e --project=firefox-core --project=webkit-core --retries=0
 
       # Negative controls (audit Phase 5): mutate production guards and
       # require their tests to FAIL — proves the assertions detect broken
       # behavior instead of passing vacuously. Nightly/manual only.
       - name: Negative controls
-        if: env.CROSS_BROWSER == '1'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: pnpm test:negative-controls
-
-      # Release-candidate rehearsal (audit Phase 5): the immutable-candidate
-      # pipeline — pack → use --dry-run → restore verification. Runs on
-      # nightly (cron) and manual dispatch, not per-push.
-      - name: Release-candidate rehearsal
-        if: env.CROSS_BROWSER == '1'
-        run: pnpm test:restore
 
       - name: Upload e2e diagnostics
         if: failure()

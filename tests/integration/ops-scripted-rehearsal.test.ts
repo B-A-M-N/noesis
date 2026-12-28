@@ -60,7 +60,13 @@ afterAll(() => {
 
 /** A fake systemctl that records every invocation and always succeeds —
  * the rehearsal asserts on the recorded commands, never a real service. */
-function fakeSystemctlBin(dir: string): string {
+/**
+ * Stub systemctl/curl for release-use rehearsals.
+ * `build` (when given) is the identity the promoted release declares in its
+ * .release-commit, so the strict identity gate has a correct answer to
+ * verify — a stub without it must fail, which is what OPS-02/03 assert.
+ */
+function fakeSystemctlBin(dir: string, build?: string, bootstrapped = true): string {
   const bin = join(dir, "bin");
   mkdirSync(bin, { recursive: true });
   writeFileSync(
@@ -71,10 +77,11 @@ exit 0
 `,
     { mode: 0o755 },
   );
+  const body = JSON.stringify({ status: "ok", bootstrapped, ...(build ? { build, schemaVersion: 41 } : {}) });
   writeFileSync(
     join(bin, "curl"),
     `#!/usr/bin/env bash
-echo '{"status":"ok","bootstrapped":true}'   # simulated healthy instance
+printf '%s' '${body}'   # simulated instance health
 exit 0
 `,
     { mode: 0o755 },
@@ -84,10 +91,10 @@ exit 0
 
 /** Package the current committed tree via the real release-pack script
  * into an isolated HOME. Returns the release directory. */
-function packRelease(home: string, name: string, extraEnv: Record<string, string> = {}): { ok: boolean; out: string } {
+function packRelease(home: string, name: string, extraEnv: Record<string, string> = {}, args: string[] = []): { ok: boolean; out: string } {
   const r = spawnSync(
     "bash",
-    [join(SCRIPTS, "release-pack.sh"), name],
+    [join(SCRIPTS, "release-pack.sh"), name, ...args],
     {
       env: {
         ...process.env,
@@ -102,10 +109,10 @@ function packRelease(home: string, name: string, extraEnv: Record<string, string
 }
 
 /** Drive the real release-use switch with stubbed systemctl/curl. */
-function useRelease(home: string, name: string, unitName: string, extraEnv: Record<string, string> = {}): { status: number; out: string } {
+function useRelease(home: string, name: string, unitName: string, extraEnv: Record<string, string> = {}, args: string[] = []): { status: number; out: string } {
   const r = spawnSync(
     "bash",
-    [join(SCRIPTS, "release-use.sh"), name, "--unit", unitName],
+    [join(SCRIPTS, "release-use.sh"), name, "--unit", unitName, ...args],
     {
       env: {
         ...process.env,
@@ -134,9 +141,14 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
     mkdirSync(join(halfBaked, "apps", "web", "dist"), { recursive: true });
     writeFileSync(join(halfBaked, "apps", "web", "dist", "index.html"), "<html>partial</html>");
     // No apps/server/dist/main.js — the pack refuses rather than clobber.
+    // The default work-tree mode is refused outright (non-promotable); with
+    // --allow-worktree the existing target is still refused by name.
     const refused = packRelease(home, "broken-candidate");
     expect(refused.ok).toBe(false);
-    expect(refused.out).toContain("refusing to overwrite");
+    expect(refused.out).toContain("--allow-worktree");
+    const refusedWt = packRelease(home, "broken-candidate", {}, ["--allow-worktree"]);
+    expect(refusedWt.ok).toBe(false);
+    expect(refusedWt.out).toContain("refusing to overwrite");
     // And the residue stayed untouched (no mixed tree).
     expect(existsSync(join(halfBaked, "apps", "web", "dist", "index.html"))).toBe(true);
     expect(existsSync(join(halfBaked, "apps", "server"))).toBe(false);
@@ -145,9 +157,11 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
     //    promotion wins the symlink race deterministically; both unit writes
     //    pin their explicit target (no `current`-based validation), so the
     //    resulting unit references one complete release.
-    const packed = packRelease(home, "candidate-a");
+    const packed = packRelease(home, "candidate-a", {}, ["--allow-worktree"]);
     expect(packed.ok).toBe(true);
-    const fake = fakeSystemctlBin(join(base, "ops05-stubs"));
+    // The stub must answer with the identity the packed release declares.
+    const candSha = readFileSync(join(releases, "candidate-a", ".release-commit"), "utf8").trim();
+    const fake = fakeSystemctlBin(join(base, "ops05-stubs"), candSha);
 
     // The script writes the unit file verbatim from --unit (no suffix).
     const unitPath = (unit: string) => join(home, ".config", "systemd", "user", unit);
@@ -300,7 +314,9 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
   it("OPS-14: the packaged release layout is self-contained and health-servable without the developer checkout", { timeout: 900_000 }, () => {
     const home = join(base, "ops14-home");
     mkdirSync(home, { recursive: true });
-    const packed = packRelease(home, "clean-target");
+    // A promotable release is always a resolved ref (work-tree packages are
+    // refused without --allow-worktree).
+    const packed = packRelease(home, "clean-target", {}, ["--from-ref", "HEAD"]);
     expect(packed.ok).toBe(true);
     const rel = join(home, "noesis-releases", "clean-target");
 
@@ -331,5 +347,135 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
     // Restart-convergence data dir contract: the unit writes data OUTSIDE
     // the release (data dir is never inside the release tree).
     expect(existsSync(join(rel, ".noesis"))).toBe(false);
+  });
+
+  it("OPS-02/03 fault table: wrong identity, unbootstrapped, non-JSON and unreachable health each FAIL with nonzero exit and no success message", { timeout: 600_000 }, () => {
+    const home = join(base, "ops23-home");
+    mkdirSync(join(home, "noesis-releases", "cand", "apps", "server", "dist"), { recursive: true });
+    mkdirSync(join(home, "noesis-releases", "cand", "apps", "web", "dist"), { recursive: true });
+    // Minimal promotable-looking release with an EXACT identity.
+    writeFileSync(join(home, "noesis-releases", "cand", "apps", "server", "dist", "main.js"), "console.log(1);\n");
+    writeFileSync(join(home, "noesis-releases", "cand", ".release-commit"), "face000000000000000000000000000000000000\n");
+    writeFileSync(join(home, "noesis-releases", "cand", ".release-schema"), "41\n");
+    writeFileSync(join(home, "noesis-releases", "cand", ".release-complete"), "\n");
+    const EXPECTED = "face000000000000000000000000000000000000";
+
+    /** Health responder that always returns the given body with exit 0. */
+    const stubWith = (body: string) => {
+      const dir = join(base, `ops23-stub-${Math.random().toString(36).slice(2)}`);
+      mkdirSync(join(dir, "bin"), { recursive: true });
+      writeFileSync(
+        join(dir, "bin", "systemctl"),
+        `#!/usr/bin/env bash\necho "$@" >> "${dir}/svc.log"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(dir, "bin", "curl"),
+        `#!/usr/bin/env bash\nprintf '%s' '${body}'\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      return join(dir, "bin");
+    };
+
+    const cases: Array<{ name: string; body: string; note: string }> = [
+      { name: "wrong build identity", body: `{"status":"ok","bootstrapped":true,"build":"WRONG","schemaVersion":41}`, note: "a stale process must not read as success" },
+      { name: "unbootstrapped", body: `{"status":"ok","bootstrapped":false,"build":"${EXPECTED}","schemaVersion":41}`, note: "an unbootstrapped instance must not read as success" },
+      { name: "non-JSON", body: "simulated health failure", note: "garbage must not read as success" },
+      { name: "wrong schema (newer than expected)", body: `{"status":"ok","bootstrapped":true,"build":"${EXPECTED}","schemaVersion":999}`, note: "a forward-rolled schema must not pass silently" },
+      { name: "redirect-ish empty body", body: "", note: "empty must not read as success" },
+    ];
+    for (const c of cases) {
+      const h = home; // isolated per outer test
+      const bin = stubWith(c.body);
+      const unit = `noesis-fault-${Math.random().toString(36).slice(2, 6)}`;
+      const r = useRelease(h, "cand", unit, { PATH: bin }, ["--port", "18999"]);
+      expect(r.status, `${c.name}: must exit nonzero`).not.toBe(0);
+      expect(r.out, `${c.name}: must not print live-release success`).not.toContain("live release:");
+      expect(r.out, `${c.name}: must state the expected build`).toContain(EXPECTED);
+    }
+
+    // Positive control: the correct identity DOES pass and flips current.
+    const goodBin = stubWith(`{"status":"ok","bootstrapped":true,"build":"${EXPECTED}","schemaVersion":41}`);
+    const r = useRelease(home, "cand", "noesis-good", { PATH: goodBin }, ["--port", "18999"]);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain("live release:");
+    expect(readlinkSync(join(home, "noesis-releases", "current"))).toContain("cand");
+  });
+
+  it("OPS-05 rehearsal mode: never touches the current symlink even on success", { timeout: 300_000 }, () => {
+    const home = join(base, "ops05r-home");
+    mkdirSync(join(home, "noesis-releases", "cand", "apps", "server", "dist"), { recursive: true });
+    mkdirSync(join(home, "noesis-releases", "cand", "apps", "web", "dist"), { recursive: true });
+    writeFileSync(join(home, "noesis-releases", "cand", "apps", "server", "dist", "main.js"), "console.log(1);\n");
+    const SHA = "beef000000000000000000000000000000000000";
+    writeFileSync(join(home, "noesis-releases", "cand", ".release-commit"), `${SHA}\n`);
+    writeFileSync(join(home, "noesis-releases", "cand", ".release-complete"), "\n");
+    const dir = join(base, "ops05r-stub");
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    writeFileSync(
+      join(dir, "bin", "systemctl"),
+      `#!/usr/bin/env bash\necho "$@" >> "${dir}/svc.log"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(dir, "bin", "curl"),
+      `#!/usr/bin/env bash\nprintf '%s' '{"status":"ok","bootstrapped":true,"build":"${SHA}","schemaVersion":41}'\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const bin = join(dir, "bin");
+    // Rehearsal on a DIFFERENT unit with the correct identity passes…
+    const r = useRelease(home, "cand", "sandbox-rehearse", { PATH: bin }, ["--port", "18999", "--rehearse"]);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain("rehearsal is not promotion");
+    // …and `current` was never created.
+    expect(existsSync(join(home, "noesis-releases", "current"))).toBe(false);
+    // A rehearsal on the PRODUCTION unit name is refused outright.
+    const prod = useRelease(home, "cand", "noesis.service", { PATH: bin }, ["--port", "18999", "--rehearse"]);
+    expect(prod.status).not.toBe(0);
+    expect(prod.out).toContain("distinct --unit");
+  });
+
+  it("OPS-01/04 pack integrity: default working-tree pack is refused; ref pack records the exact SHA; incomplete dir is not promotable", { timeout: 900_000 }, () => {
+    const home = join(base, "ops14b-home");
+    mkdirSync(home, { recursive: true });
+    // 1. Default (working-tree) pack now REQUIRES --allow-worktree.
+    const refused = packRelease(home, "wt-release");
+    expect(refused.ok).toBe(false);
+    expect(refused.out).toContain("--allow-worktree");
+    // 2. A ref pack of the current HEAD records the exact resolved SHA and a
+    //    completion marker; --list reports it complete.
+    const packed = packRelease(home, "sha-release", {}, ["--from-ref", "HEAD"]);
+    expect(packed.ok).toBe(true);
+    expect(packed.out).not.toContain("WARNING: work-tree package");
+    const sha = readFileSync(join(home, "noesis-releases", "sha-release", ".release-commit"), "utf8").trim();
+    expect(sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(existsSync(join(home, "noesis-releases", "sha-release", ".release-complete"))).toBe(true);
+    // Schema marker written for promotion compatibility checks.
+    expect(existsSync(join(home, "noesis-releases", "sha-release", ".release-schema"))).toBe(true);
+    const list = spawnSync("bash", [join(SCRIPTS, "release-use.sh"), "--list"], { env: { ...process.env, HOME: home }, encoding: "utf8" });
+    expect(list.stdout).toContain("sha-release");
+    expect(list.stdout).toContain("complete");
+    // 3. A directory WITHOUT the marker (simulated incomplete install) is
+    //    refused by release-use even when the builds exist.
+    mkdirSync(join(home, "noesis-releases", "half", "apps", "server", "dist"), { recursive: true });
+    mkdirSync(join(home, "noesis-releases", "half", "apps", "web", "dist"), { recursive: true });
+    writeFileSync(join(home, "noesis-releases", "half", "apps", "server", "dist", "main.js"), "console.log(1);\n");
+    writeFileSync(join(home, "noesis-releases", "half", ".release-commit"), `${sha}\n`);
+    const stub = join(base, "ops14b-stub");
+    mkdirSync(join(stub, "bin"), { recursive: true });
+    writeFileSync(join(stub, "bin", "systemctl"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    writeFileSync(join(stub, "bin", "curl"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    const use = spawnSync(
+      "bash",
+      [join(SCRIPTS, "release-use.sh"), "half", "--unit", "noesis-half", "--port", "18999"],
+      { env: { ...process.env, HOME: home, PATH: `${join(stub, "bin")}:${process.env.PATH}` }, encoding: "utf8" },
+    );
+    expect(use.status).not.toBe(0);
+    expect((use.stdout ?? "") + (use.stderr ?? "")).toContain("incomplete");
+    // 4. --allow-worktree pack works but carries the non-promotable warning.
+    const wt = packRelease(home, "wt-allowed", {}, ["--allow-worktree"]);
+    expect(wt.ok).toBe(true);
+    expect(wt.out).toContain("WARNING: work-tree package");
+    expect(readFileSync(join(home, "noesis-releases", "wt-allowed", ".release-commit"), "utf8")).toMatch(/^worktree-/);
   });
 });
