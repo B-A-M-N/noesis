@@ -1,42 +1,16 @@
-import { selectSettingsSection } from "./helpers";
+import { bootstrapIfNeeded, selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+
 import { join } from "node:path";
 
-let cachedSecret: string | null = null;
-function issuedSetupSecret(): string {
-  if (cachedSecret) return cachedSecret;
-  const info = test.info();
-  const dir = (info.project.use as { e2eDataDir?: string }).e2eDataDir;
-  if (!dir) throw new Error("use.e2eDataDir is not configured");
-  cachedSecret = readFileSync(join(dir, "setup-secret"), "utf8").trim();
-  return cachedSecret;
-}
-
 async function ensureAuthed(page: import("@playwright/test").Page): Promise<void> {
-  await page.goto("/");
-  await page
-    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('Connect a model'), textarea[aria-label='Message input']")
-    .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
-  if (await page.locator("#setup-secret").isVisible().catch(() => false)) {
-    await page.fill("#setup-secret", issuedSetupSecret());
-    await page.fill("#password", "e2e-password-123");
-    await page.fill("#confirm", "e2e-password-123");
-    await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
-  } else if (await page.locator("h1:has-text('Sign in')").isVisible().catch(() => false)) {
-    await page.fill("#password", "e2e-password-123");
-    await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
-  }
-  if (await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false)) {
-    await page.getByRole("button", { name: "Skip for now" }).click();
-    await page.waitForLoadState("networkidle");
-  }
+  // Shared helper: visual navigation + the authoritative authenticated-session
+  // probe (GET /api/v1/session with the browser's cookie context). The old
+  // local networkidle/heading heuristic returned while the server had not
+  // yet accepted the session — the intermittent 401 (reviewer §7.1).
+  await bootstrapIfNeeded(page);
 }
 
 async function openSidebarIfMobile(page: import("@playwright/test").Page): Promise<void> {

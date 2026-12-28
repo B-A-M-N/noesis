@@ -17,41 +17,56 @@ export function issuedSetupSecret(): string {
   return cachedSecret;
 }
 
+/**
+ * The ONE authoritative readiness signal: a successful authenticated API
+ * request from the browser's own cookie context. Heading/networkidle
+ * heuristics proved racy (reviewer §7.1): the page can render the main
+ * screen before the server accepts the session, so protected requests
+ * intermittently 401. This probe fails loudly instead of swallowing.
+ */
+export async function expectAuthenticatedSession(page: Page): Promise<void> {
+  const res = await page.request.get("/api/v1/session");
+  if (res.status() !== 200) {
+    throw new Error(
+      `session readiness failed: GET /api/v1/session returned ${res.status()} — ` +
+        `the browser context holds no server-recognized session (reviewer §7.1)`,
+    );
+  }
+  const body = (await res.json()) as { state?: string };
+  if (body.state !== "authenticated") {
+    throw new Error(`session readiness failed: /api/v1/session state=${body.state ?? "unknown"}, expected "authenticated"`);
+  }
+}
+
 export async function bootstrapIfNeeded(page: Page): Promise<void> {
   await page.goto("/");
   // Wait for the app to render one of its pre-auth or main screens.
-  await page
-    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')")
-    .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
-  const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
+  const first = page.locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')").first();
+  await first.waitFor({ state: "visible", timeout: 10_000 });
+  const setupVisible = await page.locator("#setup-secret").isVisible();
   if (setupVisible) {
     // Fresh install: create the owner.
     await page.fill("#setup-secret", issuedSetupSecret());
     await page.fill("#password", "e2e-password-123");
     await page.fill("#confirm", "e2e-password-123");
     await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
-    // Post-setup "Connect a model" screen: wait for either screen, then skip.
+    // Skip-screen handling first (visual), then the authoritative probe.
     await page
       .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
       .first()
-      .waitFor({ state: "visible", timeout: 10_000 })
-      .catch(() => {});
-    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+      .waitFor({ state: "visible", timeout: 10_000 });
+    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible();
     if (connectVisible) {
       await page.getByRole("button", { name: "Skip for now" }).click();
-      await page.waitForLoadState("networkidle");
     }
+    await expectAuthenticatedSession(page);
     return;
   }
   // Already bootstrapped but this context has no session: sign in.
-  const signInVisible = await page.locator("h1:has-text('Sign in')").isVisible().catch(() => false);
+  const signInVisible = await page.locator("h1:has-text('Sign in')").isVisible();
   if (signInVisible) {
     await page.fill("#password", "e2e-password-123");
     await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
   }
   // Either path may land on "Connect a model" (no connections yet in a fresh
   // browser context); skip it so tests reach the main app. The screen can
@@ -61,13 +76,12 @@ export async function bootstrapIfNeeded(page: Page): Promise<void> {
     await page
       .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
       .first()
-      .waitFor({ state: "visible", timeout: 10_000 })
-      .catch(() => {});
-    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible().catch(() => false);
+      .waitFor({ state: "visible", timeout: 10_000 });
+    const connectVisible = await page.locator("h1:has-text('Connect a model')").isVisible();
     if (!connectVisible) break;
     await page.getByRole("button", { name: "Skip for now" }).click();
-    await page.waitForLoadState("networkidle");
   }
+  await expectAuthenticatedSession(page);
 }
 
 // On narrow viewports the sidebar is a drawer; open it before touching its controls.

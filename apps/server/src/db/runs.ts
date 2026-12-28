@@ -458,11 +458,19 @@ export class RunStore {
       const assistantId = run.assistant_message_id;
       if (assistantId) {
         this.db.prepare("UPDATE messages SET status = 'cancelled' WHERE id = ? AND status = 'streaming'").run(assistantId);
-      } else {
+      } else if (run.parent_message_id) {
+        // Unlinked-run fallback (image ops, legacy rows): the placeholder is
+        // bound at acceptance as the assistant reply to THIS run's user
+        // message — never branch-wide "newest streaming assistant", which
+        // could cancel an unrelated message from another concurrent run on
+        // the same branch. Status matches the linked path: a cancelled run
+        // does not become a partial answer.
         const assistant = this.db
-          .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")
-          .get(run.branch_id) as { id: string } | undefined;
-        if (assistant) this.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ?").run(assistant.id);
+          .prepare(
+            "SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' AND parent_message_id = ? ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(run.branch_id, run.parent_message_id) as { id: string } | undefined;
+        if (assistant) this.db.prepare("UPDATE messages SET status = 'cancelled' WHERE id = ?").run(assistant.id);
       }
       this.appendEventAuto(runId, "terminal", { state: "cancelled", reason });
       return { ok: true as const };
