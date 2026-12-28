@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { invalidateMentionCache } from "../../shared/mcpMentionCache.js";
 import { api } from "../../api.js";
 import { AuthSection } from "./mcp/McpAuthSection.js";
+import { proposeBulkApproval } from "./mcpBulkReview.js";
 import { AddMcpDialog } from "./mcp/AddMcpDialog.js";
 
 const DEFAULT_TOOL_TIMEOUT_S = 60;
@@ -43,6 +44,15 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
   const [expandedId, setExpandedId] = useState<string | null>(null);
   // Audit P1: per-server tool-name filter for large catalogs.
   const [toolFilters, setToolFilters] = useState<Record<string, string>>({});
+  // P1-02 review workflow: the pending bulk proposal (serverId, checked
+  // set, counts) — rendered in a confirm dialog, applied only on Confirm.
+  const [bulkReview, setBulkReview] = useState<{
+    serverId: string;
+    serverName: string;
+    tools: Array<{ name: string; description?: string; readOnlyHint?: boolean }>;
+    proposed: string[];
+    summary: { currentlyApproved: number; additional: number; revocations: number; resulting: number };
+  } | null>(null);
   // Add-dialog state (§3: URL first, name suggested from hostname).
   const [dEndpoint, setDEndpoint] = useState("");
   const [dName, setDName] = useState("");
@@ -214,25 +224,23 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
     }
   };
 
-  // Audit P1: bulk approvals — "Approve all", "Approve read-only", "Revoke
-  // all" on each card. 185 single clicks (each a full PATCH + reload) made
-  // large catalogs like Kontrol practically unusable.
-  const bulkMcpTools = async (serverId: string, discovered: Array<{ name: string; description?: string }>, mode: "all" | "readonly" | "none") => {
+  // P1-02: proposal semantics live in the pure, unit-tested helper
+  // (mcpBulkReview.ts); the component only renders + confirms.
+  const suggestBulk = (
+    serverId: string,
+    discovered: Array<{ name: string; description?: string; readOnlyHint?: boolean }>,
+    currentApproved: string[],
+    mode: "all" | "readonly" | "none",
+  ): { serverId: string; proposed: string[]; summary: { currentlyApproved: number; additional: number; revocations: number; resulting: number } } => {
+    const { proposed, summary } = proposeBulkApproval(discovered, currentApproved, mode);
+    return { serverId, proposed, summary };
+  };
+
+  const applyBulk = async (serverId: string, proposed: string[]) => {
     setBusyId(serverId);
     onError(null);
     try {
-      let next: string[] = [];
-      if (mode === "all") next = discovered.map((t) => t.name);
-      else if (mode === "readonly")
-        next = discovered
-          .filter((t) => {
-            // Conservative heuristic when annotations are absent: name
-            // signals (get/list/search/read/describe) count as read-only.
-            const n = t.name.toLowerCase();
-            return /^(get|list|search|read|describe|query|fetch|inspect|await)/.test(n) || n.includes("_get") || n.includes("_list");
-          })
-          .map((t) => t.name);
-      await api.updateMcpServer(serverId, { approvedToolNames: next });
+      await api.updateMcpServer(serverId, { approvedToolNames: proposed });
       await loadMcp();
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -534,14 +542,42 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                       onChange={(e) => setToolFilters({ ...toolFilters, [sid]: e.target.value })}
                       style={{ flex: "1 1 140px", minWidth: 120, fontSize: 12 }}
                     />
-                    <button type="button" className="btn" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void bulkMcpTools(sid, discovered, "all")}>
-                      Approve all
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                      disabled={isBusy}
+                      onClick={() => {
+                        const suggestion = suggestBulk(sid, discovered, approved, "all");
+                        setBulkReview({ serverName: server.name, tools: discovered, ...suggestion });
+                      }}
+                    >
+                      Approve all…
                     </button>
-                    <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void bulkMcpTools(sid, discovered, "readonly")}>
-                      Approve read-only
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                      disabled={isBusy}
+                      onClick={() => {
+                        const suggestion = suggestBulk(sid, discovered, approved, "readonly");
+                        setBulkReview({ serverName: server.name, tools: discovered, ...suggestion });
+                      }}
+                      title="Suggests read-only tools from MCP annotations (fallback: name signals) — reviewed before applying"
+                    >
+                      Review suggested read-only…
                     </button>
-                    <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px", color: "var(--error, #c33)" }} disabled={isBusy || approved.length === 0} onClick={() => void bulkMcpTools(sid, discovered, "none")}>
-                      Revoke all
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      style={{ fontSize: 12, padding: "2px 8px", color: "var(--error, #c33)" }}
+                      disabled={isBusy || approved.length === 0}
+                      onClick={() => {
+                        const suggestion = suggestBulk(sid, discovered, approved, "none");
+                        setBulkReview({ serverName: server.name, tools: discovered, ...suggestion });
+                      }}
+                    >
+                      Revoke all…
                     </button>
                   </div>
                 )}
@@ -623,6 +659,105 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
           </div>
         );
       })}
+      {bulkReview && (
+        <BulkApprovalReviewDialog
+          review={bulkReview}
+          busy={busyId === bulkReview.serverId}
+          onConfirm={(serverId, proposed) => void applyBulk(serverId, proposed)}
+          onCancel={() => setBulkReview(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** P1-02: bulk-approval review dialog. Shows the before/after summary and
+ * a searchable, editable proposal list; persists only on Confirm. */
+function BulkApprovalReviewDialog({
+  review,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  review: {
+    serverId: string;
+    serverName: string;
+    tools: Array<{ name: string; description?: string; readOnlyHint?: boolean }>;
+    proposed: string[];
+    summary: { currentlyApproved: number; additional: number; revocations: number; resulting: number };
+  } | null;
+  busy: boolean;
+  onConfirm: (serverId: string, proposed: string[]) => void;
+  onCancel: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  // Working copy of the proposal — the operator can untick individual
+  // tools before confirming. Null until opened.
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [lastServerId, setLastServerId] = useState<string | null>(null);
+  if (review && review.serverId !== lastServerId) {
+    setLastServerId(review.serverId);
+    setChecked(new Set(review.proposed));
+  }
+  if (!review) return null;
+  const q = query.trim().toLowerCase();
+  const visible = q ? review.tools.filter((t) => t.name.toLowerCase().includes(q) || (t.description ?? "").toLowerCase().includes(q)) : review.tools;
+  const toggle = (name: string) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+  return (
+    <div className="permission-dialog" role="dialog" aria-modal="true" aria-label={`Review approvals for ${review.serverName}`}>
+      <strong>
+        Review approvals — @{review.serverName}
+      </strong>
+      <p className="permission-dialog-detail">
+        Currently approved {review.summary.currentlyApproved} · proposed {checked.size}
+        {review.summary.additional > 0 ? ` (+${review.summary.additional} new)` : ""}
+      </p>
+      <input
+        type="search"
+        placeholder="Filter tools…"
+        aria-label={`Filter ${review.serverName} tools in review`}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        style={{ width: "100%", fontSize: 12, marginBottom: 6 }}
+      />
+      <div className="permission-tool-list" style={{ maxHeight: 280, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 6, padding: 4 }}>
+        {visible.map((t) => (
+          <label key={t.name} className="permission-tool-row" style={{ display: "flex", gap: 6, alignItems: "baseline", fontSize: 12, padding: "2px 4px" }}>
+            <input type="checkbox" checked={checked.has(t.name)} onChange={() => toggle(t.name)} />
+            <span className="permission-tool-name" style={{ fontWeight: 500 }}>
+              {t.name}
+            </span>
+            {t.readOnlyHint ? (
+              <span style={{ fontSize: 10, color: "var(--muted)", border: "1px solid var(--border)", borderRadius: 4, padding: "0 4px" }}>read-only</span>
+            ) : null}
+            {t.description ? <span className="permission-tool-desc" style={{ color: "var(--muted)" }}>{t.description.slice(0, 120)}</span> : null}
+          </label>
+        ))}
+        {visible.length === 0 && <p style={{ fontSize: 12, color: "var(--muted)", padding: 4 }}>No tools match “{query}”.</p>}
+      </div>
+      <div className="permission-dialog-actions" style={{ marginTop: 8 }}>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={busy}
+          onClick={() => {
+            onConfirm(review.serverId, review.tools.map((t) => t.name).filter((n) => checked.has(n)));
+            onCancel();
+          }}
+        >
+          Apply {checked.size} approval{checked.size === 1 ? "" : "s"}
+        </button>
+        <button type="button" className="btn ghost" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
     </div>
   );
 }

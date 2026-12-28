@@ -149,9 +149,15 @@ export function registerMcpRoutes(
       launchProfileId: row?.launch_profile_id ?? null,
       disabled,
       profileMismatch,
-      // Safe tool descriptors only: name + description, never input schemas
-      // that could embed operator strings, and never launch metadata.
-      discoveredTools: (disc?.tools ?? []).map((t) => ({ name: t.name, description: t.description })),
+      // Safe tool descriptors: name + description + the advisory read-only
+      // annotation (P1-02: categorization aid only, never authority). Never
+      // input schemas that could embed operator strings, never launch
+      // metadata.
+      discoveredTools: (disc?.tools ?? []).map((t) => ({
+        name: t.name,
+        description: t.description,
+        readOnlyHint: (t.annotations as { readOnlyHint?: boolean } | undefined)?.readOnlyHint === true,
+      })),
       approvedToolNames: [...approved],
       approvedCount: approved.length,
       connected: Boolean(disc) && !disabled,
