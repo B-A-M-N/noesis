@@ -1,0 +1,3319 @@
+{
+  "cases": [
+    {
+      "id": "REL-01",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Start ordinary chat, add repository and fetch contract via MCP",
+      "proof": "Capture indexed paths, exact provider material, one peer receipt and a citation resolving to the retry line. Separate post-commit uncertainty from established duplicate behavior.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-02",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Ask a counterfactual then force three context rebuilds and switch providers",
+      "proof": "Record three distinct assembly events and both destinations. Original contract and database constraint survive, hypothetical remains labeled.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-03",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Pause at a deterministic stage barrier, stop the isolated process, start on the same data and resume",
+      "proof": "Original run and branch resume from checkpoint. Completed steps do not repeat. Sum billed attempts and unexplained holds against provider receipts.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-04",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Fork before reversing the retry decision on one sibling",
+      "proof": "Both branch IDs exist. Compare selected decisions, head, pins and citations before and after reload. Only the intended sibling changes.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-05",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Shorten only the remote guarantee, refresh it and revalidate affected sections",
+      "proof": "Assert the exact stale claim and section ID sets, unaffected bytes, retained old version and new validation record.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-06",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Generate a valid Exact edits document, revise one section and download both formats",
+      "proof": "Pin document and revision IDs. Require nonempty support and section links. Reopen offline and reconstruct ordered edits. Original source hashes match.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-07",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Repeat with MCP unavailable before contract fetch",
+      "proof": "Explicit missing-contract limitation, no fake receipt, no claim of remote guarantee, preserved local findings.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-08",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Withdraw tool approval between plan and invocation on a fixture",
+      "proof": "Zero subsequent peer effects. Identify withdrawal and pending evidence. Independent actions remain available.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-09",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Remove the target symbol while retaining a similar one elsewhere",
+      "proof": "Existing target marked unresolved, dependent edits blocked and no inferred replacement. Result is partial.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-10",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Exhaust the allowance just before synthesis",
+      "proof": "No extra provider dispatch. Partial answer includes verified work, reason and remaining checks. Reconciled usage survives reload.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "REL-11",
+      "area": "Mandatory release journey",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use one retained export-service snapshot, two scripted providers, a real local MCP contract and two browser contexts. Give every resource a unique ID.",
+      "action": "Hand the two exports and snapshot to a second reviewer with no application session",
+      "proof": "Reviewer locates targets, identifies proposed versus observed tests, blockers and reversal conditions using the files alone.",
+      "startingPoint": "tests/integration/release-journey.test.ts + tests/e2e/refactor-journey.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-01",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Run release-use B --dry-run with A active",
+      "proof": "No file, link, unit, daemon or network change. Plan prints intended B path and proposed operation. Hash unit and pointer before and after.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-02",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Rehearse B under a separate unit, port and data directory with A active",
+      "proof": "B server and browser assets identify B. A pointer, process, web root and data unchanged. Verify real requests to each instance.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-03",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Simulate failed health, wrong build ID, wrong schema and unbootstrapped response separately",
+      "proof": "Each fails promotion with nonzero exit. No success message. Recover prior known-good version and confirm an actual persisted chat can be read.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-04",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Pack a pinned commit with dirty checkout and unrelated untracked file",
+      "proof": "Manifest matches ref, lockfile and hashes. No local-only files in output. Install fails if read-only step fails. Repacking cannot overwrite A.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-05",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Interrupt packaging before completion and start concurrent promotions",
+      "proof": "Incomplete candidate cannot become current. One switch wins or serializes. No mixed server and web versions. Restart converges.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-06",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Upgrade last supported schema to HEAD on a consistent data copy",
+      "proof": "Compare chat, source, image, document and ledger IDs, foreign keys and blob hashes. Second startup makes no duplicate changes.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-07",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Start a deliberately broken disposable candidate then roll back",
+      "proof": "Check previous code with compatible data or restore matched snapshot. Record downtime, schema and old and new writes. No silent post-snapshot loss.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-08",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Back up retained chats, temporary chats and shared files while writes occur",
+      "proof": "Reopen in an empty directory. Retained references resolve, temporary-only content and excluded credentials absent. Explicitly verify documented reconfiguration.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-09",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Interrupt backup or remove a referenced fixture blob",
+      "proof": "Last verified generation is still restorable. Incomplete generation never listed as ready. Error identifies missing object.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-10",
+      "area": "Packaging and operational recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Restore damaged, future-schema and incompatible backups separately",
+      "proof": "Each stops before replacing good state. Existing service copy opens and can append a turn.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-11",
+      "area": "Packaging and operational recovery",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Exhaust available disk during snapshot or migration in a quota-limited sandbox",
+      "proof": "Clear error, no published partial state, restart after freeing space and verify ledger plus document consistency.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-12",
+      "area": "Packaging and operational recovery",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Purge terminal events by age, dry-run first, then vacuum",
+      "proof": "Preview and removal counts agree. Paused and running histories remain. Old replay cursor reconciles authoritative state.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-13",
+      "area": "Packaging and operational recovery",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Cold boot then graceful restart with jobs queued, active and paused",
+      "proof": "Readiness waits for database, workers and web assets. Lease recovery preserves queue and pause ownership. No duplicate dispatch.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "OPS-14",
+      "area": "Packaging and operational recovery",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
+      "action": "Install from documented clean Linux target and container variant if shipped",
+      "proof": "Build without developer checkout dependencies. Verify health, UI assets, PDF helper and persistent volumes after restart.",
+      "startingPoint": "scripts/release-pack.sh + scripts/release-use.sh + scripts/restore-test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "ACC-01",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Complete owner bootstrap, reload, sign out and sign in",
+      "proof": "Exactly one owner, correct landing page, no setup screen after initialization. Draft and owner settings recover.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-02",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Delay session and connections in both arrival orders, include offline startup",
+      "proof": "Pending view remains stable until resolved. Distinguish setup, signed out, unavailable and ready. Skip onboarding once and verify reload.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-03",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Sign in from two contexts, revoke one through settings then refresh both",
+      "proof": "Revoked context prompts sign-in, second remains usable. No stale account pane after sign-out.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-04",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Create named temporary token in fixture, inspect expiry, advance clock and revoke",
+      "proof": "UI and API agree on status and timestamps. Secret displayed only at creation. Expired or removed credential no longer accepted by fixture.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-05",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Change theme, effort, detail, send-on-enter and profile rapidly under delayed saves",
+      "proof": "Last confirmed values survive reload. Failed save visible and recoverable. Compare second context after refresh.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-06",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Create, edit, use and remove a prompt preset",
+      "proof": "Exact text, whitespace and Unicode survive. Removing preset leaves active draft and old transcript unchanged.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-07",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Set owner and project instructions plus pins and scoped memory, then switch project",
+      "proof": "Preview and captured requests show intended precedence and scope. Removed memory disappears from future prompts only.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "ACC-08",
+      "area": "Onboarding, identity and preferences",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Start separate fresh and initialized data stores with synthetic owners and intentionally delayed connection and session responses.",
+      "action": "Use settings overview, search and keyboard shortcuts with unsaved changes",
+      "proof": "Correct panel opens, focus returns, pending field edits survive navigation or prompt for discard. Counts match authoritative reads.",
+      "startingPoint": "app.spec.ts + review-auth.spec.ts + tests/e2e/helpers.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-01",
+      "area": "Projects, branches and drafts",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Create a lazy chat and lose the accepted response, then retry",
+      "proof": "One chat, one user message, one run, one provider effect and matching replay IDs. Text typed after send remains.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-02",
+      "area": "Projects, branches and drafts",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Delay load A, navigate B then A and type during hydration",
+      "proof": "Newest view owns the editor. Text, attachments, selections and branch match after reload. No stale writes to B.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-03",
+      "area": "Projects, branches and drafts",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Submit from two tabs with the same branch head",
+      "proof": "One accepted edit, one explicit conflict or documented fork. Reload and recover unsent text without overwriting the winner.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-04",
+      "area": "Projects, branches and drafts",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Edit a historical message, regenerate and continue a truncated answer",
+      "proof": "Parent links and head advance on the correct branch. Preserve model, scope and source intent. Ask afresh for temporary permissions.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-05",
+      "area": "Projects, branches and drafts",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Create a temporary chat with unique and shared assets then expire it",
+      "proof": "Temporary messages, draft, search hits and private blobs disappear. Shared retained blob still opens after restart and restore.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-06",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Rename, move, archive, restore and delete chats and projects",
+      "proof": "Search, count, history, deep links and contextual instructions agree. No deleted item reappears after browser Back.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-07",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Switch away during delayed fork, move, regeneration and document save separately",
+      "proof": "Operations settle only on original target. Active view and URL never jump. History has the expected entry count.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-08",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Export a branched conversation, import into a clean instance and search for a unique term",
+      "proof": "Roles, branch pointers, ordering, text and documented exclusions survive. Invalid import leaves no partial chat.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-09",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Search across projects, archived items and duplicate names then open a result",
+      "proof": "Correct branch and message focused. Empty, paged and deleted results handled. No stale result after refresh.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-10",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Compare two models then retain one path and reopen the sibling",
+      "proof": "Distinct connection identity even for equal model IDs. Both outcomes remain attributed. Error in one does not erase the other.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "NAV-11",
+      "area": "Projects, branches and drafts",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use Alpha and Beta projects with similar chat names, two tabs, different files and a held network response.",
+      "action": "Open a deep link to a missing branch or deleted project while another chat is active",
+      "proof": "Explain missing target, preserve active draft, clear invalid navigation and avoid repeated history pushes.",
+      "startingPoint": "navigation-ownership.spec.ts + webui-completions.spec.ts + review-8560b87.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MCP-01",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Open composer first, add a server through Settings, discover and approve one tool, return without reload",
+      "proof": "New alias and count appear in the first picker. Pointer and Enter select the same row. Send and match provider alias to one peer invocation.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-02",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Revoke, rediscover, rename, disable and remove a catalog entry while the composer remains mounted",
+      "proof": "Each successful change updates picker and chip. Old delayed response cannot restore removed choices. Block unavailable selections and explain recovery.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-03",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Pin one of 185 tools, edit to two then zero, send each variant in separate fixture chats",
+      "proof": "Checkboxes, chip, saved draft, request, accepted names, provider definitions and peer effects agree. Empty never expands.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-04",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Grant only for chat A, reload, restart isolated server, open chat B then return to A",
+      "proof": "Same persisted grant scoped to A. B prompts before any use and has zero effects. A succeeds without another prompt. Capture both chat IDs.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-05",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Allow once and retry after lost acknowledgement, then send a new message",
+      "proof": "Exactly one run-bound decision, one invocation and expiry on terminal. A fresh send cannot reuse it.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-06",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Change branch during delayed catalog hydration or cancel the permission dialog",
+      "proof": "Old selections and consent do not appear in a new branch. Draft restore never recreates temporary consent.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-07",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Remove approval while invocation is queued and again before the next round",
+      "proof": "Record rejection before outbound effect. Remaining capacity released. Freshly approved work needs a new decision.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-08",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Supply conflicting selection and consent lists including absent, empty and duplicate lists",
+      "proof": "Assert documented effective subset or validation error for each input. No job for rejected request. No broader tool set.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-09",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Grant a project tool in P, move chat to Q, then revoke through grants manager",
+      "proof": "Verify availability by project and effective grant ID across reload. Unrelated project stays unchanged.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-10",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Discover 186 tools with conflicting descriptions, hints and names, filter and review bulk changes",
+      "proof": "No persistence before Apply. Cancel preserves prior set. Apply changes exactly reviewed names and preserves unrelated approvals.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-11",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Add server with zero approved tools, fail discovery, reconnect and retry",
+      "proof": "Usable settings link, explicit failure, no duplicate registration and no misleading connected count. Confirm source of error.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-12",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Exercise stdio and streamable HTTP separately with paginated discovery and changing tool definitions",
+      "proof": "Every page appears exactly once. Stale definitions require review. Restart retains only still-valid selections.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-13",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Delay one tool, queue a second, cancel first then retry within a longer per-server timeout",
+      "proof": "First terminal reason is precise, second acquires capacity, persisted override survives restart, reset returns to default.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-14",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Return structured content, tool error, oversized content and an empty page with cursor",
+      "proof": "Results match call IDs. Limits and continuation disclosed. No claim that unvisited pages were checked.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-15",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Use a local simulated authorization provider for connect, cancel, renew and disconnect",
+      "proof": "No usable connection before confirmation. Settings and discovery reflect the final state after restart. No real credentials in artifacts.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-16",
+      "area": "Tools, catalog and consent",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "Type mentions inside email, code, pasted text and similar aliases, dismiss with Escape",
+      "proof": "No inferred authority or accidental submission. Only a confirmed row creates a chip. Draft text survives.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "MCP-17",
+      "area": "Tools, catalog and consent",
+      "priority": "P0",
+      "lane": "Owner live",
+      "setup": "Use real Noesis persistence, two synthetic servers with shared tool names, a provider recorder, a chat pair and a project pair. Count peer effects.",
+      "action": "With owner approval use one reviewed observational Kontrol tool against a known record",
+      "proof": "Match displayed value and record version with Kontrol, one receipt and expected cost. Next turn has no inherited approval. Record cleanup.",
+      "startingPoint": "grant-persistence.spec.ts + review-subset.spec.ts + mcp-mentions.spec.ts + tests/integration/mcp-selection.test.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "RUN-01",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Select Workflow through the UI and complete eight tool rounds plus final synthesis",
+      "proof": "Nine provider requests, distinct expected tool arguments, peer results and ledger entries. Reopen final transcript and compare scope.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-02",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Replay same workload under Chat and under a stricter custom budget",
+      "proof": "Enforce exactly the configured cap before the next request. Count provider arrivals and charged attempts separately. Explain any retry.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-03",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Stream incremental text then abruptly lose the accepted HTTP response and retry",
+      "proof": "UI shows one final transcript, one accepted turn and one billable attempt. No duplicated deltas after replay.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-04",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Steer mid-investigation, pause, resume, then separately stop at the same barrier",
+      "proof": "Assert command IDs, exact state versions, preserved completed work, updated remaining plan and zero dispatch while paused.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-05",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Stop worker before dispatch, after dispatch and after recorded result in separate runs",
+      "proof": "Recover queued work, distinguish uncertain outcomes, never repeat confirmed effects, reconcile held costs, reject stale worker writes.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-06",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Disconnect SSE before terminal, exhaust reconnects, let server complete offline and reconnect",
+      "proof": "Partial text remains visible, disconnected status is explicit, authoritative result replaces it exactly once. No second turn.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-07",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Navigate while a delayed terminal reconciliation or replay is arriving",
+      "proof": "Original transcript updates only under its own identity. New chat draft, branch and streaming indicator remain correct.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-08",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Send overlapping pause, resume, cancel and repeated command IDs from two clients",
+      "proof": "One legal transition per version. Duplicate returns same outcome. Conflicting action cannot resurrect terminal work.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-09",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Fragment Unicode, split SSE frames, repeat cursor and omit final delimiter separately",
+      "proof": "Exact decoded text or explicit incomplete response. Cursor monotone, no duplicate tool effects, no false clean finish.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-10",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Model returns empty output, refusal or truncated prose on first and subsequent rounds",
+      "proof": "Distinct outcome and clear recovery. Preserve prior verified findings. Never save a blank successful answer.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-11",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Restart while paused past normal active deadline then resume",
+      "proof": "Paused duration handled per contract. Active time and consumed work survive. Deadline settles without further requests.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-12",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Repeat the same read with equivalent arguments and unchanged results",
+      "proof": "Bound no-progress rounds, identify why execution stopped and retain useful work. No endless loop.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "RUN-13",
+      "area": "Streaming, orchestration and recovery",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use scripted SSE, explicit pause barriers, recorded tool calls, deterministic usage and a worker process owned by the fixture.",
+      "action": "Switch between background and foreground runs in two tabs then refresh",
+      "proof": "Visible run ID, status, usage and terminal message follow selection. Listener count returns to baseline on disposal.",
+      "startingPoint": "expanded-analysis.spec.ts + b3b30f8-recovery.spec.ts + tests/integration/kontrol-scale.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-01",
+      "area": "Model connections and routing",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Add, test and save each supported adapter then send text and a tool result",
+      "proof": "Capture native request shape, connection ID, streaming answer, tool IDs, usage and persisted selected model for each adapter.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-02",
+      "area": "Model connections and routing",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Switch model on an existing branch and edit a previous turn",
+      "proof": "Only future work uses new choice. History preserves prior identity, attachments and explicitly chosen scope. Preview matches wire.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-03",
+      "area": "Model connections and routing",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Disable or revise the selected connection after queueing and between stages",
+      "proof": "Stale destination receives no subsequent work. Disclose blocked or permitted fallback, update accounting and require deliberate recovery.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-04",
+      "area": "Model connections and routing",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Route critique and synthesis to different or identical destinations independently",
+      "proof": "Run details, final answer and exports agree on actual reviewer and author. Distinguish unknown identity after recovery.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-05",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Set default High, use a one-turn override, return to default and test unsupported effort",
+      "proof": "Payload carries native supported values. Fallback explanation and effective detail persist. No silent downgrade.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-06",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Vary reasoning, detail and scope independently including a small-context destination",
+      "proof": "Brief high-effort answer and comprehensive low-effort answer keep independent settings. Destination window and output reserve enforced.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-07",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Simulate rate limiting with retry hint, transient upstream errors, timeout and permanent failure",
+      "proof": "Bounded retry count by class, appropriate delay, no retry of uncertain effects, explicit user-visible reason and ledger.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-08",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Refresh a large model catalog, remove selected model and toggle capabilities rapidly",
+      "proof": "Supported choices stay selectable. Removed destination requires explicit replacement. Last confirmed settings survive reopen.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-09",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "Configure every routing responsibility displayed in settings",
+      "proof": "Active routes affect captured calls only for the named stages. Unsupported responsibilities stay visibly inactive and incur no calls.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "MOD-10",
+      "area": "Model connections and routing",
+      "priority": "P1",
+      "lane": "Owner live",
+      "setup": "Use local Chat Completions, Responses and Anthropic-style peers. Give two connections the same model ID and different capabilities.",
+      "action": "With separate budget approval compare ordinary and expanded responses on fixed questions",
+      "proof": "Blind paired rubric for citations, hidden omissions, correction retention, quality, latency and spend. Publish failures and unknown prices.",
+      "startingPoint": "app.spec.ts + default-reasoning.spec.ts + tests/integration/model-routing.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-01",
+      "area": "Files, retrieval and evidence",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Attach multiple real files, remove one, fail first send and retry",
+      "proof": "Only retained files in request, extracted text and citations. Failed submission keeps draft. Restart resolves immutable attachment IDs.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-02",
+      "area": "Files, retrieval and evidence",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Search Python and TypeScript symbols with duplicate names in separate directories",
+      "proof": "Exact repository-relative path, revision and line range resolve. No cross-file substitution. Provider receives selected excerpt.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-03",
+      "area": "Files, retrieval and evidence",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Refresh one source while a prior answer and revision remain open",
+      "proof": "Old excerpt remains addressable. New work sees new version. Only dependent claims flagged. Unrelated documents stay current.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-04",
+      "area": "Files, retrieval and evidence",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Exclude a message or source after preview, then resend after reload",
+      "proof": "Updated preview and provider capture both omit excluded data. Old history remains readable. No stale preview submitted.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-05",
+      "area": "Files, retrieval and evidence",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Essential material exceeds known model capacity, optional material exceeds it separately",
+      "proof": "Mandatory overflow yields no dispatch and useful explanation. Optional omission lists affected IDs and truncation boundaries.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-06",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Upload code through supported JSON and browser multipart paths separately",
+      "proof": "Indexed result appears without test-side re-ingestion. Persisted locator, search results and captured context agree after restart.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-07",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Extract a multipage PDF, scanned PDF and partially empty PDF",
+      "proof": "Citations reopen the correct page. Missing text explicitly disclosed. No unobserved OCR claim or evidence from a blank page.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-08",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Import a mixed repository archive with ignored, oversized, nested and unsupported entries",
+      "proof": "Accepted file manifest and rejection reasons match fixture. Partial indexing is visible. No phantom searchable entries.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-09",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Exercise large CSV, nested JSON, CRLF, Unicode paths and duplicate filenames",
+      "proof": "Distinct stable locators, correct ranges, preserved encodings or explicit conversion notice and deterministic order.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-10",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Refresh while extraction is pending, retry a failed attachment and remove it during upload",
+      "proof": "One visible final version. Late completion cannot resurrect removed attachment. Failure can be recovered without losing text.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-11",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Withdraw a selected source before dispatch and after an evidence step",
+      "proof": "No new content delivered after withdrawal. Missing coverage explicit. Historical provenance retained only as policy permits.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SRC-12",
+      "area": "Files, retrieval and evidence",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use versioned text, code, CSV, JSON, ZIP, directory, multipage PDF and image-only fixtures with unique content markers.",
+      "action": "Read a negative result from a paginated or truncated search",
+      "proof": "Report distinguishes absent in inspected slice from absent in repository. Remaining pages and skipped material are disclosed.",
+      "startingPoint": "app.spec.ts + tests/integration/source-persistence.test.ts + source-diff.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-01",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Preview then submit Chat, Investigate, Review, Write and Workflow in separate runs",
+      "proof": "Compare selected material IDs, omissions, destinations and effective settings against provider recorder. Ordinary chat stays lightweight.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-02",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Apply a compaction preview after intervening new turn or source change",
+      "proof": "Reject stale preview or rebuild with explicit confirmation. No loss of latest correction or duplicate summary after retry.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-03",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Propose a real citation and invented citation in one synthesis from the current run",
+      "proof": "Capture valid ID from that run before synthesis. Exactly one link retained. Only invented ID reported missing. Terminal partial.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-04",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Exercise valid-only, all-unknown, no packets and verified-but-conflicting claims",
+      "proof": "Separate proper completion from unsupported assertions. Verify claim relations and explicit limitations in report and export.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-05",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Read five excerpts from one version, repeated remote receipts and one empty read",
+      "proof": "Distinct source counts, request counts, accepted evidence and true truncations agree. Budget stop never listed as file truncation.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-06",
+      "area": "Context, memory and investigation",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Continue after a hypothetical that contradicts a real decision and later retract it",
+      "proof": "Hypothesis remains labeled, active constraints unchanged, correction survives three rebuilds, branch history stays inspectable.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-07",
+      "area": "Context, memory and investigation",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Challenge a leading answer in a fresh critique and reconcile an unresolved objection",
+      "proof": "Critic sees original question and evidence without the leading draft. Final answer includes objections and actual review status.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-08",
+      "area": "Context, memory and investigation",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Return invalid structured output, repair once, then exhaust repairs separately",
+      "proof": "Repairs consume measured budget. Unsupported output remains partial with preserved evidence. No raw stage JSON in transcript.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-09",
+      "area": "Context, memory and investigation",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Open pins, memory and project instructions across temporary and ordinary chats",
+      "proof": "User sees effective scope and can remove entries. Content never appears in unrelated project previews or future requests.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "CTX-10",
+      "area": "Context, memory and investigation",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use fixed historical turns, contradictory releases, project instructions, one branch-only correction and multiple source versions.",
+      "action": "Open evidence inspector from answer after process restart and source refresh",
+      "proof": "Stable citation leads to original excerpt, source identity, retrieval time and current freshness state. Unavailable evidence is labeled.",
+      "startingPoint": "compaction-ui.spec.ts + tests/integration/investigation.test.ts + context-agreement.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "DOC-01",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Choose each Write preset through composer then inspect revision and download",
+      "proof": "Selected format reaches preview, accepted job, provider instructions and saved document. Chat never inherits a previous Write choice.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-02",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Generate a valid multi-file plan with a dependency chain and verified paths",
+      "proof": "Stable dependency order, path, symbol, anchor, revision, callers, rollback, invariants and linked tests agree in UI and exports.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-03",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Submit cyclic, duplicate, dangling and transitively blocked edit graphs independently",
+      "proof": "No clean validation for invalid graph. Every blocked descendant is visible. Verified unrelated components remain usable.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-04",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Use missing file, wrong symbol, stale anchor, proposed existing path and unsupported observed test",
+      "proof": "Each yields precise unresolved status. Proposed test never presented as executed. Do not treat valid path alone as symbol proof.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-05",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Check matching and nonmatching proposed diffs in memory against frozen bytes",
+      "proof": "Applicable, rejected and unavailable clearly distinct from compilation or execution. Snapshot unchanged. Never run uploaded code.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-06",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Regenerate only the middle section and compare untouched sections by ID and bytes",
+      "proof": "Preserve order and evidence links. Rewritten section requires revalidation. Cancel leaves original version intact.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-07",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Attempt revision with duplicate scope IDs, unknown IDs and unselected changes",
+      "proof": "Validation error for each invalid request. Version count, head, sections and dependencies remain identical.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-08",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Save two concurrent edits through standalone and Aviarchy from the same base",
+      "proof": "Exactly one next revision. Other gets current revision conflict. Reload, rebase or save copy without lost work.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-09",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Export historical revision with populated citations after refreshing one source",
+      "proof": "Markdown and JSON carry same frozen version, nonempty claim and evidence IDs, locators, relation, freshness and limitations. No current-version substitution.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-10",
+      "area": "Documents and engineering change plans",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Save text-only edit, explicitly clear edits, then restore a prior revision",
+      "proof": "Omitted and empty records have distinct results. Restore creates a new version with target links, original history retained.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-11",
+      "area": "Documents and engineering change plans",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Edit two sections with identical text, reorder and delete one",
+      "proof": "Evidence bound to stable ID, no borrowing by text. Verify restored and externally edited versions.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-12",
+      "area": "Documents and engineering change plans",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Download with unsaved changes, stale findings and unresolved objections",
+      "proof": "User can identify exact saved revision, choose save first or marked partial, and read all warnings offline.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-13",
+      "area": "Documents and engineering change plans",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Compare large revisions with repeated and blank lines on mobile",
+      "proof": "Bounded work above cell budget, clear fallback, correct small hunks, responsive cancellation and no freeze when switching.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "DOC-14",
+      "area": "Documents and engineering change plans",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Seed versioned files and one proven claim per section. Retain IDs for publication, every revision and historical export.",
+      "action": "Save answer as document, change title and copy from conflicting revision",
+      "proof": "Correct chat linkage and author attribution. Copy has a distinct identity and honest evidence scope. Reopen via search or panel.",
+      "startingPoint": "tests/integration/release-journey.test.ts + DocumentPanel.tsx + webui-completions.spec.ts",
+      "work": "Repair"
+    },
+    {
+      "id": "COST-01",
+      "area": "Budgets and usage",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Set zero cap, then unset, then set exact boundary and send each time",
+      "proof": "Zero prevents billable work. Unset follows other limits. First excess dispatch blocked. Preferences survive restart.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-02",
+      "area": "Budgets and usage",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Two simultaneous requests each fit but combined cost exceeds remaining allowance",
+      "proof": "Reservations serialize. Only affordable work starts. Ledger plus holds never exceed applicable budget.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-03",
+      "area": "Budgets and usage",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Cancel before dispatch, mid-stream and after provider completion",
+      "proof": "Reserved, committed and uncertain amounts reconcile for each branch. No double charge or silent free assumption.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-04",
+      "area": "Budgets and usage",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Lose provider acknowledgement then restart and resolve unknown usage manually",
+      "proof": "Liability survives restart, resolution recorded once and reflected in UI. Repeated resolution cannot duplicate spend.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-05",
+      "area": "Budgets and usage",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Combine parent, subagents, repairs, fallback and tool rounds under one budget",
+      "proof": "Sum by attempt and parent equals displayed total. No independent child budget escape. Stop at actual configured ceiling.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-06",
+      "area": "Budgets and usage",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Cross daily, weekly and monthly boundaries including local midnight and DST",
+      "proof": "Correct policy window, no duplicated resets, unresolved holds retained and prior period totals stable.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-07",
+      "area": "Budgets and usage",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Use uncatalogued pricing, cached tokens and incompatible currency",
+      "proof": "Unknown price distinct from zero. Cache discounts applied once. No silently mixed currencies. UI identifies unpriced work.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "COST-08",
+      "area": "Budgets and usage",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Known price table, controlled clock, two concurrent runs and provider request log. Compare monetary subunits and token counts separately.",
+      "action": "Revisit completed usage after replay, edit, retry and comparison",
+      "proof": "Same idempotency key has one accounting outcome. New work has separate run IDs and sums match receipts.",
+      "startingPoint": "spending-limits.spec.ts + tests/integration/accounting-holds.test.ts + budget-clamping.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-01",
+      "area": "Subagent delegation",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Enable a named role and delegate two independent checks",
+      "proof": "Child IDs, chosen model, effort, task, timing, output and cost attach to the correct parent. Order-independent join.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-02",
+      "area": "Subagent delegation",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Disable delegation or set remaining allowance below one child call",
+      "proof": "No spawn definition or child effect. Clear reason, parent can finish within its own budget.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-03",
+      "area": "Subagent delegation",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Delegate with a narrowed parent tool and source selection",
+      "proof": "Child sees only authorized subset and no sibling-only context. Withdrawing permission stops future calls.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-04",
+      "area": "Subagent delegation",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Cancel parent during child work and restart before cleanup",
+      "proof": "Parent and descendants converge to terminal states. No orphan dispatch. Charges settled once.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-05",
+      "area": "Subagent delegation",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Exceed depth, child count and parallelism in separate cases",
+      "proof": "Exact active-child maximum, deterministic refusal or queueing and released slots after failure.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-06",
+      "area": "Subagent delegation",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Have one child time out and one return truncated findings",
+      "proof": "Statuses remain distinct. Synthesis identifies missing work and unresolved disagreement. No claim of completed independent review.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SUB-07",
+      "area": "Subagent delegation",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Distinct provider markers per role, one slow child, small parent allowance, controlled MCP and activity log.",
+      "action": "Change role settings after enqueue then reopen the run",
+      "proof": "Stored effective role remains attributable. Changed or removed destination handled explicitly. Subsequent run uses new settings.",
+      "startingPoint": "tests/integration/subagents.test.ts + tests/e2e/app.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-01",
+      "area": "Automations and replies",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Create schedule, advance time, inspect result and history, reload",
+      "proof": "One due occurrence produces one run in the right conversation with intended model, limits and linked reply.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-02",
+      "area": "Automations and replies",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Stop scheduler around claim and restart twice at the same due instant",
+      "proof": "One occurrence receipt, one resulting run or explicit uncertainty. No duplicate charge.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-03",
+      "area": "Automations and replies",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Let execution overlap the next occurrence, then pause and resume",
+      "proof": "Verify documented overlap and missed-run policy. No unexpected catch-up burst. Show next due time.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-04",
+      "area": "Automations and replies",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Remove selected model or project before scheduled dispatch",
+      "proof": "Explicit failure history and no silent reroute to unrelated project. Repair and run once.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-05",
+      "area": "Automations and replies",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Edit schedule time, target and scope while prior execution runs",
+      "proof": "In-flight occurrence keeps its snapshot. Next run uses new settings. Run now and scheduled occurrences remain distinguishable.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-06",
+      "area": "Automations and replies",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Advance across missing and repeated daylight-saving hour",
+      "proof": "Document and enforce local or UTC policy with concrete timestamps and exact occurrence count.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AUTO-07",
+      "area": "Automations and replies",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Controlled clock, deterministic provider, schedule created in UI with unique target and synthetic occurrence IDs.",
+      "action": "Delete or pause a schedule with queued work, then inspect history",
+      "proof": "No new occurrences after cut-off. Existing run disposition follows displayed policy. Prior history remains explainable.",
+      "startingPoint": "automations-ui.spec.ts + tests/integration/automations.test.ts + automations-reply.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-01",
+      "area": "Images and multimodal work",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Generate, download, select region, ask vision, edit, reject, accept and restore",
+      "proof": "Verify source revision, selected pixels, mask orientation, returned assets, active revision and original bytes at each step.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-02",
+      "area": "Images and multimodal work",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Lose acknowledgement during generation and editing, retry and reload",
+      "proof": "Exactly one provider request and durable asset per intent. Reuse same key only for identical inputs.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-03",
+      "area": "Images and multimodal work",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Switch projects or branches during pending image generation",
+      "proof": "Result stored in origin project only. No stale selection on next chat. Reopen gallery and compare ownership.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-04",
+      "area": "Images and multimodal work",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Draw and adjust lasso under zoom, touch and rotated display",
+      "proof": "Pixel-space coordinates stable. Empty selection rejected. Cropped versus full-image delivery matches preview.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-05",
+      "area": "Images and multimodal work",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Return malformed, unsupported or oversized image and missing revision separately",
+      "proof": "Clear failure before publication, intact parent, bounded decode and no phantom gallery entry.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-06",
+      "area": "Images and multimodal work",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Switch from vision-capable model to text-only model before submitting",
+      "proof": "Visible capability mismatch, no silent attachment drop. Explicit alternative works after reselecting.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "IMG-07",
+      "area": "Images and multimodal work",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Use synthetic quadrant image, controlled image and vision peers, distinct projects and byte-level reference masks.",
+      "action": "Restore a backup with image lineage and temporary assets",
+      "proof": "Retained edits and thumbnails reopen, selection coordinates match, temporary-only content absent.",
+      "startingPoint": "image-journeys.spec.ts + tests/integration/image-stage2-stage3.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-01",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Create binding, snapshot source, preview, submit, stream, fetch artifacts and reopen in standalone",
+      "proof": "Same branch, source version, model, outcome and linked artifacts at both surfaces. Independent Noesis works when consumer stops.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-02",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Repeat identical external request after lost response and then change its payload",
+      "proof": "Replay returns identical receipt. Changed request conflicts without second run. Verify provider count.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-03",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Submit two jobs at same clock tick for one binding and a third for another",
+      "proof": "Stable receipt ordering, correct chat counts, isolated branches and source versions.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-04",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Consumer disconnects, reconnects by cursor and reconciles after server restart",
+      "proof": "All expected events recover without duplicate deltas. Terminal status and artifacts match direct UI.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-05",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Withdraw project binding while queued and after terminal separately",
+      "proof": "New work stops per policy. Historical receipts remain available as documented. A later binding cannot claim old work.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-06",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Edit a generated document through the consumer and reverse one decision",
+      "proof": "Standalone sees correct revision, section evidence, stale status and branch-local reversal. Compare results to equivalent local operation.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-07",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Compare catalog, context and all supported scopes through both clients",
+      "proof": "Same supported options and defaults or explicit unsupported response before queueing. Effective budget visible.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-08",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Remove linked project, then reopen an earlier integration receipt",
+      "proof": "Controlled inactive state, no orphan writes, unrelated standalone projects and histories unaffected.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "AVI-09",
+      "area": "Aviarchy integration and standalone parity",
+      "priority": "P1",
+      "lane": "Owner live",
+      "setup": "Run Noesis alone first, then a controlled consumer with two project bindings, no external production actions.",
+      "action": "Run a disposable Aviarchy and Noesis pair using the actual consumer UI",
+      "proof": "Follow a request from selection through evidence report and back. Compare IDs with service receipts and verify standalone restart.",
+      "startingPoint": "tests/integration/aviarchy-integration.test.ts + aviarchy-worker-e2e.test.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-01",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Complete first chat, attachment, tool consent, stop and document download using only keyboard",
+      "proof": "Every step reachable, focus visible and restored on dialog close. Escape never submits or discards a draft.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-02",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P0",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Open long catalog and permission dialog with phone keyboard visible",
+      "proof": "First and last items reachable by normal hit testing. Actions visible, no overlay interception or horizontal overflow.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-03",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Use IME composition, multiline paste, Enter preference and keyboard picker",
+      "proof": "One intentional send only, exact characters preserved, composing text cannot open or accept an unintended action.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-04",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Resize editor, change layout and switch tabs while streaming",
+      "proof": "One composer and stream owner, no lost selection or duplicated text. Width persists where expected. Escape cancels drag.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-05",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Navigate using screen reader landmarks and accessible names during errors and live updates",
+      "proof": "Controls named and ordered, modal focus contained, errors announced once, token stream does not overwhelm announcements.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-06",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Use dark, light, system and high contrast with reduced motion and 200 percent zoom",
+      "proof": "Controls retain distinguishable states, readable code, visible focus and functional copy without clipping.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-07",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Use browser Back, refresh and background suspend on an actual phone",
+      "proof": "Resume intended project and transcript, reconnect once, preserve draft and prevent duplicate submit. Record OS and browser version.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-08",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P1",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Run core actions in Firefox and WebKit in addition to Chromium",
+      "proof": "Setup, streaming, files, MCP, document download and image selection all use ordinary interactions. Record per-engine exceptions.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "UX-09",
+      "area": "Usability, accessibility and mobile",
+      "priority": "P2",
+      "lane": "Browser",
+      "setup": "Desktop, touch profile, tablet, short landscape, zoomed desktop and at least one actual phone. Include long tool names, code and non-Latin text.",
+      "action": "Open history with long names, empty/loading/error states and large code blocks",
+      "proof": "Stable placement, understandable recovery, accessible copy, bounded rendering and no lost scroll position.",
+      "startingPoint": "workspace-layout.spec.ts + webui-polish.spec.ts + review-proof.spec.ts",
+      "work": "Extend"
+    },
+    {
+      "id": "SYS-01",
+      "area": "Resilience and capacity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Run two workers through lease expiry with an acknowledged provider result",
+      "proof": "Only current owner commits. One final message and ledger entry per operation. Uncertain external effects remain explicit.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-02",
+      "area": "Resilience and capacity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Force transient storage contention while saving draft, revision and ledger",
+      "proof": "Bounded retry or explicit conflict. No partial revision, orphaned hold or silent loss. Verify integrity after restart.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-03",
+      "area": "Resilience and capacity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Close app during data migration, replay and document publication in separate copies",
+      "proof": "Reopen to old or complete new state per transaction. No duplicate migrations, terminal events or document versions.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-04",
+      "area": "Resilience and capacity",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Sustain streaming, tool queues, image saves and scheduled jobs concurrently",
+      "proof": "Foreground work progresses, queue depth returns to baseline. Record p50/p95 latency, peak memory and open handles against baseline.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-05",
+      "area": "Resilience and capacity",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Seed 10,000 messages, many branches and 185 tools, navigate and load older history",
+      "proof": "No duplicate or missing IDs, bounded payloads and memory. Compare first usable view, search and draft save with frozen baseline.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-06",
+      "area": "Resilience and capacity",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Repeatedly open and close chats, settings, evidence panels and streams over a long run",
+      "proof": "Listener, database connection and child-process counts settle. Capture trend and fail on sustained unexplained growth.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-07",
+      "area": "Resilience and capacity",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Compare API declarations, implemented routes and typed clients against expected work scopes",
+      "proof": "Document supported methods and statuses, missing routes, explicit exclusions and enum drift. Exercise one valid and one invalid contract per operation.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-08",
+      "area": "Resilience and capacity",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Rebuild the same pinned candidate twice and validate packaged files offline",
+      "proof": "Manifest identifies exact source, runtime and dependency versions. Explain nondeterministic differences. Start without checkout access.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "SYS-09",
+      "area": "Resilience and capacity",
+      "priority": "P2",
+      "lane": "Recovery / ops",
+      "setup": "Fixed hardware profile, seeded data, synthetic providers, disposable process and baseline run on the last accepted release.",
+      "action": "Measure cold versus warm UI on a slow device and a delayed provider",
+      "proof": "Separate time to interactive, first visible token and final reconciliation. Fail against agreed thresholds, not network luck.",
+      "startingPoint": "scripts/performance.ts + scripts/bench-history.ts + tests/integration/d1-recoverability.test.ts",
+      "work": "Add"
+    },
+    {
+      "id": "QA-01",
+      "area": "Test harness integrity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Remove expected evidence from a fixture and run the export comparison",
+      "proof": "Test must fail before iterating empty arrays. Restore fixture and verify both projections contain the expected IDs.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-02",
+      "area": "Test harness integrity",
+      "priority": "P0",
+      "lane": "Integration",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Break the scripted provider response, return an unrelated marker and omit a tool effect in separate trials",
+      "proof": "Positive journey fails at the right assertion. An unrelated successful request cannot satisfy the count.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-03",
+      "area": "Test harness integrity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Run each critical journey independently, in shuffled order and with both projects together",
+      "proof": "Same outcome without prior cookies, newest-row lookups, reused aliases or implicit setup. Record any order dependency.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-04",
+      "area": "Test harness integrity",
+      "priority": "P0",
+      "lane": "Recovery / ops",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Make a fixture fail with an occupied port and interrupt the launcher during startup",
+      "proof": "No fallback to live endpoint. Clean up only owned resources. Previously running service remains unchanged.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-05",
+      "area": "Test harness integrity",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Compare every advertised test title to operations and evidence collected",
+      "proof": "Fail release evidence when a required step, assertion or receipt is missing. Distinguish mocked, fixture-backed and live outcomes.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-06",
+      "area": "Test harness integrity",
+      "priority": "P1",
+      "lane": "Recovery / ops",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Force a retry-only pass then deliberately skip a required profile",
+      "proof": "Report first failure separately. No silent green for a required skip. Show owner, reason and expiry for any exception.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    },
+    {
+      "id": "QA-07",
+      "area": "Test harness integrity",
+      "priority": "P1",
+      "lane": "Integration",
+      "setup": "Run with isolated fixture roots, distinct ports and fixed clocks. Preserve sanitized test artifacts only.",
+      "action": "Run scorer against excellent, mediocre, wrong but fluent and fabricated-citation examples",
+      "proof": "Disjoint expected bands and fail-on-fabrication controls. Fixture accuracy never counted as model effectiveness.",
+      "startingPoint": "tests/e2e/playwright.config.ts + scripts/e2e-launch.mjs + .github/workflows/ci.yml",
+      "work": "Add"
+    }
+  ],
+  "tests": [
+    {
+      "source": "app.spec.ts:5:1",
+      "title": "setup screen shows for fresh install",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:12:1",
+      "title": "can bootstrap and see empty state",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:44:1",
+      "title": "can create a chat",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:51:1",
+      "title": "reasoning selector is reachable in one click",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:60:1",
+      "title": "no horizontal overflow at 360px",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:68:1",
+      "title": "theme cycles system-dark-light, persists across reload and preserves accent",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:118:1",
+      "title": "keyboard navigation reaches composer",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:162:1",
+      "title": "escape closes settings overlay",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:171:1",
+      "title": "composer and reasoning are reachable on mobile without horizontal scroll",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:181:1",
+      "title": "sends and receives a message end to end",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:245:1",
+      "title": "multi-file attachment intake, removal and failed-send retention",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:315:1",
+      "title": "§1 A & B: toggle Subagents as last action after typing and retry preserves idempotency key",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:422:1",
+      "title": "§2.3 lost-acknowledgement retry (route.fetch -> 202 -> abort delivery -> retry replays exact IDs)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:507:1",
+      "title": "§3 & §4 end-to-end: empty-state lazy chat via native Anthropic Messages, Context panel, Documents edit/restore/export, Projects UI",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:610:1",
+      "title": "Image workflow E2E: Settings capability toggle, Create image, Lasso mask + regional edit, My images reopen, and New chat scope isolation",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:731:1",
+      "title": "Settings offers all six preferred providers and LongCat streams via Responses",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:832:1",
+      "title": "onboarding Connect-a-model offers both direct FreeInference presets (A)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:850:1",
+      "title": "Add connection form stays accessible with a large model catalog (N)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "app.spec.ts:901:1",
+      "title": "provider switching: picker pick drives the per-turn destination across turns",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "automations-ui.spec.ts:11:1",
+      "title": "automations workspace creates, pauses, and deletes a schedule",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "b3b30f8-recovery.spec.ts:72:3",
+      "title": "b3b30f8 general WebUI recovery journeys › Context Exclude persists across reload, first-send lost-202 retry dedupes, and outer-whitespace draft clears cleanly",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "b3b30f8-recovery.spec.ts:173:3",
+      "title": "b3b30f8 general WebUI recovery journeys › Reload during active foreground run reconnects stream and renders final completion",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "b3b30f8-recovery.spec.ts:229:3",
+      "title": "b3b30f8 general WebUI recovery journeys › Empty-project Image Create stays scoped to active project",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "compaction-ui.spec.ts:12:1",
+      "title": "compaction dialog previews and applies an operator summary",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "default-reasoning.spec.ts:17:1",
+      "title": "Default reasoning: Settings High drives the wire, one-turn override, High again",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "expanded-analysis.spec.ts:14:1",
+      "title": "Investigate | steer, pause, resume and finish through the browser",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "expanded-analysis.spec.ts:14:1",
+      "title": "Investigate | steer, pause, resume and stop through the browser",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "grant-persistence.spec.ts:42:1",
+      "title": "chat-scope grant survives reload and stays out of unrelated chats (real backend)",
+      "desktop": "Fail",
+      "mobile": "Fail"
+    },
+    {
+      "source": "image-journeys.spec.ts:74:3",
+      "title": "Outcome-driven image, retry, and multi-model settings journeys › Complete image journey: Create from empty chat, download, lasso, Ask vision with pixel check, edit/reject/accept/restore, and My images reopen",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "image-journeys.spec.ts:264:3",
+      "title": "Outcome-driven image, retry, and multi-model settings journeys › Lost-reply safe retry in browser for both Generate and Edit (1 key, 1 provider call each)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "image-journeys.spec.ts:385:3",
+      "title": "Outcome-driven image, retry, and multi-model settings journeys › Settings renders all 7 models and serializes delayed capability toggles without losing updates",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "mcp-mentions.spec.ts:19:1",
+      "title": "typing @ opens the picker, Escape dismisses, draft intact",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "mcp-mentions.spec.ts:31:1",
+      "title": "mention picker filters by query and selects with keyboard and mouse",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "mcp-mentions.spec.ts:75:1",
+      "title": "removing a chip removes that server from the selection without broadening",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "mcp-mentions.spec.ts:109:1",
+      "title": "selecting a server and granting for this chat persists a chat grant",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:228:3",
+      "title": "delayed New chat cannot supersede a later chat selection",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:228:3",
+      "title": "delayed Branch from this message cannot supersede a later chat selection",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:228:3",
+      "title": "delayed Fork into a new chat cannot supersede a later chat selection",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:228:3",
+      "title": "delayed Regenerate this answer cannot supersede a later chat selection",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:352:3",
+      "title": "late next branch completion respects the later Beta view",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:352:3",
+      "title": "late save as document completion respects the later Beta view",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:352:3",
+      "title": "late move to project completion respects the later Beta view",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:490:1",
+      "title": "delayed send followed by a turn lands only in the selected chat (360x740 promoted)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:552:1",
+      "title": "held A → B → A round trip with an Alpha draft keeps the draft in Alpha only",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:608:1",
+      "title": "delete clears stale chat and branch URL without a new history entry",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:648:1",
+      "title": "history traversal restores prior chat without pushing a new entry",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "navigation-ownership.spec.ts:665:1",
+      "title": "A → B → A round trip keeps each view's identity",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "refactor-journey.spec.ts:109:3",
+      "title": "D7 two-session journey › full workflow across two contexts with restart, evidence and restore",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-8560b87.spec.ts:72:3",
+      "title": "8560b87 review E2E regressions › navigation race, quick-switch draft flush, typing during 202, preset persistence & project scope",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-8560b87.spec.ts:161:3",
+      "title": "8560b87 review E2E regressions › branch model continuity, Settings tab isolation & subagent default, Document conflict guard, and mobile surface",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-auth.spec.ts:3:1",
+      "title": "review: session stays pending until the protected API answers",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-proof.spec.ts:9:1",
+      "title": "review: send selected chip through browser and observe provider",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "review-proof.spec.ts:74:1",
+      "title": "review: Escape during document drag and width limits",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "review-proof.spec.ts:99:1",
+      "title": "review: picker Add MCP and code contexts",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "review-proof.spec.ts:112:1",
+      "title": "review: connect uses newly registered id, reports discovery failure",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "review-proof.spec.ts:137:1",
+      "title": "review: nav separator geometry and rail",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "review-subset.spec.ts:7:3",
+      "title": "pin and edit one tool in a catalog of 3",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-subset.spec.ts:7:3",
+      "title": "pin and edit one tool in a catalog of 185",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "review-subset.spec.ts:53:3",
+      "title": "chat-scope grant persists after reload — MOCKED grants API, browser interaction only (catalog of 3)",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "spending-limits.spec.ts:11:1",
+      "title": "spending limits save, read back, and keep zero distinct from no-cap",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "webui-completions.spec.ts:76:3",
+      "title": "WebUI completions: archived projects, chat move, Sign out, Compare UI, and Document conflict Save as copy › Archive & restore project, move chat to project, and Sign out -> Sign in",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "webui-completions.spec.ts:118:3",
+      "title": "WebUI completions: archived projects, chat move, Sign out, Compare UI, and Document conflict Save as copy › Compare two connections via UI and DocumentPanel 409 conflict Save as copy",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "webui-polish.spec.ts:62:3",
+      "title": "WebUI polish: phone geometry, hit-testing, theme code contrast, and code copy › 360x740 phone geometry (header<=56, composer<=120, remaining>=560), hit-test, and dark/light code contrast + copy",
+      "desktop": "Pass",
+      "mobile": "Pass"
+    },
+    {
+      "source": "workspace-layout.spec.ts:30:1",
+      "title": "empty cluster and composer center on the usable chat column",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:44:1",
+      "title": "first send keeps the same Composer instance and stays centered",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:64:1",
+      "title": "work pane opens left of chat, resizes, persists, and closes cleanly",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:140:1",
+      "title": "pane width preference survives reload",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:161:1",
+      "title": "Layout menu changes reading width and Reset restores defaults only",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:181:1",
+      "title": "streaming continuity: panel open/resize/switch keeps one run stream and composer identity",
+      "desktop": "Pass",
+      "mobile": "Skip"
+    },
+    {
+      "source": "workspace-layout.spec.ts:260:1",
+      "title": "mobile: work pane is a full-width sheet and closes without overflow",
+      "desktop": "Skip",
+      "mobile": "Pass"
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/v1/health",
+      "group": "OPS",
+      "area": "Packaging and operational recovery"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/session",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/bootstrap",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/login",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/logout",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sessions",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tokens",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tokens",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/tokens/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/sessions/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/automations/:id",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/automations/:id",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations/:id",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/:id/run",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations/:id/history",
+      "group": "AUTO",
+      "area": "Automations and replies"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/project-bindings",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/project-bindings/:id",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/project-bindings/:id/revoke",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/reconciliations",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/project-bindings",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/catalog/models",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/catalog/sources",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/service-principals",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/service-principals",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/service-principals/:id/revoke",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/runs",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/artifacts",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/sources/snapshot",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/events",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/runs/:runId/actions",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/runs",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/chats",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/chats/:chatId/messages",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/documents",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/documents/:documentId",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/documents/:documentId/revisions",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/branches/:branchId/decisions",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/branches/:branchId/decisions/:decisionId/reverse",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/integrations/aviarchy/bindings/:bindingId/context/preview",
+      "group": "AVI",
+      "area": "Aviarchy integration and standalone parity"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/compare",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/connections",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/connections",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/connections/:id",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/connections/:id",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/provider-presets",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/connections/test",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/connections/:id/models",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/models",
+      "group": "MOD",
+      "area": "Model connections and routing"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/chats/:id/context",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/context/preview",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/compact",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/compact/apply",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/chats",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/chats/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/chats/:id/messages/:messageId",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/chats/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/chats/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/chats/:id/export",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/import",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/search",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/branches",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/regenerate",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/continue",
+      "group": "RUN",
+      "area": "Streaming, orchestration and recovery"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/chats/:id/turns",
+      "group": "RUN",
+      "area": "Streaming, orchestration and recovery"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/effort-preference",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/messages/:id/context-exclusion",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/drafts",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/drafts",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/decisions",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/decisions/:id/reverse",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/decisions",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/documents",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/documents",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/documents/:id",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/documents/:id/revisions",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/documents/:id",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/documents/:id/restore",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/documents/:id/export",
+      "group": "DOC",
+      "area": "Documents and engineering change plans"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/images",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/images/:assetId",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/images/revisions/:revisionId/content",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/revisions/:revisionId/selections",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/images/selections/:id",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/images/selections/:id",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/generate",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/:assetId/edit",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/:assetId/revisions/:revisionId/accept",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/:assetId/revisions/:revisionId/reject",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/images/:assetId/revisions/:revisionId/restore",
+      "group": "IMG",
+      "area": "Images and multimodal work"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/servers",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/launch-profiles",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/discover-installed",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/import-installed",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/servers/:id",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/servers/:id",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/mentions",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/:id/discover",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/tools/call",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/:id/oauth/start",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/:id/oauth/callback",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/servers/:id/oauth",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/openapi.json",
+      "group": "SYS",
+      "area": "Resilience and capacity"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/projects/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/projects/:id",
+      "group": "NAV",
+      "area": "Projects, branches and drafts"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memories",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memories",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/memories/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/memories/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/pins",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/pins",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/pins/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/pins/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/runs/:id",
+      "group": "RUN",
+      "area": "Streaming, orchestration and recovery"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/runs/:id/events",
+      "group": "RUN",
+      "area": "Streaming, orchestration and recovery"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/runs/:id/actions",
+      "group": "RUN",
+      "area": "Streaming, orchestration and recovery"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/settings",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/settings",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/prompt-presets",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/prompt-presets",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/prompt-presets/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/prompt-presets/:id",
+      "group": "ACC",
+      "area": "Onboarding, identity and preferences"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "group": "COST",
+      "area": "Budgets and usage"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/usage/liabilities/:attemptId/resolve",
+      "group": "COST",
+      "area": "Budgets and usage"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grants",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/grants",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/grants/:id",
+      "group": "MCP",
+      "area": "Tools, catalog and consent"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/operator/backup",
+      "group": "OPS",
+      "area": "Packaging and operational recovery"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/operator/restore",
+      "group": "OPS",
+      "area": "Packaging and operational recovery"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/sources",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/sources/upload",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/attachments/:id",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/attachments/:id/content",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/attachments/:id",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/sources/:id/refresh",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sources",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sources/:id",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/sources/:id",
+      "group": "SRC",
+      "area": "Files, retrieval and evidence"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/evidence/:id",
+      "group": "CTX",
+      "area": "Context, memory and investigation"
+    }
+  ],
+  "commit": "f8b0fe9",
+  "scope": "cases are proposed requirements. tests are observed first-attempt results. routes are static registration groups only."
+}
