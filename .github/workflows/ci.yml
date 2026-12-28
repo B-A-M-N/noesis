@@ -43,7 +43,9 @@ jobs:
           # R10 browser integration test launches Chromium directly
           # (chromium.launch()), so the browser must exist before any
           # integration step runs. The e2e step below intentionally
-          # does NOT re-run --with-deps (identical cache state).
+          # does NOT re-run --with-deps (same cache state, one download
+          # total instead of the previous redundant per-step install).
+          pnpm exec playwright install --with-deps chromium
 
       - name: Integration tests
         run: pnpm test:integration
