@@ -294,6 +294,69 @@ describe("investigation loop", () => {
   });
 });
 
+describe("Phase 6: write format instructions reach the provider", () => {
+  it("decision_record format injects reversal-condition requirements into write stages", async () => {
+    const prompts: string[] = [];
+    const fmt = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        if (req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "fmt-model" }] }));
+          return;
+        }
+        const sys = (JSON.parse(body) as { messages: Array<{ role: string; content: string }> }).messages.find((m) => m.role === "system")?.content ?? "";
+        prompts.push(sys);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(sseResponse([stageResponse({ question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null })]));
+      });
+    });
+    await new Promise<void>((r) => fmt.listen(0, "127.0.0.1", () => r()));
+    const fmtPort = (fmt.address() as AddressInfo).port;
+    const connRes = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "fmt-endpoint",
+        kind: "chat_completions",
+        baseUrl: `http://127.0.0.1:${fmtPort}/v1`,
+        apiKey: "sk-test",
+        modelIds: ["fmt-model"],
+        defaultModelId: "fmt-model",
+      }),
+    });
+    expect(connRes.status).toBe(201);
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "Format test" }) });
+    const chat = (await chatRes.json()) as { chat: { id: string } };
+    const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "Record the retry decision",
+        workScope: "write",
+        writeFormat: "decision_record",
+        modelId: "fmt-model",
+        idempotencyKey: "inv-fmt-1",
+      }),
+    });
+    expect(turnRes.status).toBe(202);
+    const turn = (await turnRes.json()) as { runId: string };
+    for (let i = 0; i < 80; i++) {
+      const runRes = await api(`/api/v1/runs/${turn.runId}`);
+      const s = ((await runRes.json()) as { run: { state: string } }).run.state;
+      if (["completed", "partial", "failed", "cancelled"].includes(s)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    fmt.close();
+
+    // The decision-record structure requirement must reach the provider on
+    // the Write stages — previously writeFormat shaped only the stored
+    // document format, never the prompt (reviewer §5.2).
+    const withFormat = prompts.filter((p) => p.includes("DELIVERABLE FORMAT"));
+    expect(withFormat.length).toBeGreaterThan(0);
+    expect(withFormat.some((p) => p.includes("REVERSAL CONDITIONS"))).toBe(true);
+  });
+});
+
 describe("Phase 4: bounded adaptive follow-up", () => {
   it("checks-driven follow-up rounds stay within the runtime cap and re-synthesize", async () => {
     // Dedicated provider: frame returns checks with follow-up candidates,

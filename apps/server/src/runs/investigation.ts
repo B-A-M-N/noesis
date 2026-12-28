@@ -677,6 +677,14 @@ export async function runInvestigation(
     }
 
     const template = TEMPLATES[stage];
+    // Phase 6 (reviewer §5.2): the frozen writeFormat shapes the DELIVERABLE
+    // but never reached the stage prompts — design/decision-record/brief/
+    // exact-edits all ran identical generic instructions. Format-specific
+    // requirements ride as standing instructions so the required structure
+    // is stated to the model, not inferred after the fact.
+    const frozenWriteFormat = (frozen.writeFormat as string | null) ?? null;
+    const formatInstructions = workScope === "write" && frozenWriteFormat ? writeFormatInstructions(frozenWriteFormat) : [];
+    const stageStanding = formatInstructions.length > 0 ? [...standingInstructions, ...formatInstructions] : standingInstructions;
     const allowToolsOnStage = stage === "frame" || stage === "checks" || stage === "evidence";
     const stageTools = allowToolsOnStage ? turnTools.tools : [];
 
@@ -799,7 +807,7 @@ export async function runInvestigation(
       runId,
       userId,
       chatId,
-      standingInstructions,
+      standingInstructions: stageStanding,
       behavioralPolicyText: stagePolicyText(stage),
       connectionId: stageConnectionId,
       modelId: stageModelId,
@@ -1636,6 +1644,36 @@ function collectFollowUps(checksJson: string | null): string[] {
 
 function elapsedMs(startedAt: number, priorActiveMs: number): number {
   return priorActiveMs + (Date.now() - startedAt);
+}
+
+/**
+ * Phase 6 (reviewer §5.2): format-specific requirements for Write mode.
+ * Each format states its REQUIRED structure to the model; a decision record
+ * needs conditions and reversal criteria, an implementation brief needs
+ * acceptance tests, exact edits need verified anchors. Unknown formats fall
+ * back to no extra instruction (the generic prompts still apply).
+ */
+function writeFormatInstructions(format: string): string[] {
+  switch (format) {
+    case "design":
+      return [
+        "DELIVERABLE FORMAT — Design document: state the chosen approach first, then each alternative that was seriously considered with why it was rejected, explicit trade-offs, and the conditions under which the design should be revisited.",
+      ];
+    case "decision_record":
+      return [
+        "DELIVERABLE FORMAT — Decision record: state the decision, the alternatives evaluated, the constraints honored, the REVERSAL CONDITIONS (what future evidence would overturn this decision), and any decision this one supersedes or depends on.",
+      ];
+    case "implementation_brief":
+      return [
+        "DELIVERABLE FORMAT — Implementation brief: scope and non-goals, constraints and dependencies, a step-ordered implementation outline, and ACCEPTANCE TESTS that a reviewer can execute to verify completion.",
+      ];
+    case "exact_edits":
+      return [
+        "DELIVERABLE FORMAT — Exact edits: every edit must cite a verified existing path (or mark proposed), a symbol or unambiguous anchor, current behavior, required change, affected callers, invariants that must NOT change, and the failure behavior when the edit is applied to a moved or refactored target.",
+      ];
+    default:
+      return [];
+  }
 }
 
 async function runStage(params: {
