@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { bootstrapIfNeeded, openSidebarIfNeeded } from "./helpers.js";
 
@@ -47,7 +48,7 @@ test("automations workspace creates, pauses, and deletes a schedule", async ({ p
   await openSidebarIfNeeded(page);
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("button", { name: "Automations" }).click();
+  await selectSettingsSection(page, "Automations");
 
   // A retried attempt would find the first attempt's schedule still present
   // (the data dir outlives a retry); clean slate via the API.

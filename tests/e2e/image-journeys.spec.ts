@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -405,6 +406,7 @@ test.describe("Outcome-driven image, retry, and multi-model settings journeys", 
     await page.waitForLoadState("networkidle");
     await openSidebarIfNeeded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await selectSettingsSection(page, "Models & connections");
     await page.getByLabel(`Image generation for ${sevenModels[0]}`).waitFor();
 
     // All 7 models have direct accessible controls (including model #7)
@@ -457,6 +459,7 @@ test.describe("Outcome-driven image, retry, and multi-model settings journeys", 
     await page.waitForLoadState("networkidle");
     await openSidebarIfNeeded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await selectSettingsSection(page, "Models & connections");
     await expect(page.getByLabel(`Image generation for ${sevenModels[0]}`)).toBeChecked();
     await expect(page.getByLabel(`Masked edit for ${sevenModels[0]}`)).toBeChecked();
     await expect(page.getByLabel(`Vision input for ${sevenModels[6]}`)).toBeChecked();

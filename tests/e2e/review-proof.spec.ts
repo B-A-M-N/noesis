@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import {test,expect} from '@playwright/test'
 import {bootstrapIfNeeded} from './helpers.js'
 import {spawn} from 'node:child_process'
@@ -116,7 +117,7 @@ test('review: connect uses newly registered id, reports discovery failure',async
  expect(a.status()).toBe(201)
  const old=(await a.json()).server.id
  await page.getByRole('button',{name:'Settings',exact:true}).click()
- await page.getByRole('button',{name:'MCP',exact:true}).click()
+ await selectSettingsSection(page, "MCP servers");
  await page.getByRole('button',{name:/Add MCP/}).click()
  await page.locator('#mcp-d-endpoint').fill(url)
  await page.locator('#mcp-d-name').fill('New')

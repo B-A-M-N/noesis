@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -258,18 +259,18 @@ test.describe("8560b87 review E2E regressions", () => {
     // 4. Settings tab isolation & owner subagent default.
     await openSidebarIfMobile(page);
     await page.getByRole("button", { name: "Settings", exact: true }).first().click();
-    await page.getByRole("button", { name: "Subagents", exact: true }).click();
+    await selectSettingsSection(page, "Subagents");
     await page.getByLabel("Enable subagents by default for new turns").check();
     await page.getByRole("button", { name: "Save subagent preferences", exact: true }).click();
     await page.getByText("Subagent preferences saved.", { exact: true }).waitFor({ state: "visible" });
     await page.locator("#sub-max").selectOption("1");
-    await page.getByRole("button", { name: "Memory & Presets", exact: true }).click();
+    await selectSettingsSection(page, "Prompt library");
     const pName = `IsoPreset_${randomUUID().slice(0, 6)}`;
-    await page.getByLabel("Preset name").fill(pName);
-    await page.getByLabel("Preset content").fill("ISO_CONTENT");
-    await page.getByRole("button", { name: "Save preset", exact: true }).click();
-    await page.getByRole("button", { name: `Delete preset ${pName}`, exact: true }).waitFor({ state: "visible" });
-    await page.getByRole("button", { name: "Subagents", exact: true }).click();
+    await page.getByLabel("Prompt name").fill(pName);
+    await page.getByLabel("Prompt content").fill("ISO_CONTENT");
+    await page.getByRole("button", { name: "Save prompt", exact: true }).click();
+    await page.getByRole("button", { name: `Delete prompt ${pName}`, exact: true }).waitFor({ state: "visible" });
+    await selectSettingsSection(page, "Subagents");
     await expect(page.locator("#sub-max")).toHaveValue("1");
     await page.getByRole("button", { name: "Close settings", exact: true }).click();
 

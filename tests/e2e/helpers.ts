@@ -90,3 +90,15 @@ export async function openSidebarIfNeeded(page: Page): Promise<void> {
     }
   }
 }
+
+/** Select a section from either the persistent sidebar or the mobile drawer. */
+export async function selectSettingsSection(page: Page, name: string): Promise<void> {
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await dialog.waitFor({ state: "visible" });
+  const nav = dialog.getByRole("navigation", { name: "Settings sections" });
+  if (!(await nav.isVisible())) {
+    await dialog.getByRole("button", { name: "Sections", exact: true }).click();
+  }
+  await nav.getByRole("button", { name, exact: true }).click();
+  await dialog.getByRole("main", { name, exact: true }).waitFor({ state: "visible" });
+}

@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { bootstrapIfNeeded, issuedSetupSecret, openSidebarIfNeeded } from "./helpers.js";
 
@@ -663,6 +664,7 @@ test("Image workflow E2E: Settings capability toggle, Create image, Lasso mask +
     // 1. Enable Image generation & Masked edit strictly through visible Settings checkboxes!
     await openSidebarIfNeeded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await selectSettingsSection(page, "Models & connections");
     const genBox = page.getByLabel(`Image generation for ${modelId}`);
     await genBox.waitFor({ state: "visible", timeout: 10_000 });
     await genBox.check();
@@ -730,6 +732,7 @@ test("Settings offers all six preferred providers and LongCat streams via Respon
   await bootstrapIfNeeded(page);
   await openSidebarIfNeeded(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await selectSettingsSection(page, "Models & connections");
   const preset = page.getByLabel("Provider preset", { exact: true });
   // Both native direct FreeInference presets are offered, with no loopback
   // gateway option anywhere in the list.
@@ -848,6 +851,7 @@ test("Add connection form stays accessible with a large model catalog (N)", asyn
   await bootstrapIfNeeded(page);
   await openSidebarIfNeeded(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await selectSettingsSection(page, "Models & connections");
   // Create a connection backed by a fixture advertising 300 models.
   const http = await import("node:http");
   const server = http.createServer((req, res) => {

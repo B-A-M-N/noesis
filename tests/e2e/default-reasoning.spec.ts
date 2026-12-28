@@ -1,3 +1,4 @@
+import { selectSettingsSection } from "./helpers";
 import { test, expect } from "@playwright/test";
 import { createServer, type Server as HttpServer } from "node:http";
 import { bootstrapIfNeeded, openSidebarIfNeeded } from "./helpers.js";
@@ -50,7 +51,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     const hasTouch = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch) await settingsBtn.tap();
     else await settingsBtn.click();
-    await page.getByRole("button", { name: "General" }).click();
+    await selectSettingsSection(page, "General");
     const select = page.locator("#default-effort-select");
     await select.waitFor({ state: "visible", timeout: 10_000 });
     // Retry-safety: a previous attempt already saved High, so selecting
@@ -60,7 +61,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     await page.reload();
     await openSidebarIfNeeded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("button", { name: "General" }).click();
+    await selectSettingsSection(page, "General");
     await select.waitFor({ state: "visible", timeout: 10_000 });
     await select.selectOption("high");
     await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -78,7 +79,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     const hasTouch2 = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch2) await settingsBtn2.tap();
     else await settingsBtn2.click();
-    await page.getByRole("button", { name: "General" }).click();
+    await selectSettingsSection(page, "General");
     await expect(page.locator("#default-effort-select")).toHaveValue("high");
     await page.keyboard.press("Escape");
 
@@ -199,7 +200,7 @@ test("Default reasoning: Settings High drives the wire, one-turn override, High 
     const hasTouch3 = (test.info().project.use as { hasTouch?: boolean }).hasTouch === true;
     if (hasTouch3) await settingsBtn3.tap();
     else await settingsBtn3.click();
-    await page.getByRole("button", { name: "General" }).click();
+    await selectSettingsSection(page, "General");
     await page.getByRole("button", { name: "Reset to Auto" }).click();
     await expect(page.locator("#default-effort-select")).toHaveValue("", { timeout: 10_000 });
     await page.keyboard.press("Escape");
