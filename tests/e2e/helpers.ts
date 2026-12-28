@@ -1,4 +1,4 @@
-import { test, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -87,11 +87,13 @@ export async function bootstrapIfNeeded(page: Page): Promise<void> {
   // the view to onboarding. Settle on the main app surface itself: wait
   // until no Connect heading is present AND the composer is actionable —
   // one deterministic wait instead of tests polling late swaps.
-  await page
-    .locator("h1:has-text('Connect a model')")
-    .waitFor({ state: "detached", timeout: 15_000 })
-    .catch(() => {});
+  // The onboarding screen may legitimately be absent already; if it IS
+  // present it must clear. Swallowing this wait hid the exact race the
+  // browser run captured (workspace swapped to onboarding after the first
+  // heading check), so assert on the composer instead: it only renders when
+  // discovery has resolved AND no onboarding screen is showing.
   await page.locator("textarea[aria-label='Message input']").waitFor({ state: "visible", timeout: 15_000 });
+  expect(await page.locator("h1:has-text('Connect a model')").count()).toBe(0);
 }
 
 // On narrow viewports the sidebar is a drawer; open it before touching its controls.

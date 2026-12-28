@@ -1,17 +1,6 @@
 import { test, expect } from "@playwright/test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import http from "node:http";
-
-let cachedSecret: string | null = null;
-function issuedSetupSecret(): string {
-  if (cachedSecret) return cachedSecret;
-  const info = test.info();
-  const dir = (info.project.use as { e2eDataDir?: string }).e2eDataDir;
-  if (!dir) throw new Error("use.e2eDataDir is not configured");
-  cachedSecret = readFileSync(join(dir, "setup-secret"), "utf8").trim();
-  return cachedSecret;
-}
+import { bootstrapIfNeeded, openSidebarIfNeeded } from "./helpers.js";
 
 function attachErrorGuards(page: import("@playwright/test").Page) {
   const errors: string[] = [];
@@ -22,54 +11,6 @@ function attachErrorGuards(page: import("@playwright/test").Page) {
   return {
     assertClean: () => expect(errors).toEqual([]),
   };
-}
-
-async function bootstrapIfNeeded(page: import("@playwright/test").Page): Promise<void> {
-  await page.goto("/");
-  await page
-    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')")
-    .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
-  const setupVisible = await page.locator("#setup-secret").isVisible().catch(() => false);
-  if (setupVisible) {
-    await page.fill("#setup-secret", issuedSetupSecret());
-    await page.fill("#password", "e2e-password-123");
-    await page.fill("#confirm", "e2e-password-123");
-    await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
-    await page
-      .locator("h1:has-text('Connect a model'), h1:has-text('What are you working on?')")
-      .first()
-      .waitFor({ state: "visible", timeout: 10_000 })
-      .catch(() => {});
-    const skip = page.getByRole("button", { name: "Skip for now" });
-    if (await skip.isVisible().catch(() => false)) {
-      await skip.click();
-      await page.waitForLoadState("networkidle");
-    }
-    return;
-  }
-  const signInVisible = await page.locator("h1:has-text('Sign in')").isVisible().catch(() => false);
-  if (signInVisible) {
-    await page.fill("#password", "e2e-password-123");
-    await page.click("button[type=submit]");
-    await page.waitForLoadState("networkidle");
-  }
-  const skip = page.getByRole("button", { name: "Skip for now" });
-  if (await skip.isVisible().catch(() => false)) {
-    await skip.click();
-    await page.waitForLoadState("networkidle");
-  }
-}
-
-async function openSidebarIfNeeded(page: import("@playwright/test").Page): Promise<void> {
-  const sidebarOpen = await page.locator("aside.sidebar.open").isVisible().catch(() => false);
-  if (sidebarOpen) return;
-  const toggle = page.getByRole("button", { name: /Toggle sidebar/i });
-  if (await toggle.isVisible().catch(() => false)) {
-    await toggle.click();
-  }
 }
 
 test.describe("WebUI completions: archived projects, chat move, Sign out, Compare UI, and Document conflict Save as copy", () => {

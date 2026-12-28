@@ -8,7 +8,7 @@
  * These are fixture-based integration results — NOT live Kontrol
  * production verification.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import type { ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -143,6 +143,29 @@ afterAll(async () => {
 });
 
 describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
+  // Release review P0 (independent scenarios): every test here previously
+  // assumed the first test had registered the fixture server. Each test now
+  // ensures the registration it needs exists, so `-t "<name>"` runs pass.
+  const ensureServer = async (): Promise<string> => {
+    const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
+    const existing = servers.find((s) => s["name"] === "KontrolScale");
+    if (existing) return String(existing["id"]);
+    const reg = await api("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({ name: "KontrolScale", transport: "streamable_http", endpoint: `http://127.0.0.1:${fixturePort}/mcp`, approvedToolNames: [], toolTimeoutMs: 180_000 }),
+    });
+    expect(reg.status).toBe(201);
+    const newId = String(((await json(reg))["server"] as Record<string, unknown>)["id"]);
+    // A freshly registered server has no discovered catalog; a standalone
+    // test that calls a tool needs one.
+    const disc = await api(`/api/v1/mcp/servers/${newId}/discover`, { method: "POST", body: "{}" });
+    expect(disc.status).toBe(200);
+    return newId;
+  };
+  beforeEach(async () => {
+    await ensureServer();
+  });
+
   it("discovers 186 tools and the annotation-aware review proposes exactly the 12+1 read-only subset", async () => {
     const reg = await api("/api/v1/mcp/servers", {
       method: "POST",
@@ -458,9 +481,19 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
   });
 
   it("slow tool respects the per-server timeout saved on the server (not the 60s default)", async () => {
-    const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
-    const row = servers.find((s) => s["name"] === "KontrolScale")!;
-    const serverId = String(row["id"]);
+    const serverId = await ensureServer();
+    // Standalone runs have no prior approval; the call requires it.
+    await api(`/api/v1/mcp/servers/${serverId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ approvedToolNames: ["kontrol_wait_long"], toolTimeoutMs: 180_000 }),
+    });
+    // The per-call authorization boundary requires a positive CURRENT grant
+    // on top of operator approval.
+    const grant = await api("/api/v1/grants", {
+      method: "POST",
+      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: serverId }),
+    });
+    expect([201, 409]).toContain(grant.status);
     const call = await api("/api/v1/mcp/tools/call", {
       method: "POST",
       body: JSON.stringify({ serverId, toolName: "kontrol_wait_long", arguments: { seconds: 5 } }),
@@ -472,19 +505,25 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
   });
 
   it("timeout and approvals persist across restart", async () => {
+    const serverId = await ensureServer();
+    // Release review P0 (independent scenarios): this test previously read
+    // the approvals a SIBLING test had widened, so alone it saw an empty set.
+    // It now establishes the configured set itself — the property under test
+    // is "the configured set survives a restart", not "another test ran".
+    const configured = ["kontrol_apply_12", "kontrol_get_0", "kontrol_get_1", "kontrol_wait_long", "kontrol_get_7"];
+    const patched = await api(`/api/v1/mcp/servers/${serverId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ approvedToolNames: configured, toolTimeoutMs: 180_000 }),
+    });
+    expect(patched.status).toBe(200);
     const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
     const row = servers.find((s) => s["name"] === "KontrolScale")!;
-    const serverId = String(row["id"]);
     const approved = (row["approvedToolNames"] as string[]).slice().sort();
-    // P1-06: the long-loop test legitimately widened approvals. Restart
-    // parity means the configured set SURVIVES the restart — assert that the
-    // original four and the loop's read tools are all still approved rather
-    // than pinning an exact historical list.
-    for (const required of ["kontrol_apply_12", "kontrol_get_0", "kontrol_get_1", "kontrol_wait_long", "kontrol_get_7"]) {
+    // The configured set is what must survive the restart.
+    for (const required of configured) {
       expect(approved).toContain(required);
     }
-    // And the original core set was not silently replaced.
-    expect(approved.length).toBeGreaterThanOrEqual(10);
+    expect(approved.length).toBe(configured.length);
 
     await handles.worker.stopAndDrain();
     // Under the full parallel-suite run this close previously hung: open
@@ -512,6 +551,6 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     for (const required of ["kontrol_apply_12", "kontrol_get_0", "kontrol_get_1", "kontrol_wait_long", "kontrol_get_7"]) {
       expect(afterApproved).toContain(required);
     }
-    expect(afterApproved.length).toBeGreaterThanOrEqual(10);
+    expect(afterApproved.length).toBe(configured.length);
   });
 });

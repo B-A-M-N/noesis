@@ -264,7 +264,8 @@ export default function App() {
     ?? null;
 
   const {
-    connectionsLoaded,
+    discoveryReady,
+    discoveryFailed,
     hasConnection,
     models,
     selectedModelId,
@@ -682,7 +683,30 @@ export default function App() {
       </div>
     );
   }
-  if (connectionsLoaded && !hasConnection && !connectDismissed) {
+  // Release review P0 (first-run readiness): onboarding must only appear once
+  // discovery RESOLVED. A failed discovery is not "zero connections" — show
+  // the retry surface instead of a misleading onboarding screen.
+  if (discoveryFailed) {
+    return (
+      <div className="empty-state">
+        <p>Could not load models from the server.</p>
+        <button className="primary" onClick={() => void loadModelPicker()}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+  // Never render the workspace before the first discovery resolves: a
+  // pending catalog is not an empty one, and exposing the composer early is
+  // the "Connect a model" flash the browser run captured.
+  if (!discoveryReady) {
+    return (
+      <div className="empty-state">
+        <p>Connecting…</p>
+      </div>
+    );
+  }
+  if (discoveryReady && !hasConnection && !connectDismissed) {
     return (
       <ConnectModelScreen
         onDone={() => {

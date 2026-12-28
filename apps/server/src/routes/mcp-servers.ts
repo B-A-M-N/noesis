@@ -540,6 +540,13 @@ export function registerMcpRoutes(
       // the NEW credential (or none after a clear), never the stale one.
       bearerToken: body.bearerToken !== undefined ? (body.bearerToken === "" ? undefined : body.bearerToken) : cfg.bearerToken,
     });
+    // P0 (release review, MCP grant persistence): the discovery cache carries
+    // per-tool `approved` flags derived at discovery time. Without
+    // re-hydrating, a tool approved (or revoked) AFTER discovery kept its
+    // stale flag: the UI showed it approved while the call path rejected it
+    // as unapproved — the grant-persistence journey's desktop failure.
+    const cachedDiscovery = mcp.getDiscovery(id);
+    if (cachedDiscovery) mcp.hydrateDiscovery(cachedDiscovery);
     if (nextDisabled) {
       await mcp.disconnect(id).catch(() => {});
     }

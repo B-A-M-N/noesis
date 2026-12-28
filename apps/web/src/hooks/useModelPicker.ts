@@ -23,7 +23,17 @@ export function useModelPicker(
   projectDefaultModelRefId?: string | null,
   branchModelRefId?: string | null,
 ) {
-  const [connectionsLoaded, setConnectionsLoaded] = useState(false);
+  // Release review P0 (first-run readiness): the initial discovery must be a
+  // discriminated state, not a boolean that is set on BOTH success and
+  // failure. `connectionsLoaded` previously became true in the catch branch,
+  // so a failed discovery rendered the workspace (or the onboarding screen)
+  // as if the catalog had resolved — the "Connect a model" flash the browser
+  // run captured.
+  const [discovery, setDiscovery] = useState<"pending" | "ready" | "failed">("pending");
+  const connectionsLoaded = discovery !== "pending";
+  /** True only when the discovery actually resolved — never on failure. */
+  const discoveryReady = discovery === "ready";
+  const discoveryFailed = discovery === "failed";
   const [hasConnection, setHasConnection] = useState(false);
   const [models, setModels] = useState<ModelCatalogRow[]>([]);
   const [autoSelectedModelId, setAutoSelectedModelId] = useState<string>("");
@@ -82,9 +92,11 @@ export function useModelPicker(
         }
       }
       setAutoSelectedModelId(resolved);
-      setConnectionsLoaded(true);
+      setDiscovery("ready");
     } catch {
-      setConnectionsLoaded(true);
+      // A failed discovery is NOT a resolved empty catalog: report it
+      // distinctly so the shell can retry instead of claiming readiness.
+      setDiscovery("failed");
     }
   }, []);
 
@@ -106,6 +118,8 @@ export function useModelPicker(
 
   return {
     connectionsLoaded,
+    discoveryReady,
+    discoveryFailed,
     hasConnection,
     models,
     selectedModelId,
