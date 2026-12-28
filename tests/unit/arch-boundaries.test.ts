@@ -727,6 +727,72 @@ export async function rogue(db, conn) {
     }
   });
 
+  it("keeps the run-execution local graph acyclic (G1)", () => {
+    // Local cycles inside apps/server/src/runs previously hid a real one:
+    // execute-turn -> investigation -> execute-turn (through a forwarding
+    // re-export) meant importing a leaf class initialized both orchestrators.
+    // This walks every runtime (non-type-only) edge within the named roots,
+    // resolves .js specifiers to real .ts/.tsx files, and reports the full
+    // path of any cycle.
+    const roots = [join(ROOT, "apps/server/src/runs"), join(ROOT, "apps/web/src/features")];
+    for (const root of roots) {
+      const files = collectSourceFiles(root, []);
+      const rel = (p: string) => relative(ROOT, p).replace(/\\/g, "/");
+
+      // node -> set of local targets (runtime edges only).
+      const adj = new Map<string, Set<string>>();
+      for (const file of files) {
+        const src = readFileSync(file, "utf8");
+        // Drop type-only edges: `import type ...` / `export type ... from`.
+        // `import { type X }` inline specifiers are left in place — a mixed
+        // statement still has a runtime edge when any binding is a value.
+        const runtimeSrc = src
+          .replace(/^\s*import\s+type\s[\s\S]*?from\s*['"][^'"]+['"];?$/gm, "")
+          .replace(/^\s*export\s+type\s+[\s\S]*?from\s*['"][^'"]+['"];?$/gm, "");
+        const targets = new Set<string>();
+        for (const spec of extractImportSpecifiers(runtimeSrc)) {
+          if (!spec.startsWith(".")) continue;
+          const resolved = resolveSpecifier(file, spec);
+          if (!resolved?.targetPath) continue;
+          if (!resolved.targetPath.startsWith(root)) continue;
+          if (!/\.(ts|tsx)$/.test(resolved.targetPath)) continue;
+          targets.add(resolved.targetPath);
+        }
+        adj.set(file, targets);
+      }
+
+      // Iterative DFS with explicit path tracking (no recursion limits).
+      const state = new Map<string, "open" | "done">();
+      const cycles: string[] = [];
+      for (const start of adj.keys()) {
+        if (state.get(start) === "done") continue;
+        const stack: Array<{ node: string; path: string[]; iter: Iterator<string> }> = [
+          { node: start, path: [start], iter: (adj.get(start) ?? new Set()).values() },
+        ];
+        state.set(start, "open");
+        while (stack.length > 0) {
+          const top = stack[stack.length - 1]!;
+          const next = top.iter.next();
+          if (next.done) {
+            state.set(top.node, "done");
+            stack.pop();
+            continue;
+          }
+          const target = next.value;
+          if (state.get(target) === "open") {
+            const at = top.path.indexOf(target);
+            cycles.push([...top.path.slice(at), target].map(rel).join(" -> "));
+            continue;
+          }
+          if (state.get(target) === "done") continue;
+          state.set(target, "open");
+          stack.push({ node: target, path: [...top.path, target], iter: (adj.get(target) ?? new Set()).values() });
+        }
+      }
+      expect(cycles, `runtime import cycle(s) under ${rel(root)}`).toEqual([]);
+    }
+  });
+
   it("keeps real model dispatch inside the prepared-request boundary", () => {
     // §C: dispatchModelStream is the final authorization + accounting
     // transition. Only the prepared-request module may import it; every

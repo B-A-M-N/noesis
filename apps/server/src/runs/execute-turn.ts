@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { DeltaCoalescer } from "./turn/delta-coalescer.js";
 import { resolveSubagentConfig } from "./turn/subagent-config.js";
 import { persistMessageParts, appendMessageParts } from "./turn/message-parts.js";
-export { DeltaCoalescer };
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
 import type { WorkScope, AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ConnectionKind } from "@noesis/contracts";

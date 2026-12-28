@@ -9,7 +9,7 @@ import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import type { SecretVault } from "../storage/vault.js";
 import { applicableInstructionParts, selectApplicablePins, resolveFrozenSourceRefs, type FrozenAttachmentRef, type FrozenSourceRef } from "../context/assemble-turn.js";
-import { DeltaCoalescer } from "./execute-turn.js";
+import { DeltaCoalescer } from "./turn/delta-coalescer.js";
 import type { ConnectionKind } from "@noesis/contracts";
 import { createAdapter } from "@noesis/providers";
 import type { LeaseToken } from "./dispatch-attempt.js";

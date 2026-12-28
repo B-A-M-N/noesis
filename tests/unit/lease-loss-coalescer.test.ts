@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DeltaCoalescer } from "../../apps/server/src/runs/execute-turn.js";
+import { DeltaCoalescer } from "../../apps/server/src/runs/turn/delta-coalescer.js";
 
 type AppendedEvent = { runId: string; type: string; payload: unknown };
 
