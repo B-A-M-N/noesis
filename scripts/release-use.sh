@@ -213,7 +213,16 @@ if [[ "$HEALTH_OK" != 1 ]]; then
   # Restoring the unit without restarting leaves the rejected candidate
   # running under the old definition — worse than doing nothing.
   if [[ "$REHEARSE" == 1 ]]; then
-    echo "rehearse: nothing to roll back (production untouched)" >&2
+    # Production is untouched, but the rehearsal's OWN unit is still
+    # installed with Restart=always and is still crash-looping. Leave it
+    # running and it keeps retrying forever, holding the port and spamming
+    # the journal. Stop and remove it so a failed rehearsal leaves nothing
+    # behind; the release directory itself stays for inspection.
+    "$SYSTEMCTL" --user stop "${UNIT_NAME}" >/dev/null 2>&1 || true
+    if [[ -f "${UNIT_PATH}" ]]; then
+      rm -f "${UNIT_PATH}" && "$SYSTEMCTL" --user daemon-reload || true
+    fi
+    echo "rehearse: production untouched; rehearsal unit stopped and removed" >&2
   else
     ROLLBACK_OK=1
     if [[ -n "$PREVIOUS_UNIT" ]]; then

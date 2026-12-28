@@ -190,6 +190,20 @@ assert_contains "$out" "current pointer still NOT touched" "rehearsal states poi
   && ok "rehearsal did not touch the production unit" || bad "production unit was modified"
 
 echo
+echo "== 7b. failed rehearsal leaves no crash-looping unit behind =="
+build_fixture
+write_curl
+# Health never satisfies the identity check: the rehearsal must fail closed
+# AND stop/remove its own unit rather than leaving it retrying forever.
+echo '{"status":"ok","bootstrapped":true,"build":"wrong-build","schemaVersion":7}' > "$ROOT/log/health.json"
+out="$(run cand --rehearse --port 8799 --unit noesis-rehearsal.service 2>&1)"; rc=$?
+assert_eq "$rc" "1" "failed rehearsal exits non-zero"
+assert_contains "$out" "stopped and removed" "failed rehearsal reports unit cleanup"
+assert_eq "$(current_target)" "prev" "failed rehearsal leaves current pointer alone"
+[[ ! -f "$ROOT/home/.config/systemd/user/noesis-rehearsal.service" ]] \
+  && ok "failed rehearsal removed its unit" || bad "failed rehearsal left a live unit behind"
+
+echo
 echo "== 8. incomplete release is refused before any state change =="
 build_fixture
 write_curl
