@@ -181,7 +181,12 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   // in-process only) and emits a real SSE keepalive comment so proxies do
   // not reap an idle stream.
   keepalive = setInterval(() => {
-    if (closed || ended) return;
+    // Fix 4 (audit): a destroyed/ended socket ends the stream instead of
+    // letting the write throw on every tick.
+    if (closed || ended || reply.raw.destroyed || reply.raw.writableEnded) {
+      finish();
+      return;
+    }
     ticks += 1;
     if (ticks >= MAX_SSE_TICKS) {
       finish();

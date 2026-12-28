@@ -64,9 +64,13 @@ describe("SOURCE_DIFF version ordering (H-6 regression)", () => {
 
 	it("never feeds fallback indices into Date.parse (missing observedAt entry)", () => {
 		const t0 = new Date("2026-12-01T00:00:00.000Z").toISOString();
+		// no_ts is deliberately FIRST in ctx.files: the audited `?? 0` fallback
+		// faked a 0-vs-0 tie with index 0 and let ctx.files order decide the
+		// output; the fixed comparator puts the timestamped version first
+		// regardless of file order.
 		const files: MaterialFile[] = [
-			{ sourceId: "s1", versionId: "with_ts", path: "src/a.ts", content: "old\n" },
 			{ sourceId: "s1", versionId: "no_ts", path: "src/a.ts", content: "new\n" },
+			{ sourceId: "s1", versionId: "with_ts", path: "src/a.ts", content: "old\n" },
 		];
 		const c = {
 			sourceRefs: [{ sourceId: "s1", versionId: "with_ts" }, { sourceId: "s1", versionId: "no_ts" }],
@@ -76,9 +80,8 @@ describe("SOURCE_DIFF version ordering (H-6 regression)", () => {
 		} as unknown as SourceToolContext;
 		const res = executeSourceToolCall(c, "noesis_source_diff", "d3", { sourceId: "s1" });
 		expect(res.ok).toBe(true);
-		// with_ts has a real timestamp; no_ts falls to array-order (index 1).
-		// Old code: Date.parse("0")=NaN → both 0 → tie broken lexically, which
-		// could flip the order. New code: finite timestamp always wins.
+		// Finite timestamp sorts first; missing-entry sorts after (length
+		// sentinel). Fails before the fix (ctx.files order won the fake tie).
 		expect(res.content).toContain("with_ts → no_ts");
 	});
 });

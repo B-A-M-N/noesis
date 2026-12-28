@@ -24,7 +24,7 @@ export const CreateDecisionRequest = z.object({
    * "Keep SQLite" and "Use conditional create" can coexist. Absent (or
    * null) preserves the existing branch-wide supersession semantics, so
    * existing consumers are unchanged. */
-  topic: z.string().min(1).max(200).nullable().default(null),
+  topic: z.string().trim().min(1).max(200).nullable().default(null),
   alternatives: z.array(z.object({ option: z.string().max(400), rationale: z.string().max(4000) })).default([]),
   constraints: z.array(z.string().max(2000)).default([]),
   reversalConditions: z.array(z.string().max(2000)).default([]),
@@ -87,19 +87,11 @@ export function registerDecisionRoutes(
     // scope. Sibling forks remain untouched (branch-local, as before).
     // The prior lookup runs INSIDE the transaction so two concurrent
     // accepts cannot both observe the same unsuperseded row and both win.
-    const priorIds = ctx.db
-      .prepare(
-        `SELECT id FROM decisions
-         WHERE branch_id = ? AND superseded_by IS NULL
-           AND selected_option IS NOT NULL
-           AND rationale NOT LIKE '(suggestion, non-binding)%'
-           AND rationale NOT LIKE '(clarification, non-binding)%'
-           AND (? IS NULL OR topic = ?)
-         ORDER BY created_at DESC`,
-      )
-      .all(body.branchId, body.topic ?? null, body.topic ?? null) as Array<{ id: string }>;
     const id = newId("dec");
-    const tx = ctx.db.transaction(() => {
+    // Fix 2 (audit): the superseded set is whatever the TRANSACTION
+    // actually updates — the pre-transaction peek is gone, so the response
+    // can never name rows the transaction did not supersede.
+    const tx = ctx.db.transaction((): string[] => {
       const stale = ctx.db
         .prepare(
           `SELECT id FROM decisions
@@ -107,11 +99,15 @@ export function registerDecisionRoutes(
              AND selected_option IS NOT NULL
              AND rationale NOT LIKE '(suggestion, non-binding)%'
              AND rationale NOT LIKE '(clarification, non-binding)%'
-             AND (? IS NULL OR topic = ?)`,
+             AND (? IS NULL OR topic = ?)
+           ORDER BY created_at DESC`,
         )
         .all(body.branchId, body.topic ?? null, body.topic ?? null) as Array<{ id: string }>;
       const update = ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL");
-      for (const p of stale) update.run(id, p.id);
+      const supersededIds: string[] = [];
+      for (const p of stale) {
+        if (update.run(id, p.id).changes === 1) supersededIds.push(p.id);
+      }
       ctx.db
         .prepare(
           "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -129,9 +125,10 @@ export function registerDecisionRoutes(
           body.topic,
           new Date().toISOString(),
         );
+      return supersededIds;
     });
-    tx();
-    return reply.code(201).send({ decision: { id, active: true, kind: "accepted", superseded: priorIds[0]?.id ?? null, supersededIds: priorIds.map((p) => p.id) } });
+    const supersededIds = tx();
+    return reply.code(201).send({ decision: { id, active: true, kind: "accepted", superseded: supersededIds[0] ?? null, supersededIds } });
   });
 
   app.post("/api/v1/decisions/:id/reverse", async (request, reply) => {
@@ -151,16 +148,12 @@ export function registerDecisionRoutes(
     // silently writing a second reversal row. The reversal row inherits the
     // original's topic so a topic-scoped accept after reversal supersedes
     // the reversal too.
-    let conflicted = false;
     const tx = ctx.db.transaction((): boolean => {
       // The reversal is a NEW decision row that supersedes the original;
       // the original keeps its option, rationale and evidence untouched so
       // history remains verifiable.
       const upd = ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, id);
-      if (upd.changes !== 1) {
-        conflicted = true;
-        return false;
-      }
+      if (upd.changes !== 1) return false;
       ctx.db
         .prepare(
           "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -180,7 +173,7 @@ export function registerDecisionRoutes(
         );
       return true;
     });
-    if (!tx() || conflicted) {
+    if (!tx()) {
       return conflict(reply, "Decision was already superseded concurrently");
     }
     return { decision: { id: reversalId, reversed: id } };

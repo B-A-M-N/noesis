@@ -11,8 +11,8 @@ through the range `35c59cb..HEAD`. Timestamps UTC. All commands executed from
 | Production build | `pnpm build` | ✅ server + web built |
 | Type checking | `pnpm typecheck` (`tsc --build`) | ✅ clean |
 | Lint | `pnpm lint` | ✅ exit 0 — 0 errors; pre-existing warnings untouched |
-| Unit tests | `pnpm test` | ✅ **265/265** (27 files) |
-| Integration tests | `pnpm test:integration` (vitest.integration.config.ts, 60 s timeouts) | ✅ **477/477** (74 files) |
+| Unit tests | `pnpm test` | ✅ **273/273** (28 files) |
+| Integration tests | `pnpm test:integration` (vitest.integration.config.ts, 60 s timeouts) | ✅ **482/482** (74 files) |
 | Diff hygiene | `git diff --check` | ✅ clean |
 
 (Baseline at `c616435` was 255 unit / 464 integration; the delta is this package's new suites.)
@@ -129,7 +129,7 @@ convergence guards — 13/13 pass. The live database was migrated `v30 → v40` 
 | Gate | Status |
 |---|---|
 | Build / typecheck / lint | ✅ |
-| Unit / integration / e2e | ✅ (265 + 477 + browser journeys) |
+| Unit / integration / e2e | ✅ (273 + 482 + browser journeys) |
 | Security findings resolved | ✅ F-1/F-2/F-5/F-8 fixed with fails-before evidence; round-2 hardening applied |
 | No unresolved P0/P1 | ✅ (none found) |
 | No unresolved actionable P2/P3 in scope | ✅ (F-10 resolved via manual CLI: `pnpm events:purge` + `pnpm db:vacuum`) |

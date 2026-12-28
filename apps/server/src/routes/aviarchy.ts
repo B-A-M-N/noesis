@@ -681,7 +681,12 @@ export function registerAviarchyRoutes(
     // route): re-check state every 5 s and emit a real SSE keepalive so a
     // missed wake or a proxy idle timeout cannot strand the stream.
     keepalive = setInterval(() => {
-      if (closed || ended) return;
+      // Fix 4 (audit): a destroyed/ended socket ends the stream instead of
+      // letting the write throw on every tick.
+      if (closed || ended || reply.raw.destroyed || reply.raw.writableEnded) {
+        finish();
+        return;
+      }
       ticks += 1;
       if (ticks >= MAX_SSE_TICKS_LOCAL) {
         finish();

@@ -2,14 +2,15 @@
 
 Branch `review/noesis-analysis`. Audited baseline `c616435`; remediation and corrections committed
 as `35c59cb` (security), `b67922e` (events purge CLI), `2216c0e` (audit docs), `3be3709`
-(round-2 hardening), `14ce31e` (doc sync), `49fce08` (cutover record), `a54ad6e` (systemd unit).
+(round-2 hardening), `14ce31e` (doc sync), `49fce08` (cutover record), `a54ad6e` (systemd unit),
+`1c142ed` (round-3 corrections), `a49d881` (micro-fixes), `bdd721c` (hostile-audit H-1..H-6).
 Scope: single-owner standalone Noesis + Aviarchy integration surface.
 
 ## Verdict
 
 **PRODUCTION READY**
 
-Every gate now has direct current-state evidence: offline suites (265 unit / 477 integration),
+Every gate now has direct current-state evidence: offline suites (273 unit / 482 integration),
 isolated runtime scenarios, 9/9 live-provider passes, a scratch rollout rehearsal with a live
 turn on a restored copy, and — as of 2026-12-28 — the **live cutover itself**: real database
 migrated `v30 → v40` (integrity ok), stale empty-data-dir service replaced, production server on
@@ -88,8 +89,8 @@ PRODUCTION-AUDIT.md with the probe evidence that falsified them.
 
 ## Explicit justification
 
-Every release gate is backed by recorded, current-state evidence: offline suites (265 unit /
-477 integration / e2e journeys), isolated runtime scenarios, 9/9 live-provider passes, a scratch
+Every release gate is backed by recorded, current-state evidence: offline suites (273 unit /
+482 integration / e2e journeys), isolated runtime scenarios, 9/9 live-provider passes, a scratch
 rollout rehearsal ending in a live turn on a restored copy, and the completed live cutover
 (migrated v40 database under the production server, `CUTOVER-OK` end-to-end). The verdict
 reflects the evidence, not the effort.

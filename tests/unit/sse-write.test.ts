@@ -65,16 +65,14 @@ describe("writeSseFrame (H-2 regression)", () => {
 
   it("backpressured frames do not leak listeners after drain", async () => {
     const { reply, req } = fakes(Array.from({ length: 25 }, () => false));
-    // 25 consecutive backpressured frames; each awaits drain. Emit drain
-    // after registering: queue each frame, then release them in order.
-    const pending: Array<Promise<void>> = [];
+    // 25 consecutive backpressured frames, handled SEQUENTIALLY — this
+    // mirrors the real serialized flush() loop and avoids tripping Node's
+    // 10-listener warning that concurrent pending frames would cause.
     for (let i = 1; i <= 25; i++) {
       const p = writeSseFrame(reply as never, req as never, () => false, i, "test", "now", { i });
-      // A microtask gap lets the frame register its listeners first.
       void Promise.resolve().then(() => reply.emit("drain"));
-      pending.push(p);
+      await p;
     }
-    await Promise.all(pending);
     expect(req.listenerCount("close")).toBe(0);
     expect(reply.listenerCount("drain")).toBe(0);
     expect(reply.listenerCount("error")).toBe(0);

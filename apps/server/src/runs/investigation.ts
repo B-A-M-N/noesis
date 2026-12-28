@@ -804,7 +804,11 @@ export async function runInvestigation(
       if (signal.reason === "lease_lost") stageCoalescer?.discard();
     };
     signal.addEventListener("abort", onLeaseLostAbort, { once: true });
-    const result = await runStage({
+    // H-1: a throw from runStage must not leak the armed 100 ms coalescer
+    // timer or the abort listener — discard buffered text and rethrow.
+    let result: Awaited<ReturnType<typeof runStage>>;
+    try {
+      result = await runStage({
       db,
       mcp,
       runId,
@@ -831,7 +835,12 @@ export async function runInvestigation(
       stageWindowTokens: stageWindow,
       resourceDeps,
       onDelta: stageCoalescer ? (text) => stageCoalescer.push(text) : undefined,
-    });
+      });
+    } catch (err) {
+      signal.removeEventListener("abort", onLeaseLostAbort);
+      stageCoalescer?.discard();
+      throw err;
+    }
     signal.removeEventListener("abort", onLeaseLostAbort);
 
     if (result.leaseLost) {
@@ -1096,15 +1105,6 @@ export async function runInvestigation(
     db.prepare(
       "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
     ).run(fuStepId, runId, stages.length + (followUpRounds - 1) * 2 + 1, followUpStage, sha256(JSON.stringify(fuBuilt.input)).slice(0, 32), new Date().toISOString());
-    // H-1: the follow-up stage gets its own coalescer so a lease loss
-    // discards ITS buffer without touching primary-loop state.
-    const fuCoalescer = new DeltaCoalescer(runId, followUpStage, (rid, type, payload) => {
-      if (type === "response.delta") {
-        repo.runs.appendEventAuto(rid, "stage.delta", { stage: followUpStage, text: (payload as { text: string }).text });
-        return;
-      }
-      repo.runs.appendEventAuto(rid, type, payload);
-    });
     const fuResult = await runStage({
       db,
       mcp,
@@ -1131,15 +1131,10 @@ export async function runInvestigation(
       imageParts: [],
       stageWindowTokens: windowTokens,
       resourceDeps,
-      onDelta: (text) => fuCoalescer.push(text),
     });
     // H-1: fencing — a worker that lost its lease must stop writing
     // immediately, exactly like the primary loop (line ~834).
-    if (fuResult.leaseLost) {
-      fuCoalescer?.discard();
-      return undefined;
-    }
-    fuCoalescer?.close();
+    if (fuResult.leaseLost) return undefined;
     db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
       fuResult.ok ? "complete" : "unverified",
       fuResult.ok ? sha256(fuResult.raw).slice(0, 32) : null,

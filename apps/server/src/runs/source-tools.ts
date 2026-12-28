@@ -370,11 +370,16 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       const compareVersions = (aId: string | null, bId: string | null): number => {
         const aTime = observedOf.get(aId ?? "");
         const bTime = observedOf.get(bId ?? "");
-        if (aTime !== undefined && bTime !== undefined && Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
-          return aTime - bTime;
-        }
-        const aIdx = versionOrder.get(aId ?? "") ?? 0;
-        const bIdx = versionOrder.get(bId ?? "") ?? 0;
+        const aFinite = aTime !== undefined && Number.isFinite(aTime);
+        const bFinite = bTime !== undefined && Number.isFinite(bTime);
+        // A version with a finite timestamp always sorts before one without
+        // — regardless of ctx.files order.
+        if (aFinite && bFinite && aTime !== bTime) return aTime - bTime;
+        if (aFinite !== bFinite) return aFinite ? -1 : 1;
+        // Missing entries sort AFTER all listed ones (length sentinel), so
+        // the old `?? 0` cannot fake a tie with index 0.
+        const aIdx = versionOrder.get(aId ?? "") ?? ctx.versionTimestamps.length;
+        const bIdx = versionOrder.get(bId ?? "") ?? ctx.versionTimestamps.length;
         return aIdx - bIdx;
       };
       const seenPaths = new Set<string>();
