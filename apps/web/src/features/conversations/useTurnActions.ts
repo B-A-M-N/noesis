@@ -176,6 +176,9 @@ export function useTurnActions(deps: TurnActionsDeps) {
           // defaultDetail; an explicit pick — even Adaptive — travels as-is.
           detail: payload.detail || undefined,
           workScope: payload.workScope,
+          // B1: the Write preset travels only with write scope; other
+          // scopes never send the field (server treats it as generic).
+          ...(payload.workScope === "write" && payload.writeFormat ? { writeFormat: payload.writeFormat } : {}),
           // §behavioral: null (untouched) omits the key so the server
           // resolves the owner default; an explicit pick — even "default"
           // (core doctrine only) — travels as a real one-turn choice.
@@ -344,6 +347,9 @@ export function useTurnActions(deps: TurnActionsDeps) {
       // so editing a workflow turn cannot silently downgrade it to chat.
       const priorWorkScope: "chat" | "workflow" | "investigate" | "review" | "write" =
         ws === "investigate" || ws === "review" || ws === "write" || ws === "workflow" ? ws : "chat";
+      // B1: preserve the original Write preset on edit/resend so editing a
+      // write turn never silently regresses it to generic.
+      const priorWriteFormat = typeof priorSettings["writeFormat"] === "string" ? (priorSettings["writeFormat"] as string) : undefined;
       // §2.3: capture the view's token; scope the edit to the chat it started in.
       const actionToken = nav.capture();
       const targetChatId = activeChatId;
@@ -360,6 +366,7 @@ export function useTurnActions(deps: TurnActionsDeps) {
           modelRefId: selectedModelRow.id,
           idempotencyKey: `edit_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           workScope: priorWorkScope,
+          ...(priorWorkScope === "write" && priorWriteFormat ? { writeFormat: priorWriteFormat } : {}),
           attachmentIds: priorAttachmentIds,
           imageSelections: priorImageSelections,
           sourceScopeIds: priorSourceScopeIds,

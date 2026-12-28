@@ -33,6 +33,17 @@ const SCOPE_OPTIONS = [
   { value: "write", label: "Write" },
 ];
 
+/** B1: Write deliverable presets — the same enum the API contract accepts
+ * (`packages/contracts` WriteFormat). "Generic" = omit the field entirely. */
+const WRITE_FORMAT_OPTIONS = [
+  { value: null, label: "Generic" },
+  { value: "design", label: "Design" },
+  { value: "decision_record", label: "Decision record" },
+  { value: "implementation_brief", label: "Implementation brief" },
+  { value: "exact_edits", label: "Exact edits" },
+  { value: "custom", label: "Custom" },
+];
+
 /** §behavioral: value "" = INHERIT the owner default (§6 semantics, same as
  * detail); value "default" = explicitly pick the core-doctrine-only profile
  * for this turn (review P1: the two are distinct — an explicit "default" is
@@ -60,6 +71,9 @@ export interface ComposerControlsProps {
   onDetailChange: (v: string) => void;
   workScope: string;
   onWorkScopeChange: (v: string) => void;
+  /** B1: Write-only deliverable preset; shown only for workScope=write. */
+  writeFormat?: string | null;
+  onWriteFormatChange?: (v: string | null) => void;
   /** §behavioral: null/"" = inherit the owner default. */
   behavioralProfile: string | null;
   onBehavioralProfileChange: (v: string) => void;
@@ -88,6 +102,8 @@ export function ComposerControls({
   onDetailChange,
   workScope,
   onWorkScopeChange,
+  writeFormat,
+  onWriteFormatChange,
   behavioralProfile,
   onBehavioralProfileChange,
   ownerDefaultProfile,
@@ -103,6 +119,7 @@ export function ComposerControls({
   const [showScope, setShowScope] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  const [showWriteFormat, setShowWriteFormat] = useState(false);
   const [presets, setPresets] = useState<Array<{ id: string; name: string; content: string }>>([]);
 
   useEffect(() => {
@@ -203,6 +220,24 @@ export function ComposerControls({
         </div>
       )}
 
+      {showWriteFormat && (
+        <div className="popover scope-popover" role="dialog" aria-label="Write format">
+          {WRITE_FORMAT_OPTIONS.map((o) => (
+            <button
+              key={o.value ?? "generic"}
+              className="btn ghost"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={() => {
+                onWriteFormatChange?.(o.value);
+                setShowWriteFormat(false);
+              }}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {showPresets && (
         <div className="popover presets-popover" role="dialog" aria-label="Insert prompt preset" style={{ minWidth: 220 }}>
           {presets.length === 0 ? (
@@ -286,6 +321,25 @@ export function ComposerControls({
           >
             {SCOPE_OPTIONS.find((o) => o.value === workScope)?.label ?? workScope}
           </button>
+
+          {/* B1: Write preset — only meaningful in write scope. Mirrors the
+              scope trigger's popover pattern; null = generic (no format). */}
+          {workScope === "write" && onWriteFormatChange && (
+            <button
+              className="selector write-format-trigger"
+              onClick={() => {
+                setShowWriteFormat((v) => !v);
+                setShowReasoning(false);
+                setShowPresets(false);
+                setShowProfile(false);
+              }}
+              aria-label={`Write format: ${writeFormat ?? "generic"}`}
+              aria-expanded={showWriteFormat}
+              title="Deliverable preset: shapes the section structure of the written document"
+            >
+              {WRITE_FORMAT_OPTIONS.find((o) => o.value === writeFormat)?.label ?? "Generic"}
+            </button>
+          )}
 
           <button
             className="selector profile-trigger"

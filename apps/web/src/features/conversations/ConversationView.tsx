@@ -306,6 +306,7 @@ export function ConversationView({
     effort: "auto",
     detail: "adaptive",
     workScope: "chat",
+    writeFormat: null,
   });
   // §4: anchor for the Layout menu popover + outside-click handling.
   const layoutToggleRef = useRef<HTMLButtonElement>(null);

@@ -502,6 +502,9 @@ export const ContextPreviewRequest = z.object({
   effort: EffortRequest.optional(),
   detail: Detail.optional(),
   workScope: WorkScope.default("chat"),
+  // B1: write preset for preview parity — the preview describes the SAME
+  // request the dispatch will accept (write scope only).
+  writeFormat: WriteFormat.optional(),
   maxOutputTokens: z.number().int().min(256).max(128_000).nullable().optional(),
   // §behavioral: the SAME per-turn override the turn request accepts, so
   // preview and dispatch resolve the policy through the ONE mechanism and

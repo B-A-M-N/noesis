@@ -39,6 +39,8 @@ export interface ComposerSubmitPayload {
   /** null = untouched: the server resolves the saved default (§6). */
   detail: string | null;
   workScope: string;
+  /** B1: Write-only deliverable preset; present only for workScope=write. */
+  writeFormat?: string;
   /** §behavioral: null = untouched (inherit owner default); an explicit
    * pick, including "default", is a real one-turn choice. */
   behavioralProfile?: string | null;

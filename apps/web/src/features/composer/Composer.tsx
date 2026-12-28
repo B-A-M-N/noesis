@@ -49,6 +49,8 @@ export interface ComposerDraftSnapshot {
   /** null = untouched: inherits the saved default (§6). */
   detail: string | null;
   workScope: string;
+  /** B1: Write-only deliverable preset; null/undefined outside write scope. */
+  writeFormat?: string | null;
 }
 
 export interface ComposerProps {
@@ -125,6 +127,13 @@ export function Composer({
   // explicit pick (even back to Adaptive) stops inheriting.
   const [detail, setDetail] = useState<string | null>(ownerDefaultDetail ?? null);
   const [workScope, setWorkScope] = useState("chat");
+  // B1: Write-only deliverable preset. Meaningful only for workScope=write;
+  // cleared when the scope leaves write so a stale format never leaks into
+  // another scope's request.
+  const [writeFormat, setWriteFormat] = useState<string | null>(null);
+  useEffect(() => {
+    if (workScope !== "write") setWriteFormat(null);
+  }, [workScope]);
   // §behavioral: "" inherits the owner default; an explicit pick (even back
   // to Default) is a real one-turn choice, omitted otherwise.
   const [behavioralProfile, setBehavioralProfile] = useState<string | null>(null);
@@ -324,8 +333,8 @@ export function Composer({
     // draft save, so a reload restores chips without re-uploading.
     setDraftAttachments(readyIds);
     if (!onDraftChange) return;
-    onDraftChange({ text, attachmentIds: readyIds, effort, detail, workScope });
-  }, [onDraftChange, text, attachments, effort, detail, workScope, setDraftAttachments]);
+    onDraftChange({ text, attachmentIds: readyIds, effort, detail, workScope, writeFormat });
+  }, [onDraftChange, text, attachments, effort, detail, workScope, writeFormat, setDraftAttachments]);
 
   useEffect(() => {
     if (!draftSeed) return;
@@ -389,6 +398,9 @@ export function Composer({
       effort,
       detail,
       workScope,
+      // B1: the format joins the retry fingerprint — a retry with a
+      // different preset is a different intent.
+      writeFormat,
       behavioralProfile,
       attachmentIds,
       pickedSourceIds: pickedSourceIds ?? [],
@@ -430,6 +442,8 @@ export function Composer({
       effort,
       detail,
       workScope,
+      // B1: sent only for write scope — other scopes never carry it.
+      ...(workScope === "write" && writeFormat ? { writeFormat } : {}),
       behavioralProfile,
       attachmentIds,
       useSubagents,
@@ -469,6 +483,7 @@ export function Composer({
     effort,
     detail,
     workScope,
+    writeFormat,
     behavioralProfile,
     isStreaming,
     disabled,
@@ -725,6 +740,8 @@ export function Composer({
         onDetailChange={setDetail}
         workScope={workScope}
         onWorkScopeChange={setWorkScope}
+        writeFormat={writeFormat}
+        onWriteFormatChange={setWriteFormat}
         behavioralProfile={behavioralProfile}
         onBehavioralProfileChange={(v) => setBehavioralProfile(v === "" ? null : v)}
         ownerDefaultProfile={ownerDefaultProfile}
