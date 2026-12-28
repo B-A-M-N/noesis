@@ -12,7 +12,11 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // IS propagated; webServer.env is not.
 const e2eDataDir = process.env.NOESIS_E2E_DATA_DIR;
 const masterKeyPath = process.env.NOESIS_E2E_MASTER_KEY;
-const e2ePort = Number(process.env.NOESIS_E2E_PORT ?? "8787");
+// Match scripts/e2e-launch.mjs: dedicated e2e port, never 8787 (the live
+// server). Direct `playwright test` runs are already refused below for
+// missing fixture env; this default only matters when launched via the
+// script without an explicit NOESIS_E2E_PORT.
+const e2ePort = Number(process.env.NOESIS_E2E_PORT ?? "8799");
 if (!e2eDataDir || !masterKeyPath) {
   throw new Error("Run e2e tests through scripts/e2e-launch.mjs so the fixture directory and port are shared across webServer and workers");
 }
