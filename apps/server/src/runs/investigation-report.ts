@@ -261,11 +261,18 @@ export function renderInvestigationAnswer(
         reviewLines.push("The critique ran but its output could not be fully validated; treat the review as incomplete.");
         break;
       case "completed":
-        reviewLines.push(
-          outcome.review.independence === "same-model"
-            ? "The critique was produced by the SAME model that produced the answer (same connection and model); treat its independence accordingly."
-            : "The critique ran with a different destination than the answer.",
-        );
+        // C1: three-way disclosure. The critique and the PUBLISHED SYNTHESIS
+        // are the compared pair; "different destination" names the actual
+        // pair, and an unestablishable identity says so instead of guessing.
+        if (outcome.review.independence === "same-model") {
+          reviewLines.push("The critique was produced by the SAME model that produced the final answer (same connection and model); treat its independence accordingly.");
+        } else if (outcome.review.independence === "different-model") {
+          reviewLines.push("The critique ran on a DIFFERENT destination than the final synthesis that published this answer.");
+        } else if (outcome.review.independence === "unknown") {
+          reviewLines.push("Review independence could not be established from the run's durable records (e.g. a resumed run); treat the review's independence as unverified.");
+        } else {
+          reviewLines.push("The critique ran with a different destination than the answer.");
+        }
         break;
     }
     for (const obj of outcome.review.unresolvedObjections.slice(0, 5)) {

@@ -305,13 +305,23 @@ export function settleInvestigation(
   const critiqueRan = critiqueStep != null;
   const critiqueCompleted = critiqueStep?.status === "complete";
   const plannedCritique = ctx.stages.includes("critique");
+  // C1 (review §C1): independence compares the CRITIQUE author against the
+  // PUBLISHED SYNTHESIS author — not the turn destination. The synthesis may
+  // be independently routed via finalSynthesis; comparing against the turn
+  // destination misreported independence in exactly that case. When either
+  // identity cannot be established (e.g. a resumed run whose persisted
+  // attempt records are unavailable), the honest answer is "unknown", never
+  // an inferred same-model.
+  const synthesisIdentity = state.routedSynthesisIdentity ?? { connectionId: ctx.connectionId, modelId: ctx.modelId };
   const reviewOutcome: InvestigationOutcome["review"] = {
     status: !plannedCritique ? "skipped" : critiqueCompleted ? "completed" : critiqueRan ? "partial" : "failed",
     independence: !critiqueRan
       ? "none"
-      : state.routedCritiqueIdentity != null && (state.routedCritiqueIdentity.connectionId !== ctx.connectionId || state.routedCritiqueIdentity.modelId !== ctx.modelId)
-        ? "different-model"
-        : "same-model",
+      : state.routedCritiqueIdentity == null || state.routedSynthesisIdentity == null
+        ? "unknown"
+        : state.routedCritiqueIdentity.connectionId !== synthesisIdentity.connectionId || state.routedCritiqueIdentity.modelId !== synthesisIdentity.modelId
+          ? "different-model"
+          : "same-model",
     completedChecks: stepRows.filter((s) => s.status === "complete").map((s) => s.kind),
     unresolvedObjections: (() => {
       try {

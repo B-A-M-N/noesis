@@ -79,6 +79,10 @@ export interface InvestigationState {
   acceptedEvidenceCount: number;
   validatedRejectedCount: number;
   routedCritiqueIdentity: { connectionId: string; modelId: string } | null;
+  /** C1 (review §C1): the ACTUAL published synthesis author. Independence
+   * is critique-vs-synthesis, never critique-vs-turn-destination — the
+   * synthesis may be independently routed via finalSynthesis. */
+  routedSynthesisIdentity: { connectionId: string; modelId: string } | null;
   comparisonJson: string | null;
   critiqueJson: string | null;
   frameJson: string | null;

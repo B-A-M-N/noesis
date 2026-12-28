@@ -393,6 +393,7 @@ export async function runInvestigation(
   // Actual critique destination captured at the critique stage — the basis
   // for the independence disclosure (never the model's self-report).
   let routedCritiqueIdentity: { connectionId: string; modelId: string } | null = null;
+  let routedSynthesisIdentity: { connectionId: string; modelId: string } | null = null;
   let comparisonJson: string | null = null;
   let critiqueJson: string | null = null;
   let frameJson: string | null = null;
@@ -1031,6 +1032,12 @@ export async function runInvestigation(
       }
       case "synthesis":
         synthesisRaw = result.raw;
+        // C1: capture the ACTUAL synthesis author (routed or turn). The
+        // outcome block compares critique-vs-synthesis — never
+        // critique-vs-turn-destination — because finalSynthesis routing can
+        // put the published synthesis on a different model than the turn
+        // even when the critique was not routed.
+        routedSynthesisIdentity = { connectionId: stageConnectionId, modelId: stageModelId };
         break;
       case "edits":
         editsRaw = result.raw;
@@ -1261,6 +1268,7 @@ export async function runInvestigation(
       acceptedEvidenceCount,
       validatedRejectedCount,
       routedCritiqueIdentity,
+      routedSynthesisIdentity,
       comparisonJson,
       critiqueJson,
       frameJson,

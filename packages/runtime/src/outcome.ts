@@ -24,7 +24,7 @@ export interface InvestigationOutcome {
     /** skipped-by-plan | ran-but-unverified | failed | completed. */
     status: "completed" | "partial" | "skipped" | "failed";
     /** Derived from the ACTUAL critique vs. synthesis destinations. */
-    independence: "same-model" | "different-model" | "none";
+    independence: "same-model" | "different-model" | "none" | "unknown";
     /** Stage kinds that completed with validated output. */
     completedChecks: string[];
     /** Objections the critique left unresolved (from the critique record). */
