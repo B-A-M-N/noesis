@@ -1,8 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import Database from "better-sqlite3";
-import { runMigrations } from "../../apps/server/src/db/schema.js";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runMigrations, openDatabase } from "../../apps/server/src/db/schema.js";
 import { Repository } from "../../apps/server/src/db/repository.js";
-import { purgeOldTerminalEvents, countEventsOfTerminalRunsFinishedBefore } from "../../apps/server/src/cli/events-purge-core.js";
+import { purgeOldTerminalEvents, countEventsOfTerminalRunsFinishedBefore, parseDuration } from "../../apps/server/src/cli/events-purge-core.js";
 
 /** Real Noesis schema in memory; drives runs through the actual store APIs. */
 function freshDb(): Database.Database {
@@ -42,6 +46,98 @@ function finishRun(db: Database.Database, repo: Repository, runId: string, state
 function countEvents(db: Database.Database, runId: string): number {
   return (db.prepare("SELECT COUNT(*) n FROM events WHERE run_id = ?").get(runId) as { n: number }).n;
 }
+
+describe("parseDuration (events-purge-core)", () => {
+  it("accepts d/h/m suffixes and bare days", () => {
+    expect(parseDuration("90d")).toBe(90 * 86_400_000);
+    expect(parseDuration("12h")).toBe(12 * 3_600_000);
+    expect(parseDuration("30m")).toBe(30 * 60_000);
+    expect(parseDuration("7")).toBe(7 * 86_400_000);
+    expect(parseDuration(" 90d ")).toBe(90 * 86_400_000); // trimmed
+  });
+
+  it("rejects zero, negative, and non-numeric input", () => {
+    expect(parseDuration("0d")).toBeNull();
+    expect(parseDuration("-5d")).toBeNull();
+    expect(parseDuration("abc")).toBeNull();
+    expect(parseDuration("")).toBeNull();
+  });
+});
+
+describe("events purge CLI (end-to-end via tsx)", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "noesis-purge-cli-"));
+  const dataDir = join(scratch, "data");
+
+  afterAll(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it("dry-run deletes nothing; live purge deletes old terminal events; invalid duration exits 1", { timeout: 60_000 }, () => {
+    // Build a real data dir through the app's own migration + store path.
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(scratch, "master.key"), "purge-cli-master-key-32-characters!!");
+    const { db } = openDatabase(join(dataDir, "noesis.db"));
+    runMigrations(db);
+    const repo = new Repository(db);
+    const old = makeRun(repo);
+    const recent = makeRun(repo);
+    repo.runs.appendEventAuto(old.runId, "response.delta", { t: "x" });
+    repo.runs.appendEventAuto(recent.runId, "response.delta", { t: "y" });
+    repo.runs.claimRun(old.runId, "w", 60_000);
+    expect(repo.runs.finalizeRunFenced({ runId: old.runId, state: "completed", leaseOwner: "w", fencingGeneration: 1, nowMs: Date.now() }).ok).toBe(true);
+    repo.runs.claimRun(recent.runId, "w", 60_000);
+    expect(repo.runs.finalizeRunFenced({ runId: recent.runId, state: "completed", leaseOwner: "w", fencingGeneration: 1, nowMs: Date.now() }).ok).toBe(true);
+    db.prepare("UPDATE runs SET finished_at = ? WHERE id = ?").run(new Date(Date.now() - 200 * 86_400_000).toISOString(), old.runId);
+    db.close();
+
+    const runCli = (args: string[]): { out: string; status: number } => {
+      try {
+        const out = execFileSync("node", ["--import", "tsx", "apps/server/src/cli/events-purge.ts", ...args], {
+          cwd: "/home/bamn/Noesis",
+          env: { ...process.env, NOESIS_DATA_DIR: dataDir },
+          encoding: "utf8",
+        });
+        return { out, status: 0 };
+      } catch (e) {
+        const err = e as { status?: number; stdout?: string; stderr?: string };
+        return { out: (err.stdout ?? "") + (err.stderr ?? ""), status: err.status ?? 1 };
+      }
+    };
+
+    // dry-run: reports 2 target rows, deletes none
+    const dry = runCli(["--older-than", "90d", "--dry-run"]);
+    expect(dry.status).toBe(0);
+    expect(dry.out).toContain("dry run");
+    expect(dry.out).toContain("finished before");
+    const { db: checkDb } = openDatabase(join(dataDir, "noesis.db"), { readonly: true });
+    // 2 deltas + 2 terminal markers (one per finalized run)
+    expect((checkDb.prepare("SELECT COUNT(*) n FROM events").get() as { n: number }).n).toBe(4);
+    checkDb.close();
+
+    // live purge: deletes exactly the old run's rows (recent run survives)
+    const live = runCli(["--older-than", "90d"]);
+    expect(live.status).toBe(0);
+    expect(live.out).toContain("purged 2 event rows (4 -> 2)");
+    const { db: after } = openDatabase(join(dataDir, "noesis.db"), { readonly: true });
+    // recent run keeps its delta + terminal marker
+    expect((after.prepare("SELECT COUNT(*) n FROM events").get() as { n: number }).n).toBe(2);
+    expect((after.prepare("SELECT COUNT(*) n FROM runs").get() as { n: number }).n).toBe(2);
+    after.close();
+
+    // invalid duration: exit code 1
+    const bad = runCli(["--older-than", "bogus"]);
+    expect(bad.status).toBe(1);
+    expect(bad.out).toContain("Invalid duration");
+
+    // vacuum CLI runs clean on the same data dir
+    const vac = execFileSync("node", ["--import", "tsx", "apps/server/src/cli/vacuum.ts"], {
+      cwd: "/home/bamn/Noesis",
+      env: { ...process.env, NOESIS_DATA_DIR: dataDir },
+      encoding: "utf8",
+    });
+    expect(vac).toContain("vacuum complete");
+  });
+});
 
 describe("events purge core (F-10 option 3)", () => {
   it("purges events of old terminal runs, keeps recent ones and active runs", () => {

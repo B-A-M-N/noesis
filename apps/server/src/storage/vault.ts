@@ -47,23 +47,21 @@ export function redactSecrets(obj: unknown): unknown {
   if (Array.isArray(obj)) return obj.map(redactSecrets);
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-    const lower = key.toLowerCase();
+    // Separator-normalized matching (audit F-5 round 2): hyphens, underscores
+    // and casing must not create redaction gaps (x-api-key, private-key) or
+    // dead duplicate branches (client_secret vs clientsecret).
+    const normalized = key.toLowerCase().replace(/[-_]/g, "");
     if (
-      lower.includes("secret") ||
-      lower.includes("password") ||
-      lower.includes("api_key") ||
-      lower.includes("apikey") ||
-      lower.includes("token") ||
-      lower.includes("credential") ||
-      lower.includes("authorization") ||
-      // Audit F-5: additional credential-bearing key names not covered by
-      // the original blocklist (e.g. PEM material, bearer headers, OAuth
-      // client credentials).
-      lower.includes("private_key") ||
-      lower.includes("privatekey") ||
-      lower.includes("bearer") ||
-      lower.includes("client_secret") ||
-      lower.includes("clientsecret")
+      normalized.includes("secret") ||
+      normalized.includes("password") ||
+      normalized.includes("passphrase") ||
+      normalized.includes("apikey") ||
+      normalized.includes("token") ||
+      normalized.includes("credential") ||
+      normalized.includes("authorization") ||
+      normalized.includes("privatekey") ||
+      normalized.includes("bearer") ||
+      normalized.includes("cookie")
     ) {
       out[key] = "[redacted]";
     } else {

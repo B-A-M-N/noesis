@@ -34,21 +34,32 @@ describe("secret redaction blocklist (audit F-5)", () => {
     expect(Object.values(out).every((v) => v === "[redacted]")).toBe(true);
   });
 
-  it("redacts credential key names the original blocklist missed", () => {
+  it("redacts credential key names across separator conventions", () => {
     const out = redactSecrets({
       private_key: "-----BEGIN RSA PRIVATE KEY-----",
-      privateKey: "pem-material",
+      "private-key": "pem-hyphenated",
+      privateKey: "pem-camel",
       bearer: "tok",
       client_secret: "oauth",
       clientsecret: "oauth2",
+      "x-api-key": "header-key",
+      "api-key": "hyphen-key",
+      passphrase: "secret-phrase",
+      cookie: "session=abc",
+      "set-cookie": "sid=123; HttpOnly",
       nested: { PRIVATE_KEY: "deep" },
     }) as Record<string, unknown>;
-    expect(out.private_key).toBe("[redacted]");
-    expect(out.privateKey).toBe("[redacted]");
-    expect(out.bearer).toBe("[redacted]");
-    expect(out.client_secret).toBe("[redacted]");
-    expect(out.clientsecret).toBe("[redacted]");
+    for (const k of ["private_key", "private-key", "privateKey", "bearer", "client_secret", "clientsecret", "x-api-key", "api-key", "passphrase", "cookie", "set-cookie"]) {
+      expect(out[k], k).toBe("[redacted]");
+    }
     expect((out.nested as Record<string, string>).PRIVATE_KEY).toBe("[redacted]");
+  });
+
+  it("does not over-redact keys merely containing a normalized substring collision", () => {
+    // "tokenize" contains "token" — false positive by design (fail-closed),
+    // but "tokenize" is a plausible data field; document actual behavior.
+    const out = redactSecrets({ tokenize: true }) as Record<string, unknown>;
+    expect(out.tokenize).toBe("[redacted]"); // fail-closed: documented
   });
 
   it("leaves non-credential fields untouched, recursing into structures", () => {

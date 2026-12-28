@@ -169,7 +169,8 @@ export function registerAviarchyRoutes(
   });
 
   app.post("/api/v1/service-principals", async (request, reply) => {
-    if (!assertOwnerSession(request, reply)) return;
+    const userId = assertOwnerSession(request, reply);
+    if (!userId) return;
     const parsed = CreatePrincipal.safeParse(request.body);
     if (!parsed.success) return sendError(reply, 400, "invalid_request", parsed.error.message);
     const body = parsed.data;
@@ -181,7 +182,7 @@ export function registerAviarchyRoutes(
     const now = new Date().toISOString();
     db.prepare(
       "INSERT INTO service_principals (id,name,token_hash,token_prefix,scopes_json,created_by_user_id,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)",
-    ).run(id, body.name, hashServicePrincipalToken(token), token.slice(0, 14), JSON.stringify(body.scopes), currentUser(request), now, body.expiresAt ?? null);
+    ).run(id, body.name, hashServicePrincipalToken(token), token.slice(0, 14), JSON.stringify(body.scopes), userId, now, body.expiresAt ?? null);
     return reply.code(201).send({
       servicePrincipal: { id, name: body.name, scopes: body.scopes, createdAt: now, expiresAt: body.expiresAt ?? null },
       token,
