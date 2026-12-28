@@ -66,6 +66,8 @@ interface AppState {
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
   toolActivity: ToolActivityItem[];
+  stageInProgress: string | null;
+  lastStageFailed: string | null;
   error: ConversationError | null;
   fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
@@ -111,6 +113,8 @@ export default function App() {
     runStateVersion: 0,
     subagentActivity: [],
     toolActivity: [],
+    stageInProgress: null,
+    lastStageFailed: null,
     error: null,
     fallbackNotice: null,
     showSettings: false,
@@ -389,6 +393,8 @@ export default function App() {
           runStateVersion: res.activeRun?.stateVersion ?? 0,
           subagentActivity: [],
     toolActivity: [],
+    stageInProgress: null,
+    lastStageFailed: null,
           error: null,
           fallbackNotice: null,
           sidebarOpen: false,
@@ -673,6 +679,8 @@ export default function App() {
       runState: "idle",
       subagentActivity: [],
     toolActivity: [],
+    stageInProgress: null,
+    lastStageFailed: null,
     }));
   }, [clearPickedSources, nav, streamCleanup]);
 

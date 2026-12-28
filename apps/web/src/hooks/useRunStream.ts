@@ -33,6 +33,10 @@ export interface RunStreamSlice {
   runStateVersion: number;
   subagentActivity: SubagentActivityItem[];
   toolActivity: ToolActivityItem[];
+  /** Stage currently executing (stage.started → stage.completed). */
+  stageInProgress: string | null;
+  /** Last stage that ended unsuccessfully; cleared on the next stage start. */
+  lastStageFailed: string | null;
 }
 
 export interface RunStreamOptions {
@@ -82,6 +86,8 @@ export function useRunStream(options: RunStreamOptions) {
         runStateVersion: stateVersion,
         subagentActivity: [],
         toolActivity: [],
+        stageInProgress: null,
+        lastStageFailed: null,
       }));
       optionsRef.current.setMessages((messages) =>
         messages.some((m) => m.id === messageId)
@@ -113,9 +119,10 @@ export function useRunStream(options: RunStreamOptions) {
 
           switch (event.type) {
             case "response.delta":
-              // Structured synthesis uses a pseudo message ID. Only the final
-              // reconciled answer is displayable for these stages.
-              if (event.messageId === `synthesis:${runId}`) break;
+              // response.delta is the public displayable-answer channel only.
+              // Internal stage streaming (investigation synthesis) rides
+              // stage.delta — the server no longer emits structured JSON here
+              // (reviewer §2.2 contract separation), so no pseudo-ID filter.
               patch((s) => ({ ...s, streamingText: s.streamingText + (event as { text: string }).text }));
               break;
             case "status":
@@ -124,6 +131,25 @@ export function useRunStream(options: RunStreamOptions) {
                 runState: (event as { state: string }).state,
                 runStateVersion: Math.max(s.runStateVersion, (event as { stateVersion?: number }).stateVersion ?? 0),
               }));
+              break;
+            case "stage.started": {
+              // Contract-registered stage lifecycle (reviewer §2.1/§8): the
+              // active answer shows real progress instead of a generic
+              // "streaming…" for the whole run. Full activity timeline is a
+              // later deliverable; the state field is the honest minimum.
+              const ev = event as { stage: string };
+              patch((s) => ({ ...s, stageInProgress: ev.stage }));
+              break;
+            }
+            case "stage.completed": {
+              const ev = event as { stage: string; ok: boolean };
+              patch((s) => ({ ...s, stageInProgress: null, lastStageFailed: !ev.ok ? ev.stage : null }));
+              break;
+            }
+            // stage.delta is internal work-in-progress (may be raw structured
+            // JSON); it is intentionally NOT rendered as answer text. The
+            // reconciled answer arrives via terminal reconciliation.
+            case "stage.delta":
               break;
             case "tool.started": {
               const ev = event as { callId: string; tool: string; serverId?: string | null };

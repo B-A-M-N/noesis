@@ -756,11 +756,20 @@ export async function runInvestigation(
     // coalescer; on lease loss its buffer is DISCARDED (never flushed into
     // a run the new owner now controls), mirroring execute-turn P0-1.
     repo.runs.appendEventAuto(runId, "stage.started", { stage, orderIndex: stages.indexOf(stage) + 1, totalStages: stages.length });
-    // Investigation stages produce no chat-message rows, so the delta
-    // events carry a stage-tagged pseudo message id; SSE consumers render
-    // the text stream and the stage events give the boundaries.
+    // Investigation stages produce no chat-message rows. Synthesis streaming
+    // rides `stage.delta` — a stage-tagged channel reserved for internal
+    // work-in-progress, NOT `response.delta`, which is the public
+    // displayable-answer channel (reviewer §2.2: raw structured JSON must
+    // never flow to consumers that render response deltas as user text).
+    // The reconciled answer is published once via finalizeRunFenced.
     const stageCoalescer = stage === "synthesis"
-      ? new DeltaCoalescer(runId, `synthesis:${runId}`, (rid, type, payload) => repo.runs.appendEventAuto(rid, type, payload))
+      ? new DeltaCoalescer(runId, stage, (rid, type, payload) => {
+          if (type === "response.delta") {
+            repo.runs.appendEventAuto(rid, "stage.delta", { stage, text: (payload as { text: string }).text });
+            return;
+          }
+          repo.runs.appendEventAuto(rid, type, payload);
+        })
       : null;
     // Lease loss mid-stage: discard immediately on the abort signal (same
     // rationale as execute-turn) AND on the result — the coalescer timer must

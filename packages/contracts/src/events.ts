@@ -12,6 +12,9 @@ export const RunEventType = z.enum([
   "subagent.finished",
   "evidence.added",
   "question.added",
+  "stage.started",
+  "stage.completed",
+  "stage.delta",
   "claim.added",
   "decision.recorded",
   "usage",
@@ -86,6 +89,22 @@ export const RunEvent = z.discriminatedUnion("type", [
     durationMs: z.number().int().nonnegative(),
     ok: z.boolean(),
     outcome: z.enum(["completed", "declined", "interrupted", "timed_out", "truncated", "failed", "cancelled"]).optional(),
+  }),
+  EventBase.extend({
+    type: z.literal("stage.started"),
+    stage: z.string(),
+    orderIndex: z.number().int().positive(),
+    totalStages: z.number().int().positive(),
+  }),
+  EventBase.extend({
+    type: z.literal("stage.completed"),
+    stage: z.string(),
+    ok: z.boolean(),
+  }),
+  EventBase.extend({
+    type: z.literal("stage.delta"),
+    stage: z.string(),
+    text: z.string(),
   }),
   EventBase.extend({
     type: z.literal("evidence.added"),
