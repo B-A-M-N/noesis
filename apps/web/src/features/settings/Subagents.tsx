@@ -285,7 +285,20 @@ function AddRoleRow({ onAdd, existingIds }: { onAdd: (role: SubagentRoleProfile)
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
-  const valid = /^[a-z0-9][a-z0-9_-]*$/.test(id) && name.length > 0 && prompt.length > 0 && !existingIds.has(id);
+  // Mirrors the SubagentRoleProfile contract limits so the form rejects
+  // invalid rows with visible per-field feedback instead of a dead button.
+  const idFormat = /^[a-z0-9][a-z0-9_-]*$/.test(id);
+  const idLength = id.length >= 1 && id.length <= 64;
+  const promptLength = prompt.length <= 8000;
+  const duplicate = existingIds.has(id);
+  const errors: string[] = [];
+  if (id.length > 0 && !idFormat) errors.push("id must be lowercase letters, digits, - or _");
+  if (id.length > 0 && !idLength) errors.push("id must be 1-64 characters");
+  if (duplicate) errors.push(`id "${id}" already exists`);
+  if (name.length === 0) errors.push("name is required");
+  if (prompt.length === 0) errors.push("system prompt is required");
+  if (!promptLength) errors.push(`system prompt exceeds 8000 characters (${prompt.length})`);
+  const valid = errors.length === 0;
   return (
     <div style={{ border: "1px dashed var(--border)", borderRadius: 8, padding: 12, marginBottom: 12 }}>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -323,6 +336,13 @@ function AddRoleRow({ onAdd, existingIds }: { onAdd: (role: SubagentRoleProfile)
       >
         Add role
       </button>
+      {errors.length > 0 && (
+        <ul style={{ margin: "8px 0 0", paddingLeft: 18, color: "var(--error, #c00)", fontSize: 12 }}>
+          {errors.map((e) => (
+            <li key={e}>{e}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

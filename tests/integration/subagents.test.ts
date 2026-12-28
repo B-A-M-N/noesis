@@ -457,6 +457,17 @@ describe("named subagent roles (§roles)", () => {
               maxToolRounds: 1,
               behavioralProfile: null,
             },
+            {
+              id: "multi-round-researcher",
+              name: "Multi-Round Researcher",
+              description: "Runs a multi-step read chain",
+              systemPrompt: "MULTI-ROUND-PROMPT-MARKER: read, inspect, then verify.",
+              modelRefId: null,
+              effort: null,
+              allowedReadTools: ["global.search"],
+              maxToolRounds: 3,
+              behavioralProfile: null,
+            },
           ],
         },
       }),
@@ -491,5 +502,38 @@ describe("named subagent roles (§roles)", () => {
     const sysMsg = childBody.messages.find((m: { role: string }) => m.role === "system");
     expect(JSON.stringify(sysMsg)).toContain("hostile reviewer");
     expect(JSON.stringify(sysMsg)).not.toContain("bounded subagent executing one isolated subtask");
+  });
+
+  it("child budget row scales with the role's maxToolRounds (gap-1)", async () => {
+    // The multi-round role was already registered in the registry PUT above.
+    script = (index) =>
+      index === 0
+        ? { toolCall: { name: "noesis_spawn_investigation", args: { task: "research multi-step", roleId: "multi-round-researcher" } } }
+        : { text: "PARENT-OK" };
+    requestIndex = 0;
+    bodies.length = 0;
+    const res = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        text: "run the researcher role",
+        connectionId,
+        subagents: { enabled: true, maxChildren: 1, allowedReadTools: ["global.search"], roleId: "multi-round-researcher" },
+        idempotencyKey: `role_budget_${Date.now()}`,
+      }),
+    });
+    expect(res.status).toBe(202);
+    const body = await json(res);
+    await waitRun(body.runId);
+    script = null;
+    const child = handles.db
+      .prepare("SELECT budget_json FROM runs WHERE parent_run_id = ? AND work_scope = 'chat' ORDER BY created_at DESC LIMIT 1")
+      .get(body.runId) as { budget_json: string } | undefined;
+    expect(child).toBeDefined();
+    const budget = JSON.parse(child.budget_json) as { maxModelCalls: number; maxToolReads: number };
+    // 1 initial dispatch + maxToolRounds(3) follow-ups; reads scale to cover
+    // the chain (max(2, rounds*2)) so accounting never starves mid-chain.
+    expect(budget.maxModelCalls).toBe(4);
+    expect(budget.maxToolReads).toBe(6);
   });
 });

@@ -265,7 +265,20 @@ export async function executeSubagentCall(params: {
   const childId = newId("run");
   const nowIso = new Date().toISOString();
   const parentRow = repo.runs.getRun(params.parentRunId);
-  const childMaxCalls = params.config.allowedReadTools.length > 0 ? 2 : 1;
+  // The child's budget row must match the dispatch loop's actual ceiling:
+  // 1 initial dispatch + the role's configured follow-up rounds (the
+  // anonymous child keeps its legacy single-follow-up budget). Tool reads
+  // scale with the tools actually offered so intermediate rounds are not
+  // starved by the accounting guard mid-chain.
+  const maxFollowUpRounds = roleProfile ? roleProfile.maxToolRounds : 1;
+  // Tool availability is decided by the effective allowlist: the union of
+  // the parent-accepted tools and the role's additions (resolved below at
+  // childTools; resolveTurnTools offers no tools when that list is empty).
+  // Empty => the child runs single-dispatch with no tools offered.
+  const childOffersTools =
+    params.config.allowedReadTools.length > 0 || (roleProfile !== null && roleProfile.allowedReadTools.length > 0);
+  const childMaxCalls = childOffersTools ? 1 + maxFollowUpRounds : 1;
+  const childMaxToolReads = childOffersTools ? Math.max(2, maxFollowUpRounds * 2) : 0;
 
   params.db
     .prepare(
@@ -283,7 +296,7 @@ export async function executeSubagentCall(params: {
       params.branchId,
       params.config.connectionId,
       params.config.modelId,
-      JSON.stringify({ maxModelCalls: childMaxCalls, maxToolReads: params.config.allowedReadTools.length > 0 ? 2 : 0, maxWallClockMs: 120_000 }),
+      JSON.stringify({ maxModelCalls: childMaxCalls, maxToolReads: childMaxToolReads, maxWallClockMs: 120_000 }),
       JSON.stringify({
         text: task,
         // Persist the accepted child binding + parent authority with the
@@ -454,7 +467,6 @@ export async function executeSubagentCall(params: {
     // stops the moment the child returns without tool calls, aborts, or
     // the budget guard fires. Tools are offered on intermediate rounds
     // only; the final round runs with `tools: []` to force a text answer.
-    const maxFollowUpRounds = roleProfile ? roleProfile.maxToolRounds : 1;
     for (let round = 0; round < maxFollowUpRounds; round++) {
       if (!(res.ok && res.toolCalls.length > 0 && childTools.tools.length > 0) || childController.signal.aborted) {
         break;

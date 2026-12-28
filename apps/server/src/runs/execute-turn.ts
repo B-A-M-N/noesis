@@ -101,6 +101,10 @@ interface FrozenTurnInput {
     maxChildren?: number;
     modelRefId?: string | null;
     effort?: string | null;
+    /** Named role profile requested for children of this turn (frozen at
+     * acceptance); its model/effort override the global child settings and
+     * are validated against childBindings at config resolution. */
+    roleId?: string;
     allowedReadTools?: string[];
     crossProviderConsent?: boolean;
     childBindings?: Array<{
@@ -527,6 +531,30 @@ export async function executeClaimedRun(
   const maxChildren = Math.min(liveOwnerCap, Math.max(1, frozen.subagents?.maxChildren ?? liveOwnerCap));
 
   // Resolve optional child model/adapter and independent child effort (§2.2).
+  // When the turn requests a named role, that role's model/effort (resolved
+  // against the owner's live registry NOW, before dispatch) override the
+  // global child model/effort for every child of this turn. Resolution
+  // validates them against the accepted childBindings — an unbound role
+  // model declines the child (fail closed), never silently ignored.
+  const requestedRoleId = frozen.subagents?.roleId ?? null;
+  let roleModelRefId: string | null | undefined;
+  let roleEffort: string | null | undefined;
+  if (requestedRoleId) {
+    try {
+      const roleRow = deps.db
+        .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+        .get(userId) as { subagents_json: string | null } | undefined;
+      const parsedSub = roleRow?.subagents_json ? (JSON.parse(roleRow.subagents_json) as { roles?: Array<{ id: string; modelRefId?: string | null; effort?: string | null }> }) : undefined;
+      const role = parsedSub?.roles?.find((r) => r.id === requestedRoleId) ?? null;
+      roleModelRefId = role?.modelRefId ?? null;
+      roleEffort = role?.effort ?? null;
+    } catch {
+      // Registry unreadable: role overrides stay unset; spawn-time role
+      // resolution re-checks and declines unknown roles.
+      roleModelRefId = undefined;
+      roleEffort = undefined;
+    }
+  }
   const subagentConfig = resolveSubagentConfig({
     deps,
     repo,
@@ -539,7 +567,11 @@ export async function executeClaimedRun(
     parentEffort: effortSelection,
     detail: (frozen.detail as "adaptive" | "brief" | "standard" | "comprehensive") ?? "adaptive",
     maxOutputTokens: frozen.maxOutputTokens ?? 4096,
-    frozenSubagents: frozen.subagents,
+    frozenSubagents: {
+      ...frozen.subagents,
+      roleModelRefId: roleModelRefId ?? undefined,
+      roleEffort: roleEffort ?? undefined,
+    },
     liveCrossProviderConsent: liveOwnerSub.crossProviderConsent === true,
     delegationEnabled,
     maxChildren,
