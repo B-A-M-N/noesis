@@ -4,6 +4,7 @@
 // per-server timeout verification. Mirrors the large-catalog shape the
 // real Kontrol server presents (discovery, annotations, long-poll waits).
 import { createServer } from "node:http";
+import { appendFileSync } from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -42,6 +43,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const name = request.params.name;
+  // Peer-effect counter (audit REL-08): append-only file so tests can prove
+  // zero NEW tool invocations after an approval withdrawal.
+  try { appendFileSync("/tmp/ks-peer-hits", `${name}\n`); } catch {}
   if (name === SLOW_TOOL) {
     const seconds = Math.min(Number(request.params.arguments?.seconds ?? 5), 15);
     await new Promise((r) => setTimeout(r, seconds * 1000));
@@ -61,6 +65,10 @@ const httpServer = createServer(async (req, res) => {
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const name = request.params.name;
+      // Peer-effect counter on the SERVED handler (this is the per-connection
+      // instance that actually answers; the module-scope registration above
+      // is unused).
+      try { appendFileSync("/tmp/ks-peer-hits", `${name}\n`); } catch {}
       if (name === SLOW_TOOL) {
         const seconds = Math.min(Number(request.params.arguments?.seconds ?? 5), 15);
         await new Promise((r) => setTimeout(r, seconds * 1000));

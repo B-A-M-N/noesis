@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -287,6 +287,81 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     // Round-trip proved by the structured check inside the fixture.
     const finalText = handles.db.prepare("SELECT content FROM messages WHERE chat_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(chatId) as { content: string };
     expect(finalText.content).toContain("KONTROL_USED_FINAL");
+  });
+
+  it("REL-08 · approval withdrawn between plan and invocation produces zero peer effects", async () => {
+    const peerHits = (): number => {
+      try { return readFileSync("/tmp/ks-peer-hits", "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+    };
+    const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
+    const serverId = String(servers.find((s) => s["name"] === "KontrolScale")!["id"]);
+    const before = peerHits();
+
+    // Phase 1: plan with approval — peer is hit once. A dedicated connection
+    // with a pinned model keeps turn acceptance deterministic regardless of
+    // how many default-bearing connections earlier tests left behind.
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+    const chatId = String((((await json(chatRes))["chat"] as Record<string, unknown> | undefined) ?? (await json(chatRes)))["id"]);
+    const conn = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ kind: "chat_completions", name: `kontrol-provider-rel08-${randomBytes(3).toString("hex")}`, modelIds: ["fixture"], defaultModelId: "fixture", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "synthetic" }),
+    });
+    expect(conn.status).toBe(201);
+    const connectionId = String(((await json(conn))["connection"] as Record<string, unknown>)["id"]);
+    const save = await api(`/api/v1/connections/${connectionId}/models`, { method: "POST", body: JSON.stringify({ modelIds: ["fixture"], defaultModelId: "fixture" }) });
+    const mref = String(((await json(save))["models"] as Array<Record<string, unknown>>)[0]!["id"]);
+    const branchId = (handles.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string }).b;
+    const turn1 = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "plan with approval",
+        workScope: "chat",
+        branchId,
+        idempotencyKey: `rel08_${randomBytes(6).toString("hex")}`,
+        modelRefId: mref,
+        mcpSelection: { mode: "selected", servers: [{ serverId, selectedToolNames: ["kontrol_get_0"] }] },
+      }),
+    });
+    expect(turn1.status).toBe(202);
+    await drainWhenTerminal();
+
+    // Phase 2: withdraw the approval entirely.
+    const revoke = await api(`/api/v1/mcp/servers/${serverId}`, { method: "PATCH", body: JSON.stringify({ approvedToolNames: [] }) });
+    expect(revoke.status).toBe(200);
+
+    // Phase 3: a new turn still sees the tool listed? No — the selection
+    // narrows to a tool that is no longer approved. The executor's
+    // pre-invocation recheck (tools.ts step 4) must refuse the call, emit
+    // a tool.finished with the revocation error, and never touch the peer.
+    providerBodies.length = 0;
+    const turn2 = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "invoke after withdrawal",
+        workScope: "chat",
+        branchId,
+        idempotencyKey: `rel08b_${randomBytes(6).toString("hex")}`,
+        modelRefId: mref,
+        mcpSelection: { mode: "selected", servers: [{ serverId, selectedToolNames: ["kontrol_get_0"] }] },
+      }),
+    });
+    expect([202, 422]).toContain(turn2.status); // selection may be rejected at acceptance OR refused at invocation
+    if (turn2.status === 202) {
+      await drainWhenTerminal();
+      const runRow = handles.db.prepare("SELECT id, state, error FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(chatId) as { id: string; state: string; error: string | null };
+      expect(["completed", "partial"]).toContain(runRow.state);
+      // The revocation surfaced somewhere in the run's events or the answer.
+      const ev = handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type IN ('tool.finished','activity','response.delta') ORDER BY seq").all(runRow.id) as Array<{ payload_json: string }>;
+      const blob = ev.map((e) => e.payload_json).join(" ");
+      const answer = handles.db.prepare("SELECT content FROM messages WHERE chat_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(chatId) as { content: string } | undefined;
+      const everything = blob + (answer?.content ?? "");
+      expect(/revoked|not authorized|unapproved|no resolvable approved/i.test(everything)).toBe(true);
+    }
+    // Peer effects: no NEW tool hits after the withdrawal.
+    expect(peerHits()).toBe(before);
+
+    // Restore approvals for the sibling tests (per-test setup discipline).
+    await api(`/api/v1/mcp/servers/${serverId}`, { method: "PATCH", body: JSON.stringify({ approvedToolNames: ["kontrol_get_0", "kontrol_get_1", "kontrol_apply_12", "kontrol_wait_long"], toolTimeoutMs: 180_000 }) });
   });
 
   it("workflow completes an 8-round agentic loop exceeding chat limits; chat still stops at 4 calls", async () => {
