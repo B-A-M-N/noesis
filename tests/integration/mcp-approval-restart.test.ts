@@ -145,4 +145,95 @@ describe("Native MCP discover, approve, revoke, disable, and restart hydration",
     });
     expect((callRevoked.json["result"] as { ok: boolean }).ok).toBe(false);
   });
+
+  // P1-03: toolTimeoutMs supplied at REGISTRATION must persist. Both
+  // INSERT paths (manual + installed import) historically omitted the
+  // column, so a timeout chosen at registration silently reverted to the
+  // 60s default after restart.
+  it("persists toolTimeoutMs from registration and PATCH across restart; PATCH null restores default", { timeout: 60_000 }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "noesis-mcp-timeout-"));
+    const dataDir = join(tmp, "data");
+    const keyPath = join(tmp, "master.key");
+    writeFileSync(keyPath, randomUUID() + randomUUID(), { mode: 0o600 });
+    const password = "correct-horse-battery-staple";
+
+    const startInstance = (): Promise<ServerHandles> => buildServer({ dataDir, masterKeyPath: keyPath, logLevel: "silent" });
+
+    let handles = await startInstance();
+    cleanups.push(async () => {
+      try {
+        await handles.worker.stopAndDrain();
+        await handles.app.close();
+        handles.db.close();
+      } catch {
+        // already closed
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    });
+
+    let cookie = "";
+    const req = async (method: "GET" | "POST" | "PATCH", path: string, payload?: unknown) => {
+      const r = await handles.app.inject({
+        method,
+        url: `/api/v1/${path}`,
+        payload: payload as Record<string, unknown> | undefined,
+        headers: cookie ? { cookie } : {},
+      });
+      if (r.cookies.length > 0) {
+        cookie = r.cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+      }
+      return { status: r.statusCode, json: r.body ? (r.json() as Record<string, unknown>) : {} };
+    };
+
+    const setupSecret = readFileSync(join(dataDir, "setup-secret"), "utf8").trim();
+    expect((await req("POST", "bootstrap", { setupSecret, password })).status).toBe(201);
+
+    writeFileSync(
+      join(dataDir, "mcp-launch-profiles.json"),
+      JSON.stringify([{ id: "test-fixture", command: process.execPath, args: [stdioFixture], cwd: null, env: {} }]),
+    );
+
+    // Manual registration WITH a non-default timeout
+    const added = await req("POST", "mcp/servers", {
+      name: "Timeout Fixture",
+      transport: "stdio",
+      profileId: "test-fixture",
+      approvedToolNames: [],
+      toolTimeoutMs: 180_000,
+    });
+    expect(added.status).toBe(201);
+    const serverId = String((added.json["server"] as { id: string }).id);
+
+    const timeoutOf = (): number | null => {
+      const servers = (handles.db.prepare("SELECT tool_timeout_ms FROM mcpservers WHERE id = ?").get(serverId) as { tool_timeout_ms: number | null });
+      return servers.tool_timeout_ms;
+    };
+    expect(timeoutOf()).toBe(180_000);
+
+    // Restart: registration-time timeout must survive
+    await handles.worker.stopAndDrain();
+    await handles.app.close();
+    handles.db.close();
+    handles = await startInstance();
+    cookie = "";
+    expect((await req("POST", "login", { password })).status).toBe(200);
+    expect(timeoutOf()).toBe(180_000);
+    const listed = await req("GET", "mcp/servers");
+    const hydrated = (listed.json["servers"] as Array<{ id: string; toolTimeoutMs: number | null }>).find((s) => s.id === serverId);
+    expect(hydrated?.toolTimeoutMs).toBe(180_000);
+
+    // PATCH to a different value, restart again, must survive
+    expect((await req("PATCH", `mcp/servers/${serverId}`, { toolTimeoutMs: 120_000 })).status).toBe(200);
+    await handles.worker.stopAndDrain();
+    await handles.app.close();
+    handles.db.close();
+    handles = await startInstance();
+    cookie = "";
+    expect((await req("POST", "login", { password })).status).toBe(200);
+    expect(timeoutOf()).toBe(120_000);
+
+    // PATCH null -> back to the 60s default at call time; column is NULL
+    expect((await req("PATCH", `mcp/servers/${serverId}`, { toolTimeoutMs: null })).status).toBe(200);
+    expect(timeoutOf()).toBeNull();
+  });
 });

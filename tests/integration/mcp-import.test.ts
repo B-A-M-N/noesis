@@ -71,6 +71,7 @@ beforeAll(async () => {
         "import-http": { type: "http", url: `http://127.0.0.1:${mcpPeerPort}/mcp` },
         "import-broken-stdio": { command: "/bin/false", args: [] },
         "env-probe": { command: "/bin/true", args: [], env: { IMPORT_PROBE_KEY: "from-source" } },
+        "timeout-probe": { command: "/bin/true", args: [] },
       },
     }),
   );
@@ -167,6 +168,22 @@ describe("MCP installed-server import", () => {
     expect(results[0]!.error).toContain("Already registered");
     const servers = (await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>;
     expect(servers.filter((s) => s["name"] === "import-http")).toHaveLength(1);
+  });
+
+  test("import with toolTimeoutMs persists the timeout on the registered row", async () => {
+    // timeout-probe is a dedicated /bin/true stdio entry no other test
+    // imports, keeping the unknown-names test's env-probe expectation intact.
+    const res2 = await api("/api/v1/mcp/import-installed", {
+      method: "POST",
+      body: JSON.stringify({ names: ["timeout-probe"], toolTimeoutMs: 300_000 }),
+    });
+    expect(res2.status).toBe(200);
+    const body = await json(res2);
+    const results = body["results"] as Array<{ name: string; ok: boolean; serverId?: string; error?: string }>;
+    expect(results[0]!.ok).toBe(true);
+    const serverId = results[0]!.serverId!;
+    const row = handles.db.prepare("SELECT tool_timeout_ms FROM mcpservers WHERE id = ?").get(serverId) as { tool_timeout_ms: number | null };
+    expect(row.tool_timeout_ms).toBe(300_000);
   });
 
   test("unknown names fail individually and do not abort the batch", async () => {

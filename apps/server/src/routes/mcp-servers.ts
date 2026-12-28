@@ -259,7 +259,7 @@ export function registerMcpRoutes(
         const now = new Date().toISOString();
         ctx.db
           .prepare(
-            "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, NULL, ?, ?, ?, ?, ?)",
+            "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, tool_timeout_ms, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, NULL, ?, ?, ?, ?, ?, ?)",
           )
           .run(
             id,
@@ -269,6 +269,7 @@ export function registerMcpRoutes(
             launch?.command ?? null,
             JSON.stringify(launch?.args ?? []),
             JSON.stringify([]),
+            body.toolTimeoutMs ?? null,
             now,
             now,
             launchProfileId,
@@ -365,9 +366,9 @@ export function registerMcpRoutes(
     const now = new Date().toISOString();
     ctx.db
       .prepare(
-        "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)",
+        "INSERT INTO mcpservers (id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, tool_timeout_ms, created_at, updated_at, launch_profile_id, launch_profile_hash, mention_alias) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?)",
       )
-      .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), now, now, launchProfileId, launchProfileHash, alias);
+      .run(id, body.name, body.transport, body.endpoint ?? null, launch?.command ?? null, JSON.stringify(launch?.args ?? []), launch?.cwd ?? null, secretRef, JSON.stringify(body.approvedToolNames), body.toolTimeoutMs ?? null, now, now, launchProfileId, launchProfileHash, alias);
     return reply.code(201).send({
       server: publicServerView(id, body.name, body.transport, false, body.approvedToolNames ?? []),
     });
