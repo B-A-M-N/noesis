@@ -398,6 +398,37 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(exportText).toContain("does-not-exist.ts");
     expect(exportText).toContain("missing_target");
     expect(state).toBe("partial"); // unresolved target = disclosed gap, not a clean pass
+
+    // REL-11 · second-reviewer reconstruction: a reviewer with NO
+    // application session reconstructs the plan from the exports alone.
+    // Pure-data assertions over the JSON DTO (no app handles on this path):
+    const records = (exported["editRecords"] ?? []) as Array<Record<string, unknown>>;
+    expect(records.length).toBeGreaterThan(0);
+    let sawProposedTest = false;
+    for (const rec of records) {
+      // 1. Targets: every edit names an exact path and existing/proposed.
+      expect(typeof rec["targetPath"]).toBe("string");
+      expect((rec["targetPath"] as string).length).toBeGreaterThan(0);
+      expect(["existing", "proposed"]).toContain(rec["targetKind"]);
+      // 2. Proposed vs observed: each named test carries its status, and the
+      //    fixture's edit_a ships a proposed (not yet executed) test.
+      for (const t of (rec["tests"] ?? []) as Array<Record<string, unknown>>) {
+        expect(["proposed", "observed"]).toContain(t["status"]);
+        if (t["status"] === "proposed") sawProposedTest = true;
+      }
+      // 3. Blockers: blockedBy is always exported as an array (possibly
+      //    empty), so a reviewer can name every dependency.
+      expect(Array.isArray(rec["blockedBy"])).toBe(true);
+    }
+    expect(sawProposedTest).toBe(true);
+    const decisions = await api("/api/v1/decisions");
+    expect(decisions.status).toBe(200);
+    const decisionBody = (await jsonOf(decisions)) as { decisions: Array<Record<string, unknown>> };
+    // Scenario 3 created a decision and reversed it; a fresh reviewer reads
+    // BOTH the original and the superseding record (supersededBy), so the
+    // reversal is reconstructable from the API alone.
+    expect(decisionBody.decisions.length).toBeGreaterThan(0);
+    expect(decisionBody.decisions.some((d) => d["supersededBy"] !== null && d["supersededBy"] !== undefined)).toBe(true);
   });
 
   it("4b · scoped regeneration preserves untouched sections and rejects out-of-scope edits", async () => {
