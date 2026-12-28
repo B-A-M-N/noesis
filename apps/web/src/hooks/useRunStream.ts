@@ -113,6 +113,9 @@ export function useRunStream(options: RunStreamOptions) {
 
           switch (event.type) {
             case "response.delta":
+              // Structured synthesis uses a pseudo message ID. Only the final
+              // reconciled answer is displayable for these stages.
+              if (event.messageId === `synthesis:${runId}`) break;
               patch((s) => ({ ...s, streamingText: s.streamingText + (event as { text: string }).text }));
               break;
             case "status":

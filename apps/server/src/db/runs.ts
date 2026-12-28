@@ -457,7 +457,7 @@ export class RunStore {
       ).run(reason, now, runId, runId, runId);
       const assistantId = run.assistant_message_id;
       if (assistantId) {
-        this.db.prepare("UPDATE messages SET status = 'partial' WHERE id = ? AND status = 'streaming'").run(assistantId);
+        this.db.prepare("UPDATE messages SET status = 'cancelled' WHERE id = ? AND status = 'streaming'").run(assistantId);
       } else {
         const assistant = this.db
           .prepare("SELECT id FROM messages WHERE branch_id = ? AND role = 'assistant' AND status = 'streaming' ORDER BY created_at DESC LIMIT 1")

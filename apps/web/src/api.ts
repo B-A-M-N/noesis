@@ -41,14 +41,15 @@ export interface UsageResponse {
 const BASE = "/api/v1";
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  // FormData sets its own multipart boundary; only default JSON for string bodies.
-  const isForm = typeof FormData !== "undefined" && init.body instanceof FormData;
-  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
-  if (!isForm && init.body != null && !("content-type" in headers)) headers["content-type"] = "application/json";
+  // Preserve caller headers and let the browser set multipart boundaries.
+  const headers = new Headers(init.headers);
+  if (typeof init.body === "string" && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
   const res = await fetch(`${BASE}${path}`, {
     credentials: "same-origin",
-    headers,
     ...init,
+    headers,
   });
   if (!res.ok) {
     let message = `HTTP ${res.status}`;

@@ -251,104 +251,104 @@ export function ComposerControls({
       )}
 
       <div className="composer-controls">
-        <button
-          className="selector reasoning-trigger"
-          onClick={() => {
-            setShowReasoning((v) => !v);
-            setShowScope(false);
-            setShowPresets(false);
-          }}
-          aria-label={`Reasoning: ${effort}`}
-          aria-expanded={showReasoning}
-        >
-          <span className="composer-label-full">Reasoning · </span>
-          {effort === "default" ? (
-            <>
-              <span className="composer-label-full">Default</span>
-              <span className="composer-label-narrow">Default</span>
-              <span className="composer-label-wide-suffix"> · {ownerDefaultEffort ?? "Auto"}</span>
-            </>
-          ) : (
-            EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort
-          )}
-        </button>
-
-        <button
-          className="selector scope-trigger"
-          onClick={() => {
-            setShowScope((v) => !v);
-            setShowReasoning(false);
-            setShowPresets(false);
-          }}
-          aria-label={`Work scope: ${workScope}`}
-          aria-expanded={showScope}
-        >
-          {SCOPE_OPTIONS.find((o) => o.value === workScope)?.label ?? workScope}
-        </button>
-
-        <button
-          className="selector profile-trigger"
-          onClick={() => {
-            setShowProfile((v) => !v);
-            setShowReasoning(false);
-            setShowScope(false);
-            setShowPresets(false);
-          }}
-          aria-label={`Behavioral profile: ${behavioralProfile || "default"}`}
-          aria-expanded={showProfile}
-          title="How the model should work: methodology profile, independent of provider"
-        >
-          <span className="composer-label-full">Profile · </span>
-          {(behavioralProfile ?? "") === ""
-            ? "Default"
-            : PROFILE_OPTIONS.find((o) => o.value === behavioralProfile)?.label ?? behavioralProfile}
-        </button>
-
-        {subagentsAvailable && (
+        <div className="composer-options">
           <button
-            className={"selector" + (subagents ? " subagents-on" : "")}
-            onClick={onToggleSubagents}
-            aria-pressed={subagents}
-            aria-label={`Subagents: ${subagents ? "on" : "off"}`}
-            title="Allow this turn to spawn independent subagent investigations"
+            className="selector reasoning-trigger"
+            onClick={() => {
+              setShowReasoning((v) => !v);
+              setShowScope(false);
+              setShowPresets(false);
+            }}
+            aria-label={`Reasoning: ${effort}`}
+            aria-expanded={showReasoning}
           >
-            <span className="composer-label-full">Subagents · </span>
-            {subagents ? "On" : "Off"}
+            <span className="composer-label-full">Reasoning · </span>
+            {effort === "default" ? (
+              <>
+                <span>Default</span>
+                <span className="composer-label-wide-suffix"> · {ownerDefaultEffort ?? "Auto"}</span>
+              </>
+            ) : (
+              EFFORT_OPTIONS.find((o) => o.value === effort)?.label ?? effort
+            )}
           </button>
-        )}
 
-        <button
-          className="selector presets-trigger"
-          onMouseDown={onCaptureCaret}
-          onClick={() => {
-            const next = !showPresets;
-            setShowPresets(next);
-            setShowReasoning(false);
-            setShowScope(false);
-            if (next) {
-              void api
-                .listPromptPresets()
-                .then((r) =>
-                  setPresets(
-                    (r.presets ?? []).map((p) => ({
-                      id: String(p["id"]),
-                      name: String(p["name"]),
-                      content: String(p["content"]),
-                    })),
-                  ),
-                )
-                .catch(() => {});
-            }
-          }}
-          aria-label="Prompt presets"
-          aria-expanded={showPresets}
-          title="Insert a saved prompt preset without sending"
-        >
-          Presets
-        </button>
+          <button
+            className="selector scope-trigger"
+            onClick={() => {
+              setShowScope((v) => !v);
+              setShowReasoning(false);
+              setShowPresets(false);
+            }}
+            aria-label={`Work scope: ${workScope}`}
+            aria-expanded={showScope}
+          >
+            {SCOPE_OPTIONS.find((o) => o.value === workScope)?.label ?? workScope}
+          </button>
 
-        <div className="composer-spacer" />
+          <button
+            className="selector profile-trigger"
+            onClick={() => {
+              setShowProfile((v) => !v);
+              setShowReasoning(false);
+              setShowScope(false);
+              setShowPresets(false);
+            }}
+            aria-label={`Behavioral profile: ${behavioralProfile || "default"}`}
+            aria-expanded={showProfile}
+            title="How the model should work: methodology profile, independent of provider"
+          >
+            <span className="composer-label-full">Profile · </span>
+            {(behavioralProfile ?? "") === ""
+              ? "Default"
+              : PROFILE_OPTIONS.find((o) => o.value === behavioralProfile)?.label ?? behavioralProfile}
+          </button>
 
+          {subagentsAvailable && (
+            <button
+              className={"selector" + (subagents ? " subagents-on" : "")}
+              onClick={onToggleSubagents}
+              aria-pressed={subagents}
+              aria-label={`Subagents: ${subagents ? "on" : "off"}`}
+              title="Allow this turn to spawn independent subagent investigations"
+            >
+              <span className="composer-label-full">Subagents · </span>
+              {subagents ? "On" : "Off"}
+            </button>
+          )}
+
+          <button
+            className="selector presets-trigger"
+            onMouseDown={onCaptureCaret}
+            onClick={() => {
+              const next = !showPresets;
+              setShowPresets(next);
+              setShowReasoning(false);
+              setShowScope(false);
+              if (next) {
+                void api
+                  .listPromptPresets()
+                  .then((r) =>
+                    setPresets(
+                      (r.presets ?? []).map((p) => ({
+                        id: String(p["id"]),
+                        name: String(p["name"]),
+                        content: String(p["content"]),
+                      })),
+                    ),
+                  )
+                  .catch(() => {});
+              }
+            }}
+            aria-label="Prompt presets"
+            aria-expanded={showPresets}
+            title="Insert a saved prompt preset without sending"
+          >
+            Presets
+          </button>
+
+          <div className="composer-spacer" />
+        </div>
         {trailing}
       </div>
     </>

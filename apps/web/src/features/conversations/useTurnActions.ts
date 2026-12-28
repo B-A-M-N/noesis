@@ -516,11 +516,8 @@ export function useTurnActions(deps: TurnActionsDeps) {
     if (!activeRunId) return;
     try {
       await api.runAction(activeRunId, { action: "pause", expectedStateVersion: runStateVersion });
-      // Re-sync the version from the run row: the executor flips state
-      // asynchronously; the IMMEDIATE next resume would otherwise send a
-      // stale expectedStateVersion and 409.
-      const res = await api.getRun(activeRunId);
-      patchState(() => ({ runState: "paused", runStateVersion: res.run?.stateVersion ?? runStateVersion }));
+      // Acknowledgement only. The status event owns the transition
+      // to paused and its version once the worker has checkpointed.
     } catch (err) {
       // ApiError surfaces too — a swallowed 409/422 reads as success.
       patchState(() => ({ error: toConversationError(err, "pause_run") }));

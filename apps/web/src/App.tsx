@@ -508,7 +508,9 @@ export default function App() {
   }, [loadChat, nav, streamCleanup, readUrl]);
 
   useEffect(() => {
-    if (state.runState === "idle" || state.runState === "running") return;
+    // Queued and paused runs still own the stream. Reloading here would
+    // resubscribe from sequence zero on every replayed pause event.
+    if (!["completed", "partial", "cancelled", "failed"].includes(state.runState)) return;
     if (!state.streamingMessageId) return;
     const msgId = state.streamingMessageId;
     const text = state.streamingText;
