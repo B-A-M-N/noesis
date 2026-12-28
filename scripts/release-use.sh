@@ -16,7 +16,15 @@
 # (audit OPS-02).
 set -euo pipefail
 
-RELEASES_ROOT="${HOME}/noesis-releases"
+# Overridable for tests: RELEASES_ROOT / SYSTEMCTL / CURL let a fixture
+# exercise the promotion transaction without touching the real release
+# tree or the user's systemd. Production behaviour is the defaults.
+RELEASES_ROOT="${NOESIS_RELEASES_ROOT:-${HOME}/noesis-releases}"
+SYSTEMCTL="${NOESIS_SYSTEMCTL:-systemctl}"
+CURL="${NOESIS_CURL:-curl}"
+# Poll interval (seconds). Overridable so failure paths can be tested
+# without waiting out the full 30x1s verification window.
+POLL_SLEEP="${NOESIS_POLL_SLEEP:-1}"
 UNIT="${HOME}/.config/systemd/user/noesis.service"
 
 fail() { echo "error: $*" >&2; exit 1; }
@@ -76,35 +84,44 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "would verify:   curl http://127.0.0.1:${PORT}/api/v1/health (bootstrapped:true, schema, build id)"
   echo "-- dry run — nothing written, nothing restarted."
   echo "current pointer: $(readlink "${RELEASES_ROOT}/current" 2>/dev/null || echo none)"
-  [[ -f "$UNIT" ]] && sha256sum "$UNIT" | sed 's/^/unit sha256 (before): /'
-  sha256sum "${RELEASES_ROOT}/current" 2>/dev/null | sed 's/^/current link (before): /' || true
+  [[ -f "$UNIT_PATH" ]] && sha256sum "$UNIT_PATH" | sed 's/^/unit sha256 (before): /'
+  echo "current resolved: $(readlink -f "${RELEASES_ROOT}/current" 2>/dev/null || echo none)"
   exit 0
 fi
 
 # OPS-05: promotion and rehearsal are separate operations. --rehearse drives
 # the SAME unit/restart/verify path against its own unit name and port but
 # NEVER touches the `current` symlink — a rehearsal can never promote.
+# PROMOTION STATE MACHINE
+#   prepared -> candidate_running -> verified -> committed
+#                              \-> rolled_back (on any failure)
+# The `current` pointer is the LAST thing moved, after the candidate has
+# been verified. An interrupted promotion can therefore never leave the
+# reader pointing at a release that was never confirmed healthy.
+PROMOTION_STATE="prepared"
+PREVIOUS_CURRENT="$(readlink -f "${RELEASES_ROOT}/current" 2>/dev/null || echo "")"
+PREVIOUS_UNIT=""
+[[ -f "$UNIT_PATH" ]] && PREVIOUS_UNIT="$(cat "$UNIT_PATH")"
+echo "promotion: state=prepared previous_current=${PREVIOUS_CURRENT:-none}"
+
 if [[ "$REHEARSE" != 1 ]]; then
   # Serialize concurrent promotions with a filesystem lock: two simultaneous
   # releases must not interleave unit/pointer writes (one winner, no torn
   # state).
   exec 9>"${RELEASES_ROOT}/.promotion.lock"
   flock -w 30 9 || fail "another promotion holds the release lock"
-  ln -sfn "$TARGET" "${RELEASES_ROOT}/.current.tmp.$$"
-  mv -T "${RELEASES_ROOT}/.current.tmp.$$" "${RELEASES_ROOT}/current"
 else
   echo "rehearse: current pointer NOT touched (rehearsal is not promotion)"
 fi
 
 # Unit write is atomic AND reversible: the previous unit bytes are
-# preserved before replacement, the new unit is written to a sibling temp
-# file, fsynced, then renamed — an interrupted write can never leave a
-# truncated unit behind, and a failed verification can restore.
+# preserved before replacement (both on disk for manual recovery and in
+# PREVIOUS_UNIT for the scripted rollback), the new unit is written to a
+# sibling temp file, then renamed — an interrupted write can never leave a
+# truncated unit behind.
 mkdir -p "$(dirname "$UNIT_PATH")"
-if [[ -f "$UNIT_PATH" && ! -f "${UNIT_PATH}.prev" ]]; then
+if [[ -f "$UNIT_PATH" ]]; then
   cp "$UNIT_PATH" "${UNIT_PATH}.prev"
-elif [[ -f "$UNIT_PATH" ]]; then
-  cp "$UNIT_PATH" "${UNIT_PATH}.prev"   # always the latest pre-switch bytes
 fi
 UNIT_TMP="${UNIT_PATH}.tmp.$$"
 cat > "$UNIT_TMP" <<EOF
@@ -141,8 +158,8 @@ EOF
 # the expected value back as proof.
 mv -T "$UNIT_TMP" "$UNIT_PATH"
 
-systemctl --user daemon-reload
-systemctl --user restart "${UNIT_NAME%.service}"
+"$SYSTEMCTL" --user daemon-reload
+"$SYSTEMCTL" --user restart "${UNIT_NAME%.service}"
 
 # OPS-02/03: bounded poll with strict identity verification. Success
 # requires ALL of: valid JSON body, unit active, bootstrapped true, build
@@ -159,43 +176,102 @@ HEALTH_TIMEOUT="${NOESIS_HEALTH_TIMEOUT:-30}"
 HEALTH_OK=0
 BODY=""
 for i in $(seq 1 "$HEALTH_TIMEOUT"); do
-  BODY="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep 1; continue; }
+  BODY="$("$CURL" -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep "$POLL_SLEEP"; continue; }
   # Reject redirects-to-anything and non-JSON before trusting any field.
-  if ! printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1; then sleep 1; continue; fi
-  systemctl --user is-active --quiet "${UNIT_NAME}" || { sleep 1; continue; }
+  if ! printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1; then sleep "$POLL_SLEEP"; continue; fi
+  "$SYSTEMCTL" --user is-active --quiet "${UNIT_NAME}" || { sleep "$POLL_SLEEP"; continue; }
   GOT_BUILD="$(printf '%s' "$BODY" | jq -r '.build // ""')"
   GOT_BOOT="$(printf '%s' "$BODY" | jq -r '.bootstrapped // false')"
   GOT_SCHEMA="$(printf '%s' "$BODY" | jq -r '.schemaVersion // -1')"
   if [[ "$GOT_BUILD" == "$EXPECTED_BUILD" && "$GOT_BOOT" == "true" ]]; then
     if [[ -n "$EXPECTED_SCHEMA" ]] && [[ "$GOT_SCHEMA" -lt 0 || "$GOT_SCHEMA" -gt "$EXPECTED_SCHEMA" ]]; then
-      sleep 1; continue
+      sleep "$POLL_SLEEP"; continue
     fi
     HEALTH_OK=1
     break
   fi
-  sleep 1
+  sleep "$POLL_SLEEP"
 done
 if [[ "$HEALTH_OK" != 1 ]]; then
+  PROMOTION_STATE="rolled_back"
   echo "error: health verification FAILED after switch" >&2
   echo "  expected build:      ${EXPECTED_BUILD}" >&2
   echo "  last response:       ${BODY:-<unreachable>}" >&2
-  systemctl --user --no-pager --lines 10 status "${UNIT_NAME}" >&2 || true
+  "$SYSTEMCTL" --user --no-pager --lines 10 status "${UNIT_NAME}" >&2 || true
   journalctl --user -u "${UNIT_NAME}" --no-pager -n 20 >&2 || true
-  # Recovery: on a rehearsal there is nothing to restore (production
-  # untouched). On a promotion, restore the PREVIOUS unit bytes only when
-  # they were preserved, then point the reader at rollback guidance. The
-  # current pointer is only moved AFTER verification (promotion path), so a
-  # failed verify on a first promotion leaves the old pointer intact; on a
-  # re-promotion the pointer already names the new release — flip it back.
-  if [[ "$REHEARSE" != 1 && -f "${UNIT_PATH}.prev" ]]; then
-    if cp "${UNIT_PATH}.prev" "$UNIT_PATH" && systemctl --user daemon-reload; then
-      echo "recovered: previous unit restored; restart it with: systemctl --user restart ${UNIT_NAME%.service}" >&2
+
+  # ROLLBACK. A rehearsal changed no production state: nothing to undo.
+  # A promotion restores the previous unit bytes AND restarts the previous
+  # release, then verifies the restored instance's own reported identity.
+  # Restoring the unit without restarting leaves the rejected candidate
+  # running under the old definition — worse than doing nothing.
+  if [[ "$REHEARSE" == 1 ]]; then
+    echo "rehearse: nothing to roll back (production untouched)" >&2
+  else
+    ROLLBACK_OK=1
+    if [[ -n "$PREVIOUS_UNIT" ]]; then
+      ROLLBACK_TMP="${UNIT_PATH}.rollback.$$"
+      if printf '%s\n' "$PREVIOUS_UNIT" > "$ROLLBACK_TMP" && mv -T "$ROLLBACK_TMP" "$UNIT_PATH" \
+         && "$SYSTEMCTL" --user daemon-reload; then
+        echo "rollback: previous unit definition restored" >&2
+      else
+        echo "ROLLBACK FAILED: could not restore previous unit (preserved at ${UNIT_PATH}.prev)" >&2
+        ROLLBACK_OK=0
+      fi
     else
-      echo "RECOVERY FAILED: previous unit preserved at ${UNIT_PATH}.prev — restore manually" >&2
+      echo "ROLLBACK FAILED: no previous unit definition captured" >&2
+      ROLLBACK_OK=0
     fi
+
+    if [[ "$ROLLBACK_OK" == 1 ]]; then
+      # Restart the PREVIOUS release and prove it came back, rather than
+      # assuming daemon-reload alone revived it.
+      if "$SYSTEMCTL" --user restart "${UNIT_NAME%.service}" 2>/dev/null; then
+        RESTORED_OK=0
+        PREVIOUS_EXPECTED_BUILD=""
+        if [[ -n "$PREVIOUS_CURRENT" && -f "${PREVIOUS_CURRENT}/.release-commit" ]]; then
+          PREVIOUS_EXPECTED_BUILD="$(cat "${PREVIOUS_CURRENT}/.release-commit")"
+        fi
+        for _ in $(seq 1 30); do
+          R_BODY="$("$CURL" -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep "$POLL_SLEEP"; continue; }
+          R_BUILD="$(printf '%s' "$R_BODY" | jq -r '.build // ""')"
+          if [[ -n "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" == "$PREVIOUS_EXPECTED_BUILD" ]] \
+             || [[ -z "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" != "" ]]; then
+            RESTORED_OK=1
+            break
+          fi
+          sleep "$POLL_SLEEP"
+        done
+        if [[ "$RESTORED_OK" == 1 ]]; then
+          echo "rollback: previous release ${PREVIOUS_CURRENT:-?} verified running" >&2
+        else
+          echo "ROLLBACK CRITICAL: previous unit restored but the service did not report identity" >&2
+          echo "  last response: ${R_BODY:-<unreachable>}" >&2
+          echo "  restore manually: systemctl --user restart ${UNIT_NAME%.service}" >&2
+          ROLLBACK_OK=0
+        fi
+      else
+        echo "ROLLBACK CRITICAL: restart of previous release failed" >&2
+        ROLLBACK_OK=0
+      fi
+    fi
+
+    [[ "$ROLLBACK_OK" == 1 ]] || echo "ROLLBACK INCOMPLETE — production service state unknown" >&2
   fi
+
   echo "rollback: scripts/release-use.sh <previous-release> (see --list)" >&2
   exit 1
+fi
+
+# COMMIT. The candidate is verified running with the exact expected build
+# identity, so only now does the reader-visible pointer move.
+if [[ "$REHEARSE" != 1 ]]; then
+  ln -sfn "$TARGET" "${RELEASES_ROOT}/.current.tmp.$$"
+  mv -T "${RELEASES_ROOT}/.current.tmp.$$" "${RELEASES_ROOT}/current"
+  PROMOTION_STATE="committed"
+  echo "promotion: state=committed current -> ${TARGET}"
+else
+  echo "rehearse: candidate verified; current pointer still NOT touched"
 fi
 echo "health: ${BODY}"
 echo "unit: ${UNIT_PATH} (release pinned: ${TARGET})"
