@@ -44,10 +44,19 @@ function sseResponse(chunks: string[]): string {
  * Write scope calls frame → evidence → comparison → synthesis → edits. */
 const STAGE_PAYLOADS: Array<Record<string, unknown>> = [
   { question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null },
-  { evidence: [], inaccessibleSources: [], coverageLimits: [] },
+  { evidence: [{ sourceLocator: "src/retry.ts", excerpt: "export function sendWithRetry() { /* retries once, then gives up */ }", claim: "sendWithRetry retries once", claimType: "observation", supportsOrConflicts: "supports" }], inaccessibleSources: [], coverageLimits: [] },
   { alternatives: [], recommendation: "retain", rationale: "evidence supports retention" },
   { answer: "ANSWER_BODY", strongestSupport: "the cited excerpt", consequentialUncertainties: [], conditions: [], coverageSummary: "complete", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: ["keep the retry at site A"] },
-  { edits: [{ id: "edit_a", requires: [], targetPath: "src/retry.ts", targetKind: "existing", symbol: "sendWithRetry", anchor: "sendWithRetry", currentBehavior: "retries once", requiredChange: "guard duplicate submits with an idempotency key", rationale: "duplicated exports observed", affectedCallers: [], unchangedInvariants: [], expectedFailureHandling: "fail loudly", evidence: [], blockedBy: [], tests: [{ id: "t1", given: "two submits", when: "same key", expect: "one export", status: "proposed" }] }] },
+  {
+    edits: [
+      { id: "edit_a", requires: [], targetPath: "src/retry.ts", targetKind: "existing", symbol: "sendWithRetry", anchor: "sendWithRetry", currentBehavior: "retries once", requiredChange: "guard duplicate submits with an idempotency key", rationale: "duplicated exports observed", affectedCallers: [], unchangedInvariants: [], expectedFailureHandling: "fail loudly", evidence: [], blockedBy: [], tests: [{ id: "t1", given: "two submits", when: "same key", expect: "one export", status: "proposed" }] },
+      // P1-02 failing-before probe: this "existing" target is NOT in the
+      // frozen manifest. Before the manifest binding this passed validation
+      // silently; now the plan must carry a missing_target issue and the
+      // document must disclose it.
+      { id: "edit_b", requires: [], targetPath: "src/does-not-exist.ts", targetKind: "existing", symbol: "phantom", anchor: "phantom", currentBehavior: "unknown", requiredChange: "must be flagged", rationale: "unverifiable target", affectedCallers: [], unchangedInvariants: [], expectedFailureHandling: "fail loudly", evidence: [], blockedBy: [], tests: [] },
+    ],
+  },
 ];
 
 function stageJson(i: number): string {
@@ -61,8 +70,9 @@ const withUsage = (chunk: Record<string, unknown>): string =>
   JSON.stringify({ ...chunk, usage: { prompt_tokens: 10, completion_tokens: 20 } });
 
 const SAMPLE_REPO_FILES: Record<string, string> = {
-  "src/retry.ts": "export function sendWithRetry() { /* retries once */ }",
+  "src/retry.ts": "const MAX_ATTEMPTS = 3;\nexport function sendWithRetry() { /* retries once, then gives up */ }",
 };
+const RETRY_EXCERPT = "export function sendWithRetry() { /* retries once, then gives up */ }";
 
 beforeAll(async () => {
   provider = http.createServer((req, res) => {
@@ -161,6 +171,7 @@ async function awaitTerminal(runId: string, timeoutMs = 45_000): Promise<string>
 describe("release journey (Spec.md §82–91)", () => {
   let chatId = "";
   let connectionId = "";
+  let journeySourceId = "";
 
   it("bootstraps and configures the scripted provider", async () => {
     const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: issuedSetupSecret(), password: "journey-password-123" }) });
@@ -177,13 +188,21 @@ describe("release journey (Spec.md §82–91)", () => {
   it("1 · chat + source + failure-window citation", async () => {
     chatId = await newChat("journey");
     scenario = "chat";
-    // Attach the sample "repository" as a source.
-    const fileB64 = Buffer.from(SAMPLE_REPO_FILES["src/retry.ts"]!).toString("base64");
+    // Attach the sample "repository" via the supported JSON source contract.
+    // The upload must SUCCEED — a failed ingestion cannot certify a journey.
     const srcRes = await api("/api/v1/sources", {
       method: "POST",
-      body: JSON.stringify({ kind: "file", name: "retry.ts", path: "src/retry.ts", contentBase64: fileB64 }),
+      body: JSON.stringify({ kind: "code", title: "retry.ts", path: "src/retry.ts", text: SAMPLE_REPO_FILES["src/retry.ts"] }),
     });
-    expect([201, 200, 400]).toContain(srcRes.status); // endpoint shape varies; the assert is the turn below
+    expect(srcRes.status).toBe(201);
+    const srcBody = (await jsonOf(srcRes))["source"] as Record<string, unknown>;
+    journeySourceId = String(srcBody["id"]);
+    // Ingestion must have produced a searchable version containing the symbol —
+    // this exercises the same SourceService the model-facing search tool uses.
+    const ingest = await handles.sources.ingest({ sourceId: journeySourceId, text: SAMPLE_REPO_FILES["src/retry.ts"]! });
+    expect(ingest.extractionStatus).toBe("indexed");
+    const hits = handles.sources.search(journeySourceId, "MAX_ATTEMPTS");
+    expect(hits.length).toBeGreaterThan(0);
     const turn = await submitTurn(chatId, { text: "Where is the retry? Cite the failure window." });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
@@ -225,7 +244,7 @@ describe("release journey (Spec.md §82–91)", () => {
   });
 
   it("4 · exact-edits write → revision → export both formats reopenable", async () => {
-    const turn = await submitTurn(chatId, { text: "produce exact edits", workScope: "write", writeFormat: "exact_edits" });
+    const turn = await submitTurn(chatId, { text: "produce exact edits", workScope: "write", writeFormat: "exact_edits", sourceScopeIds: [journeySourceId] });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
     expect(["completed", "partial"]).toContain(state);
@@ -241,6 +260,11 @@ describe("release journey (Spec.md §82–91)", () => {
     // The stored document content must contain the edit cards, not a raw JSON fence.
     const exportText = JSON.stringify(exported);
     expect(exportText).toContain("requiredChange");
+    // P1-02: the phantom "existing" target is flagged against the frozen
+    // manifest — the deliverable cannot silently certify an unverifiable edit.
+    expect(exportText).toContain("does-not-exist.ts");
+    expect(exportText).toContain("missing_target");
+    expect(state).toBe("partial"); // unresolved target = disclosed gap, not a clean pass
   });
 
   it("5 · degraded paths disclose limits instead of inventing success", async () => {

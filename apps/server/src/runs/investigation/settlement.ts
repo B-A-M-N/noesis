@@ -43,6 +43,9 @@ export interface SettlementContext {
   priorActiveMs: number;
   hasDeadline: boolean;
   materialFileCount: number;
+  /** Exact paths of the frozen material — the authoritative target-binding
+   * manifest for edit-plan validation (P1-02: existing/proposed resolution). */
+  materialFilePaths: string[];
   bindingId: string | null;
 }
 
@@ -194,7 +197,10 @@ export function settleInvestigation(
       let editRecords: unknown[] = [];
       let editPlanSection: string | null = null;
       if (editParse.success) {
-        const plan = validateEditPlan(editParse.data);
+        // P1-02: bind targets against the FROZEN material manifest — an
+        // "existing" target must exist in the scoped files and a "proposed"
+        // file must not. Without this the classification was unvalidated.
+        const plan = validateEditPlan(editParse.data, new Set(ctx.materialFilePaths));
         editRecords = plan.edits;
         if (plan.issues.length > 0) {
           // Validation findings are executor-owned facts: a plan with

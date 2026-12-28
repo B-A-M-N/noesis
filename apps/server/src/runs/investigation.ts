@@ -1260,6 +1260,7 @@ export async function runInvestigation(
       connectionId, modelId, adapter, effortSelection, workScope, frozen, signal,
       lease, question, stages, budget, startedAt, priorActiveMs, hasDeadline,
       materialFileCount: material.files.length,
+      materialFilePaths: material.files.map((f) => f.path),
       bindingId: runRow?.binding_id ?? null,
     },
     {
