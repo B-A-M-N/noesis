@@ -1483,6 +1483,17 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 41,
+    up: (db) => {
+      // Audit P1: per-server MCP tool-call timeout. Kontrol-style long-poll
+      // tools need minutes; the global 60 s default starves them. NULL = use
+      // the default; values are clamped server-side to [1s, 15min].
+      const cols = db.prepare("PRAGMA table_info(mcpservers)").all() as Array<{ name: string }>;
+      if (cols.some((c) => c.name === "tool_timeout_ms")) return;
+      db.exec("ALTER TABLE mcpservers ADD COLUMN tool_timeout_ms INTEGER");
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

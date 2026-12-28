@@ -326,6 +326,9 @@ export const McpAddServerRequest = z.object({
   profileId: z.string().min(1).max(100).optional(),
   bearerToken: z.string().optional(),
   approvedToolNames: z.array(z.string()).default([]),
+  /** Per-server MCP tool-call ceiling in ms (audit P1). Clamped server-side
+   * to [1s, 15min]; omitted uses the 60 s global default. */
+  toolTimeoutMs: z.number().int().min(1_000).max(15 * 60_000).nullable().optional(),
   // §5 mention alias (e.g. "kontrol" for @kontrol). Optional: the server
   // derives a deterministic one when absent and rejects collisions with a
   // 409 so the client can offer an explicit alternative.

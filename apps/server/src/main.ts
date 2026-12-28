@@ -210,7 +210,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   try {
     const mcpRows = db
       .prepare(
-        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_json, oauth_secret_ref, launch_profile_id, launch_profile_hash FROM mcpservers",
+        "SELECT id, name, transport, endpoint, command, args_json, cwd, secret_ref, approved_tools_json, disabled, discovery_json, oauth_json, oauth_secret_ref, launch_profile_id, launch_profile_hash, tool_timeout_ms FROM mcpservers",
       )
       .all() as Array<{
       id: string;
@@ -228,6 +228,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       oauth_secret_ref: string | null;
       launch_profile_id: string | null;
       launch_profile_hash: string | null;
+      tool_timeout_ms: number | null;
     }>;
     for (const row of mcpRows) {
       // One credential resolution path: the OAuth access token (stored
@@ -344,6 +345,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
         bearerToken,
         approvedToolNames: row.approved_tools_json ? (JSON.parse(row.approved_tools_json) as string[]) : [],
         disabled: row.disabled === 1 || profileMismatch,
+        toolTimeoutMs: row.tool_timeout_ms ?? undefined,
       });
       if (profileMismatch) {
         db.prepare("UPDATE mcpservers SET disabled = 1 WHERE id = ?").run(row.id);

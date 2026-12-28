@@ -9,6 +9,8 @@ import { useEffect, useRef, useState } from "react";
 import { invalidateMentionCache } from "../../shared/mcpMentionCache.js";
 import { api } from "../../api.js";
 
+const DEFAULT_TOOL_TIMEOUT_S = 60;
+
 export interface MCPTabProps {
   onError: (msg: string | null) => void;
 }
@@ -18,6 +20,12 @@ interface McpServerRow {
   name: string;
   transport: string;
   disabled: boolean;
+  /** Audit P1: launch fingerprint no longer matches the operator profile. */
+  profileMismatch?: boolean;
+  /** Stored operator profile id (stdio); needed for one-click re-approval. */
+  launchProfileId?: string | null;
+  /** Per-server tool-call ceiling (ms); null = default 60s. */
+  toolTimeoutMs?: number | null;
   approvedToolNames: string[];
   discoveredTools: Array<{ name: string; description?: string }>;
   mentionAlias: string | null;
@@ -31,6 +39,8 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  // Audit P1: per-server tool-name filter for large catalogs.
+  const [toolFilters, setToolFilters] = useState<Record<string, string>>({});
   // Add-dialog state (§3: URL first, name suggested from hostname).
   const [dEndpoint, setDEndpoint] = useState("");
   const [dName, setDName] = useState("");
@@ -202,12 +212,68 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
     }
   };
 
+  // Audit P1: bulk approvals — "Approve all", "Approve read-only", "Revoke
+  // all" on each card. 185 single clicks (each a full PATCH + reload) made
+  // large catalogs like Kontrol practically unusable.
+  const bulkMcpTools = async (serverId: string, discovered: Array<{ name: string; description?: string }>, mode: "all" | "readonly" | "none") => {
+    setBusyId(serverId);
+    onError(null);
+    try {
+      let next: string[] = [];
+      if (mode === "all") next = discovered.map((t) => t.name);
+      else if (mode === "readonly")
+        next = discovered
+          .filter((t) => {
+            // Conservative heuristic when annotations are absent: name
+            // signals (get/list/search/read/describe) count as read-only.
+            const n = t.name.toLowerCase();
+            return /^(get|list|search|read|describe|query|fetch|inspect|await)/.test(n) || n.includes("_get") || n.includes("_list");
+          })
+          .map((t) => t.name);
+      await api.updateMcpServer(serverId, { approvedToolNames: next });
+      await loadMcp();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const toggleMcpTool = async (serverId: string, currentApproved: string[], toolName: string, approve: boolean) => {
     setBusyId(serverId);
     onError(null);
     const next = approve ? Array.from(new Set([...currentApproved, toolName])) : currentApproved.filter((t) => t !== toolName);
     try {
       await api.updateMcpServer(serverId, { approvedToolNames: next });
+      await loadMcp();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Audit P1: per-server tool timeout (long-poll Kontrol tools need minutes).
+  const setTimeoutMs = async (serverId: string, value: number | null) => {
+    setBusyId(serverId);
+    onError(null);
+    try {
+      await api.updateMcpServer(serverId, { toolTimeoutMs: value });
+      await loadMcp();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Audit P1: one-click re-approval of a changed stdio launch profile — the
+  // server re-resolves the stored profile id, re-hashes, and re-enables.
+  const reapproveProfile = async (serverId: string, profileId: string) => {
+    setBusyId(serverId);
+    onError(null);
+    try {
+      await api.updateMcpServer(serverId, { profileId, disabled: false });
       await loadMcp();
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -487,6 +553,11 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                 <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => setExpandedId(expanded ? null : sid)}>
                   {expanded ? "Hide tools" : "Tools & alias"}
                 </button>
+                {server.profileMismatch ? (
+                  <button type="button" className="btn" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void reapproveProfile(sid, server.launchProfileId!)} title="Launch profile changed on disk — re-hash and re-enable">
+                    Re-approve profile
+                  </button>
+                ) : null}
                 <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void toggleMcpDisabled(sid, !disabled)}>
                   {disabled ? "Enable" : "Disable"}
                 </button>
@@ -497,6 +568,34 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
             </div>
             {expanded && (
               <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                {server.profileMismatch ? (
+                  <div style={{ fontSize: 12, color: "var(--warning, #b8860b)", marginBottom: 8 }}>
+                    Launch profile changed on disk — this server was auto-disabled. Use "Re-approve profile" after reviewing the change.
+                  </div>
+                ) : null}
+                {/* Audit P1: bulk approval toolbar + search over large
+                    catalogs (Kontrol = 185 tools). */}
+                {discovered.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: 8 }}>
+                    <input
+                      type="search"
+                      placeholder={`Filter ${discovered.length} tools…`}
+                      aria-label={`Filter tools on ${server.name}`}
+                      value={toolFilters[sid] ?? ""}
+                      onChange={(e) => setToolFilters({ ...toolFilters, [sid]: e.target.value })}
+                      style={{ flex: "1 1 140px", minWidth: 120, fontSize: 12 }}
+                    />
+                    <button type="button" className="btn" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void bulkMcpTools(sid, discovered, "all")}>
+                      Approve all
+                    </button>
+                    <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px" }} disabled={isBusy} onClick={() => void bulkMcpTools(sid, discovered, "readonly")}>
+                      Approve read-only
+                    </button>
+                    <button type="button" className="btn ghost" style={{ fontSize: 12, padding: "2px 8px", color: "var(--error, #c33)" }} disabled={isBusy || approved.length === 0} onClick={() => void bulkMcpTools(sid, discovered, "none")}>
+                      Revoke all
+                    </button>
+                  </div>
+                )}
                 <div className="field">
                   <label htmlFor={`mcp-alias-${sid}`}>Mention name (@alias)</label>
                   <input
@@ -505,6 +604,30 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                     onBlur={(e) => {
                       const next = e.target.value.trim().toLowerCase();
                       if (next && next !== (server.mentionAlias ?? "")) void renameAlias(sid, next);
+                    }}
+                  />
+                </div>
+                {/* Audit P1: per-server tool timeout. Long-poll wait/build
+                    tools need minutes; the 60 s default starves them. */}
+                <div className="field">
+                  <label htmlFor={`mcp-timeout-${sid}`}>
+                    Tool timeout (seconds; default {Math.round(DEFAULT_TOOL_TIMEOUT_S)})
+                  </label>
+                  <input
+                    id={`mcp-timeout-${sid}`}
+                    type="number"
+                    min={1}
+                    max={900}
+                    defaultValue={server.toolTimeoutMs ? server.toolTimeoutMs / 1000 : ""}
+                    placeholder="60"
+                    onBlur={(e) => {
+                      const raw = e.target.value.trim();
+                      const sec = raw.length === 0 ? null : Number(raw);
+                      const nextMs = sec === null ? null : Math.round(sec * 1000);
+                      const currentMs = server.toolTimeoutMs ?? null;
+                      if (nextMs !== currentMs && (nextMs === null || (Number.isFinite(nextMs) && nextMs >= 1000 && nextMs <= 900_000))) {
+                        void setTimeoutMs(sid, nextMs);
+                      }
                     }}
                   />
                 </div>
@@ -517,7 +640,12 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                 />
                 {discovered.length > 0 ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 260, overflowY: "auto" }}>
-                    {discovered.map((t) => {
+                    {discovered
+                      .filter((t) => {
+                        const q = (toolFilters[sid] ?? "").toLowerCase();
+                        return q.length === 0 || t.name.toLowerCase().includes(q) || (t.description ?? "").toLowerCase().includes(q);
+                      })
+                      .map((t) => {
                       const isApproved = approved.includes(t.name);
                       return (
                         <label key={t.name} style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12 }}>
@@ -534,7 +662,7 @@ export function MCP({ onError, autoOpenDialog }: MCPTabProps & { autoOpenDialog?
                           </span>
                         </label>
                       );
-                    })}
+                      })}
                   </div>
                 ) : (
                   <div style={{ fontSize: 12, color: "var(--text-muted)" }}>

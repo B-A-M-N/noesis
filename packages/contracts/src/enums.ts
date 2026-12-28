@@ -9,7 +9,10 @@ export type EffortRequest = z.infer<typeof EffortRequest>;
 export const Detail = z.enum(["adaptive", "brief", "standard", "comprehensive"]);
 export type Detail = z.infer<typeof Detail>;
 
-export const WorkScope = z.enum(["chat", "investigate", "review", "write"]);
+// Audit P1: "workflow" = agentic tool-loop scope (Kontrol lifecycle: inspect
+// → claim/edit → verify → submit → check feedback). chat's 4-call/6-read
+// budget truncated exactly these loops mid-workflow.
+export const WorkScope = z.enum(["chat", "workflow", "investigate", "review", "write"]);
 export type WorkScope = z.infer<typeof WorkScope>;
 
 export const WriteFormat = z.enum([
@@ -132,6 +135,10 @@ export type Budget = z.infer<typeof Budget>;
 
 export const DEFAULT_BUDGETS: Record<WorkScope, Budget> = {
   chat: { maxModelCalls: 4, maxToolReads: 6, maxWallClockMs: 5 * 60_000 },
+  // Audit P1: room for a real Kontrol workspace lifecycle without hitting
+  // `partial` mid-loop; wall clock covers long-poll waits at the default
+  // tool timeout.
+  workflow: { maxModelCalls: 24, maxToolReads: 60, maxWallClockMs: 20 * 60_000 },
   investigate: { maxModelCalls: 20, maxToolReads: 40, maxWallClockMs: 30 * 60_000 },
   review: { maxModelCalls: 6, maxToolReads: 12, maxWallClockMs: 10 * 60_000 },
   write: { maxModelCalls: 8, maxToolReads: 12, maxWallClockMs: 15 * 60_000 },

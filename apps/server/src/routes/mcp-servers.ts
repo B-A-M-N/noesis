@@ -21,6 +21,8 @@ import { validate, notFound, unprocessable, conflict } from "./http.js";
  * alone never registers anything. */
 const ImportInstalledMcpRequest = z.object({
   names: z.array(z.string().min(1).max(120)).min(1).max(64),
+  /** Per-server tool-call ceiling applied to every imported server. */
+  toolTimeoutMs: z.number().int().min(1_000).max(15 * 60_000).nullable().optional(),
 });
 
 // OAuth endpoints flow into window.open() and anchor hrefs in the web UI —
@@ -62,7 +64,14 @@ function pkceChallenge(verifier: string): string {
 }
 
 const McpUpdateServerSchema = z.object({
-  approvedToolNames: z.array(z.string().min(1).max(200)).max(200).optional(),
+  // Audit P1: Kontrol exposes 185 tools; the old 200-name ceiling made bulk
+  // approval impossible. Catalog sizes are bounded by the provider itself.
+  approvedToolNames: z.array(z.string().min(1).max(400)).max(4000).optional(),
+  /** Per-server tool-call ceiling in ms; clamped to [1s, 15min]. */
+  toolTimeoutMs: z.number().int().min(1_000).max(15 * 60_000).nullable().optional(),
+  // Audit P1: re-approve a changed stdio launch profile — re-resolves the
+  // operator file, re-hashes the fingerprint, and re-enables the server.
+  profileId: z.string().min(1).max(100).optional(),
   disabled: z.boolean().optional(),
   /** Bearer token rotation (audit P2): replace the stored credential.
    * Empty string clears it. */
@@ -117,15 +126,30 @@ export function registerMcpRoutes(
   // launch profile's args/env can never leak through a cleverly named key.
   function publicServerView(cfgId: string, cfgName: string, transport: string, disabled: boolean, approved: string[]): Record<string, unknown> {
     const disc = mcp.getDiscovery(cfgId);
-    const row = ctx.db.prepare("SELECT mention_alias FROM mcpservers WHERE id = ?").get(cfgId) as
-      | { mention_alias: string | null }
+    const row = ctx.db.prepare("SELECT mention_alias, tool_timeout_ms, launch_profile_id, launch_profile_hash FROM mcpservers WHERE id = ?").get(cfgId) as
+      | { mention_alias: string | null; tool_timeout_ms: number | null; launch_profile_id: string | null; launch_profile_hash: string | null }
       | undefined;
+    const mcpCfg = mcp.getConfig(cfgId);
+    // Audit P1: surface WHY a stdio server is disabled — the stored launch
+    // fingerprint no longer matching the operator profile (the pre-P0-3
+    // hydration bug) silently disabled servers with no visible reason. The
+    // mismatch check re-hashes the profile from the operator's file, so the
+    // UI can offer a one-click re-approve.
+    let profileMismatch = false;
+    if (row?.launch_profile_id && row.launch_profile_hash) {
+      const profiles = loadMcpLaunchProfiles(ctx.dataDir);
+      const profile = profiles.find((p) => p.id === row.launch_profile_id);
+      profileMismatch = Boolean(profile && hashMcpLaunchProfile(profile) !== row.launch_profile_hash);
+    }
     return {
       id: cfgId,
       name: cfgName,
       transport,
       mentionAlias: row?.mention_alias ?? null,
+      toolTimeoutMs: row?.tool_timeout_ms ?? null,
+      launchProfileId: row?.launch_profile_id ?? null,
       disabled,
+      profileMismatch,
       // Safe tool descriptors only: name + description, never input schemas
       // that could embed operator strings, and never launch metadata.
       discoveredTools: (disc?.tools ?? []).map((t) => ({ name: t.name, description: t.description })),
@@ -231,6 +255,7 @@ export function registerMcpRoutes(
           endpoint,
           ...(launch ? { command: launch.command, args: launch.args, env: launch.env } : {}),
           approvedToolNames: [],
+          toolTimeoutMs: body.toolTimeoutMs ?? undefined,
         });
         const now = new Date().toISOString();
         ctx.db
@@ -323,6 +348,7 @@ export function registerMcpRoutes(
       name: body.name,
       transport: body.transport,
       endpoint: body.endpoint,
+      toolTimeoutMs: body.toolTimeoutMs ?? undefined,
       ...(launch
         ? {
             command: launch.command,
@@ -395,8 +421,10 @@ export function registerMcpRoutes(
     if (!body) return;
     const cfg = mcp.getConfig(id);
     const dbRow = ctx.db
-      .prepare("SELECT id, discovery_json, approved_tools_json, disabled FROM mcpservers WHERE id = ?")
-      .get(id) as { id: string; discovery_json: string | null; approved_tools_json: string | null; disabled: number } | undefined;
+      .prepare("SELECT id, discovery_json, approved_tools_json, disabled, tool_timeout_ms FROM mcpservers WHERE id = ?")
+      .get(id) as
+      | { id: string; discovery_json: string | null; approved_tools_json: string | null; disabled: number; tool_timeout_ms: number | null }
+      | undefined;
     if (!cfg || !dbRow) return notFound(reply, "MCP server not found");
 
     let nextApproved = cfg.approvedToolNames;
@@ -430,6 +458,21 @@ export function registerMcpRoutes(
         nextAliasValue = body.mentionAlias;
       }
     }
+    // Audit P1: launch-profile re-approval. Recompute the stored fingerprint
+    // from the operator's CURRENT profile file; re-enable unless the caller
+    // explicitly kept the server disabled.
+    let reprofiled: { command: string; args: string[]; cwd: string | null; env: Record<string, string> | null; hash: string } | null = null;
+    if (body.profileId !== undefined) {
+      const profiles = loadMcpLaunchProfiles(ctx.dataDir);
+      const profile = profiles.find((p) => p.id === body.profileId);
+      if (!profile) {
+        return unprocessable(reply, `Launch profile "${body.profileId}" is not installed on this server`);
+      }
+      if (cfg.transport !== "stdio") {
+        return unprocessable(reply, "Launch profiles apply to stdio servers only");
+      }
+      reprofiled = { command: profile.command, args: profile.args, cwd: profile.cwd ?? null, env: profile.env ?? null, hash: hashMcpLaunchProfile(profile) };
+    }
     const nextDisabled = body.disabled !== undefined ? body.disabled : Boolean(cfg.disabled);
     const now = new Date().toISOString();
     // Bearer rotation: encrypt the new token through the same vault path as
@@ -456,6 +499,14 @@ export function registerMcpRoutes(
           sets.push("secret_ref = ?");
           params.push(nextSecretRef);
         }
+        if (body.toolTimeoutMs !== undefined) {
+          sets.push("tool_timeout_ms = ?");
+          params.push(body.toolTimeoutMs); // null → default; int clamped by schema
+        }
+        if (reprofiled) {
+          sets.push("launch_profile_hash = ?", "command = ?", "args_json = ?", "cwd = ?");
+          params.push(reprofiled.hash, reprofiled.command, JSON.stringify(reprofiled.args), reprofiled.cwd);
+        }
         params.push(id);
         ctx.db.prepare(`UPDATE mcpservers SET ${sets.join(", ")} WHERE id = ?`).run(...params);
         if (aliasUpdate) {
@@ -475,8 +526,10 @@ export function registerMcpRoutes(
     }
     mcp.registerConfig({
       ...cfg,
+      ...(reprofiled ? { command: reprofiled.command, args: reprofiled.args, cwd: reprofiled.cwd ?? undefined, env: reprofiled.env ?? undefined } : {}),
       approvedToolNames: nextApproved,
       disabled: nextDisabled,
+      toolTimeoutMs: body.toolTimeoutMs !== undefined ? body.toolTimeoutMs ?? undefined : dbRow.tool_timeout_ms ?? undefined,
       // Rotation reaches the live transport: the in-memory registry carries
       // the NEW credential (or none after a clear), never the stale one.
       bearerToken: body.bearerToken !== undefined ? (body.bearerToken === "" ? undefined : body.bearerToken) : cfg.bearerToken,

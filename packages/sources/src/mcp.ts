@@ -44,6 +44,9 @@ export interface McpServerConfig {
   bearerToken?: string;
   approvedToolNames: string[];
   disabled?: boolean;
+  /** Per-server tool-call ceiling in ms (audit P1): long-poll wait/build
+   * tools need minutes, not the 60 s global default. Unset → default. */
+  toolTimeoutMs?: number;
 }
 
 export interface McpToolDescriptor {
@@ -337,6 +340,21 @@ export class McpClientManager {
     }
     clearTimeout(timeout);
     rememberTail(); // retained diagnostics stay available on a LIVE connection too
+    // Kontrol catalog-ack handshake (audit P1): servers advertising the
+    // experimental capability expect an explicit acknowledgment that the
+    // client has accepted the tool catalog, before tool calls flow. Best-
+    // effort: a server that ignores the notification stays compatible.
+    try {
+      const caps = (client as unknown as { getServerCapabilities?: () => Record<string, unknown> | null }).getServerCapabilities?.();
+      if (caps && typeof caps === "object" && "kontrol" in caps) {
+        await client.notification({
+          method: "notifications/experimental/kontrol/tool-catalog-accepted",
+          params: { client: "noesis", version: "0.1.0" },
+        });
+      }
+    } catch {
+      // Ack is advisory; catalog-ack-incapable servers must not fail connect.
+    }
     // Post-handshake generation check (§review round 3 item 4): the config
     // changed while the connection was initializing. Close this transport
     // and never cache it — the next authorized call connects with the
@@ -639,7 +657,8 @@ export class McpClientManager {
     // inside try so the finally releases the slot exactly once — even on
     // denial. A waiter that never acquired capacity must not release.
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), MAX_TOOL_DURATION_MS);
+    const effectiveTimeoutMs = Math.max(1_000, Math.min(config.toolTimeoutMs ?? MAX_TOOL_DURATION_MS, 15 * 60_000));
+    const timer = setTimeout(() => timeout.abort(), effectiveTimeoutMs);
     const onExternalAbort = () => timeout.abort();
     try {
       // Re-read authorization AFTER the (possibly long) queue wait and before
@@ -681,7 +700,7 @@ export class McpClientManager {
       const result = await client.callTool(
         { name: toolName, arguments: args },
         undefined,
-        { timeout: MAX_TOOL_DURATION_MS, signal: timeout.signal },
+        { timeout: effectiveTimeoutMs, signal: timeout.signal },
       );
       const durationMs = Date.now() - started;
       const text = extractText(result.content);
@@ -724,8 +743,8 @@ export class McpClientManager {
       const durationMs = Date.now() - started;
       const message = signal?.aborted
         ? "Tool call cancelled"
-        : timeout.signal.aborted
-          ? `Tool call exceeded ${MAX_TOOL_DURATION_MS}ms`
+          : timeout.signal.aborted
+            ? `Tool call exceeded ${effectiveTimeoutMs}ms`
           : `Tool call denied: ${String(err)}`;
       return { ok: false, content: "", truncated: false, isError: true, durationMs, error: message };
     } finally {

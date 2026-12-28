@@ -79,6 +79,61 @@ function readJsonFile(path: string): unknown {
   }
 }
 
+/** Parse a Codex `config.toml` [mcp_servers] section into the same shape as
+ * `JSON.parse` of a claude-style config, so the importer handles the file it
+ * already lists (audit P1: `.toml` was fed to `JSON.parse` and silently
+ * yielded nothing). Minimal, dependency-free: only recognizes the
+ * `[mcp_servers.<alias>]` table with `command`/`args`/`env` scalars. */
+function readTomlMcpServers(path: string): { mcpServers: Record<string, unknown> } | null {
+  if (!existsSync(path)) return null;
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  const out: Record<string, Record<string, unknown>> = {};
+  let current: string | null = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const table = /^\[mcp_servers\.([A-Za-z0-9_-]+)\]$/.exec(line);
+    if (table) {
+      current = table[1] ?? null;
+      if (current) out[current] = {};
+      continue;
+    }
+    if (!current || line.startsWith("#") || line.length === 0) continue;
+    // Leave any OTHER section: stop attributing keys to the server.
+    if (line.startsWith("[")) {
+      current = null;
+      continue;
+    }
+    const kv = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1] ?? "";
+    const raw = kv[2]!.trim();
+    // Snapshot the table name: TS cannot narrow the loop-mutated `current`.
+    const tableKey: string = current;
+    const entry = out[tableKey] as Record<string, unknown>;
+    if (raw.startsWith('"') && raw.endsWith('"')) {
+      entry[key] = raw.slice(1, -1);
+    } else if (raw.startsWith("[") && raw.endsWith("]")) {
+      // TOML array: bare words or quoted strings.
+      entry[key] = raw
+        .slice(1, -1)
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .map((s) => (s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s));
+    } else if (raw === "true" || raw === "false") {
+      entry[key] = raw === "true";
+    } else {
+      entry[key] = raw;
+    }
+  }
+  return Object.keys(out).length > 0 ? { mcpServers: out } : null;
+}
+
 interface SourceSpec {
   id: string;
   paths: (home: string) => string[];
@@ -124,7 +179,9 @@ export function discoverInstalledMcpServers(home: string = homedir()): Discovere
   const out: DiscoveredMcpServer[] = [];
   for (const spec of SOURCES) {
     for (const path of spec.paths(home)) {
-      const parsed = readJsonFile(path);
+      // Audit P1: Codex lists a TOML config the old code fed to JSON.parse —
+      // silent zero discovery. Parse `.toml` with the TOML reader instead.
+      const parsed = path.endsWith(".toml") ? readTomlMcpServers(path) : readJsonFile(path);
       const found = readServerMap(spec.id, path, parsed, spec.containerKey);
       out.push(...found);
       if (out.length >= 256) return out.slice(0, 256);
