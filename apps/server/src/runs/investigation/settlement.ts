@@ -114,6 +114,7 @@ export function settleInvestigation(
             ? `Authorized tool read of ${path} was clipped locally. Full coverage is unverified.`
             : `Authorized tool read of ${path} used non-line offsets. Full coverage is unverified.`;
           if (!state.coverageLimits.includes(msg)) state.coverageLimits.push(msg);
+          if (!state.truncatedSources.includes(path)) state.truncatedSources.push(path);
           state.partial = true;
           state.stopReason = state.stopReason ?? msg;
           continue;
@@ -125,6 +126,7 @@ export function settleInvestigation(
           // semantics — cannot prove coverage.
           const msg = `Authorized tool read of ${path} was truncated and advertised no continuation position; coverage of the remainder is unknown.`;
           if (!state.coverageLimits.includes(msg)) state.coverageLimits.push(msg);
+          if (!state.truncatedSources.includes(path)) state.truncatedSources.push(path);
           state.partial = true;
           state.stopReason = state.stopReason ?? `Tool read truncated for ${path}`;
           continue;
@@ -151,6 +153,7 @@ export function settleInvestigation(
         if (!resolved) {
           const msg = `Authorized tool read of ${path} returned truncated content (returnedLines=${page.receipt.readMeta.returnedLines ?? "unknown"}, nextOffset=${next}); the remainder was not fetched in this run.`;
           if (!state.coverageLimits.includes(msg)) state.coverageLimits.push(msg);
+          if (!state.truncatedSources.includes(path)) state.truncatedSources.push(path);
           state.partial = true;
           state.stopReason = state.stopReason ?? `Tool read truncated for ${path}`;
         }
@@ -331,7 +334,23 @@ export function settleInvestigation(
       }
     })(),
   };
-  const inspectedSourceCount = state.evidencePackets.length + state.remoteReceipts.length;
+  // C2 (review §C2): "sources inspected" counts UNIQUE source versions, not
+  // packets. Multiple packets may quote one file, and a successful remote
+  // read without an accepted claim is still an inspection — packets alone
+  // undercount; packets+receipts overcount the same file twice.
+  const uniqueSourceKeys = new Set<string>();
+  for (const p of state.evidencePackets) {
+    // Packets carry the attributed path; a path-keyed set keeps one file
+    // with five excerpts a single inspected source.
+    uniqueSourceKeys.add(`path:${p.sourceLocator}`);
+  }
+  for (const r of state.remoteReceipts) {
+    // Remote reads key on the stable resource identity (server + tool +
+    // stable args), version when present — repeated paginated reads of the
+    // same resource stay one source.
+    uniqueSourceKeys.add(`remote:${r.versionId ?? r.path}`);
+  }
+  const inspectedSourceCount = uniqueSourceKeys.size;
   const investigationOutcome: InvestigationOutcome = {
     status: state.partial ? (state.stopReason === "cancelled" ? "cancelled" : "partial") : "completed",
     review: reviewOutcome,
@@ -339,7 +358,9 @@ export function settleInvestigation(
       requestedSources: ctx.materialFileCount,
       inspectedSources: inspectedSourceCount,
       inaccessibleSources: [...inaccessibleSources],
-      truncatedSources: [...coverageLimits],
+      // C2: coverage limits (budget/stop reasons) stay in limitations;
+      // truncatedSources holds only sources whose content was actually cut.
+      truncatedSources: [...state.truncatedSources],
     },
     limitations: [
       ...(state.stopReason ? [state.stopReason] : []),

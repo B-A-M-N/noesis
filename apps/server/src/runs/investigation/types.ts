@@ -72,6 +72,10 @@ export interface InvestigationState {
   remoteReceipts: RemoteReceipt[];
   inaccessibleSources: string[];
   coverageLimits: string[];
+  /** C2: sources whose CONTENT was actually cut in this run (host-clipped,
+   * peer-truncated without a resolvable continuation). Distinct from
+   * coverageLimits, which mixes general budget/stop messages. */
+  truncatedSources: string[];
   evidenceJson: string[];
   evidencePackets: ValidatedEvidencePacket[];
   sourceDependent: boolean;

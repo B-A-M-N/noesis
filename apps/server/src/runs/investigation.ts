@@ -380,6 +380,10 @@ export async function runInvestigation(
   const remoteReceipts: RemoteReceipt[] = [];
   const inaccessibleSources: string[] = [];
   const coverageLimits: string[] = [];
+  // C2: sources whose content was actually cut (kept separate from the
+  // general coverage-limit messages so the outcome's truncatedSources field
+  // keeps its honest meaning).
+  const truncatedSources: string[] = [];
   let evidenceJson: string[] = [];
   let evidencePackets: ValidatedEvidencePacket[] = [];
   // §5: source-dependence facts derived from validated results — did the run
@@ -566,6 +570,7 @@ export async function runInvestigation(
         if (Array.isArray(saved["remoteReceipts"])) (remoteReceipts as unknown[]).push(...(saved["remoteReceipts"] as RemoteReceipt[]));
         if (Array.isArray(saved["inaccessibleSources"])) (inaccessibleSources as unknown[]).push(...(saved["inaccessibleSources"] as string[]));
         if (Array.isArray(saved["coverageLimits"])) (coverageLimits as unknown[]).push(...(saved["coverageLimits"] as string[]));
+        if (Array.isArray(saved["truncatedSources"])) truncatedSources.push(...(saved["truncatedSources"] as string[]));
         if (typeof saved["comparisonJson"] === "string") comparisonJson = saved["comparisonJson"];
         if (typeof saved["critiqueJson"] === "string") critiqueJson = saved["critiqueJson"];
         if (typeof saved["checksJson"] === "string") checksJson = saved["checksJson"];
@@ -1261,6 +1266,7 @@ export async function runInvestigation(
       remoteReceipts,
       inaccessibleSources,
       coverageLimits,
+      truncatedSources,
       evidenceJson,
       evidencePackets,
       sourceDependent,
