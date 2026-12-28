@@ -1,60 +1,53 @@
-# Noesis — Production Validation (2026-12-27)
+# Noesis — Production Validation (2026-12-27/28)
 
-All commands executed from `/home/bamn/Noesis` on branch `review/noesis-analysis` @ `c616435`
-(+ working-tree remediation). Dates are local (UTC+8); where wall-clock time matters it is stated.
+Branch `review/noesis-analysis`; audited baseline `c616435`, remediation committed through
+`2216c0e` plus the post-audit correction commit. Timestamps UTC. All commands executed from
+`/home/bamn/Noesis`.
 
 ## Automated gates
 
 | Gate | Command | Result |
 |---|---|---|
-| Production build | `pnpm build` | ✅ server + web built (web: rolldown, 1.53 s) |
+| Production build | `pnpm build` | ✅ server + web built |
 | Type checking | `pnpm typecheck` (`tsc --build`) | ✅ clean |
-| Lint | `pnpm lint` | ✅ exit 0 — 0 errors; 48 pre-existing warnings (unused-vars etc., untouched by this change set) |
-| Unit tests | `pnpm test` | ✅ 264/264 (27 files) |
-| Integration tests | `pnpm test:integration` (vitest.integration.config.ts, 60 s timeouts) | ✅ 468/468 (73 files, 1 skipped-by-design) |
+| Lint | `pnpm lint` | ✅ exit 0 — 0 errors; pre-existing warnings untouched |
+| Unit tests | `pnpm test` | ✅ **265/265** (27 files) |
+| Integration tests | `pnpm test:integration` (vitest.integration.config.ts, 60 s timeouts) | ✅ **477/477** (74 files) |
 | Diff hygiene | `git diff --check` | ✅ clean |
 
-Final post-adversarial-fix rerun: unit 264/264 ✅, integration 468/468 ✅, typecheck ✅.
+(Baseline at `c616435` was 255 unit / 464 integration; the delta is this package's new suites.)
 
 ## Regression verification (fails-before / passes-after)
 
-- **F-1 test:** with the source fix stashed (`git stash`), the integration F-1 case FAILED:
+- **F-1 test:** with the source fix stashed, the integration F-1 case FAILED:
   `Set-Cookie …; HttpOnly; SameSite=Lax` contained no `Secure` against a `trustProxy: true`
-  server. With the fix applied it passes. Same stash run also re-confirmed clean-baseline
-  behavior for every other test file.
-- **New suites:** `tests/unit/security-hardening.test.ts` (9 cases) and
-  `tests/integration/security-hardening.test.ts` (4 cases) — 13/13 pass; rerun after the
-  adversarial A10 correction: 16/16 with `aviarchy-worker-e2e.test.ts` ✅.
-
-## Flakiness triage (recorded, not hidden)
-
-- Bare `npx vitest run tests/integration/…` (no config) uses 5 s defaults and produced timeouts in
-  `r10-traversal`, `login-throttle`, `round3`, `restore-p0` under load. Re-verified:
-  - All four pass repeatedly via the proper `pnpm test:integration` config (468/468, three runs).
-  - `r10-traversal` passes with `--testTimeout=30000` and fails at 5 s regardless of my diff —
-    **invocation artifact**, not a regression. `restore-p0` "check 7" timeout appeared in one
-    parallel run and not in five subsequent runs (incl. one stashed clean run) — load flake.
-  - `login-throttle` + `round3` re-ran together with my changes: 14/14 ✅.
-- No flaky critical-path test introduced by this change set; the r10 5s-default behavior is a
-  pre-existing harness property (documented, not remediated — config-level change is out of
-  audit scope and the canonical command is correct).
+  server. With the fix applied it passes.
+- **F-8 round 2 (post-audit):** the original probe only sent unauthenticated requests (globally
+  401) — a route missing `requireScope` would have passed it. The tightened probe mints a
+  scope-less `nsp_` principal directly in the database and asserts **403 +
+  `error.code === "insufficient_scope"`** on every registered integration route (auto-HEAD
+  handlers normalized to their GET contract). This is the test that actually pins scope drift.
+- **F-2 round 2:** machine-principal (`nsp_`) bearer tokens are asserted **403** on all three
+  service-principal management routes.
+- **New suites:** `tests/unit/security-hardening.test.ts` (10), `tests/integration/security-hardening.test.ts` (6),
+  `tests/integration/events-purge.test.ts` (7, incl. end-to-end CLI execution of
+  `events-purge.ts` and `vacuum.ts` via `tsx` against a real data dir).
 
 ## Runtime scenario verification (isolated `buildServer()` instances)
 
-Executed during the audit phase and re-runnable via the named test files:
-
 | Scenario | Evidence | Level |
 |---|---|---|
-| Clean startup + bootstrap + login + chat streaming | `tests/integration/api.test.ts`, zz retention probe (removed after use) | integration (real HTTP + scripted provider) |
+| Clean startup + bootstrap + login + chat streaming | `tests/integration/api.test.ts` + live probes | integration (real HTTP + scripted provider) |
 | Chat run persistence after completion (events growth) | empirical probe: 50-chunk stream → 1 delta row, 4 total events | integration probe |
-| Lease-expiry root/child recovery | `review-proof`/`remediation` suites + `worker.ts` source re-read | integration |
+| Lease-expiry root/child recovery | `review-proof`/`remediation` suites + `worker.ts` re-read | integration |
 | Provider malformed/partial streams, usage frames | provider + streaming integration suites | integration (simulated provider) |
-| External orchestration lifecycle (submit/replay/steer/cancel/artifacts) | `aviarchy-worker-e2e.test.ts` + 22-route guard probe | integration (simulated) |
+| External orchestration lifecycle | `aviarchy-worker-e2e.test.ts` + route guard probes | integration |
 | Cookie Secure derivation under proxy config | F-1 integration case | integration |
-| Principal-mgmt authz (unauth 401 / owner 200) | F-2 integration cases | integration |
+| Principal-mgmt authz (unauth 401 / nsp_ 403 / owner 200) | F-2 integration cases | integration |
+| Integration scope enforcement (scope-less principal → 403 insufficient_scope, all routes) | F-8 round-2 case | integration |
 | Backup/restore incl. legacy layouts | `restore-p0.test.ts` 13/13 | integration |
 | Mobile 360×740 + desktop browser journeys | `pnpm test:e2e` (Playwright) | browser |
-| Redaction unit contract incl. new key families | F-5 unit cases | unit |
+| Redaction unit contract incl. separator-normalized keys | F-5 unit cases | unit |
 
 ### Live-provider qualification (2026-12-27, owner-authorized)
 
@@ -76,34 +69,49 @@ real HTTP): one chat turn per model, asserting `state=completed` and the scripte
 | OpenRouter / scaledown/toolcall:free | ❌ HTTP 400 | model requires a `tools` array by design — not a Noesis fault |
 | OpenCode / iceman-contributor-free | ❌ HTTP 403 | **subscription ended** for the key's workspace (owner action required) |
 
-Discoveries worth recording: the FI keys stored in the Noesis vault were **stale** (401 on both
-pools); the current keys live in the owner's omp config (`~/.omp/agent/models.yml`) and were used
-for this qualification. Updating the vault copies is an owner step in Settings → Connections.
-FI staging advertises 5 models (`glm-5.3-flash`, `qwen3.6-35b`, `deepseek-v4-flash`,
-`qwen4-35b-a3b`, `bge-m3`); the owner's understanding that only the qwen variants (+`bge-m3`
-embedding) are the real serving set is consistent with what was testable.
+Key-state note: the FI keys originally stored in the vault were stale (401 both pools); the
+current keys from the owner's omp config were used for qualification and have since been synced
+into the vault (verified by decrypt-roundtrip and a live vault-key chat completion).
 
-**Not executed (explicitly):** production-data migration rehearsal on a copy of the operator's
-actual DB (schema ladder is covered by `restore-p0` legacy-layout tests, but the live DB was not
-touched); deployment via the ocliv tunnel.
+### Rollout rehearsal (2026-12-28, owner-authorized) — PASSED
+
+1. Offline `pnpm backup` of the real data dir (`/home/bamn/.noesis-data`) → verified snapshot.
+2. `pnpm restore` into an empty scratch dir (verifier: versioned manifest, digests, schema range,
+   integrity, FKs).
+3. Booted the **restored copy** as a live server with the operator master key:
+   `health` = ok, `bootstrapped: true` (no re-setup).
+4. Sanitized-backup contract observed, not assumed: password verifier preserved byte-identical
+   (wrong-password attempt → structured 401), connection `secret_ref` stripped, connections
+   disabled, service-principal token hashes sanitized.
+5. Reauthorization path on the restored copy: created a fresh connection (201) with a current
+   provider key.
+6. Live inference **on the restored instance**: chat turn completed with the scripted reply
+   (`REHEARSAL-OK`) via FI staging.
+
+**Still pending (the actual cutover):** migrating the live `~/.noesis-data` database
+(`MAX(schema_migrations.version)` was 30 at audit time → 40 after `pnpm db:migrate`), and
+switching the `noesis-live` service (currently pointing at an empty `~/.noesis`) to the real data
+dir. Neither was authorized for this session.
 
 ## Migration validation
 
-No schema changes in this remediation (`git diff` touches no migration code). Migration ladder
-v1–v40 exercised by `restore-p0.test.ts` against synthetic historical layouts, including the
-D1 convergence guards (`schema.ts:1368–1380`) — 13/13 pass.
+No schema changes in this remediation package (v1–v40 ladder unchanged). Migration ladder
+exercised by `restore-p0.test.ts` against synthetic historical layouts, including the D1
+convergence guards — 13/13 pass. The live DB migration itself is part of the pending cutover.
 
 ## Release-gate status
 
 | Gate | Status |
 |---|---|
 | Build / typecheck / lint | ✅ |
-| Unit / integration / e2e | ✅ (468+264+browser journeys) |
-| Security findings resolved | ✅ F-1/F-2/F-5/F-8 fixed with fails-before evidence |
+| Unit / integration / e2e | ✅ (265 + 477 + browser journeys) |
+| Security findings resolved | ✅ F-1/F-2/F-5/F-8 fixed with fails-before evidence; round-2 hardening applied |
 | No unresolved P0/P1 | ✅ (none found) |
-| No unresolved actionable P2/P3 in scope | ✅ (F-10 P4 retention policy intentionally deferred) |
-| Migrations preserve data | ✅ (no new migrations; legacy-layout suite passes) |
-| Standalone operation | ✅ (buildServer bootstrap→chat→completion flows) |
-| Integration contracts | ✅ (Aviarchy 22-route suite + new guard pin) |
+| No unresolved actionable P2/P3 in scope | ✅ (F-10 resolved via manual CLI: `pnpm events:purge` + `pnpm db:vacuum`) |
+| Migrations preserve data | ✅ (no new migrations; legacy-layout suite passes; live-DB migration pending cutover) |
+| Standalone operation | ✅ (bootstrap→chat→completion flows, incl. on a restored copy) |
+| Integration contracts | ✅ (Aviarchy route suite incl. requireScope pin) |
 | Responsive frontend | ✅ (Playwright desktop + 360×740) |
-| Live-provider qualification | ⛔ not performed — not authorized/credentialed locally |
+| Live-provider qualification | ✅ 9/9 live passes across usable providers (OpenCode 403 & NIM llama-3.3-70b 410 are upstream states, not Noesis faults) |
+| Scratch rollout rehearsal | ✅ full pass incl. live turn on the restored copy |
+| Live cutover (`noesis-live` switchover + real-DB migration) | ⛔ pending owner authorization |

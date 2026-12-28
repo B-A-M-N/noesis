@@ -1,104 +1,121 @@
-# Noesis — Production Remediation (2026-12-27)
+# Noesis — Production Remediation (2026-12-28)
 
-Baseline: branch `review/noesis-analysis` @ `c616435`. No commits made (working-tree changes only,
-per authorization boundary). Every correction references a finding in PRODUCTION-AUDIT.md.
+Branch `review/noesis-analysis`. Audited baseline: `c616435`. Remediation committed as
+`35c59cb` (security), `b67922e` (events purge CLI), `2216c0e` (audit docs), plus the post-audit
+correction commit (round-2 hardening + documentation sync). Every correction references a finding
+in PRODUCTION-AUDIT.md.
 
-## R-1 — Cookie `Secure` derived from deployment configuration (F-1, F-9)
+## Commit 1 — `35c59cb` security remediations
 
-- **Files:** `apps/server/src/auth/sessions.ts` (new `cookieSecureFlag()`, updated
-  `setSessionCookie`/`clearSessionCookie`), `apps/server/src/routes/auth.ts` (threads `trustProxy`),
-  `apps/server/src/routes.ts` (passes `ctx.trustProxy`), `README.md`, `.env.example` (docs).
-- **Change:** `Secure` is now derived: `trustProxy` ⇒ Secure; `NOESIS_SECURE_COOKIES=1` forces it
-  on for direct-HTTPS; explicit `=0` opts out (preserves loopback-HTTP test behavior). Previously a
-  trust-proxy deployment that missed the second env var shipped non-Secure session cookies.
-- **Rationale:** fail-closed by configuration the operator already sets; a proxy deployment serves
-  browsers through TLS-terminating infrastructure, so its cookies must be Secure. A trustProxy=1 +
-  plain-HTTP misconfiguration now surfaces as broken login rather than silent cookie leakage —
-  intended.
-- **Regression tests:** `tests/unit/security-hardening.test.ts` (5 cases: off-by-default loopback,
-  derived-from-proxy, forced-on, explicit opt-out, junk env values);
-  `tests/integration/security-hardening.test.ts` F-1 case (bootstrap over trustProxy=true server
-  asserts `Secure` in Set-Cookie). **Verified the test fails against pre-fix source** (stash run:
-  F-1 case failed with `Received: …SameSite=Lax` and no Secure) and passes after the fix.
-- **Compatibility:** `NOESIS_SECURE_COOKIES=1` behavior unchanged; `=0` semantics unchanged;
-  unset + trustProxy=0 (all test harnesses, documented default) unchanged. Only deployments with
-  trustProxy=1 gain the flag.
+### R-1 — Cookie `Secure` derived from deployment configuration (F-1, F-9)
 
-## R-2 — Explicit owner assertion on service-principal management routes (F-2)
+- **Files:** `apps/server/src/auth/sessions.ts` (new `cookieSecureFlag()`), `routes/auth.ts`,
+  `routes.ts`, `README.md`, `.env.example`.
+- **Change:** `Secure` = `trustProxy || NOESIS_SECURE_COOKIES=1`, with explicit `=0` opt-out for
+  loopback HTTP. Previously a trust-proxy deployment that missed the second env var shipped
+  non-Secure session cookies.
+- **Regression:** `tests/integration/security-hardening.test.ts` F-1 case verified failing
+  against pre-fix source (stash run) and passing after.
 
-- **Files:** `apps/server/src/routes/aviarchy.ts` (`assertOwnerSession` on
-  `GET/POST /api/v1/service-principals` and `POST /api/v1/service-principals/:id/revoke`).
-- **Change:** each principal-lifecycle route now asserts human-owner identity explicitly
-  (session or PAT via `request.user`), returning a structured 401 when absent, instead of relying
-  solely on the global preHandler hook. Machine principals (`nsp_`) remain globally excluded from
-  these paths; the explicit guard also pins that no future hook refactor can silently expose
-  principal minting/revocation.
-- **Adversarial correction (A10):** the initial guard called the existing `currentUser()` helper,
-  which dereferences `request.user.id` and would throw `TypeError` → 500 if the global hook ever
-  failed to populate identity — converting the defense-in-depth failure into a noisy 500 instead of
-  the intended 401. Fixed: the guard tolerates absent identity and fails closed with 401.
-- **Regression tests:** F-2 cases in `tests/integration/security-hardening.test.ts`: all three
-  management routes reject unauthenticated callers with 401 (cookie stripped), and an
-  authenticated owner session retains full list access (200 + array body).
+### R-2 — Explicit owner guard on principal-management routes (F-2)
 
-## R-3 — Secret-redaction blocklist extended (F-5)
+- **Files:** `apps/server/src/routes/aviarchy.ts`.
+- **Change:** `assertOwnerSession` guards `GET/POST /api/v1/service-principals` and
+  `POST /api/v1/service-principals/:id/revoke`; tolerates absent identity and fails closed with a
+  structured 401 (adversarial correction: the naive `currentUser()` dereference would have thrown
+  a 500).
+- **Round 2 (post-audit):** minting (`POST`) now uses the guard's validated `userId` for
+  `created_by_user_id` instead of re-reading `request.user`; machine principals (`nsp_`) are
+  asserted 403 on all three routes by test.
 
-- **Files:** `apps/server/src/storage/vault.ts` (`redactSecrets`).
-- **Change:** added `private_key`, `privatekey`, `bearer`, `client_secret`, `clientsecret` to the
-  credential-bearing key blocklist (case-insensitive, recursive). PEM material and OAuth client
-  credentials in catalog-adjacent structures were not previously redacted (e.g. `private_key` did
-  not match `apikey`/`token` substrings).
-- **Regression tests:** `tests/unit/security-hardening.test.ts`: redacts the new key families
-  incl. nested/uppercase variants; leaves non-credential fields untouched; null/array/scalar
-  handling; original families still redacted.
+### R-3 — Secret-redaction hardening (F-5)
 
-## R-4 — Integration guard coverage pinned against drift (F-8)
+- **Files:** `apps/server/src/storage/vault.ts`.
+- **Change (round 2, separator-normalized):** keys are lowercased and `[-_]`-stripped before
+  matching against `secret / password / passphrase / apikey / token / credential / authorization /
+  privatekey / bearer / cookie`. This closes the `x-api-key`, `api-key`, `private-key`,
+  `passphrase`, `cookie`, `set-cookie` gaps and removes the dead `client_secret`/`clientsecret`
+  branches from round 1 (`secret` already matched them).
+- **Honest correction to the round-1 report:** the earlier claim that `client_secret` "leaked
+  verbatim" was wrong — it was already covered. The real gaps were the hyphenated forms and
+  cookie headers; those are now pinned by unit test.
+- **Fail-closed note:** substring matching over-redacts collisions (e.g. `tokenize`); documented
+  by test as intended behavior. An allowlist migration remains P4.
 
-- **Files:** `tests/integration/security-hardening.test.ts` (F-8 case).
-- **Change (test-only):** enumerates every registered route under
-  `/api/v1/integrations/aviarchy/*` via the Fastify `onRoute` registry and asserts each one
-  rejects unauthenticated requests with 401/403 at runtime through the real router. Adding an
-  unguarded integration route now fails this test. (≥20 routes asserted; dedup by method+path;
-  params replaced with `probe_*` segments.)
-- **Rationale:** the audit found 22/22 routes guarded today, but nothing pinned it; the openapi
-  test notices new paths, not missing guards.
+### R-4 — Integration scope enforcement pinned (F-8)
 
-## Documentation corrections
+- **Files:** `tests/integration/security-hardening.test.ts`.
+- **Round 2 (the meaningful version):** the original probe only sent unauthenticated requests,
+  which the global preHandler already 401s — a route missing `requireScope` would have passed.
+  The tightened test inserts a valid loopback `nsp_` principal with `scopes_json = '[]'` directly
+  into the database and asserts **403 + `error.code === "insufficient_scope"`** on every
+  registered `/api/v1/integrations/aviarchy/*` route (auto-HEAD handlers normalized to their GET
+  contract, since Fastify derives bodyless HEAD from GET). Adding an unguarded integration route
+  now fails this test.
 
-- `README.md` env table and `.env.example`: `NOESIS_SECURE_COOKIES` default changed from `0` to
-  **auto** with the derivation rule stated explicitly.
-- `PRODUCTION-AUDIT.md` updated with probe results (F-3/F-4/F-6 disproven hypotheses) and the
-  finding→remediation mapping.
+## Commit 2 — `b67922e` events purge CLI (F-10, owner decision: manual CLI)
+
+### R-5 — `pnpm events:purge` + `pnpm db:vacuum`
+
+- **Files:** `apps/server/src/cli/events-purge-core.ts`, `apps/server/src/cli/events-purge.ts`,
+  `apps/server/src/cli/vacuum.ts`, `tests/integration/events-purge.test.ts`,
+  `docs/operations.md` §9, `package.json`.
+- **Contract:** deletes event rows of **terminal** runs (`completed/partial/failed/cancelled`)
+  with `finished_at` before the cutoff; never touches active runs (live SSE replay), messages,
+  run rows, or `usage_ledger`. `--dry-run` reports without deleting.
+- **Round 2 (post-audit):** `parseDuration` moved into the testable core; `purgeOldTerminalEvents`
+  is transaction-wrapped itself (JSDoc no longer claims what the code didn't do); the CLI no
+  longer `process.exit(0)`s inside `try` (that skipped `finally { db.close() }` and leaked the
+  handle); the printed purge count is the **actual** `changes` value, not the pre-delete estimate.
+- **Tests:** 7 cases including true end-to-end CLI execution (`execFileSync` of both CLIs via
+  tsx against a real migrated data dir): dry-run deletes nothing, live purge deletes exactly the
+  old run's rows, invalid duration exits 1, vacuum completes.
+
+## Commit 3 — `2216c0e` + follow-up: documentation package
+
+- `PRODUCTION-AUDIT.md`, `PRODUCTION-REMEDIATION.md`, `PRODUCTION-VALIDATION.md`,
+  `PRODUCTION-READINESS.md`.
+- **Round-2 sync:** the first commit shipped docs written mid-flight that contradicted the
+  commits (claimed F-10 deferred, rehearsal not executed, "no commits made"). All four files were
+  rewritten to match actual git history, test counts (265 unit / 477 integration), the live
+  qualification results (9/9 passes + 3 documented upstream failures), and the rollout rehearsal
+  transcript. The audit's documentation findings are thereby closed.
 
 ## Before/after
 
 | Aspect | Before | After |
 |---|---|---|
-| Cookie Secure on trustProxy deployments | off unless second env var set | on (derived) |
+| Cookie Secure on trustProxy deployments | off unless second env var set | on (derived), `=0` opt-out |
 | Unauthenticated principal-mgmt request | 401 via global hook only | 401 via global hook AND explicit route guard |
-| Guard-wrapped `request.user` absent | would throw → 500 (adversarial A10) | structured 401 |
-| `private_key`/`bearer`/`client_secret` in responses | leaked verbatim | `[redacted]` |
-| Unguarded future integration route | undetected | F-8 test fails |
+| Guarded-route attribution | re-read `request.user` (unsafe if drift) | guard's validated `userId` |
+| `request.user` absent at guard | would throw → 500 | structured 401 |
+| `x-api-key`/`private-key`/`passphrase`/`cookie` in responses | leaked verbatim | `[redacted]` |
+| Unguarded future integration route (missing requireScope) | undetected — unauth probe passed | scope-less principal probe fails with 403 assertion |
+| `events-purge.ts` early exits | skipped `finally`, leaked DB handle | if/else flow, handle always closed |
+| Purged-count report | pre-delete estimate | actual `changes` value |
+| Old events retention | none (P4 open) | owner-controlled manual CLI + vacuum |
 
 ## Remaining risks
 
-- Deployments with `NOESIS_TRUST_PROXY=1` behind a TLS-terminating proxy are unaffected; any
-  trustProxy=1 + plain-HTTP LAN deployment will now fail browser login (fail-closed, intended —
-  cookies would otherwise travel unencrypted). Loopback testing unaffected.
-- `redactSecrets` remains a blocklist, not an allowlist; novel key names can still slip through.
-  An allowlist migration is a product decision (P4), not taken unilaterally.
-- No commits made; changes live in the working tree of `review/noesis-analysis` for review.
+- FI vault keys were rotated via direct SQL without a `config_revision` bump; the next
+  Settings-side save normalizes it (API writes enforce the bump).
+- Live cutover (`noesis-live` service switchover + real-DB migration) remains an operator action;
+  checklist in PRODUCTION-VALIDATION.md.
 
-## Files modified
+## Files modified (baseline `c616435` → current)
 
 ```
-apps/server/src/auth/sessions.ts      | +26 −4  (R-1)
-apps/server/src/routes/auth.ts        | +7 −4   (R-1)
-apps/server/src/routes.ts             | +1 −1   (R-1)
-apps/server/src/routes/aviarchy.ts    | +20 −1  (R-2)
-apps/server/src/storage/vault.ts      | +9 −1   (R-3)
-README.md                             | +1 −1   (R-1 docs)
-.env.example                          | +2 −1   (R-1 docs)
-tests/unit/security-hardening.test.ts | new     (R-1, R-3: 9 cases)
-tests/integration/security-hardening.test.ts | new (R-1, R-2, R-4: 4 cases)
+apps/server/src/auth/sessions.ts       | R-1
+apps/server/src/routes.ts              | R-1
+apps/server/src/routes/auth.ts         | R-1
+apps/server/src/routes/aviarchy.ts     | R-2 (+ round-2 attribution fix)
+apps/server/src/storage/vault.ts       | R-3 (+ round-2 normalized matching)
+apps/server/src/cli/events-purge-core.ts | R-5 (new)
+apps/server/src/cli/events-purge.ts    | R-5 (new)
+apps/server/src/cli/vacuum.ts          | R-5 (new)
+tests/unit/security-hardening.test.ts  | new (10 cases)
+tests/integration/security-hardening.test.ts | new (6 cases)
+tests/integration/events-purge.test.ts | new (7 cases)
+README.md, .env.example, docs/operations.md, package.json | docs/scripts
+PRODUCTION-*.md (4 files)              | audit package
 ```

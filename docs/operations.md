@@ -144,6 +144,9 @@ is refused (never resurrected).
 
 ## 9. Event-log housekeeping (optional)
 
+These commands run via `tsx` from the source checkout on the host (they are
+developer/operator tools, not part of the `--prod` runtime image).
+
 Per-run execution history (stream coalesces, status transitions, terminal
 markers) lives in the `events` table for live replay and debugging. It is
 small (~10 rows per run) and dies with chat deletion via cascade; purging is

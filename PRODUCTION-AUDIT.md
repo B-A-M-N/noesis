@@ -9,7 +9,8 @@ audit contract (P0 critical → P4 improvement). Each finding lists exact eviden
 
 The codebase is substantially production-hardened already: layered session/security guard, fenced
 run lifecycle with lease recovery, transactional acceptance paths, bounded uploads, and a
-comprehensive automated suite (255 unit + 464 integration + browser journeys). The audit confirmed
+comprehensive automated suite (255 unit + 464 integration + browser journeys — the baseline at
+`c616435`; post-remediation totals in PRODUCTION-VALIDATION.md). The audit confirmed
 **no P0 findings**. Four confirmed P2/P3 findings were identified and are remediated in this package;
 several suspected defects were disproven by empirical probes (documented below to prevent re-audit).
 
@@ -44,7 +45,8 @@ several suspected defects were disproven by empirical probes (documented below t
   operator already sets (trust proxy + forwarded proto), not a second, easily-missed switch.
 - **Impact:** low for the documented loopback/localhost deployment; moderate for HTTPS deployments
   behind a proxy that miss the flag (cookie travels over plain HTTP on any downgrade request).
-- **Disposition:** remediated (see PRODUCTION-REMEDIATION.md F-1). Regression test added.
+- **Disposition:** remediated — `Secure` derived from `NOESIS_TRUST_PROXY` (`=1` forces, `=0`
+  opts out); see PRODUCTION-REMEDIATION.md R-1. Regression test added (verified failing pre-fix).
 
 ### F-2 (P3) — Service-principal management routes are session-guarded by absence of a guard, not by an explicit check
 - **Files:** `apps/server/src/routes/aviarchy.ts:134–185` (`GET/POST /service-principals`, `POST .../revoke`)
@@ -53,7 +55,9 @@ several suspected defects were disproven by empirical probes (documented below t
 - **Expected:** defense in depth — the routes mint and revoke long-lived machine credentials and
   should assert owner identity explicitly, so a future refactor of the global hook cannot silently
   expose them.
-- **Disposition:** remediated — explicit `currentUser` assertion + owner-only scope note. Test added.
+- **Disposition:** remediated — explicit `assertOwnerSession` guard on all three routes (fails
+  closed with 401; machine principals asserted 403; minting attributed via the guard's validated
+  user id). See PRODUCTION-REMEDIATION.md R-2. Tests added.
 
 ### F-3 (P2, disproven) — "Events table grows without bound"
 - **Hypothesis:** every streamed token becomes an event row; long conversations bloat SQLite.
@@ -77,9 +81,11 @@ several suspected defects were disproven by empirical probes (documented below t
   A future route adding e.g. `clientSecret`-adjacent naming is covered, but novel key names
   (`bearer`, `privateKey` … `private_key` is covered only if it contains "key"? no — it checks
   `apikey`/`api_key` substrings; `private_key` would NOT match) could leak.
-- **Disposition:** remediated — added `privatekey`, `bearer`, `clientsecret` patterns + a direct
-  unit test pinning the list. (Empathy note: `private_key` currently does NOT match the blocklist;
-  test asserts it does after the fix.)
+- **Disposition:** remediated in two rounds. Round 1 added `privatekey`/`bearer` (the
+  `clientsecret` patterns were redundant — `secret` already matched). Round 2 replaced the
+  blocklist with separator-normalized matching (`[-_]` stripped), closing the real gaps:
+  `x-api-key`, `private-key`, `passphrase`, `cookie`, `set-cookie`. See PRODUCTION-REMEDIATION.md
+  R-3 for the honest correction of the round-1 report.
 
 ### F-6 (P2, disproven) — "SQL interpolation in migrations is injectable"
 - **Evidence:** exhaustive scan of all `PRAGMA table_info(${table})` / `UPDATE ... SET ${sets}`
@@ -160,8 +166,9 @@ re-litigate.
 
 ## Evidence & reproduction
 
-- Suites: `pnpm test` (255), `pnpm test:integration` (464), `pnpm test:e2e` browser journeys
-  (desktop + mobile incl. 360×740).
+- Suites at audit baseline: `pnpm test` (255), `pnpm test:integration` (464), `pnpm test:e2e`
+  browser journeys (desktop + mobile incl. 360×740). Post-remediation counts (265 / 477) and the
+  live-provider + rollout-rehearsal records live in PRODUCTION-VALIDATION.md.
 - Probes used: scripted chat-completions peer against isolated `buildServer()`; router-level
   unauthenticated probes (new regression test); direct SQL inspection of events table after
   completed runs.
