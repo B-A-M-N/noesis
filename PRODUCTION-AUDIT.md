@@ -174,3 +174,14 @@ re-litigate.
   completed runs.
 - All findings above include file:line; disproven hypotheses include the probe result that
   falsified them.
+
+## Appendix — EPROTO TLS diagnosis (2026-12-28)
+
+**Observation:** the operator's screenshot showed `EPROTO …Does the server speak TLS on this port?`.
+
+**Diagnosis (evidence-based):**
+- Noesis's own logs (`journalctl --user -u noesis.service`) and its `attempts.error` column contain **zero** EPROTO/TLS-handshake failures.
+- The only EPROTO-class diagnostics on the host come from `hermes` (a separate agent runtime), logging on Dec 26 against `https://api.longcat.chat/openai/v1` — `RemoteProtocolError: peer closed connection without sending complete message body`, retried automatically (`attempt 1/3`).
+- Live probes on 2026-12-28 of **all six** configured Noesis provider endpoints (freeinference.org, staging.freeinference.org, api.longcat.chat, openrouter.ai, opencode.ai, integrate.api.nvidia.com) negotiate TLS cleanly: `curl ssl_verify_result=0`, OpenSSL `Verify return code: 0 (ok)`.
+
+**Disposition:** transient upstream TLS/protocol failure observed by external tooling against LongCat on Dec 26; auto-retried and not reproducible today. **Not a Noesis defect.** TLS verification was not disabled anywhere; no configuration change required. If it recurs, capture the exact emitting process (`journalctl -t` field) before attributing.
