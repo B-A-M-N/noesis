@@ -176,7 +176,12 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     const persisted = handles.db.prepare("SELECT work_scope, budget_json FROM runs WHERE id = ?").get(runRow.id) as { work_scope: string; budget_json: string };
     expect(persisted.work_scope).toBe(workScope);
     if (workScope === "workflow") {
-      expect(JSON.parse(persisted.budget_json)).toMatchObject({ maxModelCalls: 24, maxToolReads: 60 });
+      expect(JSON.parse(persisted.budget_json)).toMatchObject({ maxModelCalls: 24, maxToolReads: 60, maxWallClockMs: 20 * 60_000 });
+    }
+    // Chat cap regression: the conversational tool loop for workflow must
+    // not leak into chat's accepted budget (review A1.4).
+    if (workScope === "chat") {
+      expect(JSON.parse(persisted.budget_json)).toMatchObject({ maxModelCalls: 4, maxToolReads: 6 });
     }
     // Provider saw exactly ONE tool definition.
     const offered = ((providerBodies[0]!["tools"] as Array<{ function?: { name?: string } }>) ?? []).map((t) => t.function?.name ?? "");
