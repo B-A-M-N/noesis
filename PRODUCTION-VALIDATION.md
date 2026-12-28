@@ -109,10 +109,13 @@ Executed after the corrections commit, in this order:
    (no `secretRef` leakage), FI model refs resolvable, and a **live chat turn completed with the
    scripted reply (`CUTOVER-OK`)** through the production process.
 
-**Note:** the relaunched server currently runs as a direct child of the operator session. If the
-omp daemon's `noesis-live` service registration is reused, its registered env now points at the
-correct data dir (`~/.noesis` = real data after the swap), so a daemon-side restart lands on the
-same state.
+**Service durability:** the server now runs under a **systemd user unit** (`noesis.service`,
+enabled, `Restart=on-failure`, linger on) rather than a session-owned process — verified active
+past the agent-session lifecycle, `bootstrapped: true`. Operation:
+`systemctl --user status|restart|stop noesis.service`; logs via
+`journalctl --user -u noesis.service` (also mirrored to `~/.noesis/server.log`). The old
+omp-daemon `noesis-live` registration is retired; the empty pre-cutover data dir remains at
+`~/.noesis-empty-pre-cutover/`.
 
 ## Migration validation
 
