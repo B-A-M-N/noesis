@@ -256,4 +256,110 @@ describe("R08 decisions and review inputs", () => {
     const versions = live.db.prepare("SELECT COUNT(*) n FROM document_versions WHERE document_id = ?").get(docId!) as { n: number };
     expect(versions.n).toBeGreaterThanOrEqual(2);
   });
+
+  it("manual save without editRecords carries the base revision's records forward (Phase 6b)", async () => {
+    const { chatId } = await setupTurn("write");
+    let docId: string | null = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(100);
+      const row = live.db.prepare("SELECT id FROM documents WHERE chat_id = ? ORDER BY created_at DESC").get(chatId) as { id: string } | undefined;
+      if (row) { docId = row.id; break; }
+    }
+    expect(docId).toBeTruthy();
+    const base = live.db.prepare("SELECT current_revision FROM documents WHERE id = ?").get(docId!) as { current_revision: number };
+    const baseRecords = JSON.parse(
+      (live.db.prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?").get(docId!, base.current_revision) as { edit_records_json: string }).edit_records_json,
+    ) as unknown[];
+    // Seed a KNOWN non-empty record list on the base revision so the
+    // carry-forward is observable regardless of what the Write run produced.
+    const seeded = baseRecords.length > 0 ? baseRecords : [{ id: "e1", targetPath: "src/a.ts", requiredChange: "seeded record" }];
+    live.db
+      .prepare("UPDATE document_versions SET edit_records_json = ? WHERE document_id = ? AND revision = ?")
+      .run(JSON.stringify(seeded), docId!, base.current_revision);
+
+    // Manual editorial save: NO editRecords field (the DocumentPanel path).
+    const [saveRes] = await api(`/documents/${docId}/revisions`, {
+      baseRevision: base.current_revision,
+      author: "user",
+      sections: [{ id: "s1", title: "Decision", text: "Title polish only." }],
+      changeSummary: "editorial polish",
+    });
+    expect([200, 201]).toContain(saveRes);
+
+    const carried = JSON.parse(
+      (live.db.prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?").get(docId!, base.current_revision + 1) as { edit_records_json: string }).edit_records_json,
+    ) as unknown[];
+    // The new revision RETAINS the structured records — the old `?? []`
+    // default emptied them on every manual save (reviewer §5.3).
+    expect(carried).toEqual(seeded);
+
+    // An EXPLICIT empty array is an intentional removal and is honored.
+    const [delRes] = await api(`/documents/${docId}/revisions`, {
+      baseRevision: base.current_revision + 1,
+      author: "user",
+      sections: [{ id: "s1", title: "Decision", text: "Records deliberately cleared." }],
+      editRecords: [],
+      changeSummary: "clear records",
+    });
+    expect([200, 201]).toContain(delRes);
+    const cleared = JSON.parse(
+      (live.db.prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?").get(docId!, base.current_revision + 2) as { edit_records_json: string }).edit_records_json,
+    ) as unknown[];
+    expect(cleared).toEqual([]);
+  });
+
+  it("topical decisions supersede only their own topic; unrelated ones coexist (Phase 6c)", async () => {
+    const { chatId } = await setupTurn("investigate");
+    const chatRow = live.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string };
+    const branchId = chatRow.b;
+    const runs = live.db.prepare("SELECT id FROM runs WHERE branch_id = ? ORDER BY created_at DESC LIMIT 1").all(branchId) as Array<{ id: string }>;
+    expect(runs.length).toBeGreaterThan(0);
+    const turnId = runs[0]!.id;
+
+    const create = async (selectedOption: string, rationale: string, topic: string | null) => {
+      const body: Record<string, unknown> = {
+        branchId,
+        authorizingTurnId: turnId,
+        selectedOption,
+        rationale,
+      };
+      if (topic != null) body.topic = topic;
+      const [status, resp] = await api("/decisions", body);
+      expect([200, 201]).toContain(status);
+      return resp as { decision?: { id?: string } };
+    };
+
+    // Two decisions on DIFFERENT topics (both active).
+    const storage = await create("Keep SQLite", "single-writer is sufficient", "storage-engine");
+    const concurrency = await create("Use conditional create", "avoid duplicate inserts", "write-concurrency");
+    expect(storage.decision?.id).toBeTruthy();
+    expect(concurrency.decision?.id).toBeTruthy();
+
+    // Supersede the storage topic only.
+    const storageV2 = await create("Move to Postgres", "concurrent writers needed", "storage-engine");
+    expect(storageV2.decision?.id).toBeTruthy();
+
+    const active = (id: string) =>
+      (live.db.prepare("SELECT superseded_by FROM decisions WHERE id = ?").get(id) as { superseded_by: string | null }).superseded_by;
+    // Same topic: superseded by the v2 decision.
+    expect(active(storage.decision!.id!)).toBe(storageV2.decision!.id);
+    // DIFFERENT topic: untouched.
+    expect(active(concurrency.decision!.id!)).toBeNull();
+    expect(active(storageV2.decision!.id!)).toBeNull();
+
+    // A legacy topic-less acceptance still supersedes branch-wide (back-compat).
+    const legacy = await create("Ship without feature flag", "scope control", null);
+    expect(legacy.decision?.id).toBeTruthy();
+    // It supersedes the newest active decision(s) branch-wide — but NOT the
+    // topical rows that are still active (legacy behavior supersedes the
+    // single newest branch-wide active row).
+    const branchActive = live.db
+      .prepare("SELECT id, topic FROM decisions WHERE branch_id = ? AND superseded_by IS NULL ORDER BY created_at")
+      .all(branchId) as Array<{ id: string; topic: string | null }>;
+    // The legacy row is active; whichever single row it superseded is gone
+    // from the active set. The key invariant: topical rows of OTHER topics
+    // survive a topical supersession.
+    expect(branchActive.some((d) => d.id === legacy.decision!.id)).toBe(true);
+    expect(branchActive.some((d) => d.id === concurrency.decision!.id!)).toBe(true);
+  });
 });

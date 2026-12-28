@@ -141,6 +141,21 @@ export function registerDocumentRoutes(
       const newRevision = (doc["current_revision"] as number) + 1;
       const now = new Date().toISOString();
       const newVersionId = newId("dv");
+      // Phase 6b (reviewer §5.3): an OMITTED editRecords field means the
+      // client did not touch the structured edit list (e.g. a manual title
+      // or paragraph save) — carry the base revision's records forward.
+      // An EXPLICIT empty array is an intentional removal and is stored as
+      // such. The old `?? []` default silently emptied the new revision's
+      // edit list on every manual save.
+      let effectiveEditRecords: unknown[];
+      if (body.editRecords === undefined) {
+        const baseRow = ctx.db
+          .prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
+          .get(id, body.baseRevision) as { edit_records_json: string } | undefined;
+        effectiveEditRecords = baseRow ? (JSON.parse(baseRow.edit_records_json) as unknown[]) : [];
+      } else {
+        effectiveEditRecords = body.editRecords;
+      }
       ctx.db
         .prepare(
           "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -152,7 +167,7 @@ export function registerDocumentRoutes(
           body.author,
           body.baseRevision,
           JSON.stringify(body.sections),
-          JSON.stringify(body.editRecords ?? []),
+          JSON.stringify(effectiveEditRecords),
           body.changeSummary ?? null,
           now,
         );

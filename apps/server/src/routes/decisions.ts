@@ -19,6 +19,12 @@ export const CreateDecisionRequest = z.object({
   authorizingTurnId: z.string().min(1),
   selectedOption: z.string().min(1).max(400),
   rationale: z.string().min(1).max(8000),
+  /** Phase 6c (reviewer §4.3): optional topic scope. When present,
+   * acceptance supersedes only the active decision WITH THE SAME TOPIC —
+   * "Keep SQLite" and "Use conditional create" can coexist. Absent (or
+   * null) preserves the existing branch-wide supersession semantics, so
+   * existing consumers are unchanged. */
+  topic: z.string().min(1).max(200).nullable().default(null),
   alternatives: z.array(z.object({ option: z.string().max(400), rationale: z.string().max(4000) })).default([]),
   constraints: z.array(z.string().max(2000)).default([]),
   reversalConditions: z.array(z.string().max(2000)).default([]),
@@ -74,11 +80,18 @@ export function registerDecisionRoutes(
         );
       return reply.code(201).send({ decision: { id, active: false, kind: body.kind } });
     }
-    // Acceptance supersedes any currently ACTIVE decision on this branch
-    // (branch-local supersession; sibling forks are untouched).
-    const prior = ctx.db
-      .prepare("SELECT id FROM decisions WHERE branch_id = ? AND superseded_by IS NULL AND selected_option IS NOT NULL AND rationale NOT LIKE '(suggestion, non-binding)%' AND rationale NOT LIKE '(clarification, non-binding)%' ORDER BY created_at DESC")
-      .get(body.branchId) as { id: string } | undefined;
+    // Phase 6c (reviewer §4.3): supersession scope. With a topic, only the
+    // active decision of the SAME topic is superseded — unrelated decisions
+    // on the branch coexist. Without a topic the historical branch-wide
+    // rule applies (back-compat). Non-binding rows never qualify in either
+    // scope. Sibling forks remain untouched (branch-local, as before).
+    const prior = body.topic == null
+      ? (ctx.db
+          .prepare("SELECT id FROM decisions WHERE branch_id = ? AND superseded_by IS NULL AND selected_option IS NOT NULL AND rationale NOT LIKE '(suggestion, non-binding)%' AND rationale NOT LIKE '(clarification, non-binding)%' ORDER BY created_at DESC")
+          .get(body.branchId) as { id: string } | undefined)
+      : (ctx.db
+          .prepare("SELECT id FROM decisions WHERE branch_id = ? AND topic = ? AND superseded_by IS NULL AND selected_option IS NOT NULL AND rationale NOT LIKE '(suggestion, non-binding)%' AND rationale NOT LIKE '(clarification, non-binding)%' ORDER BY created_at DESC")
+          .get(body.branchId, body.topic) as { id: string } | undefined);
     const id = newId("dec");
     const tx = ctx.db.transaction(() => {
       if (prior) {
@@ -86,7 +99,7 @@ export function registerDecisionRoutes(
       }
       ctx.db
         .prepare(
-          "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+          "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
         )
         .run(
           id,
@@ -98,6 +111,7 @@ export function registerDecisionRoutes(
           JSON.stringify(body.constraints),
           JSON.stringify(body.affectedClaims),
           JSON.stringify(body.reversalConditions),
+          body.topic,
           new Date().toISOString(),
         );
     });

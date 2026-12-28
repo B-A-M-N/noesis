@@ -1468,6 +1468,21 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 40,
+    up: (db) => {
+      // Phase 6c (reviewer §4.3): optional decision topic. NULL topic keeps
+      // the historical branch-wide supersession semantics; a set topic
+      // scopes supersession to decisions of the same topic.
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").get()) {
+        const cols = db.prepare("PRAGMA table_info(decisions)").all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === "topic")) {
+          db.exec("ALTER TABLE decisions ADD COLUMN topic TEXT");
+          db.exec("CREATE INDEX IF NOT EXISTS idx_decisions_branch_topic ON decisions(branch_id, topic) WHERE topic IS NOT NULL");
+        }
+      }
+    },
+  },
 ];
 
 /** Latest applied migration version; restore compatibility checks use this. */

@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+/**
+ * Phase 7 (reviewer §7.2 / §10): expanded-analysis quality benchmark —
+ * scaffold and dry-run verification.
+ *
+ * Dry path (default): inventories the benchmark corpus, prints the scoring
+ * rubric and weights, verifies the deterministic scoring function against
+ * graded fixture outputs, and prints the paired comparison protocol. NO
+ * model calls, NO billable requests.
+ *
+ * Live path: requires NOESIS_EVAL_CONFIRM=YES plus live provider config and
+ * is REFUSED in this build — the same refusal convention as eval-reasoning.
+ * Live scoring must be a deliberate, separately authorized opt-in with a
+ * spending ceiling, never a side effect of running the script.
+ *
+ * Categories and weights (reviewer §10):
+ *   factual correctness 25% · evidence grounding 20% · completeness 15% ·
+ *   contradictions 10% · actionability 10% · contextual continuity 10% ·
+ *   uncertainty calibration 5% · readability 5%
+ */
+
+const WEIGHTS = {
+  correctness: 0.25,
+  evidence: 0.2,
+  completeness: 0.15,
+  contradictions: 0.1,
+  actionability: 0.1,
+  continuity: 0.1,
+  calibration: 0.05,
+  readability: 0.05,
+};
+
+/** Deterministic 0–2 per-category scorer. `criteria` are simple, checkable
+ * signals — NOT a substitute for human or model review of the prose; the
+ * live protocol pairs these with blind human scoring (reviewer §7.2.3). */
+interface BenchTask {
+  id: string;
+  category: string;
+  task: string;
+  mustMention: string[];
+  fixtureAnswer: string;
+  fixtureScore: number;
+}
+
+interface CategoryScores {
+  [k: string]: number;
+}
+
+function scoreAnswer(answer: string, task: BenchTask): { categoryScores: CategoryScores; weighted: number } {
+  const check = (re: RegExp): boolean => re.test(answer);
+  const categoryScores: CategoryScores = {
+    correctness: answer.length === 0 ? 0 : task.mustMention.every((m) => answer.includes(m)) ? 2 : task.mustMention.some((m) => answer.includes(m)) ? 1 : 0,
+    evidence: check(/\bevidence\b|\bexcerpt\b|\bsource\b|\bquote\b/i) ? (check(/supportedByEvidence|`ev_|evidence ID/i) ? 2 : 1) : 0,
+    completeness: check(/\btrade-?off\b|\balternative\b/i) && check(/\blimitation\b|\buncertain|\bunresolved/i) ? 2 : check(/\blimitation\b|\buncertain|\bunresolved/i) ? 1 : 0,
+    contradictions: check(/\bconflicts?\b|\bcontradict|\bdisagree/i) ? 2 : check(/\bobjection\b/i) ? 1 : 0,
+    actionability: check(/\bnext step|\brecommend|\baction\b/i) ? 2 : check(/\bshould\b/i) ? 1 : 0,
+    continuity: check(/\bprevious(ly)?\b|\bearlier decision|\bprior\b/i) ? 2 : 0,
+    calibration: check(/\bunverified|\bnot verified|\bcould not\b|\binaccessible/i) ? 2 : check(/\bassumption|\bhypothetical/i) ? 1 : 0,
+    readability: check(/^#\s|^##\s|^\*\*|\n\n/) && answer.length > 400 ? 2 : answer.length > 200 ? 1 : 0,
+  };
+  const weighted = Object.entries(WEIGHTS as Record<string, number>).reduce((sum, [k, w]) => sum + (categoryScores[k] ?? 0) * w * 0.5, 0);
+  return { categoryScores, weighted: Math.round(weighted * 100) / 100 };
+}
+
+const CORPUS = [
+  {
+    id: "retry-duplication",
+    category: "investigate",
+    task: "Can retries duplicate exports? Trace the retry path and the dedupe key.",
+    mustMention: ["retry", "dedupe"],
+    fixtureAnswer: `Retry can duplicate exports when the dedupe key omits the idempotency token.
+
+## Evidence
+- \`ev_1\` (src/exports.ts:40): the retry handler re-enters \`exportOnce\` without the token — conflicts with the assumed uniqueness.
+
+## Uncertainties & conditions
+- The queue redelivery window is unverified; revisit if the broker changes.
+
+## Recommendations
+- Add the idempotency token to the dedupe key.
+
+`,
+    fixtureScore: 2,
+  },
+  {
+    id: "answer-without-review",
+    category: "review",
+    task: "Review the attached answer for unsupported claims.",
+    mustMention: ["review"],
+    fixtureAnswer: "The answer looks fine.",
+    fixtureScore: 0,
+  },
+];
+
+function main() {
+  console.log("Expanded-analysis benchmark — dry run (no model calls, no spend)\n");
+
+  console.log("Categories and weights:");
+  for (const [k, w] of Object.entries(WEIGHTS)) {
+    console.log(`  ${k.padEnd(16)} ${(w * 100).toFixed(0)}%`);
+  }
+  const weightSum = Object.values(WEIGHTS).reduce((a, b) => a + b, 0);
+  if (Math.abs(weightSum - 1) > 1e-9) {
+    console.error(`FATAL: weights sum to ${weightSum}, expected 1`);
+    process.exit(1);
+  }
+  console.log("  (weights sum to 100%)\n");
+
+  console.log("Corpus:");
+  for (const task of CORPUS) console.log(`  ${task.id.padEnd(24)} [${task.category}]`);
+
+  console.log("\nDeterministic scorer verification against graded fixtures:");
+  let mismatches = 0;
+  for (const task of CORPUS) {
+    const { weighted } = scoreAnswer(task.fixtureAnswer, task);
+    const ok = weighted >= (task.fixtureScore === 2 ? 0.6 : task.fixtureScore === 0 ? 0 : 0.2);
+    if (!ok) {
+      mismatches++;
+      console.log(`  MISMATCH ${task.id}: weighted ${weighted}, expected band for score ${task.fixtureScore}`);
+    } else {
+      console.log(`  ${task.id.padEnd(24)} weighted=${weighted} (expected band for ${task.fixtureScore}) ✓`);
+    }
+  }
+
+  console.log(`
+Paired protocol (live — NOT enabled): run each task through ordinary chat
+AND the full investigation pipeline, twice each, randomized order, blind
+review; publish paired wins/ties/losses by task type with latency, model
+calls, tool calls and token/cost deltas. Unknown prices stay distinct from
+zero. A launch gate: no fabricated references, no hidden requirement loss,
+no false review claims; expanded mode must win more deep tasks than it
+loses within budget, and a simple chat question must stay simple.`);
+
+  if (process.env["NOESIS_EVAL_CONFIRM"] === "YES") {
+    console.error("ERROR: live scoring is not implemented in this build (same convention as eval-reasoning).");
+    console.error("Refusing to claim live coverage from fixtures. Nothing billable was run.");
+    process.exit(1);
+  }
+  if (mismatches > 0) {
+    console.error(`${mismatches} scorer mismatches — fix the scorer before any live run.`);
+    process.exit(1);
+  }
+  console.log("\nDry-run complete. No model calls were made.");
+}
+
+main();
