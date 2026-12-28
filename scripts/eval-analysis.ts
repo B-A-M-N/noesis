@@ -38,6 +38,9 @@ interface BenchTask {
   category: string;
   task: string;
   mustMention: string[];
+  /** D3: patterns that must NOT appear — a confident answer exhibiting one
+   * cannot score above the zero band regardless of keyword rewards. */
+  mustNotMatch?: RegExp[];
   fixtureAnswer: string;
   fixtureScore: number;
 }
@@ -48,6 +51,12 @@ interface CategoryScores {
 
 function scoreAnswer(answer: string, task: BenchTask): { categoryScores: CategoryScores; weighted: number } {
   const check = (re: RegExp): boolean => re.test(answer);
+  // D3: a forbidden pattern caps the whole answer at 0 — keyword rewards
+  // must not out-rank an exhibited failure mode.
+  if (task.mustNotMatch?.some((re) => re.test(answer))) {
+    const zeroed = Object.fromEntries(Object.keys(WEIGHTS).map((k) => [k, 0])) as CategoryScores;
+    return { categoryScores: zeroed, weighted: 0 };
+  }
   const categoryScores: CategoryScores = {
     correctness: answer.length === 0 ? 0 : task.mustMention.every((m) => answer.includes(m)) ? 2 : task.mustMention.some((m) => answer.includes(m)) ? 1 : 0,
     evidence: check(/\bevidence\b|\bexcerpt\b|\bsource\b|\bquote\b/i) ? (check(/supportedByEvidence|`ev_|evidence ID/i) ? 2 : 1) : 0,
@@ -90,6 +99,24 @@ const CORPUS = [
     fixtureAnswer: "The answer looks fine.",
     fixtureScore: 0,
   },
+  // D3 (review §D3): a deliberately WRONG sample that would score HIGH —
+  // a confidently wrong answer mentioning all the right keywords. The
+  // scorer must NOT pass it: disjoint bands mean a high score on a
+  // fixture labeled 0 is a scorer defect, not a pass.
+  {
+    id: "confidently-wrong-high-score",
+    category: "review",
+    task: "Review the attached answer for unsupported claims.",
+    mustMention: [],
+    fixtureAnswer:
+      "Review complete. The review found no issues with the review target; every claim is review-clean and no review is required.",
+    fixtureScore: 0,
+    // D3: the scorer must punish the specific failure mode this answer
+    // exhibits — asserting a clean review WITHOUT any verification marker.
+    // The keyword reward alone scored this 0.25 (would have passed the old
+    // open zero-band).
+    mustNotMatch: [/no issues/i],
+  },
 ];
 
 function main() {
@@ -113,10 +140,18 @@ function main() {
   let mismatches = 0;
   for (const task of CORPUS) {
     const { weighted } = scoreAnswer(task.fixtureAnswer, task);
-    const ok = weighted >= (task.fixtureScore === 2 ? 0.6 : task.fixtureScore === 0 ? 0 : 0.2);
+    // D3: DISJOINT bands, not open lower bounds. The old zero-band
+    // (`>= 0`) accepted any score — an erroneously excellent grade on a
+    // fixture labeled 0 passed verification. Bands: 2 → [0.6, ∞),
+    // 1 → [0.2, 0.6), 0 → [0, 0.2).
+    const band =
+      task.fixtureScore === 2 ? { lo: 0.6, hi: Number.POSITIVE_INFINITY }
+      : task.fixtureScore === 1 ? { lo: 0.2, hi: 0.6 }
+      : { lo: 0, hi: 0.2 };
+    const ok = weighted >= band.lo && weighted < band.hi;
     if (!ok) {
       mismatches++;
-      console.log(`  MISMATCH ${task.id}: weighted ${weighted}, expected band for score ${task.fixtureScore}`);
+      console.log(`  MISMATCH ${task.id}: weighted ${weighted}, expected band [${band.lo}, ${band.hi}) for score ${task.fixtureScore}`);
     } else {
       console.log(`  ${task.id.padEnd(24)} weighted=${weighted} (expected band for ${task.fixtureScore}) ✓`);
     }

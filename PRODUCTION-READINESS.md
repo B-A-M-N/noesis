@@ -1,9 +1,20 @@
 # Noesis — Production Readiness (2026-12-28)
 
-Branch `review/noesis-analysis`. Audited baseline `c616435`; remediation and corrections committed
-as `35c59cb` (security), `b67922e` (events purge CLI), `2216c0e` (audit docs), `3be3709`
-(round-2 hardening), `14ce31e` (doc sync), `49fce08` (cutover record), `a54ad6e` (systemd unit),
-`1c142ed` (round-3 corrections), `a49d881` (micro-fixes), `bdd721c` (hostile-audit H-1..H-6).
+**Deployed variant (D3, observed 2026-12-28):** local source checkout `/home/bamn/Noesis`
+serving from `apps/server/dist/` under the user unit `noesis.service` (WorkingDirectory
+`/home/bamn/Noesis`, data dir `/home/bamn/.noesis`, web root `apps/web/dist`). This is NOT an
+immutable release directory — a proper release layout (immutable build dir + separate data dir
++ matched snapshot) remains a stated deployment prerequisite, not an observed fact.
+
+Schema version: **41** (`apps/server/src/db/schema.ts:1487`; migration 41 exists in this
+tree — earlier references to "migration 40" described the pre-cutover state).
+
+History: branch `main` since the fast-forward from `review/noesis-analysis`; audited baseline
+`c616435`; remediation and corrections committed as `35c59cb` (security), `b67922e` (events
+purge CLI), `2216c0e` (audit docs), `3be3709` (round-2 hardening), `14ce31e` (doc sync),
+`49fce08` (cutover record), `a54ad6e` (systemd unit), `1c142ed` (round-3 corrections),
+`a49d881` (micro-fixes), `bdd721c` (hostile-audit H-1..H-6), then the review-round work
+(`d5ab5be`..`ad5bbdf2ed`: workflow scope, tool-subset enforcement, A3/B/C/D items).
 Scope: single-owner standalone Noesis + Aviarchy integration surface.
 
 ## Verdict
