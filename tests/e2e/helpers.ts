@@ -82,6 +82,16 @@ export async function bootstrapIfNeeded(page: Page): Promise<void> {
     await page.getByRole("button", { name: "Skip for now" }).click();
   }
   await expectAuthenticatedSession(page);
+  // Review A3 (first-run readiness): the h1 check above settles on the
+  // FIRST heading; a connection result resolving after it can still swap
+  // the view to onboarding. Settle on the main app surface itself: wait
+  // until no Connect heading is present AND the composer is actionable —
+  // one deterministic wait instead of tests polling late swaps.
+  await page
+    .locator("h1:has-text('Connect a model')")
+    .waitFor({ state: "detached", timeout: 15_000 })
+    .catch(() => {});
+  await page.locator("textarea[aria-label='Message input']").waitFor({ state: "visible", timeout: 15_000 });
 }
 
 // On narrow viewports the sidebar is a drawer; open it before touching its controls.

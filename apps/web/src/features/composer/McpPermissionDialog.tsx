@@ -18,6 +18,11 @@ export interface McpPermissionDialogProps {
   serverName: string;
   alias: string;
   approvedToolNames: string[];
+  /** Catalog totals (review A3): discovered vs approved vs the dialog's own
+   * selection domain. Discovered includes tools the owner has NOT approved;
+   * the picker can only ever grant from the approved set. */
+  toolCount?: number;
+  approvedCount?: number;
   /** Longer human descriptions keyed by tool name when the catalog has them. */
   toolDescriptions?: Record<string, string>;
   chatId: string | null;
@@ -32,6 +37,8 @@ export function McpPermissionDialog({
   serverName,
   alias,
   approvedToolNames,
+  toolCount,
+  approvedCount,
   toolDescriptions,
   chatId,
   projectId,
@@ -55,7 +62,11 @@ export function McpPermissionDialog({
   }, [approvedToolNames, toolDescriptions, query]);
 
   const selectedCount = picked === null ? approvedToolNames.length : picked.size;
-  const discoveredCount = approvedToolNames.length;
+  // A3: distinct counts. The old label derived "discovered" from
+  // approvedToolNames.length, which understated discovery when approvals
+  // were a subset, and the description prop was never supplied.
+  const approved = approvedCount ?? approvedToolNames.length;
+  const discovered = Math.max(toolCount ?? approved, approved);
 
   const toggle = (name: string) => {
     setPicked((prev) => {
@@ -92,13 +103,15 @@ export function McpPermissionDialog({
         Allow @{alias} ({serverName})?
       </strong>
       <p className="permission-dialog-detail">
-        {discoveredCount > 0
-          ? `${discoveredCount} approved · ${selectedCount} selected for this turn`
-          : "No approved tools yet — the server must be approved in Settings → Tools & connectors before its tools can run."}
+        {approved > 0
+          ? `${discovered} discovered · ${approved} approved · ${selectedCount} selected for this turn`
+          : toolCount != null && toolCount > 0
+            ? `0 of ${toolCount} discovered tools are approved — approve tools in Settings → Tools & connectors before they can run.`
+            : "No approved tools yet — the server must be approved in Settings → Tools & connectors before its tools can run."}
         <br />
         This conversation{chatId ? "" : " (new chat)"} will send the selected tools to the selected model.
       </p>
-      {discoveredCount > 0 && (
+      {approved > 0 && (
         <div className="permission-tool-picker">
           <input
             type="search"
@@ -114,7 +127,7 @@ export function McpPermissionDialog({
                 <input type="checkbox" checked={picked === null || picked.has(name)} onChange={() => toggle(name)} />
                 <span className="permission-tool-name">{name}</span>
                 {toolDescriptions?.[name] && <span className="permission-tool-desc">{toolDescriptions[name]}</span>}
-                <McpPermissionToolRowIcon />
+                <McpPermissionToolRowIcon toolName={name} />
               </label>
             ))}
             {filtered.length === 0 && <p className="permission-tool-empty">No tools match “{query}”.</p>}
@@ -128,7 +141,7 @@ export function McpPermissionDialog({
             </button>
             {picked !== null && (
               <button type="button" className="btn ghost" disabled={busy} onClick={() => setPicked(null)}>
-                Use all approved ({discoveredCount})
+                Use all approved ({approved})
               </button>
             )}
           </div>

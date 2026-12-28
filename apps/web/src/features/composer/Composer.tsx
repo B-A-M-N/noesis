@@ -622,6 +622,8 @@ export function Composer({
           serverName={permissionTarget.name}
           alias={permissionTarget.alias}
           approvedToolNames={mentions.catalog.find((m) => m.serverId === permissionTarget.serverId)?.approvedToolNames ?? []}
+          toolCount={mentions.catalog.find((m) => m.serverId === permissionTarget.serverId)?.toolCount}
+          approvedCount={mentions.catalog.find((m) => m.serverId === permissionTarget.serverId)?.approvedCount}
           chatId={chatId ?? null}
           projectId={projectId ?? null}
           initialSelectedToolNames={
