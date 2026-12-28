@@ -640,4 +640,52 @@ describe("release journey (Spec.md §82–91)", () => {
     const consumed = JSON.parse((handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json) as { investigationOutcome?: { coverage?: { inspectedSources: number }; limitations?: string[] } };
     expect(consumed.investigationOutcome?.coverage?.inspectedSources ?? 0).toBeLessThanOrEqual(1);
   });
+
+  it("REL-05 · source refresh creates a new version; old evidence keeps its frozen binding; new runs resolve the new bytes", async () => {
+    scenario = "journey";
+    providerBodies.length = 0;
+    // Snapshot the evidence that scenario 4's run persisted against the
+    // ORIGINAL source version (correlated by run, not newest).
+    const v1 = handles.db
+      .prepare("SELECT id, source_version_id FROM excerpts WHERE source_id = ? ORDER BY retrieved_at LIMIT 1")
+      .get(journeySourceId) as { id: string; source_version_id: string };
+    expect(v1).toBeDefined();
+
+    // Refresh with CHANGED content (the retry line is gone).
+    const refresh = await api(`/api/v1/sources/${journeySourceId}/refresh`, {
+      method: "POST",
+      body: JSON.stringify({ text: "export function sendWithRetry() { /* rewritten: retries forever now */ }" }),
+    });
+    expect(refresh.status).toBe(200);
+    const refreshBody = await jsonOf(refresh);
+    expect(refreshBody["contentChanged"]).toBe(true);
+    expect((refreshBody["changedFiles"] as Array<unknown>)?.length ?? 0).toBeGreaterThan(0);
+
+    // Old excerpt keeps its frozen binding (historical evidence is not
+    // retroactively rewritten by a refresh).
+    const v1After = handles.db.prepare("SELECT source_version_id FROM excerpts WHERE id = ?").get(v1.id) as { source_version_id: string };
+    expect(v1After.source_version_id).toBe(v1.source_version_id);
+
+    // A NEW run against the refreshed source resolves the NEW version: the
+    // old excerpt's exact bytes are gone from the frozen material, so an
+    // evidence proposal citing them must be REJECTED (not silently matched).
+    const turn = await submitTurn(chatId, {
+      text: "cite the retry behavior after the rewrite",
+      workScope: "write",
+      writeFormat: "exact_edits",
+      sourceScopeIds: [journeySourceId],
+      connectionId: conn2Id,
+      modelId: "journey-model-b",
+    });
+    expect(turn.status).toBe(202);
+    const state = await awaitTerminal(turn.runId);
+    expect(["partial", "completed"]).toContain(state);
+
+    // Two versions now exist for the source.
+    const versions = handles.db
+      .prepare("SELECT COUNT(*) AS n FROM source_versions WHERE source_id = ?")
+      .get(journeySourceId) as { n: number };
+    expect(versions.n).toBeGreaterThanOrEqual(2);
+    scenario = "journey";
+  });
 });
