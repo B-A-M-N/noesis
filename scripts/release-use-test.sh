@@ -29,6 +29,10 @@ assert_contains() {
   if [[ "$1" == *"$2"* ]]; then ok "$3"; else bad "$3 (missing '$2' in: $1)"; fi
 }
 
+assert_not_contains() {
+  if [[ "$1" != *"$2"* ]]; then ok "$3"; else bad "$3 (unexpected '$2' in: $1)"; fi
+}
+
 # build_fixture: releases root with prev (live) + cand releases
 build_fixture() {
   rm -rf "$ROOT/releases" "$ROOT/home" "$ROOT/bin" "$ROOT/log"
@@ -207,6 +211,19 @@ assert_eq "$(readlink "$ROOT/releases/current")" "$before_link" "dry-run leaves 
 assert_eq "$(sha256sum "$ROOT/home/.config/systemd/user/noesis.service" | awk '{print $1}')" "$before_unit" "dry-run leaves unit untouched"
 assert_contains "$out" "dry run" "dry-run is labelled"
 assert_contains "$out" "unit sha256 (before)" "dry-run reports unit hash"
+assert_contains "$out" "after verification" "promotion dry-run marks the pointer move as post-verification"
+
+echo
+echo "== 9b. rehearsal dry-run never promises a pointer move =="
+build_fixture
+before_link="$(readlink "$ROOT/releases/current")"
+out="$(run cand --dry-run --rehearse --unit noesis-rehearsal.service --port 8799 --data-dir "$ROOT/rehearsal-data" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "rehearsal dry-run exits 0"
+assert_contains "$out" "rehearsal never touches" "rehearsal plan says the pointer is not moved"
+assert_not_contains "$out" "would repoint:  $ROOT/releases/current" "rehearsal plan does not claim a repoint"
+assert_eq "$(readlink "$ROOT/releases/current")" "$before_link" "rehearsal dry-run leaves pointer untouched"
+assert_contains "$out" "restart noesis-rehearsal" "rehearsal restarts its own unit, not production"
+assert_not_contains "$out" "restart noesis.service" "rehearsal never restarts the production unit"
 
 echo
 echo "== 10. --list reports the live release =="

@@ -79,7 +79,14 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "unit:           $UNIT_PATH"
   echo "unit would set: WorkingDirectory=$TARGET NOESIS_PORT=$PORT NOESIS_DATA_DIR=$DATA_DIR"
   echo "unit would set: ReadWritePaths=$DATA_DIR"
-  echo "would repoint:  ${RELEASES_ROOT}/current -> $TARGET"
+  if [[ "$REHEARSE" == 1 ]]; then
+    # A rehearsal drives its own unit and port and NEVER moves the live
+    # pointer; printing "would repoint" here made the plan contradict the
+    # contract the operator is relying on.
+    echo "would repoint:  NO — rehearsal never touches ${RELEASES_ROOT}/current"
+  else
+    echo "would repoint:  ${RELEASES_ROOT}/current -> $TARGET (after verification)"
+  fi
   echo "would run:      systemctl --user daemon-reload && systemctl --user restart ${UNIT_NAME%.service}"
   echo "would verify:   curl http://127.0.0.1:${PORT}/api/v1/health (bootstrapped:true, schema, build id)"
   echo "-- dry run — nothing written, nothing restarted."
