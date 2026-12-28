@@ -98,7 +98,15 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
 
   const updateQuery = useCallback((query: string) => {
     setPickerQuery(query);
-  }, []);
+    // MCP-01/MCP-03 catalog freshness: the picker can be open across a
+    // catalog mutation (approve/unapprove tools in settings, a server
+    // registered mid-session). While open, every query change revalidates
+    // against the server's version token — the fetch is cheap and the
+    // response carries the authoritative catalogVersion, so the picker
+    // never renders a stale approvedCount. Without this, a picker opened
+    // before a mutation keeps the pre-mutation tool set until closed.
+    void refreshCatalog();
+  }, [refreshCatalog]);
 
   const closePicker = useCallback(() => {
     setPickerOpen(false);

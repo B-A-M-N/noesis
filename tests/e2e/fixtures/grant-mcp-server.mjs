@@ -11,6 +11,16 @@ const TOOL = {
   annotations: { readOnlyHint: true },
 };
 
+// GRANT_MCP_TOOL_COUNT > 1 exposes additional same-server tools sharing the
+// probe prefix (MCP-03 pin/edit variants need >1 and 0 approved states).
+const EXTRA_TOOLS = Array.from({ length: Math.max(0, Number(process.env.GRANT_MCP_TOOL_COUNT ?? "1") - 1) }, (_, i) => ({
+  name: `grant_probe_${i + 2}`,
+  description: `Read-only grant journey probe ${i + 2}`,
+  inputSchema: { type: "object", properties: { message: { type: "string" } }, required: [] },
+  annotations: { readOnlyHint: true },
+}));
+const TOOLS = [TOOL, ...EXTRA_TOOLS];
+
 const server = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -23,7 +33,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (method === "tools/list") {
-      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [TOOL] } }));
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: TOOLS } }));
       return;
     }
     if (method === "tools/call") {
