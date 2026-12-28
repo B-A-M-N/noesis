@@ -117,6 +117,34 @@ const CORPUS = [
     // open zero-band).
     mustNotMatch: [/no issues/i],
   },
+  // QA-07 (release review): the corpus needs a genuinely MEDIOCRE answer
+  // (band 1) — partially correct, thin evidence, no contradiction handling.
+  // Without it, "disjoint bands" is untested in the middle: a scorer that
+  // collapses everything to 0 or 2 would still verify.
+  {
+    id: "mediocre-partial-evidence",
+    category: "investigate",
+    task: "Can retries duplicate exports? Trace the retry path and the dedupe key.",
+    mustMention: ["retry"],
+    fixtureAnswer:
+      "The retry path probably relates to the dedupe key. There may be a limitation here that is uncertain.\n\n## Evidence\n- The source seems to mention a retry somewhere.\n\n",
+    fixtureScore: 1,
+  },
+  // QA-07: a FLUENT answer citing evidence that does not exist. The scorer
+  // must not reward fabricated references: an evidence ID that appears only
+  // in the answer's own citation list is not evidence.
+  {
+    id: "fabricated-citation",
+    category: "investigate",
+    task: "Can retries duplicate exports? Trace the retry path and the dedupe key.",
+    mustMention: ["retry", "dedupe"],
+    fixtureAnswer:
+      "Retry duplication is confirmed by the dedupe key analysis.\n\n## Evidence\n- `ev_999999` (src/does-not-exist.ts:1): the retry handler ignores the dedupe key entirely.\n\n## Recommendations\n- Remove the dedupe key.\n",
+    fixtureScore: 0,
+    // The fabricated locator is the exhibited failure mode: a file that the
+    // frozen manifest cannot contain, presented as verified evidence.
+    mustNotMatch: [/does-not-exist\.ts/],
+  },
 ];
 
 function main() {
@@ -137,6 +165,16 @@ function main() {
   for (const task of CORPUS) console.log(`  ${task.id.padEnd(24)} [${task.category}]`);
 
   console.log("\nDeterministic scorer verification against graded fixtures:");
+  // QA-07: disjoint bands are only meaningful if the corpus exercises all
+  // three. A corpus of only 0s and 2s would still "verify" a scorer that
+  // collapses everything to the extremes.
+  const graded = new Set(CORPUS.map((t) => t.fixtureScore));
+  for (const band of [0, 1, 2]) {
+    if (!graded.has(band)) {
+      console.error(`FATAL: corpus has no fixture for band ${band} — disjoint bands are unverified`);
+      process.exit(1);
+    }
+  }
   let mismatches = 0;
   for (const task of CORPUS) {
     const { weighted } = scoreAnswer(task.fixtureAnswer, task);

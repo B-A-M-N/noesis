@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 import type { McpMentionOption } from "./McpMentionPicker.js";
+import { MentionCatalogStore } from "./mention-catalog.js";
 
 export interface SelectedMcp {
   serverId: string;
@@ -71,17 +72,41 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
     setPickerOpen(false);
   }, [branchId, chatId]);
 
+  // Release review P1 (stale async responses): ordering lives in the pure
+  // MentionCatalogStore. A response publishes only when it is still the
+  // newest request, a settings mutation invalidates in-flight work, and an
+  // unmount invalidates too. The hook mirrors committed state into React.
+  const catalogStoreRef = useRef<MentionCatalogStore | null>(null);
+  if (catalogStoreRef.current === null) catalogStoreRef.current = new MentionCatalogStore();
+
+  const invalidateCatalog = useCallback(() => {
+    catalogStoreRef.current?.invalidate();
+    catalogVersionRef.current = "";
+  }, []);
+
   const refreshCatalog = useCallback(async () => {
+    const store = catalogStoreRef.current!;
+    const handle = store.begin();
     try {
       const res = await api.listMcpMentions();
+      if (!store.commit(handle, { mentions: res.mentions, catalogVersion: res.catalogVersion ?? "" })) return []; // superseded
       catalogVersionRef.current = res.catalogVersion ?? "";
       setCatalog(res.mentions);
       setCatalogReady(true);
       return res.mentions;
     } catch {
+      if (!store.fail(handle)) return []; // superseded — a failure must not clear a newer catalog
       setCatalogReady(true);
       return [];
     }
+  }, []);
+
+  // A picker that has gone away must not resurrect catalog state into a new
+  // composer instance: invalidate on unmount.
+  useEffect(() => {
+    return () => {
+      catalogStoreRef.current?.invalidate();
+    };
   }, []);
 
   const openPicker = useCallback((query: string) => {
@@ -204,6 +229,7 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
     toSelectionPayload,
     setServerTools,
     refreshCatalog,
+    invalidateCatalog,
     setSelected,
   };
 }
