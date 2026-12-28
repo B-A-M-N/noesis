@@ -79,10 +79,12 @@ PRODUCTION-AUDIT.md with the probe evidence that falsified them.
 
 - Upgrade: replace build, restart; the live database is at schema v40 (migration forward-only,
   applied with pre-cutover backup taken first).
-- Rollback: `git revert` the listed SHAs or restore the previous build artifacts; database
-  rollback = restore `~/noesis-backups/noesis-data-pre-cutover-20261227-203631/` into a fresh
-  data dir (the offline CLI restore is verified and rehearses the same path). The replaced empty
-  data dir is preserved at `~/.noesis-empty-pre-cutover/`.
+- Rollback: `git revert` the listed SHAs or restore the previous build artifacts. Database
+  rollback uses the **raw filesystem copy** (not `pnpm restore`): stop `noesis.service`, move
+  `~/.noesis` aside, `cp -a ~/noesis-backups/noesis-data-pre-cutover-20261227-203631 ~/.noesis`,
+  then start the previous build. `pnpm restore` applies only to `pnpm backup` snapshots
+  (manifest-verified) — the pre-cutover directory is a raw `cp -a` copy with no `manifest.json`.
+  The replaced empty pre-cutover data dir is preserved at `~/.noesis-empty-pre-cutover/`.
 
 ## Explicit justification
 

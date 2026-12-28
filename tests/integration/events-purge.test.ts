@@ -3,9 +3,8 @@ import Database from "better-sqlite3";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { runMigrations, openDatabase } from "../../apps/server/src/db/schema.js";
-import { resolve } from "node:path";
 import { Repository } from "../../apps/server/src/db/repository.js";
 import { purgeOldTerminalEvents, countEventsOfTerminalRunsFinishedBefore, parseDuration } from "../../apps/server/src/cli/events-purge-core.js";
 
@@ -136,7 +135,7 @@ describe("events purge CLI (end-to-end via tsx)", () => {
 
     // vacuum CLI runs clean on the same data dir
     const vac = execFileSync("node", ["--import", "tsx", "apps/server/src/cli/vacuum.ts"], {
-      cwd: "/home/bamn/Noesis",
+      cwd: REPO_ROOT,
       env: { ...process.env, NOESIS_DATA_DIR: dataDir },
       encoding: "utf8",
     });

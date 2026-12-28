@@ -34,9 +34,6 @@ import {
 import { persistSource, persistSnapshot } from "../db/source-store.js";
 import { createHash as nodeCreateHash } from "node:crypto";
 
-function currentUser(request: FastifyRequest): string {
-  return (request as FastifyRequest & { user: { id: string } }).user.id;
-}
 
 function currentServicePrincipal(request: FastifyRequest): AuthenticatedServicePrincipal | null {
   return (request as FastifyRequest & { servicePrincipal?: AuthenticatedServicePrincipal }).servicePrincipal ?? null;
