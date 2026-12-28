@@ -331,6 +331,34 @@ export function DocumentPanel({
                   // all removals above all additions and collapses repeats).
                   const n = a.length;
                   const m = b.length;
+                  // B5 (review §B5): the DP table is (n+1)*(m+1) numbers —
+                  // two 10k-line revisions would allocate >100M cells in
+                  // render. A measured cell budget guards allocation; above
+                  // it the diff degrades to a labeled per-section summary
+                  // instead of freezing the panel.
+                  const MAX_DIFF_CELLS = 4_000_000; // ~2k × 2k lines
+                  if ((n + 1) * (m + 1) > MAX_DIFF_CELLS) {
+                    const olderSecs = JSON.parse(older.sections_json || "[]") as DocSection[];
+                    const currentSecs = JSON.parse(current.sections_json || "[]") as DocSection[];
+                    const changed = currentSecs
+                      .filter((cs) => {
+                        const os = olderSecs.find((o) => o.id === cs.id) ?? olderSecs.find((o) => o.title === cs.title);
+                        return !os || os.text !== cs.text;
+                      })
+                      .map((cs) => cs.title);
+                    return (
+                      <div>
+                        <p style={{ color: "var(--warning, orange)", margin: "4px 0" }}>
+                          Revision diff too large to render inline ({n.toLocaleString()} → {m.toLocaleString()} lines). Per-section summary:
+                        </p>
+                        <ul>
+                          {changed.length === 0
+                            ? <li>No section-level text changes detected.</li>
+                            : changed.map((t) => <li key={t}>Changed: {t}</li>)}
+                        </ul>
+                      </div>
+                    );
+                  }
                   // DP table (cap sizes; both sides are already section-
                   // rendered text, typically well under 1k lines).
                   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
