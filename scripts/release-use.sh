@@ -25,7 +25,6 @@ CURL="${NOESIS_CURL:-curl}"
 # Poll interval (seconds). Overridable so failure paths can be tested
 # without waiting out the full 30x1s verification window.
 POLL_SLEEP="${NOESIS_POLL_SLEEP:-1}"
-UNIT="${HOME}/.config/systemd/user/noesis.service"
 
 fail() { echo "error: $*" >&2; exit 1; }
 
@@ -33,6 +32,8 @@ if [[ "${1:-}" == "--list" ]]; then
   echo "current -> $(readlink "${RELEASES_ROOT}/current" 2>/dev/null || echo none)"
   for d in "${RELEASES_ROOT}"/*/; do
     [[ -d "$d" ]] || continue
+    # `current` is a symlink to a release, not a release entry itself.
+    [[ -L "${d%/}" ]] && continue
     n="$(basename "$d")"
     commit="$(cat "$d/.release-commit" 2>/dev/null || echo unknown)"
     if [[ -f "$d/.release-complete" ]]; then status="complete"; else status="INCOMPLETE (not promotable)"; fi
@@ -59,6 +60,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$REHEARSE" == 1 && "$UNIT_NAME" == "noesis.service" ]] && fail "rehearsal requires a distinct --unit (never the production unit)"
+# Release names become path components: refuse traversal, empty, dot-prefixed
+# and the reserved `current` pointer before constructing any path from them.
+[[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "invalid release name: $NAME"
+[[ "$NAME" == "current" ]] && fail "reserved release name: current (that is the live pointer)"
 TARGET="${RELEASES_ROOT}/${NAME}"
 [[ -d "$TARGET" ]] || fail "no such release: $TARGET"
 # Only a COMPLETE release may be promoted: the completion marker is written
@@ -66,6 +71,15 @@ TARGET="${RELEASES_ROOT}/${NAME}"
 # are never promotable.
 [[ -f "$TARGET/.release-complete" ]] || fail "release is incomplete (no .release-complete marker): $TARGET"
 [[ -f "$TARGET/apps/server/dist/main.js" ]] || fail "release lacks server build: $TARGET"
+# A work-tree package has no immutable commit identity: its .release-commit
+# is `worktree-...` and the server echoes that verbatim as `.build`, so an
+# identity check would "pass" while promoting a dirty tree. Refuse it on a
+# real promotion; --rehearse may still exercise the mechanics.
+PROMOTE_COMMIT="$(cat "${TARGET}/.release-commit" 2>/dev/null || echo "")"
+[[ -n "$PROMOTE_COMMIT" ]] || fail "release lacks .release-commit: $TARGET"
+if [[ "$REHEARSE" != 1 && "$PROMOTE_COMMIT" == worktree-* ]]; then
+  fail "refusing to promote non-promotable worktree release (${PROMOTE_COMMIT}); use --rehearse or pack with --from-ref"
+fi
 
 # OPS-01: dry-run is purely observational. No file, link, unit, daemon or
 # network operation happens; the plan is printed and the current pointer,
@@ -106,20 +120,21 @@ fi
 # been verified. An interrupted promotion can therefore never leave the
 # reader pointing at a release that was never confirmed healthy.
 PROMOTION_STATE="prepared"
+
+# Serialize concurrent promotions with a filesystem lock BEFORE reading the
+# previous state. Capturing PREVIOUS_CURRENT/PREVIOUS_UNIT first is a TOCTOU:
+# a waiter would snapshot the pre-winner pointer, then roll back over the
+# winner's committed release when its own candidate failed.
+if [[ "$REHEARSE" != 1 ]]; then
+  exec 9>"${RELEASES_ROOT}/.promotion.lock"
+  flock -w 30 9 || fail "another promotion holds the release lock"
+fi
+
 PREVIOUS_CURRENT="$(readlink -f "${RELEASES_ROOT}/current" 2>/dev/null || echo "")"
 PREVIOUS_UNIT=""
 [[ -f "$UNIT_PATH" ]] && PREVIOUS_UNIT="$(cat "$UNIT_PATH")"
 echo "promotion: state=prepared previous_current=${PREVIOUS_CURRENT:-none}"
-
-if [[ "$REHEARSE" != 1 ]]; then
-  # Serialize concurrent promotions with a filesystem lock: two simultaneous
-  # releases must not interleave unit/pointer writes (one winner, no torn
-  # state).
-  exec 9>"${RELEASES_ROOT}/.promotion.lock"
-  flock -w 30 9 || fail "another promotion holds the release lock"
-else
-  echo "rehearse: current pointer NOT touched (rehearsal is not promotion)"
-fi
+[[ "$REHEARSE" == 1 ]] && echo "rehearse: current pointer NOT touched (rehearsal is not promotion)"
 
 # Unit write is atomic AND reversible: the previous unit bytes are
 # preserved before replacement (both on disk for manual recovery and in
@@ -165,8 +180,19 @@ EOF
 # the expected value back as proof.
 mv -T "$UNIT_TMP" "$UNIT_PATH"
 
-"$SYSTEMCTL" --user daemon-reload
-"$SYSTEMCTL" --user restart "${UNIT_NAME%.service}"
+# A failing daemon-reload or restart must NOT abort here: under `set -e` that
+# would skip the rollback below and leave the rejected candidate installed
+# with the previous unit already overwritten. Record the failure and let the
+# verification gate drive rollback.
+RESTART_OK=1
+if ! "$SYSTEMCTL" --user daemon-reload; then
+  echo "error: daemon-reload failed after installing the candidate unit" >&2
+  RESTART_OK=0
+fi
+if [[ "$RESTART_OK" == 1 ]] && ! "$SYSTEMCTL" --user restart "${UNIT_NAME%.service}"; then
+  echo "error: restart of the candidate release failed" >&2
+  RESTART_OK=0
+fi
 
 # OPS-02/03: bounded poll with strict identity verification. Success
 # requires ALL of: valid JSON body, unit active, bootstrapped true, build
@@ -182,7 +208,8 @@ HEALTH_URL="http://127.0.0.1:${PORT}/api/v1/health"
 HEALTH_TIMEOUT="${NOESIS_HEALTH_TIMEOUT:-30}"
 HEALTH_OK=0
 BODY=""
-for i in $(seq 1 "$HEALTH_TIMEOUT"); do
+# A failed restart can never verify healthy: skip straight to rollback.
+for i in $( [[ "$RESTART_OK" == 1 ]] && seq 1 "$HEALTH_TIMEOUT" || true ); do
   BODY="$("$CURL" -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep "$POLL_SLEEP"; continue; }
   # Reject redirects-to-anything and non-JSON before trusting any field.
   if ! printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1; then sleep "$POLL_SLEEP"; continue; fi
@@ -191,8 +218,13 @@ for i in $(seq 1 "$HEALTH_TIMEOUT"); do
   GOT_BOOT="$(printf '%s' "$BODY" | jq -r '.bootstrapped // false')"
   GOT_SCHEMA="$(printf '%s' "$BODY" | jq -r '.schemaVersion // -1')"
   if [[ "$GOT_BUILD" == "$EXPECTED_BUILD" && "$GOT_BOOT" == "true" ]]; then
-    if [[ -n "$EXPECTED_SCHEMA" ]] && [[ "$GOT_SCHEMA" -lt 0 || "$GOT_SCHEMA" -gt "$EXPECTED_SCHEMA" ]]; then
-      sleep "$POLL_SLEEP"; continue
+    # Schema must be an integer at or before the release's declared migration
+    # version. A non-numeric value ("bad") fails this rather than being
+    # compared as a string by `[ -gt ]` under `set -e`.
+    if [[ -n "$EXPECTED_SCHEMA" ]]; then
+      if ! [[ "$GOT_SCHEMA" =~ ^[0-9]+$ ]] || [[ "$GOT_SCHEMA" -gt "$EXPECTED_SCHEMA" ]]; then
+        sleep "$POLL_SLEEP"; continue
+      fi
     fi
     HEALTH_OK=1
     break
@@ -248,11 +280,31 @@ if [[ "$HEALTH_OK" != 1 ]]; then
         if [[ -n "$PREVIOUS_CURRENT" && -f "${PREVIOUS_CURRENT}/.release-commit" ]]; then
           PREVIOUS_EXPECTED_BUILD="$(cat "${PREVIOUS_CURRENT}/.release-commit")"
         fi
-        for _ in $(seq 1 30); do
+        for _ in $(seq 1 "$HEALTH_TIMEOUT"); do
           R_BODY="$("$CURL" -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep "$POLL_SLEEP"; continue; }
-          R_BUILD="$(printf '%s' "$R_BODY" | jq -r '.build // ""')"
-          if [[ -n "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" == "$PREVIOUS_EXPECTED_BUILD" ]] \
-             || [[ -z "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" != "" ]]; then
+          # Never trust a non-object body: a transient HTML/error page would
+          # otherwise make `jq` fail and (under set -e) abort before the
+          # ROLLBACK CRITICAL diagnostics print.
+          printf '%s' "$R_BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || { sleep "$POLL_SLEEP"; continue; }
+          "$SYSTEMCTL" --user is-active --quiet "${UNIT_NAME}" || { sleep "$POLL_SLEEP"; continue; }
+          R_STATUS="$(printf '%s' "$R_BODY" | jq -r '.status // ""' 2>/dev/null || echo "")"
+          R_BOOT="$(printf '%s' "$R_BODY" | jq -r '.bootstrapped // false' 2>/dev/null || echo false)"
+          R_HAS_BUILD="$(printf '%s' "$R_BODY" | jq -r 'has("build")' 2>/dev/null || echo false)"
+          R_BUILD="$(printf '%s' "$R_BODY" | jq -r '.build // ""' 2>/dev/null || echo "")"
+          [[ "$R_BOOT" == "true" ]] || { sleep "$POLL_SLEEP"; continue; }
+          if [[ "$R_HAS_BUILD" == "true" ]]; then
+            # Modern health carries the running build: require it to match the
+            # previous release, or be non-empty when nothing is known.
+            if [[ -n "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" == "$PREVIOUS_EXPECTED_BUILD" ]] \
+               || [[ -z "$PREVIOUS_EXPECTED_BUILD" && "$R_BUILD" != "" ]]; then
+              RESTORED_OK=1
+              break
+            fi
+          elif [[ "$R_STATUS" == "ok" ]]; then
+            # Legacy compatibility: releases older than 89c974d report no
+            # `.build` at all. Active + bootstrapped + status ok is the
+            # strongest identity that release can prove.
+            echo "rollback: previous release lacks build field (legacy health); verified active+bootstrapped" >&2
             RESTORED_OK=1
             break
           fi

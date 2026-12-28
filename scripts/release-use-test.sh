@@ -69,13 +69,42 @@ EOF
 
 # fake curl: emits JSON from $ROOT/log/health.json, or fails if that file is absent
 write_curl() {
+  # Health is stateful across the promotion phases:
+  #   1. candidate poll  -> health.json
+  #   2. after rollback restart -> health-after-restart.json (if present)
+  #   3. otherwise non-JSON (or health.json) per scenario
   cat > "$ROOT/bin/curl" <<EOF
 #!/usr/bin/env bash
 f="$ROOT/log/health.json"
+g="$ROOT/log/health-after-rollback.json"
+h="$ROOT/log/health-nonjson.txt"
+# The rollback restart is the SECOND restart of the promotion (the first is
+# the candidate). Only then may the body switch to the post-rollback one.
+n=\$(grep -c 'restart' "$ROOT/log/calls" 2>/dev/null || echo 0)
+if [[ "\$n" -ge 2 && -f "\$g" ]]; then cat "\$g"; exit 0; fi
+if [[ -f "\$h" ]]; then cat "\$h"; exit 0; fi
 [[ -f "\$f" ]] || exit 7
 cat "\$f"
 EOF
   chmod +x "$ROOT/bin/curl"
+}
+
+# systemctl stub whose restart exit code depends on the restart number:
+# the FIRST restart is the candidate (succeeds), later ones are rollback.
+write_systemctl_rollback_restart_fail() {
+  cat > "$ROOT/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "systemctl \$*" >> "$ROOT/log/calls"
+case "\$*" in
+  *restart*)
+    n=\$(grep -c 'restart' "$ROOT/log/calls" 2>/dev/null || echo 0)
+    [[ \$n -le 1 ]] && exit 0
+    exit 1
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  chmod +x "$ROOT/bin/systemctl"
 }
 
 run() {
@@ -245,6 +274,127 @@ build_fixture
 out="$(run --list 2>&1)"
 assert_contains "$out" "current -> $ROOT/releases/prev" "--list shows live pointer"
 assert_contains "$out" "cand" "--list enumerates releases"
+# `current` is a symlink to a release, not a release entry of its own.
+if [[ "$(grep -c '^  current ' <<<"$out")" == "0" ]]; then
+  ok "--list does not enumerate the current symlink as a release"
+else
+  bad "--list enumerated the current symlink as a release"
+fi
+
+echo
+echo "== 11. worktree (non-promotable) release is refused on promotion =="
+build_fixture
+write_curl
+echo "worktree-deadbeef" > "$ROOT/releases/cand/.release-commit"
+echo '{"status":"ok","bootstrapped":true,"build":"worktree-deadbeef","schemaVersion":7}' > "$ROOT/log/health.json"
+out="$(run cand 2>&1)"; rc=$?
+assert_eq "$rc" "1" "worktree release refused on promotion"
+assert_contains "$out" "non-promotable worktree" "refusal names the reason"
+assert_eq "$(current_target)" "prev" "current pointer untouched"
+# --rehearse may still exercise the mechanics against the same release.
+out="$(run cand --rehearse --port 8799 --unit noesis-rehearsal.service 2>&1)"; rc=$?
+assert_eq "$rc" "0" "worktree release allowed under --rehearse"
+assert_eq "$(current_target)" "prev" "rehearsal still leaves the pointer alone"
+
+echo
+echo "== 12. invalid and reserved release names are refused =="
+build_fixture
+write_curl
+# `current` resolves to a real, complete, verifiable release, so without the
+# name guard it would promote (rc 0). Health matches prev's identity on
+# purpose: the ONLY thing that can stop this is the name validation itself.
+echo '{"status":"ok","bootstrapped":true,"build":"build-prev","schemaVersion":7}' > "$ROOT/log/health.json"
+out="$(run current 2>&1)"; rc=$?
+assert_eq "$rc" "1" "reserved name 'current' refused"
+assert_contains "$out" "reserved release name" "refusal names the reservation, not a later check"
+assert_eq "$(current_target)" "prev" "pointer untouched"
+# Traversal must never be accepted as a release name either.
+out="$(run "../releases/cand" 2>&1)"; rc=$?
+assert_eq "$rc" "1" "path-traversal name refused"
+assert_contains "$out" "invalid release name" "traversal rejected by the name guard"
+for bad_name in ".hidden" "with space"; do
+  out="$(run "$bad_name" 2>&1)"; rc=$?
+  assert_eq "$rc" "1" "release name '$bad_name' refused"
+  assert_contains "$out" "invalid release name" "'$bad_name' rejected by the name guard"
+done
+assert_eq "$(current_target)" "prev" "pointer untouched after name refusals"
+
+echo
+echo "== 13. candidate restart failure still triggers full rollback =="
+build_fixture
+write_curl
+echo '{"status":"ok","bootstrapped":true,"build":"build-prev","schemaVersion":7}' > "$ROOT/log/health.json"
+# The candidate's own restart fails; the rollback restart must still run.
+cat > "$ROOT/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "systemctl \$*" >> "$ROOT/log/calls"
+case "\$*" in
+  *restart*)
+    n=\$(grep -c 'restart' "$ROOT/log/calls" 2>/dev/null || echo 0)
+    [[ \$n -eq 1 ]] && exit 1   # candidate restart fails
+    exit 0                      # rollback restart works
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$ROOT/bin/systemctl"
+out="$(run cand 2>&1)"; rc=$?
+assert_eq "$rc" "1" "promotion exits 1 when the candidate restart fails"
+assert_contains "$out" "restart of the candidate release failed" "restart failure surfaced"
+assert_contains "$out" "rollback: previous unit definition restored" "rollback ran despite restart failure"
+assert_contains "$(cat "$ROOT/home/.config/systemd/user/noesis.service")" "WorkingDirectory=/old/prev" "previous unit restored"
+assert_eq "$(current_target)" "prev" "pointer untouched"
+
+echo
+echo "== 14. rollback verifies a legacy release with no build field =="
+build_fixture
+write_curl
+# Candidate fails identity, then the restored legacy release reports no
+# `.build` at all (pre-89c974d health) while being active + bootstrapped.
+echo '{"status":"ok","bootstrapped":true,"build":"build-cand","schemaVersion":7}' > "$ROOT/log/health.json"
+echo '{"status":"ok","bootstrapped":true,"version":"0.1.0"}' > "$ROOT/log/health-after-rollback.json"
+cat > "$ROOT/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "systemctl \$*" >> "$ROOT/log/calls"
+case "\$*" in
+  *restart*)
+    n=\$(grep -c 'restart' "$ROOT/log/calls" 2>/dev/null || echo 0)
+    [[ \$n -le 1 ]] && exit 0
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$ROOT/bin/systemctl"
+# Force a candidate failure by making its build identity wrong.
+echo '{"status":"ok","bootstrapped":true,"build":"wrong-candidate","schemaVersion":7}' > "$ROOT/log/health.json"
+out="$(run cand 2>&1)"; rc=$?
+assert_eq "$rc" "1" "promotion fails on wrong candidate identity"
+assert_contains "$out" "legacy health" "legacy rollback path identified"
+assert_not_contains "$out" "ROLLBACK CRITICAL" "legacy rollback is NOT reported critical"
+assert_contains "$out" "rollback: previous release" "rollback verified the previous release"
+
+echo
+echo "== 15. rollback survives a non-JSON health body =="
+build_fixture
+write_curl
+echo '{"status":"ok","bootstrapped":true,"build":"wrong-candidate","schemaVersion":7}' > "$ROOT/log/health.json"
+printf '<html>502 Bad Gateway</html>' > "$ROOT/log/health-nonjson.txt"
+out="$(run cand 2>&1)"; rc=$?
+assert_eq "$rc" "1" "promotion fails cleanly on non-JSON health"
+assert_contains "$out" "ROLLBACK CRITICAL" "rollback critical path still reported"
+assert_not_contains "$out" "unbound variable" "no shell abort on non-JSON body"
+assert_contains "$out" "ROLLBACK INCOMPLETE" "unknown state is stated, not silent"
+
+echo
+echo "== 16. non-integer schemaVersion is rejected =="
+build_fixture
+write_curl
+echo '{"status":"ok","bootstrapped":true,"build":"build-cand","schemaVersion":"bad"}' > "$ROOT/log/health.json"
+out="$(run cand 2>&1)"; rc=$?
+assert_eq "$rc" "1" "promotion exits 1 on non-integer schemaVersion"
+assert_eq "$(current_target)" "prev" "current pointer NOT moved"
+assert_contains "$out" "health verification FAILED" "bad schema surfaced as verification failure"
 
 echo
 echo "----------------------------------------"

@@ -118,7 +118,10 @@ if ! chmod -R a-w "$TARGET" 2>/dev/null; then
 fi
 chmod u+w "$TARGET"   # marker needs a writable dir; the tree stays read-only
 : > "$TARGET/.release-complete"
-chmod a-w "$TARGET"
+# The marker is part of the immutable release, not a writable file inside a
+# locked directory: a world-writable .release-complete would let anything
+# rewrite the promotion gate itself.
+chmod a-w "$TARGET/.release-complete" "$TARGET"
 
 echo "release $NAME packaged and locked ($(cat "$TARGET/.release-commit"))"
 echo "  NOT promoted. To promote: scripts/release-use.sh $NAME"
