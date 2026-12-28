@@ -304,6 +304,7 @@ describe("architecture boundaries (§2.3)", () => {
       "apps/server/src/runs/dispatch-attempt.ts", // stream transport
       "apps/server/src/runs/execute-image.ts", // image transport
       "apps/server/src/runs/execute-turn.ts", // adapter selection + child config resolution (no direct .stream)
+      "apps/server/src/runs/turn/subagent-config.ts", // G-3: child config resolution moved out of execute-turn (no direct .stream)
       "apps/server/src/runs/investigation.ts", // routed-stage adapter selection (no direct .stream; dispatch goes through prepared-request)
       "apps/server/src/routes/connections.ts", // connection test/diagnostics transport (operator action)
     ];

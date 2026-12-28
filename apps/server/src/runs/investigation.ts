@@ -1,10 +1,10 @@
 import type Database from "better-sqlite3";
-import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import type { AcceptedBehavioralPolicy, ContentPart, EffortSelection, ProviderAdapter } from "@noesis/contracts";
 import type { McpClientManager, SourceService } from "@noesis/sources";
 import { estimateTokens, newId, sha256 } from "@noesis/sources/util";
 import { cropRegionPng } from "../storage/images.js";
-import { TEMPLATES, validateStructured, outputContract, shouldStop, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
-import type { InvestigationOutcome, PromptTemplate } from "@noesis/runtime";
+import { TEMPLATES, shouldStop, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
+import type { PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import type { SecretVault } from "../storage/vault.js";
@@ -14,7 +14,6 @@ import type { ConnectionKind } from "@noesis/contracts";
 import { createAdapter } from "@noesis/providers";
 import type { LeaseToken } from "./dispatch-attempt.js";
 import type { RoutingResponsibility } from "../conversations/model-routing.js";
-import { prepareRequest, dispatchPrepared } from "./prepared-request.js";
 import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
 import { executeSourceToolCall, materializeSourceFiles, SOURCE_TOOL_NAMES } from "./source-tools.js";
 import {

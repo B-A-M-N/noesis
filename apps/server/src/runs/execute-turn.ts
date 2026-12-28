@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
+import { DeltaCoalescer } from "./turn/delta-coalescer.js";
+import { resolveSubagentConfig } from "./turn/subagent-config.js";
+import { persistMessageParts, appendMessageParts } from "./turn/message-parts.js";
+export { DeltaCoalescer };
 import type Database from "better-sqlite3";
 import { createAdapter } from "@noesis/providers";
-import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortRequest, EffortSelection, PortableMessage, ProviderAdapter, ConnectionKind } from "@noesis/contracts";
+import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSelection, PortableMessage, ConnectionKind } from "@noesis/contracts";
 import type { SourceService, McpClientManager } from "@noesis/sources";
 import { estimateMessagesTokens, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
 import { estimateTokens } from "@noesis/sources/util";
@@ -22,7 +26,7 @@ import { executeSourceToolCall, materializeSourceFiles, SOURCE_TOOL_NAMES } from
 import { isReadOnlyHint } from "./tool-cache.js";
 import type { MaterialFile } from "./evidence-store.js";
 import type { RemoteReceipt } from "./investigation-plan.js";
-import { executeSubagentCall, type SubagentConfig } from "./subagents.js";
+import { executeSubagentCall } from "./subagents.js";
 import { runInvestigation } from "./investigation.js";
 
 /**
@@ -34,64 +38,6 @@ import { runInvestigation } from "./investigation.js";
  * SSE clients read the same events through their 250 ms poll — the extra
  * latency of one coalescing window is invisible there.
  */
-export class DeltaCoalescer {
-  private buffer = "";
-  private timer: NodeJS.Timeout | null = null;
-  private closed = false;
-  constructor(
-    private readonly runId: string,
-    private readonly messageId: string,
-    private readonly append: (runId: string, type: string, payload: unknown) => void,
-  ) {}
-
-  push(text: string): void {
-    if (this.closed) return;
-    this.buffer += text;
-    if (this.buffer.length >= 512) {
-      this.flushNow();
-      return;
-    }
-    if (this.timer == null) {
-      this.timer = setTimeout(() => this.flushNow(), 100);
-      this.timer.unref?.();
-    }
-  }
-
-  private flushNow(): void {
-    if (this.timer != null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.buffer.length === 0) return;
-    const text = this.buffer;
-    this.buffer = "";
-    this.append(this.runId, "response.delta", { messageId: this.messageId, text });
-  }
-
-  /** Mandatory synchronous flush: tool calls, stage boundaries, finalize. */
-  flush(): void {
-    this.flushNow();
-  }
-
-  close(): void {
-    this.flushNow();
-    this.closed = true;
-  }
-
-  /**
-   * Fenced-out shutdown: drop buffered text WITHOUT writing it. A worker that
-   * lost its lease must not flush stale deltas into the run now owned by
-   * another worker (they would corrupt the new owner's event stream).
-   */
-  discard(): void {
-    if (this.timer != null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    this.buffer = "";
-    this.closed = true;
-  }
-}
 
 export interface ExecuteTurnDeps {
   db: Database.Database;
@@ -1198,118 +1144,4 @@ export async function executeClaimedRun(
     },
     usage: totalUsage,
   });
-}
-
-function resolveSubagentConfig(params: {
-  deps: ExecuteTurnDeps;
-  repo: Repository;
-  chatId: string;
-  parentAdapter: ProviderAdapter;
-  parentConnectionId: string | null;
-  acceptedConnectionRevision?: number | null;
-  parentKind: ConnectionKind;
-  parentModelId: string;
-  parentEffort: EffortSelection;
-  detail: "adaptive" | "brief" | "standard" | "comprehensive";
-  maxOutputTokens: number;
-  frozenSubagents?: FrozenTurnInput["subagents"];
-  liveCrossProviderConsent: boolean;
-  delegationEnabled: boolean;
-  maxChildren: number;
-}): SubagentConfig {
-  let adapter = params.parentAdapter;
-  let connectionId = params.parentConnectionId;
-  let kind: ConnectionKind = params.parentKind;
-  let modelId = params.parentModelId;
-  // The child dispatches against the revision accepted FOR THE CHILD. When a
-  // different child connection is resolved below, its own current revision is
-  // captured here; otherwise the parent's accepted revision applies (§1).
-  let acceptedChildRevision = params.acceptedConnectionRevision;
-  let unavailableReason: string | undefined;
-
-  // Child destination comes ONLY from the binding frozen at acceptance (§A).
-  // Live configuration may SHRINK authority (disabled/rotated/consent
-  // withdrawn); it can never expand or redirect it. No live revision
-  // substitution: the accepted revision must still be current at dispatch
-  // (the reservation re-verifies it) — a drifted revision is a decline, not
-  // a redirect to today's config.
-  const acceptedBinding = params.frozenSubagents?.childBindings?.find((b) => b.modelRefId === params.frozenSubagents?.modelRefId);
-  if (params.delegationEnabled && params.frozenSubagents?.modelRefId) {
-    if (!acceptedBinding) {
-      unavailableReason = `Configured subagent model reference "${params.frozenSubagents.modelRefId}" was not resolvable at acceptance; no child destination was bound.`;
-    } else {
-      // Consent may only shrink: cross-provider requires consent at acceptance AND now.
-      const consentedNow = !acceptedBinding.crossProvider
-        || (acceptedBinding.consentAtAcceptance && params.liveCrossProviderConsent);
-      if (!consentedNow) {
-        unavailableReason = "Cross-provider subagent dispatch requires explicit durable owner consent in Settings → Subagents.";
-      } else {
-        const childConn = params.repo.catalog.getConnection(acceptedBinding.connectionId) as Record<string, unknown> | null;
-        if (!childConn || childConn["enabled"] === 0) {
-          unavailableReason = "Configured subagent connection is disabled or unavailable.";
-        } else {
-          kind = acceptedBinding.protocol as ConnectionKind;
-          const childKey = childConn["secret_ref"] ? params.deps.vault.decrypt(String(childConn["secret_ref"])) : undefined;
-          adapter = createAdapter(kind, { baseUrl: String(childConn["base_url"]), apiKey: childKey }, params.chatId);
-          connectionId = acceptedBinding.connectionId;
-          modelId = acceptedBinding.modelId;
-          acceptedChildRevision = acceptedBinding.connectionConfigRevision;
-        }
-      }
-    }
-  }
-
-  // Independently resolve child effort against the child's own catalog capability & protocol (§2.2).
-  let childEffortSelection = params.parentEffort;
-  let childMaxOut = params.maxOutputTokens;
-  if (params.delegationEnabled && !unavailableReason) {
-    const requestedChildEffort = (params.frozenSubagents?.effort ?? params.parentEffort.requested ?? "auto") as EffortRequest;
-    const childEffortRes = resolveModelEffort({
-      db: params.deps.db,
-      connectionId,
-      modelId,
-      connectionKind: kind,
-      requestedEffort: requestedChildEffort,
-      detail: params.detail,
-      workScope: "chat",
-      responseAllowance: params.maxOutputTokens,
-    });
-    if (!childEffortRes.ok) {
-      unavailableReason = `Child model "${modelId}" cannot satisfy effort "${requestedChildEffort}": ${childEffortRes.message}`;
-    } else {
-      childEffortSelection = childEffortRes.selection;
-      childMaxOut = childEffortRes.maxOutputTokens;
-    }
-  }
-
-  return {
-    enabled: params.delegationEnabled,
-    maxChildren: params.maxChildren,
-    adapter,
-    connectionId,
-    connectionConfigRevision: acceptedChildRevision,
-    modelId,
-    effortSelection: childEffortSelection,
-    detail: params.detail,
-    maxOutputTokens: childMaxOut,
-    windowTokens: (() => {
-      const row = params.deps.db
-        .prepare("SELECT context_tokens FROM models WHERE connection_id = ? AND model_id = ?")
-        .get(connectionId, modelId) as { context_tokens: number | null } | undefined;
-      return row?.context_tokens ?? null;
-    })(),
-    allowedReadTools: params.frozenSubagents?.allowedReadTools ?? [],
-    unavailableReason,
-  };
-}
-
-function persistMessageParts(db: Database.Database, messageId: string, parts: Array<Record<string, unknown>>): void {
-  db.prepare("UPDATE messages SET parts_json = ? WHERE id = ?").run(JSON.stringify(parts), messageId);
-}
-
-function appendMessageParts(db: Database.Database, messageId: string, extra: Array<Record<string, unknown>>): void {
-  if (extra.length === 0) return;
-  const row = db.prepare("SELECT parts_json FROM messages WHERE id = ?").get(messageId) as { parts_json: string | null } | undefined;
-  const existing = row?.parts_json ? (JSON.parse(row.parts_json) as Array<Record<string, unknown>>) : [];
-  persistMessageParts(db, messageId, [...existing, ...extra]);
 }

@@ -6,15 +6,14 @@
  * coverage resolution from investigation/coverage.ts. */
 import type Database from "better-sqlite3";
 import type { EffortSelection, ProviderAdapter } from "@noesis/contracts";
-import type { McpClientManager, SourceService } from "@noesis/sources";
+import type { SourceService } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
 import type { InvestigationOutcome } from "@noesis/runtime";
 import { renderInvestigationAnswer, formatCoverageSummary } from "../investigation-report.js";
 import { Repository } from "../../db/repository.js";
 import type { LeaseToken } from "../dispatch-attempt.js";
 import { readResourceKey, type RemoteReceipt } from "../investigation-plan.js";
-import { validateFrozenEvidence } from "../evidence-store.js";
-import { resolveCoverageLimits, terminatesAtLineBoundary, safeParseArgs } from "./coverage.js";
+import { safeParseArgs } from "./coverage.js";
 import type { InvestigationState } from "./types.js";
 
 /** Immutable run bindings the settlement phase reads. */
@@ -52,17 +51,13 @@ export function settleInvestigation(
   state: InvestigationState,
 ): { answer: string; terminalState: string; documentId: string | null; stopReason: string | null } {
   const {
-    db, repo, runId, chatId, branchId, assistantMessageId, userId, sources,
-    connectionId, modelId, adapter, effortSelection, workScope, frozen, signal,
-    lease, question, stages, budget, startedAt, priorActiveMs, hasDeadline,
-  } = ctx;
-  const {
     evidencePackets, inaccessibleSources, coverageLimits, evidenceJson,
     routedCritiqueIdentity, comparisonJson, critiqueJson, frameJson,
     synthesisRaw, editsRaw, stageWindows,
   } = state;
   // `partial` / `stopReason` are ASSIGNED by this phase — always accessed via
   // state.* so the writes land on the caller's InvestigationState.
+
 
   // §3.3: only an omission at an authoritative coverage stage (evidence; edits for write)
   // means full file coverage is incomplete. Planning-summary truncation alone (frame/checks
@@ -324,7 +319,7 @@ export function settleInvestigation(
   const answer = renderInvestigationAnswer(
     ctx.workScope === "workflow" ? "investigate" : ctx.workScope,
     {
-      question,
+      question: ctx.question,
       evidenceJson,
       evidencePackets,
       inaccessibleSources,

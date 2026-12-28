@@ -10,8 +10,6 @@ import type { PromptTemplate } from "@noesis/runtime";
 import type { LeaseToken } from "../dispatch-attempt.js";
 import { prepareRequest, dispatchPrepared } from "../prepared-request.js";
 import { executeExternalToolCall, parseToolArguments, type ResolvedToolEntry } from "../tools.js";
-import { executeSourceToolCall, SOURCE_TOOL_NAMES } from "../source-tools.js";
-import { DeltaCoalescer } from "../execute-turn.js";
 import { stableResourceArgs, type RemoteReceipt } from "../investigation-plan.js";
 
 export function writeFormatInstructions(format: string): string[] {
