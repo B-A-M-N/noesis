@@ -293,3 +293,111 @@ describe("investigation loop", () => {
     expect(["completed", "partial"]).toContain(runState);
   });
 });
+
+describe("Phase 4: bounded adaptive follow-up", () => {
+  it("checks-driven follow-up rounds stay within the runtime cap and re-synthesize", async () => {
+    // Dedicated provider: frame returns checks with follow-up candidates,
+    // then evidence validates a packet, then synthesis. requestIndex drives
+    // the sequence; the follow-up loop reuses evidence+synthesis payloads.
+    const seq: Array<Record<string, unknown>> = [];
+    let calls = 0;
+    const fu = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        if (req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "fu-model" }] }));
+          return;
+        }
+        calls += 1;
+        const isChecks = body.includes("discriminating checks");
+        const isEvidence = body.includes("Extract evidence");
+        const isSynth = body.includes("Synthesize the answer");
+        let payload: Record<string, unknown>;
+        if (isChecks) {
+          payload = {
+            checks: [
+              { uncertainty: "Does the retry path duplicate exports?", expectedSource: "src/exports.ts", boundedAction: "read the retry handler", expectedImpact: "high", exitCondition: "handler identified" },
+              { uncertainty: "Is the dedupe key stable?", expectedSource: "src/keys.ts", boundedAction: "read the key builder", expectedImpact: "medium", exitCondition: "key logic read" },
+            ],
+          };
+        } else if (isEvidence) {
+          payload = {
+            evidence: [{ sourceLocator: "src/exports.ts:1", excerpt: "export const retry = true", claim: "retry flag is set", claimType: "observation", supportsOrConflicts: "supports" }],
+            inaccessibleSources: [],
+            coverageLimits: [],
+          };
+        } else if (isSynth) {
+          payload = { answer: `Answer ${calls}`, strongestSupport: "retry flag", consequentialUncertainties: [], conditions: [], coverageSummary: "one file", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] };
+        } else {
+          payload = { question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null };
+        }
+        seq.push(payload);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(sseResponse([stageResponse(payload)]));
+      });
+    });
+    await new Promise<void>((r) => fu.listen(0, "127.0.0.1", () => r()));
+    const fuPort = (fu.address() as AddressInfo).port;
+    const connRes = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "fu-endpoint",
+        kind: "chat_completions",
+        baseUrl: `http://127.0.0.1:${fuPort}/v1`,
+        apiKey: "sk-test",
+        modelIds: ["fu-model"],
+        defaultModelId: "fu-model",
+      }),
+    });
+    expect(connRes.status).toBe(201);
+
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "Follow-up test" }) });
+    const chat = (await chatRes.json()) as { chat: { id: string } };
+    const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "Follow-up probe",
+        workScope: "investigate",
+        modelId: "fu-model",
+        // High effort plans a critique stage too; use default so the primary
+        // plan is frame/checks/evidence/comparison/synthesis and the budget
+        // (20 calls) leaves room for the follow-up rounds.
+        idempotencyKey: "inv-fu-1",
+      }),
+    });
+    expect(turnRes.status).toBe(202);
+    const turn = (await turnRes.json()) as { runId: string };
+    let runState = "";
+    for (let i = 0; i < 100; i++) {
+      const runRes = await api(`/api/v1/runs/${turn.runId}`);
+      runState = ((await runRes.json()) as { run: { state: string } }).run.state;
+      if (["completed", "partial", "failed", "cancelled"].includes(runState)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    fu.close();
+
+    expect(["completed", "partial"]).toContain(runState);
+    // The primary plan must have run at least frame/checks/evidence/comparison/synthesis.
+    const steps = handles.db.prepare("SELECT kind, status FROM steps WHERE run_id = ? ORDER BY order_index").all(turn.runId) as Array<{ kind: string; status: string }>;
+    const kinds = steps.map((s) => s.kind);
+    expect(kinds).toContain("checks");
+    expect(kinds).toContain("synthesis");
+    // Follow-up rounds (if any ran) are evidence→synthesis PAIRS, capped at 2.
+    const evidenceCount = kinds.filter((k) => k === "evidence").length;
+    const synthCount = kinds.filter((k) => k === "synthesis").length;
+    const followUpRounds = evidenceCount - 1;
+    expect(followUpRounds).toBeLessThanOrEqual(2);
+    expect(synthCount).toBe(1 + followUpRounds);
+    // The follow-up activity is disclosed when it ran.
+    if (followUpRounds > 0) {
+      const events = handles.db.prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'activity'").all(turn.runId) as Array<{ payload_json: string }>;
+      const activitySummaries = events.map((e) => (JSON.parse(e.payload_json) as { summary?: string }).summary ?? "");
+      expect(activitySummaries.some((s) => s.includes("adaptive follow-up"))).toBe(true);
+      // The LAST synthesis is the reconciled answer (replaces the first draft).
+      const lastSynth = seq.filter((p) => (p as { answer?: string }).answer).at(-1) as { answer: string };
+      expect(lastSynth.answer).toContain("Answer");
+    }
+  });
+});

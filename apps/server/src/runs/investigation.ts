@@ -1024,6 +1024,194 @@ export async function runInvestigation(
     }
   }
 
+  // Phase 4 (reviewer §7): bounded adaptive follow-up. The linear plan answers
+  // the ORIGINAL question once; a discovery mid-run cannot generate a new
+  // check. After the primary plan completes, the checks record's unresolved
+  // uncertainties may drive at most MAX_FOLLOWUP_ROUNDS extra evidence→
+  // synthesis cycles. The model PROPOSES follow-ups; the RUNTIME decides
+  // permission: budget must cover the round AND a fresh synthesis reserve,
+  // the run must not have been stopped/cancelled, and no-progress rules
+  // still apply. Nothing here reopens a completed review or rewrites the
+  // frame question.
+  const MAX_FOLLOWUP_ROUNDS = 2;
+  const followUpQuestions = collectFollowUps(checksJson);
+  const primaryPlanRan = synthesisRaw != null && stopReason == null;
+  let followUpRounds = 0;
+  for (const followUp of followUpQuestions) {
+    if (followUpRounds >= MAX_FOLLOWUP_ROUNDS) break;
+    if (!primaryPlanRan) break;
+    const currentRun = repo.runs.getRun(runId);
+    if (!currentRun || currentRun.state === "cancelled" || signal.aborted) break;
+    const consumedNow = JSON.parse(repo.runs.getRun(runId)?.consumed_json ?? "{}") as { modelCalls: number; toolReads: number };
+    const remainingCalls = budget.maxModelCalls - consumedNow.modelCalls;
+    const remainingReads = budget.maxToolReads - consumedNow.toolReads;
+    // Reserve one synthesis call; an evidence round needs its own call plus
+    // tool headroom. Not affordable → stop considering follow-ups entirely.
+    if (remainingCalls < 2 || remainingReads < 1) break;
+    if (elapsedMs(startedAt, priorActiveMs) >= budget.maxWallClockMs) break;
+
+    followUpRounds += 1;
+    repo.runs.appendEventAuto(runId, "stage.started", {
+      stage: "evidence",
+      orderIndex: stages.length + followUpRounds,
+      totalStages: stages.length + MAX_FOLLOWUP_ROUNDS,
+    });
+    const followUpStage = "evidence" as const;
+    const fuBuilt = buildStageInput(followUpStage, {
+      // The follow-up QUESTION becomes the stage's focused question; prior
+      // material still rides so the model has context, but the check text
+      // steers the extraction.
+      question: `${question}\n\nFOLLOW-UP CHECK (${followUpRounds}/${MAX_FOLLOWUP_ROUNDS}): ${followUp}`,
+      priorHistory,
+      sourceMaterial,
+      frameJson,
+      checksJson,
+      evidencePackets,
+      comparisonJson,
+      critiqueJson,
+      synthesisRaw,
+      remoteReceipts,
+      sourceToolFiles,
+      windowTokens,
+      maxOutputTokens: stageMaxOutputTokens,
+    });
+    stageWindows[followUpStage] = Boolean(stageWindows[followUpStage] || fuBuilt.truncated);
+    const fuStepId = newId("step");
+    db.prepare(
+      "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
+    ).run(fuStepId, runId, stages.length + followUpRounds, followUpStage, sha256(JSON.stringify(fuBuilt.input)).slice(0, 32), new Date().toISOString());
+    const fuResult = await runStage({
+      db,
+      mcp,
+      runId,
+      userId,
+      chatId,
+      standingInstructions: [...standingInstructions, `Follow-up round ${followUpRounds}: investigate ONLY the follow-up check above; do not restate the primary answer.`],
+      behavioralPolicyText: stagePolicyText(followUpStage),
+      connectionId,
+      modelId,
+      adapter,
+      effortSelection,
+      detail: effectiveDetail,
+      maxOutputTokens: stageMaxOutputTokens,
+      tools: turnTools.tools,
+      aliasMap: turnTools.aliasMap,
+      remoteReceipts,
+      template: TEMPLATES[followUpStage],
+      input: fuBuilt.input,
+      stage: followUpStage,
+      signal,
+      lease,
+      acceptedConnectionRevision: acceptedRevision,
+      imageParts: [],
+      stageWindowTokens: windowTokens,
+      resourceDeps,
+    });
+    db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
+      fuResult.ok ? "complete" : "unverified",
+      fuResult.ok ? sha256(fuResult.raw).slice(0, 32) : null,
+      fuStepId,
+    );
+    repo.runs.appendEventAuto(runId, "stage.completed", { stage: followUpStage, ok: fuResult.ok });
+    if (!fuResult.ok) {
+      partial = true;
+      stopReason = stopReason ?? "follow-up evidence stage produced unverified output";
+      break;
+    }
+    // Validate the follow-up evidence against the same authorized sources.
+    const fuValidated = validateFrozenEvidence(db, sources, branchId, fuResult.raw, [...material.files, ...remoteReceipts], runId);
+    evidenceJson.push(...fuValidated.evidenceIds);
+    evidencePackets.push(...fuValidated.packets);
+    for (const s of fuValidated.inaccessibleSources) {
+      if (!inaccessibleSources.includes(s)) inaccessibleSources.push(s);
+    }
+    for (const c of fuValidated.coverageLimits) {
+      if (!coverageLimits.includes(c)) coverageLimits.push(c);
+    }
+    // No-progress guard: a follow-up that adds nothing new ends the loop.
+    if (fuValidated.packets.length === 0) {
+      partial = true;
+      stopReason = stopReason ?? "follow-up evidence produced no verifiable material";
+      break;
+    }
+
+    // Re-synthesize with the FULL evidence set (primary + follow-up). The
+    // original answer is replaced by the reconciled one — the executor owns
+    // the final answer, not the first draft.
+    repo.runs.appendEventAuto(runId, "stage.started", {
+      stage: "synthesis",
+      orderIndex: stages.length + MAX_FOLLOWUP_ROUNDS + followUpRounds,
+      totalStages: stages.length + MAX_FOLLOWUP_ROUNDS * 2,
+    });
+    const synthStage = "synthesis" as const;
+    const synthInput = buildStageInput(synthStage, {
+      question,
+      priorHistory,
+      sourceMaterial,
+      frameJson,
+      checksJson,
+      evidencePackets,
+      comparisonJson,
+      critiqueJson,
+      synthesisRaw: null,
+      remoteReceipts,
+      sourceToolFiles,
+      windowTokens,
+      maxOutputTokens: stageMaxOutputTokens,
+    }).input;
+    const fuSynthId = newId("step");
+    db.prepare(
+      "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
+    ).run(fuSynthId, runId, stages.length + MAX_FOLLOWUP_ROUNDS + followUpRounds, synthStage, sha256(JSON.stringify(synthInput)).slice(0, 32), new Date().toISOString());
+    const fuSynth = await runStage({
+      db,
+      mcp,
+      runId,
+      userId,
+      chatId,
+      standingInstructions: [...standingInstructions, `Follow-up round ${followUpRounds}: re-synthesize the answer incorporating the follow-up findings; preserve prior verified findings and state what changed.`],
+      behavioralPolicyText: stagePolicyText(synthStage),
+      connectionId,
+      modelId,
+      adapter,
+      effortSelection,
+      detail: effectiveDetail,
+      maxOutputTokens: stageMaxOutputTokens,
+      tools: [],
+      aliasMap: new Map(),
+      remoteReceipts,
+      template: TEMPLATES[synthStage],
+      input: synthInput,
+      stage: synthStage,
+      signal,
+      lease,
+      acceptedConnectionRevision: acceptedRevision,
+      imageParts: [],
+      stageWindowTokens: windowTokens,
+      resourceDeps,
+    });
+    db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
+      fuSynth.ok ? "complete" : "unverified",
+      fuSynth.ok ? sha256(fuSynth.raw).slice(0, 32) : null,
+      fuSynthId,
+    );
+    repo.runs.appendEventAuto(runId, "stage.completed", { stage: synthStage, ok: fuSynth.ok });
+    if (fuSynth.ok) {
+      synthesisRaw = fuSynth.raw;
+    } else {
+      // Primary synthesis stands; the follow-up round is disclosed as unverified.
+      partial = true;
+      stopReason = stopReason ?? "follow-up synthesis produced unverified output; primary answer retained";
+      break;
+    }
+  }
+  if (followUpRounds > 0) {
+    repo.runs.appendEventAuto(runId, "activity", {
+      summary: `adaptive follow-up: ${followUpRounds} round(s) executed`,
+      detail: { followUpRounds, maxFollowUpRounds: MAX_FOLLOWUP_ROUNDS },
+    });
+  }
+
   // §3.3: only an omission at an authoritative coverage stage (evidence; edits for write)
   // means full file coverage is incomplete. Planning-summary truncation alone (frame/checks
   // windows are smaller by design) does not taint the run's coverage claim.
@@ -1423,6 +1611,31 @@ export async function runInvestigation(
             }
           : undefined,
   });
+}
+
+/**
+ * Phase 4: extract follow-up questions from the checks record. Each check
+ * already names its uncertainty and exit condition; a check whose
+ * discriminating evidence was NOT found (not among accepted evidence
+ * claims) is a candidate for one bounded follow-up round. The runtime —
+ * not the model — decides which candidates actually run (budget, round
+ * cap, no-progress).
+ */
+function collectFollowUps(checksJson: string | null): string[] {
+  if (!checksJson) return [];
+  try {
+    const parsed = JSON.parse(checksJson) as { checks?: Array<{ uncertainty?: string; expectedSource?: string; boundedAction?: string }> };
+    return (parsed.checks ?? [])
+      .map((c) => [c.uncertainty, c.expectedSource, c.boundedAction].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join(" — "))
+      .filter((s) => s.length > 0)
+      .slice(0, 4);
+  } catch {
+    return [];
+  }
+}
+
+function elapsedMs(startedAt: number, priorActiveMs: number): number {
+  return priorActiveMs + (Date.now() - startedAt);
 }
 
 async function runStage(params: {
