@@ -2,19 +2,24 @@
 # Noesis release packaging (P2-02 immutable release layout).
 #
 # Packages the CURRENT CHECKOUT's committed artifacts into an immutable
-# release directory and atomically repoints the `current` symlink. Never
-# runs builds inside a live service tree: packaging happens in a throwaway
-# staging dir, then artifacts move into ~/noesis-releases/<name>.
+# release directory. NEVER touches the `current` symlink and never restarts
+# the service: packaging and promotion are separate operations (audit
+# OPS-04). Promote afterwards with scripts/release-use.sh <name>.
+#
+# Never runs builds inside a live service tree: packaging happens in a
+# throwaway staging dir, then artifacts move into ~/noesis-releases/<name>.
 #
 # Release dir layout:
-#   ~/noesis-releases/<name>/          immutable build (dist + prod deps)
-#   ~/noesis-releases/current -> <name>  atomic symlink swap (ln -sfn + mv -T)
+#   ~/noesis-releases/<name>/            immutable build (dist + prod deps)
+#   ~/noesis-releases/current -> <name>  created ONLY by release-use.sh
 #   Data (~/.noesis) and master key stay OUTSIDE releases, untouched here.
 #
 # Usage:
 #   scripts/release-pack.sh <name>        # package working tree -> release
 #   scripts/release-pack.sh <name> --from-ref <git-ref>  # package a ref via git archive
 set -euo pipefail
+
+fail() { echo "error: $*" >&2; exit 1; }
 
 NAME="${1:?usage: release-pack.sh <name> [--from-ref <git-ref>]}"
 FROM_REF=""
@@ -29,10 +34,7 @@ STAGING="$(mktemp -d /tmp/noesis-release.XXXXXX)"
 cleanup() { rm -rf "$STAGING"; }
 trap cleanup EXIT
 
-if [[ -d "$TARGET" ]]; then
-  echo "refusing to overwrite existing release: $TARGET" >&2
-  exit 1
-fi
+[[ -d "$TARGET" ]] && fail "refusing to overwrite existing release: $TARGET"
 
 NODE_BIN="$(command -v node)"
 PNPM_BIN="$(command -v pnpm)"
@@ -63,12 +65,20 @@ mv "$STAGING/src" "$TARGET"
 printf '%s\n' "$([[ -n "$FROM_REF" ]] && git -C "$REPO" rev-parse "$FROM_REF" || git -C "$REPO" rev-parse HEAD)" > "$TARGET/.release-commit"
 "$NODE_BIN" -v > "$TARGET/.release-node"
 # Immutability: strip anything mutable and lock the tree down for the
-# runtime user (this host runs the service as the operator user).
-chmod -R a-w "$TARGET" || true
+# runtime user (this host runs the service as the operator user). A failure
+# here ABORTS the install: a half-locked release must never be promotable
+# (audit OPS-04: "Install fails if read-only step fails"). The tree is not
+# yet the promotion target, so remove it on failure.
+if ! chmod -R a-w "$TARGET" 2>/dev/null; then
+  chmod -R u+w "$TARGET" 2>/dev/null || true
+  rm -rf "$TARGET"
+  fail "read-only lockdown failed for $TARGET — release discarded, current untouched"
+fi
 
-echo "==> Atomically repointing current -> $NAME"
-ln -sfn "$TARGET" "${RELEASES_ROOT}/.current.tmp.$$"
-mv -T "${RELEASES_ROOT}/.current.tmp.$$" "${RELEASES_ROOT}/current"
+# Sanity: the packaged tree must actually contain both builds.
+[[ -f "$TARGET/apps/server/dist/main.js" ]] || { chmod -R u+w "$TARGET" 2>/dev/null || true; rm -rf "$TARGET"; fail "packaged release lacks server build"; }
+[[ -d "$TARGET/apps/web/dist" ]] || { chmod -R u+w "$TARGET" 2>/dev/null || true; rm -rf "$TARGET"; fail "packaged release lacks web build"; }
 
-echo "release $NAME ready ($(cat "$TARGET/.release-commit"))"
-echo "  current -> $(readlink "${RELEASES_ROOT}/current")"
+echo "release $NAME packaged and locked ($(cat "$TARGET/.release-commit"))"
+echo "  NOT promoted. To promote: scripts/release-use.sh $NAME"
+echo "  current unchanged -> $(readlink "${RELEASES_ROOT}/current" 2>/dev/null || echo none)"
