@@ -284,6 +284,10 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     expect(approved.sort()).toEqual(["kontrol_apply_12", "kontrol_get_0", "kontrol_get_1", "kontrol_wait_long"]);
 
     await handles.worker.stopAndDrain();
+    // Under the full parallel-suite run this close previously hung: open
+    // keep-alive sockets (the provider fetch connections from earlier
+    // turns) keep Fastify's close waiting. Destroy them explicitly.
+    handles.app.closeAllConnections?.();
     await handles.app.close();
     handles.db.close();
     handles = await buildServer({ dataDir: join(dir, "data"), masterKeyPath: join(dir, "key"), port: 0, host: "127.0.0.1", logLevel: "silent" });
