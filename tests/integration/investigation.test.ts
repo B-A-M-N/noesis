@@ -463,4 +463,85 @@ describe("Phase 4: bounded adaptive follow-up", () => {
       expect(lastSynth.answer).toContain("Answer");
     }
   });
+
+  it("H-1: follow-up step order_index is strictly monotonic (evidence/synthesis pairs interleave, not N,N+3)", async () => {
+    // When run in isolation (-t filter), bootstrap first — the shared
+    // cookie is only established by the first test in the file.
+    if (!cookie) {
+      const bs = await api("/api/v1/bootstrap", {
+        method: "POST",
+        body: JSON.stringify({ setupSecret: issuedSetupSecret(bootstrapDataDir), password: "strong-password-123" }),
+      });
+      expect([201, 409]).toContain(bs.status); // 409 = already bootstrapped
+      cookie = grabCookie(bs) ?? cookie;
+      if (!cookie) {
+        const login = await api("/api/v1/login", { method: "POST", body: JSON.stringify({ password: "strong-password-123" }) });
+        expect(login.status).toBe(200);
+        cookie = grabCookie(login)!;
+      }
+    }
+    // Reuse the same provider shape as the test above: checks emit two
+    // follow-up candidates so at least one follow-up pair executes.
+    let calls2 = 0;
+    const fu = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        if (req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "fu-order-model" }] }));
+          return;
+        }
+        const isChecks = body.includes("discriminating checks");
+        const isEvidence = body.includes("Extract evidence");
+        const isSynth = body.includes("Synthesize the answer");
+        let payload: Record<string, unknown>;
+        if (isChecks) {
+          payload = { checks: [{ uncertainty: "u1?", expectedSource: "src/exports.ts", boundedAction: "read", expectedImpact: "high", exitCondition: "done" }] };
+        } else if (isEvidence) {
+          payload = { evidence: [{ sourceLocator: "src/exports.ts:1", excerpt: "export const retry = true", claim: "retry flag", claimType: "observation", supportsOrConflicts: "supports" }], inaccessibleSources: [], coverageLimits: [] };
+        } else if (isSynth) {
+          payload = { answer: `A${calls2}`, strongestSupport: "s", consequentialUncertainties: [], conditions: [], coverageSummary: "c", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [] };
+        } else {
+          payload = { question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null };
+        }
+        calls2 += 1;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(sseResponse([stageResponse(payload)]));
+      });
+    });
+    await new Promise<void>((r) => fu.listen(0, "127.0.0.1", () => r()));
+    const fuPort = (fu.address() as AddressInfo).port;
+    const connRes = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ name: "fu-order-endpoint", kind: "chat_completions", baseUrl: `http://127.0.0.1:${fuPort}/v1`, apiKey: "sk-test", modelIds: ["fu-order-model"], defaultModelId: "fu-order-model" }),
+    });
+    expect(connRes.status).toBe(201);
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "Follow-up order test" }) });
+    const chat = (await chatRes.json()) as { chat: { id: string } };
+    const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "Follow-up order probe", workScope: "investigate", modelId: "fu-order-model", idempotencyKey: "inv-fu-order-1" }),
+    });
+    expect(turnRes.status).toBe(202);
+    const turn = (await turnRes.json()) as { runId: string };
+    let runState = "";
+    for (let i = 0; i < 100; i++) {
+      const runRes = await api(`/api/v1/runs/${turn.runId}`);
+      runState = ((await runRes.json()) as { run: { state: string } }).run.state;
+      if (["completed", "partial", "failed", "cancelled"].includes(runState)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    fu.close();
+    expect(["completed", "partial"]).toContain(runState);
+
+    // H-1 invariant: order_index values are strictly increasing WITHOUT
+    // gaps in the written step sequence — round-N evidence sits directly
+    // after round-(N-1) synthesis, not two indices ahead.
+    const orders = handles.db.prepare("SELECT order_index FROM steps WHERE run_id = ? ORDER BY order_index").all(turn.runId) as Array<{ order_index: number }>;
+    expect(orders.length).toBeGreaterThanOrEqual(5);
+    for (let i = 1; i < orders.length; i++) {
+      expect(orders[i]!.order_index).toBe(orders[i - 1]!.order_index + 1);
+    }
+  });
 });

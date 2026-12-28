@@ -535,4 +535,86 @@ describe("Aviarchy service integration", () => {
     expect(previewBody.preview.chatId).toBe(chatId);
     expect(previewBody.preview.messageCount).toBeGreaterThanOrEqual(0);
   });
+
+  it("H-3: two same-millisecond runs under one binding yield ONE chat row with correct branch/run/count", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({ name: "H3 probe", scopes: ["aviarchy:bindings:write", "aviarchy:runs:read", "aviarchy:runs:submit"] }),
+    });
+    const principalBody = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + principalBody.token };
+    const created = await fetch(baseUrl + "/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ aviarchyProjectRef: "3a1f8c2e-9b4d-4e7a-a1c5-2f6d8b3e9a71", actorRef: "h3-actor" }),
+    });
+    expect(created.status).toBe(201);
+    const bindingId = (await created.json() as { binding: { id: string } }).binding.id;
+
+    const now = new Date().toISOString();
+    const chatId = `chat_h3_${Date.now()}`;
+    const branchId = `br_h3_${Date.now()}`;
+    const ms = now; // identical created_at for both runs — the old bug
+    handles.db.exec(`
+      INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES ('${chatId}', NULL, 'H3 chat', '${now}', '${now}');
+      INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES ('${branchId}', '${chatId}', NULL, NULL, '${now}');
+      INSERT INTO messages (id, chat_id, branch_id, role, content, status, created_at) VALUES ('msg_h3_1', '${chatId}', '${branchId}', 'user', 'hello', 'complete', '${now}');
+      INSERT INTO runs (id, chat_id, branch_id, binding_id, state, work_scope, budget_json, consumed_json, fencing_generation, created_at)
+        VALUES ('run_h3_a', '${chatId}', '${branchId}', '${bindingId}', 'completed', 'investigate', '{}', '{}', 0, '${ms}');
+      INSERT INTO runs (id, chat_id, branch_id, binding_id, state, work_scope, budget_json, consumed_json, fencing_generation, created_at)
+        VALUES ('run_h3_b', '${chatId}', '${branchId}', '${bindingId}', 'completed', 'investigate', '{}', '{}', 0, '${ms}');
+    `);
+
+    const res = await fetch(`${baseUrl}/api/v1/integrations/aviarchy/bindings/${bindingId}/chats`, { headers: auth });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { chats: Array<{ chatId: string; branchId: string | null; lastRunId: string | null; messageCount: number }> };
+    const rows = body.chats.filter((c) => c.chatId === chatId);
+    // H-3 invariant: ONE row despite two runs sharing created_at.
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.branchId).toBe(branchId);
+    expect(["run_h3_a", "run_h3_b"]).toContain(rows[0]!.lastRunId);
+    expect(rows[0]!.messageCount).toBe(1);
+  });
+
+  it("H-5: an Aviarchy-pushed revision carries forward the base revision's edit records", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({ name: "H5 probe", scopes: ["aviarchy:bindings:write", "aviarchy:runs:read", "aviarchy:runs:submit"] }),
+    });
+    const principalBody = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + principalBody.token };
+    const created = await fetch(baseUrl + "/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ aviarchyProjectRef: "5c2d9a3f-8e1b-4c6d-b2a7-9f4e1d8c3b62", actorRef: "h5-actor" }),
+    });
+    expect(created.status).toBe(201);
+    const bindingId = (await created.json() as { binding: { id: string } }).binding.id;
+
+    const now = new Date().toISOString();
+    const chatId = `chat_h5_${Date.now()}`;
+    const branchId = `br_h5_${Date.now()}`;
+    const docId = `doc_h5_${Date.now()}`;
+    const editRecords = JSON.stringify([{ kind: "edit", path: "s1", note: "structured edit" }]);
+    handles.db.exec(`
+      INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES ('${chatId}', NULL, 'H5 chat', '${now}', '${now}');
+      INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES ('${branchId}', '${chatId}', NULL, NULL, '${now}');
+      -- bindingOwnsChat requires a run under this binding pointing at the chat
+      INSERT INTO runs (id, chat_id, branch_id, binding_id, state, work_scope, budget_json, consumed_json, fencing_generation, created_at)
+        VALUES ('run_h5_link', '${chatId}', '${branchId}', '${bindingId}', 'completed', 'write', '{}', '{}', 0, '${now}');
+      INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at)
+        VALUES ('${docId}', '${chatId}', '${branchId}', 'H5 doc', 'markdown', 1, '${now}', '${now}');
+      INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at)
+        VALUES ('dv_h5_1', '${docId}', 1, 'model', 0, '[]', '${editRecords.replace(/'/g, "''")}', 'seed', '${now}');
+    `);
+
+    const rev = await fetch(`${baseUrl}/api/v1/integrations/aviarchy/bindings/${bindingId}/documents/${docId}/revisions`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ baseRevision: 1, author: "user", sections: [{ id: "s1", title: "T", text: "updated text" }], changeSummary: "push" }),
+    });
+    expect([200, 201]).toContain(rev.status);
+    const row = handles.db.prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = 2").get(docId) as { edit_records_json: string };
+    expect(JSON.parse(row.edit_records_json)).toEqual(JSON.parse(editRecords));
+  });
 });

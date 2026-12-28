@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { RunActionRequest } from "@noesis/contracts";
 import { projectRunBehavioralPolicy } from "../runs/behavioral-view.js";
 import { validate, notFound, conflict, unprocessable } from "./http.js";
+import { writeSseFrame, MAX_SSE_TICKS } from "./sse-write.js";
 import { redactSecrets } from "../storage/vault.js";
 import type { Repository } from "../db/repository.js";
 import type { ServerContext } from "../context.js";
@@ -82,12 +83,15 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
   let cursor = afterSeq;
   let closed = false;
-  const close = () => { closed = true; };
+  let finish: (() => void) | null = null;
+  const close = () => { closed = true; finish?.(); };
   request.raw.on("close", close);
 
-  const sendFrame = (seq: number, type: string, at: string, payload: unknown): void => {
-    reply.raw.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`);
-  };
+  // H-2: backpressure-safe frame writes via the shared helper — the replay
+  // loop awaits drain instead of fire-and-forget writes, and no listeners
+  // accumulate across frames.
+  const sendFrame = (seq: number, type: string, at: string, payload: unknown): Promise<void> =>
+    writeSseFrame(reply.raw, request.raw, () => closed, seq, type, at, payload);
 
   // Replay stored events from the cursor before streaming live updates.
   // A terminal run can hold thousands of events; one bounded page per poll
@@ -100,7 +104,7 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
       if (closed) break;
       const events = repo.runs.listEvents(id, cursor);
       if (events.length === 0) break;
-      for (const e of events) sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
+      for (const e of events) await sendFrame(e.seq, e.type, e.at, JSON.parse(e.payload_json));
       cursor = events[events.length - 1]!.seq;
       count += events.length;
       // Yield between pages so the socket can flush and a disconnect is
@@ -127,12 +131,15 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   // replaces the former unconditional 250 ms SQLite poll (~8 queries/sec
   // per stream) and drops live delta latency from ~125 ms to <2 ms.
   let ended = false;
+  let ticks = 0;
   let keepalive: NodeJS.Timeout | null = null;
-  const finish = (): void => {
+  // H-2: bounded stream lifetime (30 min at 5 s ticks) — a paused run must
+  // not hold the socket forever; clients reconnect with Last-Event-ID.
+  finish = (): void => {
     if (ended) return;
     ended = true;
     unsubscribe?.();
-    if (keepalive != null) clearTimeout(keepalive);
+    if (keepalive != null) clearInterval(keepalive);
     reply.raw.end();
   };
   let flushing = false;
@@ -175,6 +182,11 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
   // not reap an idle stream.
   keepalive = setInterval(() => {
     if (closed || ended) return;
+    ticks += 1;
+    if (ticks >= MAX_SSE_TICKS) {
+      finish();
+      return;
+    }
     try {
       reply.raw.write(": keepalive\n\n");
     } catch {
@@ -184,10 +196,6 @@ app.get("/api/v1/runs/:id/events", async (request, reply) => {
     onWake();
   }, 5000);
   keepalive.unref?.();
-  request.raw.on("close", () => {
-    closed = true;
-    finish();
-  });
   // Initial check: an already-terminal run (or one that terminates between
   // replay and subscription) must end the stream, not idle on keepalives.
   current = runRow();

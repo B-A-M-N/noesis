@@ -350,6 +350,8 @@ export const AviarchyDecisionRow = z.object({
   affectedClaims: z.array(z.unknown()),
   reversalConditions: z.array(z.unknown()),
   supersededBy: z.string().nullable(),
+  // H-4 (audit): decision topic scope, surfaced to Aviarchy consumers.
+  topic: z.string().nullable().optional(),
   createdAt: z.string(),
 });
 export type AviarchyDecisionRow = z.infer<typeof AviarchyDecisionRow>;

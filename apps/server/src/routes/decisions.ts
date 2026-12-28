@@ -12,7 +12,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { newId } from "@noesis/sources/util";
 import type { ServerContext } from "../context.js";
-import { validate, notFound, unprocessable } from "./http.js";
+import { validate, notFound, conflict, unprocessable } from "./http.js";
 
 export const CreateDecisionRequest = z.object({
   branchId: z.string().min(1),
@@ -80,23 +80,38 @@ export function registerDecisionRoutes(
         );
       return reply.code(201).send({ decision: { id, active: false, kind: body.kind } });
     }
-    // Phase 6c (reviewer §4.3): supersession scope. With a topic, only the
+    // H-4 (audit): supersession scope + race fix. With a topic, only the
     // active decision of the SAME topic is superseded — unrelated decisions
     // on the branch coexist. Without a topic the historical branch-wide
     // rule applies (back-compat). Non-binding rows never qualify in either
     // scope. Sibling forks remain untouched (branch-local, as before).
-    const prior = body.topic == null
-      ? (ctx.db
-          .prepare("SELECT id FROM decisions WHERE branch_id = ? AND superseded_by IS NULL AND selected_option IS NOT NULL AND rationale NOT LIKE '(suggestion, non-binding)%' AND rationale NOT LIKE '(clarification, non-binding)%' ORDER BY created_at DESC")
-          .get(body.branchId) as { id: string } | undefined)
-      : (ctx.db
-          .prepare("SELECT id FROM decisions WHERE branch_id = ? AND topic = ? AND superseded_by IS NULL AND selected_option IS NOT NULL AND rationale NOT LIKE '(suggestion, non-binding)%' AND rationale NOT LIKE '(clarification, non-binding)%' ORDER BY created_at DESC")
-          .get(body.branchId, body.topic) as { id: string } | undefined);
+    // The prior lookup runs INSIDE the transaction so two concurrent
+    // accepts cannot both observe the same unsuperseded row and both win.
+    const priorIds = ctx.db
+      .prepare(
+        `SELECT id FROM decisions
+         WHERE branch_id = ? AND superseded_by IS NULL
+           AND selected_option IS NOT NULL
+           AND rationale NOT LIKE '(suggestion, non-binding)%'
+           AND rationale NOT LIKE '(clarification, non-binding)%'
+           AND (? IS NULL OR topic = ?)
+         ORDER BY created_at DESC`,
+      )
+      .all(body.branchId, body.topic ?? null, body.topic ?? null) as Array<{ id: string }>;
     const id = newId("dec");
     const tx = ctx.db.transaction(() => {
-      if (prior) {
-        ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(id, prior.id);
-      }
+      const stale = ctx.db
+        .prepare(
+          `SELECT id FROM decisions
+           WHERE branch_id = ? AND superseded_by IS NULL
+             AND selected_option IS NOT NULL
+             AND rationale NOT LIKE '(suggestion, non-binding)%'
+             AND rationale NOT LIKE '(clarification, non-binding)%'
+             AND (? IS NULL OR topic = ?)`,
+        )
+        .all(body.branchId, body.topic ?? null, body.topic ?? null) as Array<{ id: string }>;
+      const update = ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL");
+      for (const p of stale) update.run(id, p.id);
       ctx.db
         .prepare(
           "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -116,7 +131,7 @@ export function registerDecisionRoutes(
         );
     });
     tx();
-    return reply.code(201).send({ decision: { id, active: true, kind: "accepted", superseded: prior?.id ?? null } });
+    return reply.code(201).send({ decision: { id, active: true, kind: "accepted", superseded: priorIds[0]?.id ?? null, supersededIds: priorIds.map((p) => p.id) } });
   });
 
   app.post("/api/v1/decisions/:id/reverse", async (request, reply) => {
@@ -131,14 +146,24 @@ export function registerDecisionRoutes(
     const turn = ctx.db.prepare("SELECT id FROM runs WHERE id = ? AND branch_id = ?").get(body.authorizingTurnId, original["branch_id"]);
     if (!turn) return unprocessable(reply, "Authorizing turn is not on the decision's branch; reversals are branch-local");
     const reversalId = newId("dec");
-    const tx = ctx.db.transaction(() => {
+    // H-4 (audit): the UPDATE's changes count is authoritative — a
+    // concurrent supersede/reverse makes the transition a 409 instead of
+    // silently writing a second reversal row. The reversal row inherits the
+    // original's topic so a topic-scoped accept after reversal supersedes
+    // the reversal too.
+    let conflicted = false;
+    const tx = ctx.db.transaction((): boolean => {
       // The reversal is a NEW decision row that supersedes the original;
       // the original keeps its option, rationale and evidence untouched so
       // history remains verifiable.
-      ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, id);
+      const upd = ctx.db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, id);
+      if (upd.changes !== 1) {
+        conflicted = true;
+        return false;
+      }
       ctx.db
         .prepare(
-          "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+          "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
         )
         .run(
           reversalId,
@@ -150,10 +175,14 @@ export function registerDecisionRoutes(
           String(original["constraints_json"] ?? "[]"),
           String(original["affected_claims_json"] ?? "[]"),
           String(original["reversal_conditions_json"] ?? "[]"),
+          original["topic"] ?? null,
           new Date().toISOString(),
         );
+      return true;
     });
-    tx();
+    if (!tx() || conflicted) {
+      return conflict(reply, "Decision was already superseded concurrently");
+    }
     return { decision: { id: reversalId, reversed: id } };
   });
 
@@ -174,6 +203,7 @@ export function registerDecisionRoutes(
         affectedClaims: JSON.parse(String(r["affected_claims_json"] ?? "[]")),
         reversalConditions: JSON.parse(String(r["reversal_conditions_json"] ?? "[]")),
         supersededBy: r["superseded_by"],
+        topic: (r["topic"] as string | null | undefined) ?? null,
         createdAt: r["created_at"],
       })),
     };

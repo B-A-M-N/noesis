@@ -347,19 +347,95 @@ describe("R08 decisions and review inputs", () => {
     expect(active(concurrency.decision!.id!)).toBeNull();
     expect(active(storageV2.decision!.id!)).toBeNull();
 
-    // A legacy topic-less acceptance still supersedes branch-wide (back-compat).
+    // A legacy topic-less acceptance supersedes branch-wide (H-4 ratified:
+    // ALL currently-active rows on the branch, not just the newest single
+    // row). The key invariant: a TOPICAL supersession (storageV2 above)
+    // left the other topic's row untouched — verified before the legacy
+    // accept — and only the legacy branch-wide accept sweeps it.
     const legacy = await create("Ship without feature flag", "scope control", null);
     expect(legacy.decision?.id).toBeTruthy();
-    // It supersedes the newest active decision(s) branch-wide — but NOT the
-    // topical rows that are still active (legacy behavior supersedes the
-    // single newest branch-wide active row).
     const branchActive = live.db
       .prepare("SELECT id, topic FROM decisions WHERE branch_id = ? AND superseded_by IS NULL ORDER BY created_at")
       .all(branchId) as Array<{ id: string; topic: string | null }>;
-    // The legacy row is active; whichever single row it superseded is gone
-    // from the active set. The key invariant: topical rows of OTHER topics
-    // survive a topical supersession.
-    expect(branchActive.some((d) => d.id === legacy.decision!.id)).toBe(true);
-    expect(branchActive.some((d) => d.id === concurrency.decision!.id!)).toBe(true);
+    // After the branch-wide sweep, only the legacy row itself is active.
+    expect(branchActive).toHaveLength(1);
+    expect(branchActive[0]!.id).toBe(legacy.decision!.id);
+    // And the swept set includes the other topic's row, superseded by the
+    // legacy row (multi-row supersession, not newest-only).
+    const swept = live.db
+      .prepare("SELECT id FROM decisions WHERE branch_id = ? AND superseded_by = ?")
+      .all(branchId, legacy.decision!.id) as Array<{ id: string }>;
+    expect(swept.map((r) => r.id)).toContain(concurrency.decision!.id);
+  });
+
+  it("H-4: reversal rows carry the original topic; topic-scoped accept supersedes the reversal; GET exposes topic", async () => {
+    const { chatId } = await setupTurn("investigate");
+    const chatRow = live.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string };
+    const branchId = chatRow.b;
+    const turnId = (live.db.prepare("SELECT id FROM runs WHERE branch_id = ? ORDER BY created_at DESC LIMIT 1").get(branchId) as { id: string }).id;
+
+    // Topic-scoped accept.
+    const [s1, v1] = await api("/decisions", { branchId, authorizingTurnId: turnId, selectedOption: "A", rationale: "initial", topic: "cache" });
+    expect(s1).toBe(201);
+    const decId = (v1 as { decision: { id: string } }).decision.id;
+
+    // Reverse it — the reversal row must inherit "cache".
+    const [rs, rev] = await api(`/decisions/${decId}/reverse`, { authorizingTurnId: turnId, reason: "regression found" });
+    expect(rs).toBe(200);
+    const revId = (rev as { decision: { id: string } }).decision.id;
+    const revRow = live.db.prepare("SELECT topic, superseded_by FROM decisions WHERE id = ?").get(revId) as { topic: string | null; superseded_by: string | null };
+    expect(revRow.topic).toBe("cache");
+    expect(revRow.superseded_by).toBeNull();
+
+    // Re-reverse so the (reversed) row is the active one, then a topic
+    // accept supersedes it. (Reversing the reversal restores an accepted
+    // row carrying the same topic.)
+    const [rs2, rev2] = await api(`/decisions/${revId}/reverse`, { authorizingTurnId: turnId, reason: "re-accept" });
+    expect(rs2).toBe(200);
+    void rev2;
+
+    // New topic accept: supersedes the current active "cache" row.
+    const [s2, v2] = await api("/decisions", { branchId, authorizingTurnId: turnId, selectedOption: "B", rationale: "supersede", topic: "cache" });
+    expect(s2).toBe(201);
+    const superseded = live.db
+      .prepare("SELECT id, topic FROM decisions WHERE branch_id = ? AND topic = 'cache' AND superseded_by = ?")
+      .all(branchId, (v2 as { decision: { id: string } }).decision.id) as Array<{ id: string; topic: string }>;
+    expect(superseded.length).toBeGreaterThanOrEqual(1);
+    expect(superseded.every((r) => r.topic === "cache")).toBe(true);
+
+    // GET DTO exposes topic.
+    const [, list] = await api(`/decisions?branchId=${branchId}`);
+    const rows = (list as { decisions: Array<{ id: string; topic: string | null }> }).decisions;
+    expect(rows.find((r) => r.id === decId)?.topic).toBe("cache");
+  });
+
+  it("H-4: a topic-less accept supersedes ALL active decisions on the branch (multi-row)", async () => {
+    const { chatId } = await setupTurn("investigate");
+    const chatRow = live.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string };
+    const branchId = chatRow.b;
+    const turnId = (live.db.prepare("SELECT id FROM runs WHERE branch_id = ? ORDER BY created_at DESC LIMIT 1").get(branchId) as { id: string }).id;
+
+    // Two separate topical decisions, both active.
+    const [sa, va] = await api("/decisions", { branchId, authorizingTurnId: turnId, selectedOption: "A", rationale: "a", topic: "alpha" });
+    const [sb, vb] = await api("/decisions", { branchId, authorizingTurnId: turnId, selectedOption: "B", rationale: "b", topic: "beta" });
+    expect(sa).toBe(201);
+    expect(sb).toBe(201);
+    const aId = (va as { decision: { id: string } }).decision.id;
+    const bId = (vb as { decision: { id: string } }).decision.id;
+    // Different topics coexist: neither supersedes the other.
+    expect((live.db.prepare("SELECT superseded_by FROM decisions WHERE id = ?").get(aId) as { superseded_by: string | null }).superseded_by).toBeNull();
+    expect((live.db.prepare("SELECT superseded_by FROM decisions WHERE id = ?").get(bId) as { superseded_by: string | null }).superseded_by).toBeNull();
+
+    // topic-less accept: branch-wide supersession of ALL active rows.
+    const [sw, vw] = await api("/decisions", { branchId, authorizingTurnId: turnId, selectedOption: "WIDE", rationale: "branch-wide" });
+    expect(sw).toBe(201);
+    const wideId = (vw as { decision: { id: string; supersededIds?: string[] } }).decision;
+    const nowSuperseded = live.db
+      .prepare("SELECT id FROM decisions WHERE branch_id = ? AND superseded_by = ?")
+      .all(branchId, wideId.id) as Array<{ id: string }>;
+    expect(nowSuperseded.length).toBeGreaterThanOrEqual(2);
+    const ids = nowSuperseded.map((r) => r.id);
+    expect(ids).toContain(aId);
+    expect(ids).toContain(bId);
   });
 });

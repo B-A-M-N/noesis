@@ -205,6 +205,11 @@ export async function runInvestigation(
         ...applicableInstructionParts(db, userId, chatId, projectId, Boolean(chatRow?.temporary)),
         ...selectApplicablePins(db, { projectId, chatId, branchId }).map((p) => `Pinned instruction: ${p.text}`),
       ];
+  // H-1: shared across the primary loop and the Phase 4 follow-up loop —
+  // follow-up stages must carry Write-mode format requirements too.
+  const frozenWriteFormat = (frozen.writeFormat as string | null) ?? null;
+  const baseStageStanding = (): string[] =>
+    workScope === "write" && frozenWriteFormat ? [...standingInstructions, ...writeFormatInstructions(frozenWriteFormat)] : standingInstructions;
   // §6 selection hint mirrors ordinary chat: accepted per-turn MCP servers
   // are presented to every structured stage from the accepted snapshot.
   const selection = (frozen as { mcpSelection?: { mode: "default" | "none" | "selected"; servers?: Array<{ serverId: string }> } | null }).mcpSelection;
@@ -682,9 +687,7 @@ export async function runInvestigation(
     // exact-edits all ran identical generic instructions. Format-specific
     // requirements ride as standing instructions so the required structure
     // is stated to the model, not inferred after the fact.
-    const frozenWriteFormat = (frozen.writeFormat as string | null) ?? null;
-    const formatInstructions = workScope === "write" && frozenWriteFormat ? writeFormatInstructions(frozenWriteFormat) : [];
-    const stageStanding = formatInstructions.length > 0 ? [...standingInstructions, ...formatInstructions] : standingInstructions;
+    const stageStanding = baseStageStanding();
     const allowToolsOnStage = stage === "frame" || stage === "checks" || stage === "evidence";
     const stageTools = allowToolsOnStage ? turnTools.tools : [];
 
@@ -1059,10 +1062,15 @@ export async function runInvestigation(
     if (elapsedMs(startedAt, priorActiveMs) >= budget.maxWallClockMs) break;
 
     followUpRounds += 1;
+    // H-1: sequential ordering — round N evidence/synthesis are consecutive
+    // indices (2N-1, 2N after the primary stages) so ORDER BY order_index
+    // interleaves correctly; totalStages is consistent across both events.
+    const fuEvidenceOrder = stages.length + (followUpRounds - 1) * 2 + 1;
+    const fuSynthOrder = fuEvidenceOrder + 1;
     repo.runs.appendEventAuto(runId, "stage.started", {
       stage: "evidence",
-      orderIndex: stages.length + followUpRounds,
-      totalStages: stages.length + MAX_FOLLOWUP_ROUNDS,
+      orderIndex: fuEvidenceOrder,
+      totalStages: stages.length + MAX_FOLLOWUP_ROUNDS * 2,
     });
     const followUpStage = "evidence" as const;
     const fuBuilt = buildStageInput(followUpStage, {
@@ -1087,14 +1095,22 @@ export async function runInvestigation(
     const fuStepId = newId("step");
     db.prepare(
       "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
-    ).run(fuStepId, runId, stages.length + followUpRounds, followUpStage, sha256(JSON.stringify(fuBuilt.input)).slice(0, 32), new Date().toISOString());
+    ).run(fuStepId, runId, stages.length + (followUpRounds - 1) * 2 + 1, followUpStage, sha256(JSON.stringify(fuBuilt.input)).slice(0, 32), new Date().toISOString());
+    // H-1: the follow-up stage gets its own coalescer so a lease loss
+    // discards ITS buffer without touching primary-loop state.
+    const fuCoalescer = new DeltaCoalescer(runId, followUpStage, (rid, type, payload) => {
+      if (type === "response.delta") {
+        repo.runs.appendEventAuto(rid, "stage.delta", { stage: followUpStage, text: (payload as { text: string }).text });
+        return;
+      }
+      repo.runs.appendEventAuto(rid, type, payload);
+    });
     const fuResult = await runStage({
       db,
       mcp,
       runId,
       userId,
       chatId,
-      standingInstructions: [...standingInstructions, `Follow-up round ${followUpRounds}: investigate ONLY the follow-up check above; do not restate the primary answer.`],
       behavioralPolicyText: stagePolicyText(followUpStage),
       connectionId,
       modelId,
@@ -1105,6 +1121,7 @@ export async function runInvestigation(
       tools: turnTools.tools,
       aliasMap: turnTools.aliasMap,
       remoteReceipts,
+      standingInstructions: [...baseStageStanding(), `Follow-up round ${followUpRounds}: investigate ONLY the follow-up check above; do not restate the primary answer.`],
       template: TEMPLATES[followUpStage],
       input: fuBuilt.input,
       stage: followUpStage,
@@ -1114,7 +1131,15 @@ export async function runInvestigation(
       imageParts: [],
       stageWindowTokens: windowTokens,
       resourceDeps,
+      onDelta: (text) => fuCoalescer.push(text),
     });
+    // H-1: fencing — a worker that lost its lease must stop writing
+    // immediately, exactly like the primary loop (line ~834).
+    if (fuResult.leaseLost) {
+      fuCoalescer?.discard();
+      return undefined;
+    }
+    fuCoalescer?.close();
     db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
       fuResult.ok ? "complete" : "unverified",
       fuResult.ok ? sha256(fuResult.raw).slice(0, 32) : null,
@@ -1148,7 +1173,7 @@ export async function runInvestigation(
     // the final answer, not the first draft.
     repo.runs.appendEventAuto(runId, "stage.started", {
       stage: "synthesis",
-      orderIndex: stages.length + MAX_FOLLOWUP_ROUNDS + followUpRounds,
+      orderIndex: fuSynthOrder,
       totalStages: stages.length + MAX_FOLLOWUP_ROUNDS * 2,
     });
     const synthStage = "synthesis" as const;
@@ -1170,14 +1195,14 @@ export async function runInvestigation(
     const fuSynthId = newId("step");
     db.prepare(
       "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
-    ).run(fuSynthId, runId, stages.length + MAX_FOLLOWUP_ROUNDS + followUpRounds, synthStage, sha256(JSON.stringify(synthInput)).slice(0, 32), new Date().toISOString());
+    ).run(fuSynthId, runId, stages.length + (followUpRounds - 1) * 2 + 2, synthStage, sha256(JSON.stringify(synthInput)).slice(0, 32), new Date().toISOString());
     const fuSynth = await runStage({
       db,
       mcp,
       runId,
       userId,
       chatId,
-      standingInstructions: [...standingInstructions, `Follow-up round ${followUpRounds}: re-synthesize the answer incorporating the follow-up findings; preserve prior verified findings and state what changed.`],
+      standingInstructions: [...baseStageStanding(), `Follow-up round ${followUpRounds}: re-synthesize the answer incorporating the follow-up findings; preserve prior verified findings and state what changed.`],
       behavioralPolicyText: stagePolicyText(synthStage),
       connectionId,
       modelId,
@@ -1198,6 +1223,10 @@ export async function runInvestigation(
       stageWindowTokens: windowTokens,
       resourceDeps,
     });
+    // H-1: fencing — same rule as above; no writes after lease loss.
+    if (fuSynth.leaseLost) {
+      return undefined;
+    }
     db.prepare("UPDATE steps SET status = ?, result_digest = ? WHERE id = ?").run(
       fuSynth.ok ? "complete" : "unverified",
       fuSynth.ok ? sha256(fuSynth.raw).slice(0, 32) : null,

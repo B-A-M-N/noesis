@@ -33,6 +33,7 @@ import {
 } from "@noesis/contracts";
 import { persistSource, persistSnapshot } from "../db/source-store.js";
 import { createHash as nodeCreateHash } from "node:crypto";
+import { writeSseFrame, MAX_SSE_TICKS } from "./sse-write.js";
 
 
 function currentServicePrincipal(request: FastifyRequest): AuthenticatedServicePrincipal | null {
@@ -593,29 +594,17 @@ export function registerAviarchyRoutes(
     const TERMINAL_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
     let cursor = afterSeq;
     let closed = false;
-    let closeTimer: NodeJS.Timeout | null = null;
+    let finish: (() => void) | null = null;
+    // H-2: ONE close handler; it ends the stream through finish() so the
+    // keepalive interval and bus subscription are always released.
     request.raw.on("close", () => {
       closed = true;
-      // P0-E: a disconnected SSE client must not leave the poll timer alive.
-      if (closeTimer) clearTimeout(closeTimer);
+      finish?.();
     });
-    // PERF-2 (audit): a stalled consumer must not buffer unboundedly —
-    // refuse writes to a destroyed/ended socket and await drain when the
-    // kernel buffer is full (bounded by the close handler).
-    const sendFrame = async (seq: number, type: string, at: string, payload: unknown): Promise<void> => {
-      if (closed || reply.raw.destroyed || reply.raw.writableEnded) return;
-      const frame = `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, at, payload })}\n\n`;
-      if (!reply.raw.write(frame)) {
-        await new Promise<void>((resolve) => {
-          const onDrain = (): void => {
-            reply.raw.off("drain", onDrain);
-            resolve();
-          };
-          reply.raw.on("drain", onDrain);
-          request.raw.once("close", onDrain);
-        });
-      }
-    };
+    // PERF-2 + H-2: backpressure-safe frame writes via the shared helper —
+    // awaits drain without leaking close/drain/error listeners per frame.
+    const sendFrame = (seq: number, type: string, at: string, payload: unknown): Promise<void> =>
+      writeSseFrame(reply.raw, request.raw, () => closed, seq, type, at, payload);
     const flush = async (): Promise<void> => {
       for (;;) {
         if (closed) return;
@@ -636,14 +625,19 @@ export function registerAviarchyRoutes(
     // route): bus notifications flush after each commit; the 5s timer is
     // only a keepalive/safety net. Replaces the 250 ms SQLite poll.
     let ended = false;
+    let ticks = 0;
     let keepalive: NodeJS.Timeout | null = null;
     let unsub: (() => void) | null = null;
-    const finish = (): void => {
+    // H-2: bounded stream lifetime — a paused run must not hold the socket
+    // and timer forever. At the cap we end the stream; SSE clients
+    // reconnect with Last-Event-ID and resume from the cursor.
+    const MAX_SSE_TICKS_LOCAL = MAX_SSE_TICKS;
+    finish = (): void => {
       if (ended) return;
       ended = true;
       unsub?.();
       if (keepalive != null) {
-        clearTimeout(keepalive);
+        clearInterval(keepalive);
         keepalive = null;
       }
       reply.raw.end();
@@ -688,6 +682,11 @@ export function registerAviarchyRoutes(
     // missed wake or a proxy idle timeout cannot strand the stream.
     keepalive = setInterval(() => {
       if (closed || ended) return;
+      ticks += 1;
+      if (ticks >= MAX_SSE_TICKS_LOCAL) {
+        finish();
+        return;
+      }
       try {
         reply.raw.write(": keepalive\n\n");
       } catch {
@@ -697,10 +696,6 @@ export function registerAviarchyRoutes(
       onWake();
     }, 5000);
     keepalive.unref?.();
-    request.raw.on("close", () => {
-      closed = true;
-      finish();
-    });
     if (await terminal()) {
       finish();
       return reply;
@@ -1023,30 +1018,48 @@ export function registerAviarchyRoutes(
     const query = request.query as { limit?: string; offset?: string };
     const limit = Math.min(Math.max(Number(query.limit ?? 50) || 50, 1), 200);
     const offset = Math.max(Number(query.offset ?? 0) || 0, 0);
-    // One CTE: chats that have runs under this binding, newest run per chat
-    // via window function, message counts pre-aggregated in a join — no
-    // correlated subqueries, no IN list.
+    // H-3 (audit): one single-pass query — ROW_NUMBER() breaks the
+    // same-millisecond duplicate that MAX(created_at) produced, message
+    // counting is scoped to the page (not a whole-table GROUP BY), and the
+    // branch lookup is a windowed JOIN instead of an N+1 per row.
     const rows = db.prepare(
       `WITH scoped AS (
-         SELECT chat_id, MAX(created_at) AS last_created FROM runs WHERE binding_id = ? AND chat_id IS NOT NULL GROUP BY chat_id
+         SELECT DISTINCT chat_id FROM runs WHERE binding_id = ? AND chat_id IS NOT NULL
        ),
-       latest AS (
-         SELECT r.chat_id, r.id AS last_run_id, r.state AS last_run_state, r.work_scope
-         FROM runs r JOIN scoped s ON r.chat_id = s.chat_id AND r.binding_id = ? AND r.created_at = s.last_created
+       paged AS (
+         SELECT c.id, c.title, c.updated_at
+         FROM scoped s JOIN chats c ON c.id = s.chat_id
+         ORDER BY c.updated_at DESC LIMIT ? OFFSET ?
        ),
-       counted AS (SELECT chat_id, COUNT(*) AS message_count FROM messages GROUP BY chat_id)
-       SELECT c.id, c.title, c.updated_at, l.last_run_id, l.last_run_state, l.work_scope, COALESCE(m.message_count, 0) AS message_count
-       FROM scoped s
-       JOIN chats c ON c.id = s.chat_id
-       LEFT JOIN latest l ON l.chat_id = s.chat_id
-       LEFT JOIN counted m ON m.chat_id = s.chat_id
-       ORDER BY c.updated_at DESC LIMIT ? OFFSET ?`,
-    ).all(bindingId, bindingId, limit, offset) as Array<Record<string, unknown>>;
+       latest_run AS (
+         SELECT chat_id, id AS last_run_id, state AS last_run_state, work_scope,
+                ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY created_at DESC, rowid DESC) AS rn
+         FROM runs WHERE binding_id = ? AND chat_id IN (SELECT id FROM paged)
+       ),
+       latest_branch AS (
+         SELECT chat_id, id AS branch_id,
+                ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY created_at DESC, rowid DESC) AS rn
+         FROM branches WHERE chat_id IN (SELECT id FROM paged)
+       ),
+       counted AS (
+         SELECT chat_id, COUNT(*) AS message_count
+         FROM messages WHERE chat_id IN (SELECT id FROM paged)
+         GROUP BY chat_id
+       )
+       SELECT p.id, p.title, p.updated_at,
+              b.branch_id, l.last_run_id, l.last_run_state, l.work_scope,
+              COALESCE(m.message_count, 0) AS message_count
+       FROM paged p
+       LEFT JOIN latest_run l ON l.chat_id = p.id AND l.rn = 1
+       LEFT JOIN latest_branch b ON b.chat_id = p.id AND b.rn = 1
+       LEFT JOIN counted m ON m.chat_id = p.id
+       ORDER BY p.updated_at DESC`,
+    ).all(bindingId, limit, offset, bindingId) as Array<Record<string, unknown>>;
     return {
       chats: rows.map((row) => ({
         chatId: row["id"],
         title: row["title"],
-        branchId: (db.prepare("SELECT b.id FROM branches b WHERE b.chat_id = ? ORDER BY b.created_at DESC LIMIT 1").get(row["id"]) as { id: string } | undefined)?.id ?? null,
+        branchId: (row["branch_id"] as string | undefined) ?? null,
         lastRunId: row["last_run_id"],
         lastRunState: row["last_run_state"],
         workScope: row["work_scope"],
@@ -1189,9 +1202,16 @@ export function registerAviarchyRoutes(
       const newRevision = current.current_revision + 1;
       const now = new Date().toISOString();
       const versionId = `dv_${randomUUID()}`;
+      // H-5 (audit): carry forward the base revision's structured edit
+      // records — an Aviarchy-pushed revision must not silently erase the
+      // Write-mode/in-app edit history.
+      const baseRow = db
+        .prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
+        .get(documentId, body.baseRevision) as { edit_records_json: string } | undefined;
+      const carriedEditRecordsJson = baseRow?.edit_records_json ?? "[]";
       db.prepare(
-        "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)",
-      ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), body.changeSummary ?? null, now);
+        "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), carriedEditRecordsJson, body.changeSummary ?? null, now);
       const upd = db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ? AND current_revision = ?").run(newRevision, now, documentId, current.current_revision);
       if (upd.changes !== 1) return { conflict: true as const, actual: current.current_revision };
       return { conflict: false as const, newRevision, versionId };
@@ -1221,6 +1241,7 @@ export function registerAviarchyRoutes(
         affectedClaims: JSON.parse(String(r["affected_claims_json"] ?? "[]")),
         reversalConditions: JSON.parse(String(r["reversal_conditions_json"] ?? "[]")),
         supersededBy: r["superseded_by"],
+        topic: (r["topic"] as string | null | undefined) ?? null,
         createdAt: r["created_at"],
       })),
     };
@@ -1253,8 +1274,10 @@ export function registerAviarchyRoutes(
     const tx = db.transaction(() => {
       const upd = db.prepare("UPDATE decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(reversalId, decisionId);
       if (upd.changes !== 1) return false; // lost the race to a concurrent reversal
+      // H-4 (audit): the reversal row inherits the original's topic so a
+      // topic-scoped accept after reversal supersedes the reversal too.
       db.prepare(
-        "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        "INSERT INTO decisions (id, branch_id, selected_option, authorizing_turn_id, rationale, alternatives_json, constraints_json, affected_claims_json, reversal_conditions_json, superseded_by, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
       ).run(
         reversalId,
         branchId,
@@ -1265,6 +1288,7 @@ export function registerAviarchyRoutes(
         String(original["constraints_json"] ?? "[]"),
         String(original["affected_claims_json"] ?? "[]"),
         String(original["reversal_conditions_json"] ?? "[]"),
+        original["topic"] ?? null,
         new Date().toISOString(),
       );
     });

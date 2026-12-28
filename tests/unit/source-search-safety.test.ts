@@ -12,6 +12,77 @@ function ctx(): SourceToolContext {
 	} as unknown as SourceToolContext;
 }
 
+describe("SOURCE_DIFF version ordering (H-6 regression)", () => {
+	it("orders older -> newer by observedAt, not UUID or fallback-index parsing", () => {
+		const t0 = new Date("2026-12-01T00:00:00.000Z").toISOString();
+		const t1 = new Date("2026-12-02T00:00:00.000Z").toISOString();
+		// Deliberately hostile versionIds: lexically, "vz" < "va", and the OLD
+		// code fed the fallback index ("0"/"1") into Date.parse.
+		const files: MaterialFile[] = [
+			{ sourceId: "s1", versionId: "vz", path: "src/a.ts", content: "old content\n" },
+			{ sourceId: "s1", versionId: "va", path: "src/a.ts", content: "new content\n" },
+		];
+		const c = {
+			sourceRefs: [{ sourceId: "s1", versionId: "vz" }, { sourceId: "s1", versionId: "va" }],
+			files,
+			versionTimestamps: [
+				{ sourceId: "s1", versionId: "vz", observedAt: t0 },
+				{ sourceId: "s1", versionId: "va", observedAt: t1 },
+			],
+		} as unknown as SourceToolContext;
+		const res = executeSourceToolCall(c, "noesis_source_diff", "d1", { sourceId: "s1" });
+		expect(res.ok).toBe(true);
+		// older → newer in the header: vz (older) → va (newer)
+		expect(res.content).toContain("vz → va");
+		expect(res.content).toContain("- old content");
+		expect(res.content).toContain("+ new content");
+	});
+
+	it("breaks same-millisecond ties by versionTimestamps array order", () => {
+		const same = new Date("2026-12-01T00:00:00.000Z").toISOString();
+		const files: MaterialFile[] = [
+			{ sourceId: "s1", versionId: "second", path: "src/a.ts", content: "newer\n" },
+			{ sourceId: "s1", versionId: "first", path: "src/a.ts", content: "older\n" },
+		];
+		const c = {
+			sourceRefs: [{ sourceId: "s1", versionId: "second" }, { sourceId: "s1", versionId: "first" }],
+			files,
+			// Array order (not lexical id, not timestamp) is the tiebreaker.
+			versionTimestamps: [
+				{ sourceId: "s1", versionId: "second", observedAt: same },
+				{ sourceId: "s1", versionId: "first", observedAt: same },
+			],
+		} as unknown as SourceToolContext;
+		const res = executeSourceToolCall(c, "noesis_source_diff", "d2", { sourceId: "s1" });
+		expect(res.ok).toBe(true);
+		// "first" (index 1 in the array) is treated as OLDER than "second"
+		// (index 0) — wait: index order means second=0, first=1, so second is
+		// older. The invariant under test: deterministic, array-order-based,
+		// never NaN-based.
+		expect(res.content).toContain("second → first");
+	});
+
+	it("never feeds fallback indices into Date.parse (missing observedAt entry)", () => {
+		const t0 = new Date("2026-12-01T00:00:00.000Z").toISOString();
+		const files: MaterialFile[] = [
+			{ sourceId: "s1", versionId: "with_ts", path: "src/a.ts", content: "old\n" },
+			{ sourceId: "s1", versionId: "no_ts", path: "src/a.ts", content: "new\n" },
+		];
+		const c = {
+			sourceRefs: [{ sourceId: "s1", versionId: "with_ts" }, { sourceId: "s1", versionId: "no_ts" }],
+			files,
+			// no_ts has NO entry at all — the old code parsed "1" as a date.
+			versionTimestamps: [{ sourceId: "s1", versionId: "with_ts", observedAt: t0 }],
+		} as unknown as SourceToolContext;
+		const res = executeSourceToolCall(c, "noesis_source_diff", "d3", { sourceId: "s1" });
+		expect(res.ok).toBe(true);
+		// with_ts has a real timestamp; no_ts falls to array-order (index 1).
+		// Old code: Date.parse("0")=NaN → both 0 → tie broken lexically, which
+		// could flip the order. New code: finite timestamp always wins.
+		expect(res.content).toContain("with_ts → no_ts");
+	});
+});
+
 describe("SOURCE_SEARCH regex-mode safety", () => {
 	it("rejects the audited catastrophic pattern immediately (ReDoS bypass ^a*a*…*b$)", () => {
 		const res = executeSourceToolCall(ctx(), "noesis_source_search", "call-1", { query: "^a*a*a*a*a*a*a*a*a*a*b$", mode: "regex" });

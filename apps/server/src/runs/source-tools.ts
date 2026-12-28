@@ -361,19 +361,30 @@ export function executeSourceToolCall(ctx: SourceToolContext, rawName: string, c
       // Chronological order from versionTimestamps (observed_at), NOT the
       // random UUID string comparison — and deduplicate by path so each
       // file's diff appears once, not once per version iteration.
-      const observedOf = new Map(ctx.versionTimestamps.map((v) => [v.versionId, v.observedAt]));
+      // H-6 (audit): numeric (timestamp, orderIndex) comparison — never
+      // Date.parse a fallback index string ("0" parses as NaN, "1" as
+      // 2001-01-01). When observedAt is absent or ties within the same
+      // millisecond, the versionTimestamps array order breaks the tie.
+      const observedOf = new Map(ctx.versionTimestamps.map((v) => [v.versionId, Date.parse(v.observedAt)]));
       const versionOrder = new Map(ctx.versionTimestamps.map((v, i) => [v.versionId, i]));
+      const compareVersions = (aId: string | null, bId: string | null): number => {
+        const aTime = observedOf.get(aId ?? "");
+        const bTime = observedOf.get(bId ?? "");
+        if (aTime !== undefined && bTime !== undefined && Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+          return aTime - bTime;
+        }
+        const aIdx = versionOrder.get(aId ?? "") ?? 0;
+        const bIdx = versionOrder.get(bId ?? "") ?? 0;
+        return aIdx - bIdx;
+      };
       const seenPaths = new Set<string>();
       for (const file of ctx.files.filter((f) => f.sourceId === sourceId)) {
         if (seenPaths.has(file.path)) continue;
         const counterpart = ctx.files.find((f) => f.sourceId === sourceId && f.path === file.path && f.versionId !== file.versionId);
         if (!counterpart) continue;
         seenPaths.add(file.path);
-        const orderOf = (id: string | null) => observedOf.get(id ?? "") ?? `${versionOrder.get(id ?? "") ?? 0}`;
-        const fileTime = Date.parse(orderOf(file.versionId) || "0") || 0;
-        const counterpartTime = Date.parse(orderOf(counterpart.versionId) || "0") || 0;
         const [older, newer] =
-          fileTime <= counterpartTime ? [file, counterpart] : [counterpart, file];
+          compareVersions(file.versionId, counterpart.versionId) <= 0 ? [file, counterpart] : [counterpart, file];
         const d = diffContents(older.content, newer.content);
         if (d.same) {
           lines.push(`${file.path}: identical across versions`);
