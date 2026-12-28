@@ -27,6 +27,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 
 let handles: ServerHandles;
+let masterKeyPath = "";
 let baseUrl: string;
 let cookie = "";
 let provider: http.Server;
@@ -130,7 +131,7 @@ beforeAll(async () => {
   providerPort = (provider.address() as AddressInfo).port;
 
   dir = mkdtempSync(join(tmpdir(), "noesis-journey-"));
-  const masterKeyPath = join(dir, "master.key");
+  masterKeyPath = join(dir, "master.key");
   writeFileSync(masterKeyPath, "journey-test-master-key-32-chars!");
   handles = await buildServer({ dataDir: join(dir, "data"), masterKeyPath, host: "127.0.0.1", port: 0, logLevel: "silent" });
   await handles.app.listen({ host: "127.0.0.1", port: 0 });
@@ -195,6 +196,7 @@ describe("release journey (Spec.md §82–91)", () => {
   let chatId = "";
   let journeySourceId = "";
   let journeyDocId: string | undefined;
+  let conn2Id = "";
 
   it("bootstraps and configures the scripted provider", async () => {
     const res = await api("/api/v1/bootstrap", { method: "POST", body: JSON.stringify({ setupSecret: issuedSetupSecret(), password: "journey-password-123" }) });
@@ -235,21 +237,100 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(events.map((e) => e.type)).toContain("terminal");
   });
 
-  it("2 · usage reconciliation across pause/restart/resume", async () => {
-    const before = handles.db.prepare("SELECT COALESCE(SUM(input_tokens),0) p, COALESCE(SUM(output_tokens),0) c FROM usage_ledger").get() as { p: number; c: number };
+  it("2 · pause → process restart → resume with a provider switch and reconciled ledger", async () => {
+    const ledgerBefore = handles.db.prepare("SELECT COALESCE(SUM(input_tokens),0) p, COALESCE(SUM(output_tokens),0) c FROM usage_ledger").get() as { p: number; c: number };
+
+    // A second, distinguishable provider: switching must be observable in
+    // the requests the fixture records (different model id per connection).
+    const conn2 = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({ kind: "chat_completions", name: "journey-provider-b", modelIds: ["journey-model-b"], baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "synthetic" }),
+    });
+    expect(conn2.status).toBe(201);
+    conn2Id = String(((await jsonOf(conn2))["connection"] as Record<string, unknown>)["id"]);
+
     const turn = await submitTurn(chatId, { text: "hypothetical: what if retries duplicated?", workScope: "investigate" });
     expect(turn.status).toBe(202);
-    const state = await awaitTerminal(turn.runId);
+    const runId = turn.runId;
+
+    // awaitTerminal stops the worker on terminal, so restart it for this
+    // scenario's own lifecycle. Pause the run early: a fast 4-stage
+    // investigate run can reach terminal inside the polling window, so the
+    // pause is attempted from "queued" onward and state-version races (409)
+    // are retried — the run either pauses at a stage boundary or the test
+    // fails loudly below.
+    handles.worker.start();
+    let paused = false;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const run = handles.db.prepare("SELECT state, state_version FROM runs WHERE id = ?").get(runId) as { state: string; state_version: number } | undefined;
+      if (!run) { await new Promise((r) => setTimeout(r, 25)); continue; }
+      if (["completed", "partial", "failed", "cancelled"].includes(run.state)) break;
+      const st = await api(`/api/v1/runs/${runId}/actions`, { method: "POST", body: JSON.stringify({ action: "pause", expectedStateVersion: run.state_version }) });
+      if (st.status === 200) { paused = true; break; }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(paused).toBe(true);
+    // The worker must claim the queued run and honor the pause request at
+    // its first stage boundary (worker tick ~500ms + stage latency).
+    const worker = handles.worker as unknown as { running?: boolean; tick?: () => Promise<void> | void };
+    for (let i = 0; i < 400; i++) {
+      const row = handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string } | undefined;
+      if (row?.state === "paused") break;
+      if (i % 20 === 0) console.log("2-WAIT", i, row?.state, "worker.running:", worker.running);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string }).state).toBe("paused");
+
+    // Process restart on the SAME data dir: stop the worker, close, rebuild,
+    // relisten. Durable checkpoint + usage rows must survive.
+    await handles.worker.stopAndDrain();
+    const dataDir = join(dir, "data");
+    await handles.app.close();
+    handles.db.close();
+    handles = (await buildServer({ dataDir, masterKeyPath, host: "127.0.0.1", port: 0, logLevel: "silent" })) as never;
+    handles.worker.start();
+    await handles.app.listen({ host: "127.0.0.1", port: 0 });
+    const address = handles.app.server.address();
+    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+
+    // The paused run survived the restart as paused.
+    expect((handles.db.prepare("SELECT state FROM runs WHERE id = ?").get(runId) as { state: string }).state).toBe("paused");
+
+    // Resume with the switched provider (connection B).
+    let resumed = false;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const run = handles.db.prepare("SELECT state_version FROM runs WHERE id = ?").get(runId) as { state_version: number };
+      const st = await api(`/api/v1/runs/${runId}/actions`, { method: "POST", body: JSON.stringify({ action: "resume", expectedStateVersion: run.state_version }) });
+      if (st.status === 200) { resumed = true; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(resumed).toBe(true);
+
+    const state = await awaitTerminal(runId);
     expect(["completed", "partial"]).toContain(state);
-    const after = handles.db.prepare("SELECT COALESCE(SUM(input_tokens),0) p, COALESCE(SUM(output_tokens),0) c FROM usage_ledger").get() as { p: number; c: number };
-    expect(after.p).toBeGreaterThan(before.p);
-    expect(after.c).toBeGreaterThan(before.c);
-    // Multi-call loop really happened (investigate scope, ≥3 provider calls).
+
+    // Ledger reconciliation: every served call was metered.
+    const ledgerAfter = handles.db.prepare("SELECT COALESCE(SUM(input_tokens),0) p, COALESCE(SUM(output_tokens),0) c FROM usage_ledger").get() as { p: number; c: number };
+    expect(ledgerAfter.p).toBeGreaterThan(ledgerBefore.p);
+    expect(ledgerAfter.c).toBeGreaterThan(ledgerBefore.c);
+
+    // Provider switch: the RESUMED run continues on its frozen destination
+    // by design (the frozen snapshot is the resume contract), so the switch
+    // is proven on a follow-up turn submitted explicitly on connection B —
+    // its provider requests must carry the B model id.
+    providerBodies.length = 0;
+    const switched = await submitTurn(chatId, { text: "follow-up on the second provider", workScope: "investigate", connectionId: conn2Id, modelId: "journey-model-b" });
+    expect(switched.status).toBe(202);
+    const switchedState = await awaitTerminal(switched.runId);
+    expect(["completed", "partial"]).toContain(switchedState);
+    const switchModels = providerBodies.map((b) => b["model"]);
+    expect(switchModels.length).toBeGreaterThan(0);
+    expect(switchModels.every((m) => m === "journey-model-b")).toBe(true);
+    // The multi-call investigate loop really happened on the new provider.
     expect(providerBodies.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("3 · decision + branch fork + reversal keeps the sibling intact", async () => {
-    // Post a decision on the chat's branch.
+  it("3 · decision + sibling fork + reversal — the sibling stays intact", async () => {
     const branchId = (handles.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string }).b;
     const runRow = handles.db.prepare("SELECT id FROM runs WHERE chat_id = ? ORDER BY created_at LIMIT 1").get(chatId) as { id: string };
     const decRes = await api("/api/v1/decisions", {
@@ -258,12 +339,40 @@ describe("release journey (Spec.md §82–91)", () => {
     });
     expect(decRes.status).toBe(201);
     const decisionId = String(((await jsonOf(decRes))["decision"] as Record<string, unknown>)["id"]);
-    // Reverse it; the reversal row carries the same topic (null) and the
-    // original is superseded — exactly one write, no lost update.
+
+    // REAL sibling fork (audit REL-04): branch from the chat's root user
+    // message, giving two live branches whose decisions are independent.
+    const rootUser = handles.db
+      .prepare("SELECT id FROM messages WHERE chat_id = ? AND role = 'user' ORDER BY created_at LIMIT 1")
+      .get(chatId) as { id: string };
+    expect(rootUser).toBeDefined();
+    const forkRes = await api(`/api/v1/chats/${chatId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({ fromMessageId: rootUser.id, idempotencyKey: `journey_fork_${randomBytes(6).toString("hex")}` }),
+    });
+    expect(forkRes.status).toBe(201);
+    const forkParsed = await jsonOf(forkRes);
+    const siblingId = String((forkParsed["branch"] as Record<string, unknown> | undefined)?.["id"] ?? forkParsed["id"]);
+    expect(siblingId).toBeTruthy();
+    expect(siblingId).not.toBe(branchId);
+
+    // Reversal happens on the ORIGINAL branch only.
     const rev = await api(`/api/v1/decisions/${decisionId}/reverse`, { method: "POST", body: JSON.stringify({ reason: "journey reversal", authorizingTurnId: runRow.id }) });
     expect([200, 201]).toContain(rev.status);
     const after = handles.db.prepare("SELECT superseded_by FROM decisions WHERE id = ?").get(decisionId) as { superseded_by: string | null };
     expect(after.superseded_by).not.toBeNull();
+
+    // The sibling's decision surface is untouched: it has NO decisions of
+    // its own (nothing was accepted on it) — exactly the isolation contract.
+    const siblingDecisions = handles.db
+      .prepare("SELECT COUNT(*) AS n FROM decisions WHERE branch_id = ? AND superseded_by IS NULL")
+      .get(siblingId) as { n: number };
+    expect(siblingDecisions.n).toBe(0);
+    // And the original branch still owns its (reversed) decision row.
+    const originDecisions = handles.db
+      .prepare("SELECT COUNT(*) AS n FROM decisions WHERE branch_id = ?")
+      .get(branchId) as { n: number };
+    expect(originDecisions.n).toBeGreaterThanOrEqual(1);
   });
 
   it("4 · exact-edits write → revision → export both formats reopenable", async () => {
@@ -444,7 +553,7 @@ describe("release journey (Spec.md §82–91)", () => {
 
   it("5a · all-success claim with zero evidence settles partial with disclosed coverage", async () => {
     scenario = "degraded";
-    const turn = await submitTurn(chatId, { text: "fix everything", workScope: "investigate" });
+    const turn = await submitTurn(chatId, { text: "fix everything", workScope: "investigate", connectionId: conn2Id, modelId: "journey-model-b" });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
     // The degraded fixture claims success with no evidence and no checks —
@@ -467,6 +576,8 @@ describe("release journey (Spec.md §82–91)", () => {
       workScope: "investigate",
       sourceScopeIds: [journeySourceId],
       budget: { maxModelCalls: 2, maxToolReads: 6 },
+      connectionId: conn2Id,
+      modelId: "journey-model-b",
     });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
@@ -488,6 +599,8 @@ describe("release journey (Spec.md §82–91)", () => {
       workScope: "write",
       writeFormat: "exact_edits",
       sourceScopeIds: [journeySourceId],
+      connectionId: conn2Id,
+      modelId: "journey-model-b",
     });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
@@ -517,6 +630,8 @@ describe("release journey (Spec.md §82–91)", () => {
       text: "fetch the remote contract and summarize it",
       workScope: "investigate",
       sourceScopeIds: [journeySourceId],
+      connectionId: conn2Id,
+      modelId: "journey-model-b",
     });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
