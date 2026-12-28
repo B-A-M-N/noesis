@@ -13,6 +13,9 @@ export interface McpMentionOption {
   approvedToolNames: string[];
   connected: boolean;
   disabled: boolean;
+  /** P1-01: optional per-tool narrowing attached when a chip's selection
+   * was explicitly reviewed/narrowed (undefined = whole approved set). */
+  selectedToolNames?: string[];
 }
 
 const mentionCache: { at: number; items: McpMentionOption[] } = { at: 0, items: [] };

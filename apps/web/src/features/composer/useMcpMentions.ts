@@ -18,6 +18,10 @@ export interface SelectedMcp {
   serverId: string;
   alias: string;
   name: string;
+  /** P1-01: explicit per-tool narrowing. Undefined = whole approved set
+   * (the historical behavior); [] = explicitly NO tools from this server
+   * (never expands); non-empty = exactly these approved tools. */
+  selectedToolNames?: string[];
 }
 
 const SAFE_ALIAS_CHARS = /[a-zA-Z0-9_-]/;
@@ -127,11 +131,34 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   }, []);
 
   /** Typed payload for the turn request (P0 §2: distinct Default / No MCP /
-   * Selected states — the composer's display and the POST always agree). */
-  const toSelectionPayload = useCallback((): { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string }> } => {
-    if (selected.length === 0) return explicitNone ? { mode: "none" } : { mode: "default" };
-    return { mode: "selected", servers: selected.map((s) => ({ serverId: s.serverId })) };
-  }, [selected, explicitNone]);
+   * Selected states — the composer's display and the POST always agree).
+   * P1-01: an explicit per-tool selection travels verbatim — the server
+   * stays authoritative over eligibility, this only ever NARROWS. */
+  const toSelectionPayload = useCallback(
+    (): { mode: "default" } | { mode: "none" } | { mode: "selected"; servers: Array<{ serverId: string; selectedToolNames?: string[] }> } => {
+      if (selected.length === 0) return explicitNone ? { mode: "none" } : { mode: "default" };
+      return {
+        mode: "selected",
+        servers: selected.map((s) => ({
+          serverId: s.serverId,
+          ...(s.selectedToolNames !== undefined ? { selectedToolNames: [...s.selectedToolNames] } : {}),
+        })),
+      };
+    },
+    [selected, explicitNone],
+  );
+
+  /** P1-01: narrow/expand one selected server's tool set. `names === null`
+   * restores "whole approved set" (undefined); a list pins exactly those. */
+  const setServerTools = useCallback((serverId: string, names: string[] | null) => {
+    setSelected((prev) =>
+      prev.map((s) =>
+        s.serverId === serverId
+          ? { ...s, selectedToolNames: names === null ? undefined : [...names] }
+          : s,
+      ),
+    );
+  }, []);
 
   return {
     selected,
@@ -149,6 +176,7 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
     toggleServer,
     clear,
     toSelectionPayload,
+    setServerTools,
     refreshCatalog,
     setSelected,
   };

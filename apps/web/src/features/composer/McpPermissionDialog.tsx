@@ -4,28 +4,80 @@
  * practical default (this turn only) first. Never silently widens: every
  * option maps to exactly one explicit grant scope, and Cancel selects
  * nothing.
+ *
+ * P1-01/P2-02: with large catalogs (Kontrol: 185 tools) a truncated name
+ * list is not consent — the dialog now shows a searchable, scrollable
+ * per-tool selection over the server's APPROVED tools. The confirmed set
+ * travels with the decision (turn consent) or is remembered per-chip
+ * (narrowing); the server remains authoritative over eligibility.
  */
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { McpPermissionToolRowIcon } from "./McpPermissionToolRow.js";
 
 export interface McpPermissionDialogProps {
   serverName: string;
   alias: string;
   approvedToolNames: string[];
+  /** Longer human descriptions keyed by tool name when the catalog has them. */
+  toolDescriptions?: Record<string, string>;
   chatId: string | null;
   projectId: string | null;
-  onAllow: (scope: "turn" | "chat" | "project" | "global") => Promise<void>;
+  /** The chip's current narrowing (undefined = whole approved set). */
+  initialSelectedToolNames?: string[];
+  onAllow: (scope: "turn" | "chat" | "project" | "global", selectedToolNames: string[] | undefined) => Promise<void>;
   onCancel: () => void;
 }
 
-export function McpPermissionDialog({ serverName, alias, approvedToolNames, chatId, projectId, onAllow, onCancel }: McpPermissionDialogProps) {
+export function McpPermissionDialog({
+  serverName,
+  alias,
+  approvedToolNames,
+  toolDescriptions,
+  chatId,
+  projectId,
+  initialSelectedToolNames,
+  onAllow,
+  onCancel,
+}: McpPermissionDialogProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Selection state: undefined = whole approved set (legacy default); a Set
+  // pins exactly the checked tools. [] is a legal explicit "none of these".
+  const [picked, setPicked] = useState<Set<string> | null>(
+    initialSelectedToolNames !== undefined ? new Set(initialSelectedToolNames) : null,
+  );
+  const [query, setQuery] = useState("");
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return approvedToolNames;
+    return approvedToolNames.filter((n) => n.toLowerCase().includes(q) || (toolDescriptions?.[n] ?? "").toLowerCase().includes(q));
+  }, [approvedToolNames, toolDescriptions, query]);
+
+  const selectedCount = picked === null ? approvedToolNames.length : picked.size;
+  const discoveredCount = approvedToolNames.length;
+
+  const toggle = (name: string) => {
+    setPicked((prev) => {
+      const next = new Set(prev ?? approvedToolNames);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const selectionFor = (): string[] | undefined => {
+    if (picked === null) return undefined;
+    // Persist the checked subset in the approved-tools ORDER (stable, and
+    // the server re-validates membership anyway).
+    return approvedToolNames.filter((n) => picked.has(n));
+  };
 
   const allow = async (scope: "turn" | "chat" | "project" | "global") => {
     setBusy(true);
     setError(null);
     try {
-      await onAllow(scope);
+      await onAllow(scope, selectionFor());
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
@@ -40,12 +92,48 @@ export function McpPermissionDialog({ serverName, alias, approvedToolNames, chat
         Allow @{alias} ({serverName})?
       </strong>
       <p className="permission-dialog-detail">
-        {approvedToolNames.length > 0
-          ? `${approvedToolNames.length} approved tool${approvedToolNames.length === 1 ? "" : "s"}: ${approvedToolNames.slice(0, 4).join(", ")}${approvedToolNames.length > 4 ? "…" : ""}`
-          : "No approved tools yet — the server must be approved in Settings → MCP before its tools can run."}
+        {discoveredCount > 0
+          ? `${discoveredCount} approved · ${selectedCount} selected for this turn`
+          : "No approved tools yet — the server must be approved in Settings → Tools & connectors before its tools can run."}
         <br />
-        This conversation{chatId ? "" : " (new chat)"} will send this server's tools to the selected model.
+        This conversation{chatId ? "" : " (new chat)"} will send the selected tools to the selected model.
       </p>
+      {discoveredCount > 0 && (
+        <div className="permission-tool-picker">
+          <input
+            type="search"
+            className="permission-tool-search"
+            placeholder="Search tools…"
+            aria-label={`Search ${serverName} tools`}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="permission-tool-list" role="group" aria-label={`Tools for ${serverName}`}>
+            {filtered.map((name) => (
+              <label key={name} className="permission-tool-row">
+                <input type="checkbox" checked={picked === null || picked.has(name)} onChange={() => toggle(name)} />
+                <span className="permission-tool-name">{name}</span>
+                {toolDescriptions?.[name] && <span className="permission-tool-desc">{toolDescriptions[name]}</span>}
+                <McpPermissionToolRowIcon />
+              </label>
+            ))}
+            {filtered.length === 0 && <p className="permission-tool-empty">No tools match “{query}”.</p>}
+          </div>
+          <div className="permission-tool-actions">
+            <button type="button" className="btn ghost" disabled={busy} onClick={() => setPicked(new Set(approvedToolNames))}>
+              Select all
+            </button>
+            <button type="button" className="btn ghost" disabled={busy} onClick={() => setPicked(new Set())}>
+              Select none
+            </button>
+            {picked !== null && (
+              <button type="button" className="btn ghost" disabled={busy} onClick={() => setPicked(null)}>
+                Use all approved ({discoveredCount})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="permission-dialog-actions">
         <button className="btn primary" disabled={busy} onClick={() => void allow("turn")}>
           Allow once (this turn)

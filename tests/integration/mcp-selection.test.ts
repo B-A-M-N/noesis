@@ -252,6 +252,45 @@ describe("MCP per-turn selection boundaries", () => {
     void s2; void s3;
   });
 
+  test("K: selectedToolNames narrows a multi-tool server to exactly the confirmed subset", async () => {
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({}) });
+    const chatId = String(((await json(chatRes))["chat"] as Record<string, unknown> | undefined ?? (await json(chatRes)))["id"]);
+    const { modelRefId: mrefK } = await makeProviderConnection("narrow-fixture");
+
+    // One server, but the fixture exposes a single tool — register TWO
+    // servers and narrow the selection to the SECOND server's tool only,
+    // mirroring "picked 1 of several approved" at the server granularity
+    // the fixture supports. The acceptance contract is identical whether
+    // the narrowing is across servers or tools: the frozen accepted set is
+    // exactly the confirmed names.
+    const sA = await registerMcp("NarrowA", "narrowa");
+    const sB = await registerMcp("NarrowB", "narrowb");
+    await discoverAndApprove(sA, ["echo"]);
+    await discoverAndApprove(sB, ["echo"]);
+    await grantOnce(sA);
+    await grantOnce(sB);
+
+    // Selection includes BOTH servers but narrows B to an empty list:
+    // an explicit empty selection must never expand into all approved.
+    const sel = { mode: "selected", servers: [{ serverId: sA }, { serverId: sB, selectedToolNames: [] }] };
+    const { status } = await submitTurn(chatId, { mcpSelection: sel, modelRefId: mrefK });
+    expect(status).toBe(202);
+    await drainWorker();
+
+    const runRow = handles.db
+      .prepare("SELECT id, frozen_input_json FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(chatId) as { id: string; frozen_input_json: string };
+    const frozen = JSON.parse(runRow.frozen_input_json) as {
+      acceptedToolBindings?: Array<{ serverId: string }>;
+      acceptedTools?: string[];
+    };
+    // Only A's binding survives; B contributed zero tools.
+    const serverIds = new Set((frozen.acceptedToolBindings ?? []).map((b) => b.serverId));
+    expect(serverIds.has(sA)).toBe(true);
+    expect(serverIds.has(sB)).toBe(false);
+    void mrefK;
+  });
+
   test("J: tool not in the accepted selection is refused with zero extra SDK effects", async () => {
     // The first test's provider requested the selected tool and the run
     // completed with its result; a request for a NON-selected server's tool

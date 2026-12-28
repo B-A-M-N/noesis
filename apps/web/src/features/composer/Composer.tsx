@@ -144,7 +144,9 @@ export function Composer({
   // P0 §1.2: the Allow-once DECISION is captured per selection and sent as
   // `allowOnce` on the NEXT submit only. It is never persisted in the draft
   // and never inferred from selection state; a consumed send clears it.
-  const allowOnceRef = useRef<Set<string>>(new Set());
+  /** P0 §1.2 one-turn consent: serverId -> the option the user confirmed
+   * (its selectedToolNames narrowing travels with the allow-once grant). */
+  const allowOnceRef = useRef<Map<string, McpMentionOption>>(new Map());
   const standingGrantsRef = useRef<Array<Record<string, unknown>>>([]);
   useEffect(() => {
     let cancelled = false;
@@ -182,16 +184,24 @@ export function Composer({
   };
   // The picker anchors just above the composer box.
   const mentionPickerTop = (): number => -4;
-  const mentionAllow = async (scope: "turn" | "chat" | "project" | "global") => {
+  const mentionAllow = async (scope: "turn" | "chat" | "project" | "global", selectedToolNames?: string[]) => {
     if (!permissionTarget) return;
+    // P1-01: the dialog's confirmed subset pins onto the chip — the payload
+    // narrows to exactly what was reviewed, for turn consent AND grants.
+    const decided: McpMentionOption = {
+      ...permissionTarget,
+      ...(selectedToolNames !== undefined ? { selectedToolNames: [...selectedToolNames] } : {}),
+    };
     if (scope === "turn") {
       // P0 §1.2: no grant is written here. The DECISION is recorded and
       // travels as `allowOnce` on the next submit; the server (acceptance
       // path) mints the run-bound grant inside its transaction. Selection
       // alone never persists authority, and the decision dies with this
       // composer state — never into the persisted draft.
-      allowOnceRef.current.add(permissionTarget.serverId);
-      mentions.select(permissionTarget);
+      // P1-01: the per-tool narrowing the dialog showed travels WITH the
+      // decision — one-turn consent covers exactly the confirmed subset.
+      allowOnceRef.current.set(permissionTarget.serverId, decided);
+      mentions.select(decided);
       setPermissionTarget(null);
       return;
     }
@@ -205,7 +215,7 @@ export function Composer({
       note: `Granted from composer (@${permissionTarget.alias})`,
     });
     standingGrantsRef.current = await api_listGrantsSafe();
-    mentions.select(permissionTarget);
+    mentions.select(decided);
     setPermissionTarget(null);
   };
 
@@ -259,7 +269,7 @@ export function Composer({
         mentions.setExplicitNone(true);
         return;
       }
-      const servers = (selection as { servers?: Array<{ serverId: string }> } | null)?.servers ?? [];
+      const servers = (selection as { servers?: Array<{ serverId: string; selectedToolNames?: string[] }> } | null)?.servers ?? [];
       if (servers.length === 0) return;
       void mentions.refreshCatalog().then((catalog) => {
         mentions.setSelected(
@@ -267,7 +277,13 @@ export function Composer({
             .filter((s) => !mentions.selected.some((cur) => cur.serverId === s.serverId))
             .map((s) => {
               const c = catalog.find((m) => m.serverId === s.serverId);
-              return { serverId: s.serverId, alias: c?.alias ?? s.serverId, name: c?.name ?? s.serverId };
+              return {
+                serverId: s.serverId,
+                alias: c?.alias ?? s.serverId,
+                name: c?.name ?? s.serverId,
+                // P1-01: the exact per-tool narrowing restores with the chip.
+                ...(s.selectedToolNames !== undefined ? { selectedToolNames: [...s.selectedToolNames] } : {}),
+              };
             }),
         );
       });
@@ -320,7 +336,15 @@ export function Composer({
       if (prevLen > 0) setDraftMcpSelection({ mode: "none" });
       return;
     }
-    setDraftMcpSelection({ mode: "selected", servers: mentions.selected.map((s) => ({ serverId: s.serverId })) });
+    // P1-01: the per-tool narrowing persists with the draft — a reload
+    // restores exactly the confirmed subset, never the whole approved set.
+    setDraftMcpSelection({
+      mode: "selected",
+      servers: mentions.selected.map((s) => ({
+        serverId: s.serverId,
+        ...(s.selectedToolNames !== undefined ? { selectedToolNames: [...s.selectedToolNames] } : {}),
+      })),
+    });
   }, [branchId, mentions.selected, setDraftMcpSelection]);
 
   useEffect(() => {
@@ -372,7 +396,17 @@ export function Composer({
     const submittedSelection = mentions.toSelectionPayload();
     const submittedAllowOnce =
       submittedSelection.mode === "selected" && allowOnceRef.current.size > 0
-        ? { servers: submittedSelection.servers.filter((s) => allowOnceRef.current.has(s.serverId)).map((s) => ({ serverId: s.serverId })) }
+        ? {
+            servers: submittedSelection.servers
+              .filter((s) => allowOnceRef.current.has(s.serverId))
+              .map((s) => {
+                const decided = allowOnceRef.current.get(s.serverId)!;
+                // P1-01: the consent is exactly what the dialog confirmed —
+                // its narrowing, not the chip's current state.
+                const narrowed = decided.selectedToolNames;
+                return { serverId: s.serverId, ...(narrowed !== undefined ? { selectedToolNames: [...narrowed] } : {}) };
+              }),
+          }
         : undefined;
     void onSubmit({
       text: submittedText,
@@ -544,12 +578,23 @@ export function Composer({
               alias={s.alias}
               name={s.name}
               status={catalogStatus(s.serverId)}
+              selectedCount={s.selectedToolNames?.length}
               onRemove={() => {
                 // Removing the chip also withdraws any pending one-turn
                 // decision for it — the decision never outlives its chip.
                 allowOnceRef.current.delete(s.serverId);
                 mentions.remove(s.serverId);
               }}
+              onEdit={
+                catalogStatus(s.serverId) === "connected"
+                  ? () => {
+                      // P1-01: reopen the review dialog over the live
+                      // approved set, pre-checked with the current pin.
+                      const option = mentions.catalog.find((m) => m.serverId === s.serverId);
+                      if (option) setPermissionTarget({ ...option, selectedToolNames: s.selectedToolNames });
+                    }
+                  : undefined
+              }
             />
           ))}
         </div>
@@ -562,6 +607,9 @@ export function Composer({
           approvedToolNames={mentions.catalog.find((m) => m.serverId === permissionTarget.serverId)?.approvedToolNames ?? []}
           chatId={chatId ?? null}
           projectId={projectId ?? null}
+          initialSelectedToolNames={
+            mentions.selected.find((s) => s.serverId === permissionTarget.serverId)?.selectedToolNames
+          }
           onAllow={mentionAllow}
           onCancel={() => setPermissionTarget(null)}
         />
