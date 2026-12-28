@@ -882,6 +882,8 @@ export default function App() {
         streamingMessageId={state.streamingMessageId}
         streamingText={state.streamingText}
         runState={state.runState}
+        stageInProgress={state.stageInProgress}
+        lastStageFailed={state.lastStageFailed}
         subagentActivity={state.subagentActivity}
         toolActivity={state.toolActivity}
         error={state.error}

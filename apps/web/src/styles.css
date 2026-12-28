@@ -1239,6 +1239,36 @@ button {
   border-radius: 8px;
   margin-bottom: 4px;
 }
+.stage-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--side);
+  font-size: 13px;
+}
+.stage-progress__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: stage-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-progress__dot { animation: none; }
+}
+@keyframes stage-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.stage-progress__failed {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-left: auto;
+}
 .activity-panel {
   border: 1px solid var(--border);
   border-radius: 10px;

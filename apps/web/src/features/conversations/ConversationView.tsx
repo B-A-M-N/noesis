@@ -34,6 +34,10 @@ export interface ConversationViewProps {
   streamingMessageId: string | null;
   streamingText: string;
   runState: string;
+  /** Phase 5 (reviewer §8): the stage currently executing, from the
+   * contract-registered stage.started/stage.completed events. */
+  stageInProgress: string | null;
+  lastStageFailed: string | null;
   /** Active/last run ID for actionable failure reporting (Copy details). */
   activeRunId: string | null;
   /** The inspectable run for the Context panel (active OR last finished). */
@@ -168,6 +172,8 @@ export function ConversationView({
   streamingMessageId,
   streamingText,
   runState,
+  stageInProgress,
+  lastStageFailed,
   activeRunId,
   inspectRunId,
   subagentActivity,
@@ -771,6 +777,19 @@ export function ConversationView({
                   >
                     Show {hiddenNewerCount} newer message{hiddenNewerCount === 1 ? "" : "s"}
                   </button>
+                </div>
+              )}
+              {/* Phase 5 (reviewer §8): real stage progress from the
+                  contract events — replaces the generic "streaming…" for
+                  expanded analysis. Real counters only; no invented
+                  percentages, no internal reasoning exposure. */}
+              {runState === "running" && stageInProgress && (
+                <div className="stage-progress" role="status" aria-live="polite">
+                  <span className="stage-progress__dot" aria-hidden="true" />
+                  <span>Working: {stageInProgress}</span>
+                  {lastStageFailed && (
+                    <span className="stage-progress__failed">previous stage ({lastStageFailed}) did not complete</span>
+                  )}
                 </div>
               )}
               {/* §11 MCP execution activity — real tool events only, never
