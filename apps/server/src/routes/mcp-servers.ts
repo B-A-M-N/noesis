@@ -129,7 +129,6 @@ export function registerMcpRoutes(
     const row = ctx.db.prepare("SELECT mention_alias, tool_timeout_ms, launch_profile_id, launch_profile_hash FROM mcpservers WHERE id = ?").get(cfgId) as
       | { mention_alias: string | null; tool_timeout_ms: number | null; launch_profile_id: string | null; launch_profile_hash: string | null }
       | undefined;
-    const mcpCfg = mcp.getConfig(cfgId);
     // Audit P1: surface WHY a stdio server is disabled — the stored launch
     // fingerprint no longer matching the operator profile (the pre-P0-3
     // hydration bug) silently disabled servers with no visible reason. The
