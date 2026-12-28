@@ -39,9 +39,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y poppler-utils
-          # Chromium installs ONCE here; the e2e step re- ran the same
-          # --with-deps install redundantly (a full browser+apt download
-          # per job for no change in cache state).
+          # Chromium installs ONCE here, before integration tests: the
+          # R10 browser integration test launches Chromium directly
+          # (chromium.launch()), so the browser must exist before any
+          # integration step runs. The e2e step below intentionally
+          # does NOT re-run --with-deps (identical cache state).
 
       - name: Integration tests
         run: pnpm test:integration
@@ -56,9 +58,7 @@ jobs:
         run: pnpm eval:reasoning
 
       - name: E2E (browser)
-        run: |
-          pnpm exec playwright install --with-deps chromium
-          pnpm test:e2e
+        run: pnpm test:e2e
 
       - name: Upload e2e diagnostics
         if: failure()
