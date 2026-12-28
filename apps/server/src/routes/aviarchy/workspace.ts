@@ -211,18 +211,28 @@ export function registerAviarchyWorkspace(app: FastifyInstance, ctx: Pick<Server
         baseRevision: body.baseRevision,
         author: body.author,
         sections: body.sections,
+        scopedSectionIds: body.scopedSectionIds,
         // H-5 semantics preserved: Aviarchy never sends editRecords — the
         // base revision's structured records carry forward untouched.
         editRecords: undefined,
         changeSummary: body.changeSummary ?? null,
       });
       if (!r.ok) {
-        return r.status === "conflict" ? { conflict: true as const, actual: r.actualRevision } : { notFound: true as const };
+        if (r.status === "conflict") return { conflict: true as const, actual: r.actualRevision };
+        if (r.status === "unknown_scope") return { unknownScope: true as const, unknownSectionIds: r.unknownSectionIds };
+        if (r.status === "out_of_scope") return { outOfScope: true as const, sectionId: r.sectionId };
+        return { notFound: true as const };
       }
       return { conflict: false as const, newRevision: r.revision, versionId: r.versionId };
     })();
     if ("notFound" in result && result.notFound) {
       return reply.code(404).send({ error: { code: "document_not_found", message: "Document not found" } });
+    }
+    if ("unknownScope" in result && result.unknownScope) {
+      return reply.code(422).send({ error: { code: "unknown_scope", message: "Scoped section ids not found in the base revision", unknownSectionIds: result.unknownSectionIds } });
+    }
+    if ("outOfScope" in result && result.outOfScope) {
+      return reply.code(422).send({ error: { code: "out_of_scope", message: "Revision modifies sections outside the declared scope", sectionId: result.sectionId } });
     }
     if (result.conflict) {
       return reply.code(409).send({ error: { code: "revision_conflict", message: "Revision conflict", expected: body.baseRevision, actualRevision: result.actual } });

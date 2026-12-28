@@ -5,7 +5,7 @@ import { newId } from "@noesis/sources/util";
 import { writeDocumentRevision } from "../documents/revision-writer.js";
 import type { ServerContext } from "../context.js";
 import { redactSecrets } from "../storage/vault.js";
-import { validate, notFound, conflict } from "./http.js";
+import { validate, notFound, conflict, unprocessable } from "./http.js";
 
 const RestoreDocumentRequest = z.object({
   targetRevision: z.number().int().positive(),
@@ -142,6 +142,7 @@ export function registerDocumentRoutes(
         baseRevision: body.baseRevision,
         author: body.author,
         sections: body.sections as Array<{ id?: string; title?: string; text?: string }>,
+        scopedSectionIds: body.scopedSectionIds,
         editRecords: body.editRecords,
         changeSummary: body.changeSummary ?? null,
       });
@@ -149,6 +150,12 @@ export function registerDocumentRoutes(
     const res = tx();
     if (!res.ok && res.status === "not_found") return notFound(reply, "Document not found");
     if (!res.ok && res.status === "conflict") return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: res.actualRevision });
+    if (!res.ok && res.status === "unknown_scope") {
+      return unprocessable(reply, "Scoped section ids not found in the base revision", { unknownSectionIds: res.unknownSectionIds });
+    }
+    if (!res.ok && res.status === "out_of_scope") {
+      return unprocessable(reply, "Revision modifies sections outside the declared scope", { sectionId: res.sectionId });
+    }
     return { document: { id, currentRevision: res.revision } };
   });
 

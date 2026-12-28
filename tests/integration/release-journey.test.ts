@@ -267,6 +267,77 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(state).toBe("partial"); // unresolved target = disclosed gap, not a clean pass
   });
 
+  it("4b · scoped regeneration preserves untouched sections and rejects out-of-scope edits", async () => {
+    // Build a stable two-section document with explicit stable IDs.
+    const branchId = handles.db.prepare("SELECT id FROM branches WHERE chat_id = ? LIMIT 1").get(chatId) as { id: string };
+    const createRes = await api("/api/v1/documents", {
+      method: "POST",
+      body: JSON.stringify({
+        chatId,
+        branchId: branchId.id,
+        title: "Scoped regen fixture",
+        sections: [
+          { id: "sec_stable_a", title: "Overview", text: "Overview body v1" },
+          { id: "sec_stable_b", title: "Detail", text: "Detail body v1" },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const docId = String(((await jsonOf(createRes))["document"] as Record<string, unknown>)["id"]);
+
+    // Failing-before (P1-03): scopedSectionIds was never consumed — this
+    // revision replaced ALL sections with just the regenerated one.
+    const regen = await api(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        author: "user",
+        baseRevision: 1,
+        scopedSectionIds: ["sec_stable_b"],
+        sections: [{ id: "sec_stable_b", title: "Detail", text: "Detail body v2 (regenerated)" }],
+        changeSummary: "scoped regeneration of Detail",
+      }),
+    });
+    expect(regen.status).toBe(200);
+
+    // Untouched section carried byte-identically, in base order.
+    const ver = handles.db
+      .prepare("SELECT sections_json FROM document_versions WHERE document_id = ? AND revision = 2")
+      .get(docId) as { sections_json: string };
+    const sections = JSON.parse(ver.sections_json) as Array<{ id: string; title: string; text: string }>;
+    expect(sections.map((s) => s.id)).toEqual(["sec_stable_a", "sec_stable_b"]);
+    expect(sections[0]!.text).toBe("Overview body v1");
+    expect(sections[1]!.text).toBe("Detail body v2 (regenerated)");
+
+    // Unknown scope id rejected — never silently merged.
+    const unknownScope = await api(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        author: "user",
+        baseRevision: 2,
+        scopedSectionIds: ["sec_ghost"],
+        sections: [{ id: "sec_ghost", title: "Ghost", text: "x" }],
+      }),
+    });
+    expect(unknownScope.status).toBe(422);
+
+    // Out-of-scope modification rejected.
+    const outOfScope = await api(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        author: "user",
+        baseRevision: 2,
+        scopedSectionIds: ["sec_stable_b"],
+        sections: [{ id: "sec_stable_a", title: "Overview", text: "SMUGGLED EDIT" }],
+      }),
+    });
+    expect(outOfScope.status).toBe(422);
+    // And revision 2's untouched section is still intact.
+    const verStill = JSON.parse(
+      (handles.db.prepare("SELECT sections_json FROM document_versions WHERE document_id = ? AND revision = 2").get(docId) as { sections_json: string }).sections_json,
+    ) as Array<{ text: string }>;
+    expect(verStill[0]!.text).toBe("Overview body v1");
+  });
+
   it("5 · degraded paths disclose limits instead of inventing success", async () => {
     scenario = "degraded";
     const turn = await submitTurn(chatId, { text: "fix everything", workScope: "investigate" });

@@ -327,6 +327,10 @@ export const AviarchyDocumentRevisionRequest = z.object({
   baseRevision: z.number().int().nonnegative(),
   author: z.enum(["model", "user"]).default("user"),
   sections: z.array(AviarchyDocumentSection).min(1),
+  /** P1-03 scoped regeneration parity with the in-app contract: when
+   * present, sections lists ONLY regenerated sections and untouched base
+   * sections carry forward byte-identically. */
+  scopedSectionIds: z.array(z.string().min(1)).optional(),
   changeSummary: z.string().max(2000).optional(),
 });
 export type AviarchyDocumentRevisionRequest = z.infer<typeof AviarchyDocumentRevisionRequest>;

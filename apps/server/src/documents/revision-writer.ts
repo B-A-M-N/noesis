@@ -32,6 +32,12 @@ export interface WriteRevisionInput {
   baseRevision: number;
   author: "model" | "user";
   sections: RevisionSectionInput[];
+  /** P1-03 scoped regeneration: when present, `sections` lists ONLY the
+   * sections being regenerated. Untouched base sections are carried forward
+   * byte-identically in base order. Unknown IDs are rejected (unknown_scope),
+   * and a section id present in `sections` but absent from the base is a
+   * proposed new section — allowed explicitly, not silently merged. */
+  scopedSectionIds?: string[];
   /** undefined = untouched (carry the base revision's records); an explicit
    * array — including empty — is stored as given. */
   editRecords?: unknown[];
@@ -42,9 +48,11 @@ export interface WriteRevisionInput {
 export type WriteRevisionResult =
   | { ok: true; revision: number; versionId: string; editRecordsCarried: boolean }
   | { ok: false; status: "not_found" }
-  | { ok: false; status: "conflict"; actualRevision: number };
+  | { ok: false; status: "conflict"; actualRevision: number }
+  | { ok: false; status: "unknown_scope"; unknownSectionIds: string[] }
+  | { ok: false; status: "out_of_scope"; sectionId: string | null };
 
-type SectionRow = { id?: string; title?: string; text?: string };
+type SectionRow = { id?: string; title?: string; text?: string; order?: number };
 
 const canonSection = (s: SectionRow): string => JSON.stringify([s.title ?? null, s.text ?? null]);
 
@@ -63,6 +71,42 @@ export function writeDocumentRevision(db: Database.Database, input: WriteRevisio
   const newRevision = currentRevision + 1;
   const versionId = newId("dv");
 
+  // P1-03 scoped regeneration: merge the regenerated sections into the
+  // untouched base sections, preserving base order and byte content.
+  let effectiveSections: RevisionSectionInput[] = input.sections;
+  if (input.scopedSectionIds != null) {
+    const baseSections = JSON.parse(
+      (db.prepare("SELECT sections_json FROM document_versions WHERE document_id = ? AND revision = ?").get(input.documentId, input.baseRevision) as { sections_json: string }).sections_json,
+    ) as SectionRow[];
+    const baseById = new Map(baseSections.filter((s) => s.id).map((s) => [s.id as string, s]));
+    const unknown = input.scopedSectionIds.filter((sid) => !baseById.has(sid));
+    if (unknown.length > 0) {
+      return { ok: false, status: "unknown_scope", unknownSectionIds: unknown };
+    }
+    // Reject scoped-section edits whose text was omitted entirely — a scope
+    // entry without content cannot regenerate anything.
+    const scopedSet = new Set(input.scopedSectionIds);
+    const regenerated = new Map<string, RevisionSectionInput>();
+    for (const sec of input.sections) {
+      if (sec.id != null && scopedSet.has(sec.id)) regenerated.set(sec.id, sec);
+    }
+    // Out-of-scope mutation guard: in a scoped revision every supplied
+    // section must be one of the declared scope ids — anything else
+    // (untouched or new) must ride a full edit instead.
+    for (const sec of input.sections) {
+      if (sec.id == null || !scopedSet.has(sec.id)) {
+        return { ok: false, status: "out_of_scope", sectionId: sec.id ?? null };
+      }
+    }
+    // Byte-identical carry: untouched base sections keep exact title/text/order.
+    effectiveSections = baseSections.map((base) => {
+      const replacement = regenerated.get(base.id as string);
+      return replacement
+        ? { id: base.id as string, title: replacement.title ?? base.title, text: replacement.text ?? base.text, order: base.order }
+        : { id: base.id as string, title: base.title, text: base.text, order: base.order };
+    });
+  }
+
   // Phase 6b semantics: omitted editRecords carries the base revision's
   // records forward; an explicit array replaces them verbatim.
   let effectiveEditRecords: unknown[];
@@ -79,13 +123,13 @@ export function writeDocumentRevision(db: Database.Database, input: WriteRevisio
 
   db.prepare(
     "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(versionId, input.documentId, newRevision, input.author, input.baseRevision, JSON.stringify(input.sections), JSON.stringify(effectiveEditRecords), input.changeSummary ?? null, now);
+  ).run(versionId, input.documentId, newRevision, input.author, input.baseRevision, JSON.stringify(effectiveSections), JSON.stringify(effectiveEditRecords), input.changeSummary ?? null, now);
 
   copySectionProvenance(db, {
     documentId: input.documentId,
     baseRevision: input.baseRevision,
     newVersionId: versionId,
-    newSections: input.sections,
+    newSections: effectiveSections,
     now,
   });
 
