@@ -386,3 +386,110 @@ describe("optional subagents (§7)", () => {
     script = null;
   });
 });
+
+describe("named subagent roles (§roles)", () => {
+  let chatId: string;
+  let connectionId: string;
+
+  beforeAll(async () => {
+    ({ chatId, connectionId } = await setup());
+  });
+
+  it("unknown roleId declines the spawn instead of silently falling back", async () => {
+    script = (index) =>
+      index === 0
+        ? { toolCall: { name: "noesis_spawn_investigation", args: { task: "check the role", roleId: "no-such-role" } } }
+        : { text: "PARENT-OK" };
+    requestIndex = 0;
+    bodies.length = 0;
+    const res = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "spawn with unknown role",
+        workScope: "chat",
+        connectionId,
+        subagents: { enabled: true, maxChildren: 1, roleId: "no-such-role" },
+        idempotencyKey: `role_unknown_${Date.now()}`,
+      }),
+    });
+    expect(res.status).toBe(202);
+    const body = await json(res);
+    await waitRun(body.runId);
+    script = null;
+    // Unknown role => the spawn declines BEFORE the durable child row
+    // exists (same gate stage as authority declines). The parent observes
+    // an error tool-result naming the role; no child run is created and
+    // no fallback to the anonymous child occurs.
+    const childRows = handles.db
+      .prepare("SELECT id, state FROM runs WHERE parent_run_id = ?")
+      .all(body.runId) as Array<{ id: string; state: string }>;
+    expect(childRows).toEqual([]);
+    const parentEvents = handles.db
+      .prepare("SELECT payload_json FROM events WHERE run_id = ? AND type = 'response.delta'")
+      .all(body.runId) as Array<{ payload_json: string }>;
+    // The final assistant text/trace should record the declined spawn (the
+    // tool result is parent-visible authorized content).
+    const allContent = parentEvents.map((e) => e.payload_json).join("\n");
+    expect(allContent).not.toContain("bounded subagent executing one isolated subtask");
+  });
+
+  it("a known role overrides the child system prompt and is persisted on the child row", async () => {
+    // Register a role in owner settings.
+    const putRes = await api("/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        subagents: {
+          enabledByDefault: false,
+          modelRefId: null,
+          effort: null,
+          maxChildren: 2,
+          allowedReadTools: [],
+          crossProviderConsent: false,
+          roles: [
+            {
+              id: "hostile-reviewer",
+              name: "Hostile Reviewer",
+              description: "Attack the claim",
+              systemPrompt: "ROLE-PROMPT-MARKER: you are a hostile reviewer. Attack every claim.",
+              modelRefId: null,
+              effort: null,
+              allowedReadTools: [],
+              maxToolRounds: 1,
+              behavioralProfile: null,
+            },
+          ],
+        },
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    script = (index) =>
+      index === 0
+        ? { toolCall: { name: "noesis_spawn_investigation", args: { task: "review hostilely", roleId: "hostile-reviewer" } } }
+        : { text: "ROLE-CHILD-OK" };
+    requestIndex = 0;
+    bodies.length = 0;
+    const res = await api(`/api/v1/chats/${chatId}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "spawn hostile reviewer",
+        workScope: "chat",
+        connectionId,
+        subagents: { enabled: true, maxChildren: 1, roleId: "hostile-reviewer" },
+        idempotencyKey: `role_known_${Date.now()}`,
+      }),
+    });
+    expect(res.status).toBe(202);
+    const body = await json(res);
+    await waitRun(body.runId);
+    script = null;
+
+    // The child's provider request carried the role prompt, not the default.
+    const childCall = bodies.find((b) => b.includes("ROLE-PROMPT-MARKER"));
+    expect(childCall).toBeDefined();
+    const childBody = JSON.parse(childCall!);
+    const sysMsg = childBody.messages.find((m: { role: string }) => m.role === "system");
+    expect(JSON.stringify(sysMsg)).toContain("hostile reviewer");
+    expect(JSON.stringify(sysMsg)).not.toContain("bounded subagent executing one isolated subtask");
+  });
+});

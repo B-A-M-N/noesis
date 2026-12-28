@@ -198,6 +198,7 @@ export function resolveTurnTools(
         type: "object",
         properties: {
           task: { type: "string", description: "Self-contained investigation task (1 to 4000 characters)" },
+          roleId: { type: "string", description: "Optional named subagent role from the owner's registry (e.g. 'hostile-reviewer')" },
         },
         required: ["task"],
       },

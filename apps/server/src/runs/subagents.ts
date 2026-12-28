@@ -1,5 +1,12 @@
 import type Database from "better-sqlite3";
-import type { AcceptedBehavioralPolicy, DispatchRequest, EffortSelection, PortableMessage, ProviderAdapter } from "@noesis/contracts";
+import type {
+  AcceptedBehavioralPolicy,
+  DispatchRequest,
+  EffortSelection,
+  PortableMessage,
+  ProviderAdapter,
+  SubagentRoleProfile,
+} from "@noesis/contracts";
 import { reconstructBehavioralText, verifyAcceptedPolicy } from "@noesis/runtime";
 import type { McpClientManager } from "@noesis/sources";
 import { newId } from "@noesis/sources/util";
@@ -148,6 +155,39 @@ export async function executeSubagentCall(params: {
       content: `Error: subagent task exceeds maximum length (${MAX_TASK_CHARS} characters).`,
       isError: true,
     };
+  }
+  // Named role profile (§roles): resolve against the OWNER's registry from
+  // live settings (subagents_json column). A role customizes the child's
+  // system prompt, tool allowlist and follow-up budget — it NEVER widens
+  // authority: the allowlist stays intersected with the parent's accepted
+  // tool ceiling below, the child connection binding is untouched, and
+  // unknown role IDs decline rather than silently falling back to the
+  // anonymous child.
+  let roleProfile: SubagentRoleProfile | null = null;
+  const requestedRoleId = typeof parsed.value["roleId"] === "string" ? parsed.value["roleId"].trim() : "";
+  if (requestedRoleId.length > 0) {
+    let registry: Array<SubagentRoleProfile> = [];
+    try {
+      const roleRow = params.db
+        .prepare("SELECT subagents_json FROM settings WHERE user_id = ?")
+        .get(params.userId) as { subagents_json: string | null } | undefined;
+      if (roleRow?.subagents_json) {
+        const parsedSub = JSON.parse(roleRow.subagents_json) as { roles?: Array<SubagentRoleProfile> };
+        registry = Array.isArray(parsedSub.roles) ? parsedSub.roles : [];
+      }
+    } catch {
+      registry = [];
+    }
+    roleProfile = registry.find((r) => r.id === requestedRoleId) ?? null;
+    if (!roleProfile) {
+      return {
+        callId: params.callId,
+        ok: false,
+        outcome: "declined",
+        content: `Error: unknown subagent role "${requestedRoleId}". Available roles: ${registry.map((r) => r.id).join(", ") || "(none defined)"}.`,
+        isError: true,
+      };
+    }
   }
 
   // Fast-path budget check before creating a child run row: reserve at least
@@ -302,14 +342,22 @@ export async function executeSubagentCall(params: {
   });
 
   // Resolve optional child-scoped read tools (default: none; NEVER includes delegation).
+  // A role profile may ADD to the accepted-at-parent allowlist, but the
+  // resolution below still intersects against the parent's accepted tool
+  // ceiling (`acceptedToolNames`) — the role cannot grant anything the
+  // parent job did not accept (§isolation).
+  const roleAllowedReadTools =
+    roleProfile && roleProfile.allowedReadTools.length > 0
+      ? Array.from(new Set([...params.config.allowedReadTools, ...roleProfile.allowedReadTools]))
+      : params.config.allowedReadTools;
   const childTools =
-    params.config.allowedReadTools.length > 0
+    roleAllowedReadTools.length > 0
       ? resolveTurnTools(
           { db: params.db, mcp: params.mcp },
           {
             chatId: params.chatId,
             projectId: params.projectId,
-            allowedToolNames: params.config.allowedReadTools,
+            allowedToolNames: roleAllowedReadTools,
             // The child inherits the PARENT job's accepted tool ceiling:
             // a later grant cannot widen the child's authority either.
             acceptedToolNames: params.parentAcceptedTools ?? [],
@@ -331,7 +379,9 @@ export async function executeSubagentCall(params: {
     const childSystemParts: PortableMessage["parts"] = [
       {
         kind: "text",
-        text: "You are a bounded subagent executing one isolated subtask. Return concise, factual findings, evidence references if available, uncertainties and limitations.",
+        text:
+          roleProfile?.systemPrompt ??
+            "You are a bounded subagent executing one isolated subtask. Return concise, factual findings, evidence references if available, uncertainties and limitations.",
       },
     ];
     // Review P1 (acceptance audit): the child inherits the parent's FROZEN
@@ -396,8 +446,20 @@ export async function executeSubagentCall(params: {
       reserveMargin: 1,
     });
 
-    // If the child has permitted read tools and requested tool calls, execute them once and do a bounded follow-up.
-    if (res.ok && res.toolCalls.length > 0 && childTools.tools.length > 0 && !childController.signal.aborted) {
+    // Tool rounds (§roles): the child dispatches once, executes its tool
+    // calls, then dispatches again — up to `1 + maxToolRounds` total model
+    // dispatches. Legacy behavior = a single follow-up (maxToolRounds: 1
+    // for the anonymous child); a role may configure 0–4 follow-ups. Every
+    // round re-checks transport authority BEFORE dispatch, and the loop
+    // stops the moment the child returns without tool calls, aborts, or
+    // the budget guard fires. Tools are offered on intermediate rounds
+    // only; the final round runs with `tools: []` to force a text answer.
+    const maxFollowUpRounds = roleProfile ? roleProfile.maxToolRounds : 1;
+    for (let round = 0; round < maxFollowUpRounds; round++) {
+      if (!(res.ok && res.toolCalls.length > 0 && childTools.tools.length > 0) || childController.signal.aborted) {
+        break;
+      }
+      const isFinalRound = round === maxFollowUpRounds - 1;
       const toolResults: PortableMessage[] = [];
       for (const tc of res.toolCalls) {
         const tr = await executeExternalToolCall({
@@ -461,9 +523,11 @@ export async function executeSubagentCall(params: {
         };
       }
       // Tool results grow the follow-up round: the window fit rule must
-      // see the final messages (§rounds grow).
+      // see the final messages (§rounds grow). Intermediate rounds keep
+      // the tools offered so the child can chain read → inspect → verify;
+      // the final round forces a text answer with `tools: []`.
       res = await dispatchPrepared(params.db, prepareRequest({
-        request: { ...dispatchReq, messages: childMessages, tools: [] },
+        request: { ...dispatchReq, messages: childMessages, tools: isFinalRound ? [] : childTools.tools },
         executingRunId: childId,
         connectionId: params.config.connectionId,
         modelId: params.config.modelId,

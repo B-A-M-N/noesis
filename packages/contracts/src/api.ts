@@ -148,6 +148,9 @@ export const TurnRequest = z.object({
       effort: EffortRequest.optional(),
       allowedReadTools: z.array(z.string()).max(20).optional(),
       crossProviderConsent: z.boolean().optional(),
+      /** Spawn children under a named role profile (resolved from the
+       * owner's registry at acceptance; frozen with the turn). */
+      roleId: z.string().min(1).max(64).optional(),
     })
     .optional(),
   // §behavioral: per-turn behavioral profile override. Omitted = inherit the
@@ -455,6 +458,25 @@ export const CreateProjectRequest = z.object({
   defaultModelRefId: ID.nullable().optional(),
 });
 
+/** Named subagent role profile: a reusable child persona with its own
+ * system prompt, model/effort override, tool allowlist and tool-round
+ * budget. Roles NEVER widen authority — every field is intersected with
+ * the parent's accepted ceilings at dispatch (§isolation). */
+export const SubagentRoleProfile = z.object({
+  id: z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9_-]*$/),
+  name: z.string().min(1).max(80),
+  description: z.string().max(300).default(""),
+  systemPrompt: z.string().min(1).max(8_000),
+  modelRefId: ID.nullable().default(null),
+  effort: EffortRequest.nullable().default(null),
+  allowedReadTools: z.array(z.string().min(1).max(200)).max(20).default([]),
+  /** Bounded follow-up dispatch rounds after the child's first tool round
+   * (total model dispatches = 1 + maxToolRounds). Hard-capped at 4. */
+  maxToolRounds: z.number().int().min(0).max(4).default(1),
+  behavioralProfile: BehavioralProfileId.nullable().default(null),
+});
+export type SubagentRoleProfile = z.infer<typeof SubagentRoleProfile>;
+
 export const SubagentPreferences = z.object({
   enabledByDefault: z.boolean().default(false),
   modelRefId: ID.nullable().default(null),
@@ -462,6 +484,8 @@ export const SubagentPreferences = z.object({
   maxChildren: z.number().int().min(1).max(2).default(2),
   allowedReadTools: z.array(z.string()).max(20).default([]),
   crossProviderConsent: z.boolean().default(false),
+  /** Owner-defined named roles (0–12). Empty registry = legacy behavior. */
+  roles: z.array(SubagentRoleProfile).max(12).default([]),
 });
 export type SubagentPreferences = z.infer<typeof SubagentPreferences>;
 

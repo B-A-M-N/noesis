@@ -99,6 +99,9 @@ export const FrozenSubagents = z.object({
   effort: z.string().nullable().optional(),
   allowedReadTools: z.array(z.string()).default([]),
   crossProviderConsent: z.boolean().default(false),
+  /** Named role profile requested for spawned children (§roles). Resolved
+   * against the owner's registry at dispatch; unknown IDs decline. */
+  roleId: z.string().min(1).max(64).optional(),
   /**
    * Exact allowed child destinations resolved at acceptance. When present it
    * is the ONLY set a child may dispatch against; live configuration can
