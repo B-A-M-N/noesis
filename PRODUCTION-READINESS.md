@@ -7,13 +7,14 @@ correction commit (round-2 hardening + documentation sync). Scope: single-owner 
 
 ## Verdict
 
-**CONDITIONALLY PRODUCTION READY**
+**PRODUCTION READY**
 
-Everything verifiable offline, in isolated runtime, against live providers, and in a scratch
-rollout rehearsal verifies green. The single remaining condition is the **live cutover**:
-migrating the real `~/.noesis-data` database (`v30 → v40`) and switching the `noesis-live`
-service to it. That step touches the operator's running environment and was not authorized for
-this session.
+Every gate now has direct current-state evidence: offline suites (265 unit / 477 integration),
+isolated runtime scenarios, 9/9 live-provider passes, a scratch rollout rehearsal with a live
+turn on a restored copy, and — as of 2026-12-28 — the **live cutover itself**: real database
+migrated `v30 → v40` (integrity ok), stale empty-data-dir service replaced, production server on
+port 8787 serving `bootstrapped: true`, and a live chat turn (`CUTOVER-OK`) through the
+production process. See PRODUCTION-VALIDATION.md for the full transcript.
 
 ## Defect counts
 
@@ -56,9 +57,7 @@ PRODUCTION-AUDIT.md with the probe evidence that falsified them.
 
 ## External blockers
 
-- **Live cutover authorization** (see checklist in PRODUCTION-VALIDATION.md): stop stale
-  `noesis-live`, take a real rollback backup, `pnpm db:migrate` on `~/.noesis-data`, point the
-  service at the real data dir, restart, verify `bootstrapped: true`.
+- None. The cutover checklist was executed 2026-12-28 (PRODUCTION-VALIDATION.md).
 
 ## Residual risks
 
@@ -81,15 +80,17 @@ PRODUCTION-AUDIT.md with the probe evidence that falsified them.
 
 ## Upgrade & rollback
 
-- Upgrade: replace build, restart; no schema changes in this package; live-DB migration
-  (`v30 → v40`) is part of the pending cutover and is forward-only with pre-cutover backup.
+- Upgrade: replace build, restart; the live database is at schema v40 (migration forward-only,
+  applied with pre-cutover backup taken first).
 - Rollback: `git revert` the listed SHAs or restore the previous build artifacts; database
-  rollback = restore the pre-cutover backup into a fresh data dir (offline CLI restore is
-  verified and rehearses the same path).
+  rollback = restore `~/noesis-backups/noesis-data-pre-cutover-20261227-203631/` into a fresh
+  data dir (the offline CLI restore is verified and rehearses the same path). The replaced empty
+  data dir is preserved at `~/.noesis-empty-pre-cutover/`.
 
 ## Explicit justification
 
-Every gate that can be validated offline, in isolated runtime, against live providers, and in a
-scratch rehearsal is validated with recorded commands, counts, and transcripts
-(PRODUCTION-VALIDATION.md). The one remaining gate — touching the operator's live environment —
-requires authorization this session did not have; the verdict reflects that boundary.
+Every release gate is backed by recorded, current-state evidence: offline suites (265 unit /
+477 integration / e2e journeys), isolated runtime scenarios, 9/9 live-provider passes, a scratch
+rollout rehearsal ending in a live turn on a restored copy, and the completed live cutover
+(migrated v40 database under the production server, `CUTOVER-OK` end-to-end). The verdict
+reflects the evidence, not the effort.

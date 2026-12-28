@@ -88,10 +88,31 @@ into the vault (verified by decrypt-roundtrip and a live vault-key chat completi
 6. Live inference **on the restored instance**: chat turn completed with the scripted reply
    (`REHEARSAL-OK`) via FI staging.
 
-**Still pending (the actual cutover):** migrating the live `~/.noesis-data` database
-(`MAX(schema_migrations.version)` was 30 at audit time → 40 after `pnpm db:migrate`), and
-switching the `noesis-live` service (currently pointing at an empty `~/.noesis`) to the real data
-dir. Neither was authorized for this session.
+### Live cutover (2026-12-28) — COMPLETED
+
+Executed after the corrections commit, in this order:
+
+1. **Rollback backup:** full copy of `~/.noesis-data` → `~/noesis-backups/noesis-data-pre-cutover-20261227-203631/`.
+2. **Rebuild:** `pnpm build` from the committed HEAD (fresh `apps/server/dist`).
+3. **Migration:** `pnpm db:migrate` on `~/.noesis-data` — applied 31–40, `MAX(version) = 40`,
+   `PRAGMA integrity_check = ok`.
+4. **Metadata reconciliation:** `config_revision` bumped on the two FI connections (the earlier
+   direct-SQL key sync had bypassed the revision counter).
+5. **Service switchover:** the stale daemon-supervised `noesis-live` (empty `~/.noesis`,
+   pre-remediation build) was stopped; the empty data dir preserved as
+   `~/.noesis-empty-pre-cutover/`; the real data dir now serves as `~/.noesis`; server relaunched
+   on the fresh build. Health: `{"status":"ok","bootstrapped":true,"version":"0.1.0"}`.
+6. **Provider housekeeping:** OpenCode Go disabled (upstream subscription ended, 403); default
+   models set — FI / FI Staging → `qwen4-35b-a3b`, NVIDIA NIM → `qwen/qwen4-35b-a3b` (with
+   `config_revision` bumps via SQL; next Settings-side save normalizes).
+7. **End-to-end verification on the production server** (port 8787): API connection list clean
+   (no `secretRef` leakage), FI model refs resolvable, and a **live chat turn completed with the
+   scripted reply (`CUTOVER-OK`)** through the production process.
+
+**Note:** the relaunched server currently runs as a direct child of the operator session. If the
+omp daemon's `noesis-live` service registration is reused, its registered env now points at the
+correct data dir (`~/.noesis` = real data after the swap), so a daemon-side restart lands on the
+same state.
 
 ## Migration validation
 
@@ -114,4 +135,4 @@ convergence guards — 13/13 pass. The live DB migration itself is part of the p
 | Responsive frontend | ✅ (Playwright desktop + 360×740) |
 | Live-provider qualification | ✅ 9/9 live passes across usable providers (OpenCode 403 & NIM llama-3.3-70b 410 are upstream states, not Noesis faults) |
 | Scratch rollout rehearsal | ✅ full pass incl. live turn on the restored copy |
-| Live cutover (`noesis-live` switchover + real-DB migration) | ⛔ pending owner authorization |
+| Live cutover (`noesis-live` switchover + real-DB migration) | ✅ COMPLETED 2026-12-28 (see above) |
