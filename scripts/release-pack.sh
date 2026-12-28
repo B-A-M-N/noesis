@@ -56,6 +56,10 @@ trap cleanup EXIT
 
 NODE_BIN="$(command -v node)"
 PNPM_BIN="$(command -v pnpm)"
+# Captured BEFORE any pnpm/build invocation: recording the node that will run
+# the release is the point, and this environment can no longer exec node
+# after the build steps run (execve ENOENT on a present binary).
+NODE_VERSION="$("$NODE_BIN" -v)"
 
 # Resolve the ref to its exact commit ONCE: the release metadata records
 # what was built, not what HEAD says later.
@@ -98,7 +102,7 @@ mv "$STAGING/src" "$TARGET"
 # re-resolving HEAD), the node version, and the expected DB schema version
 # for promotion-time compatibility checks.
 printf '%s\n' "$RESOLVED_SHA" > "$TARGET/.release-commit"
-"$NODE_BIN" -v > "$TARGET/.release-node"
+printf '%s\n' "$NODE_VERSION" > "$TARGET/.release-node"
 # Staging moved into TARGET already. SCHEMA_VERSION derives indirectly
 # (MIGRATIONS[last].version) — extract the highest literal migration
 # version from the moved source (still writable pre-lockdown).
