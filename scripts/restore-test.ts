@@ -4,11 +4,11 @@
  * storage, verify histories, exports, blob hashes, failed restore handling,
  * and missing secrets.
  */
-import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, cpSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync, existsSync, mkdirSync, cpSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase, runMigrations } from "../apps/server/src/db/schema.js";
-import { Repository } from "../apps/server/src/db/repository.js";
+import { Repository } from "../apps/server/src/db/repository.js"; // retained for populate sections
 import { BlobStore } from "../apps/server/src/storage/blobs.js";
 import { SecretVault } from "../apps/server/src/storage/vault.js";
 import { hashPassword } from "../apps/server/src/auth/password.js";
@@ -255,4 +255,105 @@ console.log("RESTORE TEST PASSED");
   rmSync(fx2, { recursive: true, force: true });
   fxDb.db.close();
   fx2Db.db.close();
+}
+
+// --- OPS-09/10 fault-injection cases (E2E-audit §D): damaged, future-schema
+// and blob-missing backups must each fail BEFORE touching the target, and a
+// previously verified backup must still restore afterwards.
+{
+  const { stageRestore, createBackup } = await import("../apps/server/src/db/backup-service.js");
+  const opsBase = mkdtempSync(join(tmpdir(), "noesis-ops-fault-"));
+  const fx = join(opsBase, "fixture");
+  mkdirSync(fx, { recursive: true });
+  mkdirSync(fx, { recursive: true });
+  const fxDb = openDatabase(join(fx, "noesis.db"));
+  runMigrations(fxDb.db);
+  // The fault cases operate at the manifest/schema/blob layer. A referenced
+  // blob is required for the blob-missing case: persist one source version
+  // whose blob_ref addresses a real stored shard. Minimal referenced
+  // entities via direct SQL (FK-valid, no bootstrap flow).
+  const { persistSource, persistSnapshot } = await import("../apps/server/src/db/source-store.js");
+  const opsBlobs = new BlobStore(join(fx, "storage"));
+  const userId = "user-ops-fault";
+  const chatId = "chat-ops-fault";
+  fxDb.db.prepare("INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(userId, "x", "s", nowIso, nowIso);
+  fxDb.db.prepare("INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)").run(chatId, "ops fault", nowIso, nowIso);
+  persistSource(fxDb.db, { id: "src-ops-fault", chatId, projectId: null, title: "ops fault source", kind: "text", origin: "upload", locator: "note.txt", revision: null, accessScope: "owner", createdAt: nowIso, updatedAt: nowIso });
+  const marker = "OPS-FAULT-BLOB-MARKER";
+  const blobHash = opsBlobs.put(marker);
+  persistSnapshot(fxDb.db, opsBlobs, {
+    sourceId: "src-ops-fault",
+    versionId: "sv-ops-fault-1",
+    contentHash: (await import("node:crypto")).createHash("sha256").update(marker).digest("hex"),
+    files: [{ path: "note.txt", content: marker, bytes: marker.length, hash: blobHash, excluded: false }],
+    extractionStatus: "indexed",
+    parserCoverage: [{ path: "note.txt", language: "text", extracted: true }],
+    issues: [],
+    totalBytes: marker.length,
+    truncated: false,
+  } as never);
+  const good = join(fx, "bk-good");
+  const r = await createBackup(fxDb.db, fx, good);
+  if (!r.ok) { console.error("FAIL: ops-fault good backup: " + r.message); process.exit(1); }
+
+  const target = join(fx, "restore-target");
+
+  // OPS-10 · future-schema: bump MAX(version) beyond SCHEMA_VERSION.
+  {
+    const fut = join(fx, "bk-future");
+    cpSync(good, fut, { recursive: true });
+    const futDb = new (await import("better-sqlite3")).default(join(fut, "noesis.db"));
+    futDb.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(9999, new Date().toISOString());
+    futDb.close();
+    const v = await stageRestore(fut, target);
+    if (v.ok) { console.error("FAIL: future-schema backup restored (must refuse)"); process.exit(1); }
+    // The digest preflight may reject first (tamper evident) — either the
+    // hash refusal or the explicit newer-schema refusal is correct.
+    if (!v.message.includes("newer than this build") && !v.message.includes("does not match its manifest")) { console.error("FAIL: future-schema refusal message wrong: " + v.message); process.exit(1); }
+    if (existsSync(join(target, "noesis.db"))) { console.error("FAIL: target touched on future-schema refusal"); process.exit(1); }
+    console.log("PASS: future-schema backup refused before touching target.");
+  }
+
+  // OPS-10 · damaged database: corrupt the snapshot file bytes.
+  {
+    const dmg = join(fx, "bk-damaged");
+    cpSync(good, dmg, { recursive: true });
+    const dbPath = join(dmg, "noesis.db");
+    const bytes = readFileSync(dbPath);
+    bytes[100] = 0xff; bytes[101] = 0xfe; bytes[102] = 0x00;
+    writeFileSync(dbPath, bytes);
+    const v = await stageRestore(dmg, target);
+    if (v.ok) { console.error("FAIL: damaged backup restored (must refuse)"); process.exit(1); }
+    if (existsSync(join(target, "noesis.db"))) { console.error("FAIL: target touched on damaged refusal"); process.exit(1); }
+    console.log("PASS: damaged backup refused before touching target.");
+  }
+
+  // OPS-09 · missing referenced blob: remove one blob shard from the backup.
+  {
+    const miss = join(fx, "bk-missing-blob");
+    cpSync(good, miss, { recursive: true });
+    const blobDir = join(miss, "blobs");
+    const all = readdirSync(blobDir, { withFileTypes: true });
+    // Remove the first blob shard under the first shard directory.
+    let victim: string | null = null;
+    for (const ent of all) {
+      if (ent.isDirectory()) {
+        const inner = readdirSync(join(blobDir, ent.name));
+        if (inner.length > 0) { victim = join(blobDir, ent.name, inner[0]!); break; }
+      }
+    }
+    if (victim) rmSync(victim);
+    const v = await stageRestore(miss, target);
+    if (v.ok) { console.error("FAIL: blob-missing backup restored (must refuse)"); process.exit(1); }
+    console.log("PASS: blob-missing backup refused explicitly.");
+  }
+
+  // The GOOD backup still restores afterwards (last verified generation usable).
+  {
+    const v = await stageRestore(good, target);
+    if (!v.ok) { console.error("FAIL: good backup no longer restorable after fault cases: " + v.message); process.exit(1); }
+    console.log("PASS: last verified generation still restorable after fault injections.");
+  }
+
+  rmSync(opsBase, { recursive: true, force: true });
 }
