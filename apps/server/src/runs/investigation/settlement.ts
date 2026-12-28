@@ -229,6 +229,17 @@ export function settleInvestigation(
       if (requestedEvidenceIds.length > 0 && unknownEvidenceIds.length === requestedEvidenceIds.length && state.evidencePackets.length > 0) {
         state.partial = true;
       }
+      // P2-01: a MIXED mapping (some valid, some invented) previously dropped
+      // the unresolved IDs silently — the answer kept citing support that no
+      // evidence store row backs. Every unresolved ID is now disclosed as an
+      // executor-owned limitation (chat + document share this list), and a
+      // mapping with ANY unknown ID marks the run partial: the citation gap
+      // is material, not cosmetic.
+      if (unknownEvidenceIds.length > 0) {
+        state.partial = true;
+        const ids = unknownEvidenceIds.map((id) => `"${id}"`).join(", ");
+        state.coverageLimits.push(`Citation gap: the synthesis cited evidence ${ids} that is not among this run's accepted evidence packets; those citations carry no verified support.`);
+      }
       const citedEvidenceIds = new Set(
         requestedEvidenceIds.filter((eid) => state.evidencePackets.some((p) => p.id === eid)),
       );
@@ -373,6 +384,10 @@ export function settleInvestigation(
       ...(state.inaccessibleSources.length > 0 ? state.inaccessibleSources.map((s) => `inaccessible: ${s}`) : []),
       ...(state.allProposalsRejected ? [`all ${state.validatedRejectedCount} proposed evidence items were rejected`] : []),
       ...(synthesisStep?.status !== "complete" ? ["synthesis did not complete with validated output"] : []),
+      // C2/P2-01: general coverage limits — including the citation-gap
+      // disclosure — belong in the executor-owned outcome, not only in the
+      // chat/document prose.
+      ...state.coverageLimits.filter((l) => !l.startsWith("One or more scoped files")),
     ],
   };
   ctx.repo.runs.updateRunConsumed(ctx.runId, {

@@ -31,6 +31,10 @@ let cookie = "";
 let provider: http.Server;
 let providerPort = 0;
 let providerBodies: Array<Record<string, unknown>> = [];
+/** P2-01: when armed, the NEXT synthesis stage payload carries a MIXED
+ * supportedByEvidence mapping (real packet + invented ID) and then the
+ * override disarms itself. */
+let citationOverride: { answer: string; ids: string[] } | null = null;
 /** Scenario the scripted provider is serving; tests switch it explicitly. */
 let scenario: "journey" | "degraded" | "chat" = "journey";
 let dir = "";
@@ -72,7 +76,6 @@ const withUsage = (chunk: Record<string, unknown>): string =>
 const SAMPLE_REPO_FILES: Record<string, string> = {
   "src/retry.ts": "const MAX_ATTEMPTS = 3;\nexport function sendWithRetry() { /* retries once, then gives up */ }",
 };
-const RETRY_EXCERPT = "export function sendWithRetry() { /* retries once, then gives up */ }";
 
 beforeAll(async () => {
   provider = http.createServer((req, res) => {
@@ -100,6 +103,17 @@ beforeAll(async () => {
         return;
       }
       const idx = providerBodies.length - 1;
+      // P2-01 one-shot: the synthesis stage is index 3 (frame/evidence/
+      // comparison/synthesis). When armed, serve the mixed-citation payload.
+      if (citationOverride && idx === 3) {
+        const payload = JSON.stringify({
+          answer: citationOverride.answer, strongestSupport: "the cited excerpt", consequentialUncertainties: [], conditions: [], coverageSummary: "complete", reviewStatus: "omitted", observedFacts: [], hypotheses: [], userSelections: [], recommendations: [],
+          supportedByEvidence: citationOverride.ids,
+        });
+        citationOverride = null;
+        res.end(sseResponse([withUsage({ choices: [{ delta: { content: payload } }, { delta: {}, finish_reason: "stop" }] }), "data: [DONE]\n\n"]));
+        return;
+      }
       res.end(sseResponse([withUsage({ choices: [{ delta: { content: stageJson(idx) } }, { delta: {}, finish_reason: "stop" }] }), "data: [DONE]\n\n"]));
     });
   });
@@ -170,7 +184,6 @@ async function awaitTerminal(runId: string, timeoutMs = 45_000): Promise<string>
 
 describe("release journey (Spec.md §82–91)", () => {
   let chatId = "";
-  let connectionId = "";
   let journeySourceId = "";
 
   it("bootstraps and configures the scripted provider", async () => {
@@ -182,7 +195,7 @@ describe("release journey (Spec.md §82–91)", () => {
       body: JSON.stringify({ kind: "chat_completions", name: "journey-provider", modelIds: ["journey-model"], defaultModelId: "journey-model", baseUrl: `http://127.0.0.1:${providerPort}/v1`, apiKey: "sk-journey" }),
     });
     expect(conn.status).toBe(201);
-    connectionId = String(((await jsonOf(conn))["connection"] as Record<string, unknown>)["id"]);
+    void ((await jsonOf(conn))["connection"] as Record<string, unknown>)["id"];
   });
 
   it("1 · chat + source + failure-window citation", async () => {
@@ -347,7 +360,6 @@ describe("release journey (Spec.md §82–91)", () => {
     const json = await api(`/api/v1/documents/${doc!.id}/export?format=json`);
     expect(json.status).toBe(200);
     const jsonBody = (await jsonOf(json)) as Record<string, unknown>;
-    const jsonText = JSON.stringify(jsonBody);
     const md = await api(`/api/v1/documents/${doc!.id}/export?format=markdown`);
     expect(md.status).toBe(200);
     const mdText = await md.text();
@@ -360,6 +372,30 @@ describe("release journey (Spec.md §82–91)", () => {
       expect(mdText).toContain(String(sc["section_id"]));
       expect(mdText).toContain(String(sc["claim_id"]));
     }
+  });
+
+  it("4d · mixed valid+invented citations disclose the gap and settle partial (P2-01)", async () => {
+    scenario = "journey";
+    providerBodies.length = 0;
+    // The real packet ID comes from the write run's verified evidence stage
+    // (scenario 4): the packet exists because the excerpt was verbatim-checked.
+    const evRow = handles.db
+      .prepare("SELECT payload_json FROM events WHERE type = 'evidence.added' ORDER BY seq DESC LIMIT 1")
+      .get() as { payload_json: string } | undefined;
+    expect(evRow).toBeDefined();
+    const realId = String((JSON.parse(evRow!.payload_json) as { evidenceId: string }).evidenceId);
+    citationOverride = { answer: "Cited answer body", ids: [realId, "ev_invented_000"] };
+    const turn = await submitTurn(chatId, { text: "cited answer with mixed citations", workScope: "write", writeFormat: "exact_edits", sourceScopeIds: [journeySourceId] });
+    expect(turn.status).toBe(202);
+    const state = await awaitTerminal(turn.runId);
+    // Failing-before (P2-01): the invented ID was dropped silently and the
+    // run could settle completed with an unsupported citation.
+    expect(state).toBe("partial");
+    const consumed = JSON.parse(
+      (handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json,
+    ) as { investigationOutcome?: { limitations?: string[] } };
+    const limits = consumed.investigationOutcome?.limitations ?? [];
+    expect(limits.some((l) => l.includes("Citation gap"))).toBe(true);
   });
 
   it("5 · degraded paths disclose limits instead of inventing success", async () => {

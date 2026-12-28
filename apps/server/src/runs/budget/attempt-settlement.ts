@@ -3,7 +3,7 @@
  * callers and suites are unchanged. Each function keeps its own atomic
  * transaction — none is split across modules. */
 import type Database from "better-sqlite3";
-import { TERMINAL_STATES, type AttemptUsage, type RunConsumed } from "./types.js";
+import { type AttemptUsage, type RunConsumed } from "./types.js";
 import { usageComplete } from "./budget-reservation.js";
 import { Repository } from "../../db/repository.js";
 import { computeCost, parsePricing } from "../pricing.js";
