@@ -147,7 +147,10 @@ describe("investigation loop", () => {
       body: JSON.stringify({
         text: "Can retries duplicate exports?",
         workScope: "investigate",
-        effort: "high",
+        // Default effort: critique is NOT planned → the executor-owned
+        // review outcome must be "skipped" regardless of the model's
+        // reviewStatus self-report (the fixture claims "omitted"; the
+        // runtime's own derivation is what the test pins).
         idempotencyKey: "inv-turn-1",
       }),
     });
@@ -178,6 +181,90 @@ describe("investigation loop", () => {
     expect(["completed", "partial"]).toContain(runState);
     const events = handles.db.prepare("SELECT type FROM events WHERE run_id = ? ORDER BY seq").all(turn.runId) as Array<{ type: string }>;
     expect(events.map((e) => e.type)).toContain("terminal");
+
+    // Phase 3 (reviewer §6): the executor persists an owned outcome in
+    // consumed_json — derived from step rows and routing facts, not from
+    // the model's reviewStatus self-report. The scripted synthesis claims
+    // reviewStatus "omitted"; with no critique planned at this effort the
+    // executor must agree via its OWN derivation (skipped), and coverage
+    // must reflect zero inspected sources.
+    const consumed = JSON.parse(
+      (handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json,
+    ) as { investigationOutcome?: { status: string; review: { status: string; independence: string }; coverage: { inspectedSources: number } } };
+    expect(consumed.investigationOutcome).toBeDefined();
+    expect(consumed.investigationOutcome!.review.status).toBe("skipped");
+    expect(consumed.investigationOutcome!.review.independence).toBe("none");
+    expect(consumed.investigationOutcome!.coverage.inspectedSources).toBe(0);
+  });
+
+  it("stage dispatch states the output contract to the provider (Phase 2)", async () => {
+    const chatRes = await api("/api/v1/chats", { method: "POST", body: JSON.stringify({ title: "Contract test" }) });
+    const chat = (await chatRes.json()) as { chat: { id: string } };
+
+    const systemPrompts: string[] = [];
+    const probe = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        if (req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "contract-model" }] }));
+          return;
+        }
+        const sys = (JSON.parse(body) as { messages: Array<{ role: string; content: string }> }).messages.find((m) => m.role === "system")?.content ?? "";
+        systemPrompts.push(sys);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(sseResponse([stageResponse({ question: "q", intendedDecision: null, scope: [], explicitConstraints: [], userStatements: [], workingAssumptions: [], hypotheticals: [], requestedOutput: null, focusedQuestion: null })]));
+      });
+    });
+    await new Promise<void>((resolve) => {
+      probe.listen(0, "127.0.0.1", () => resolve());
+    });
+    const probePort = (probe.address() as AddressInfo).port;
+    const connRes = await api("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "contract-endpoint",
+        kind: "chat_completions",
+        baseUrl: `http://127.0.0.1:${probePort}/v1`,
+        apiKey: "sk-test",
+        modelIds: ["contract-model"],
+        defaultModelId: "contract-model",
+      }),
+    });
+    expect(connRes.status).toBe(201);
+
+    const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "Contract probe",
+        workScope: "investigate",
+        // Explicit model: a second connection exists at this point, so the
+        // single-connection default would be ambiguous (422).
+        modelId: "contract-model",
+        idempotencyKey: "inv-contract-1",
+      }),
+    });
+    expect(turnRes.status).toBe(202);
+    const turn = (await turnRes.json()) as { runId: string };
+    for (let i = 0; i < 60; i++) {
+      const runRes = await api(`/api/v1/runs/${turn.runId}`);
+      const body = (await runRes.json()) as { run: { state: string } };
+      if (["completed", "partial", "failed", "cancelled"].includes(body.run.state)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    probe.close();
+
+    // EVERY stage's system prompt must carry the DERIVED contract — the
+    // reviewer traced that "intendedDecision" never reached the provider.
+    // The frame prompt names it; every prompt names the contract header.
+    expect(systemPrompts.length).toBeGreaterThanOrEqual(3);
+    expect(systemPrompts[0]).toContain("REQUIRED OUTPUT SHAPE");
+    expect(systemPrompts[0]).toContain('"intendedDecision"');
+    expect(systemPrompts[0]).toContain('"focusedQuestion"');
+    for (const sys of systemPrompts) {
+      expect(sys).toContain("REQUIRED OUTPUT SHAPE");
+    }
   });
 
   it("chat scope remains a single model call", async () => {
@@ -187,7 +274,7 @@ describe("investigation loop", () => {
     requestCount = 0;
     const turnRes = await api(`/api/v1/chats/${chat.chat.id}/turns`, {
       method: "POST",
-      body: JSON.stringify({ text: "Hello", workScope: "chat", idempotencyKey: "inv-chat-1" }),
+      body: JSON.stringify({ text: "Hello", workScope: "chat", modelId: "investigate-model", idempotencyKey: "inv-chat-1" }),
     });
     expect(turnRes.status).toBe(202);
     const turn = (await turnRes.json()) as { runId: string };

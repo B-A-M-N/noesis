@@ -202,6 +202,63 @@ export const TEMPLATES: Record<PromptTemplate["stage"], PromptTemplate> = {
   },
 };
 
+/**
+ * Derive a compact, versioned output contract from a stage's Zod schema
+ * (Phase 2 / reviewer §5): the model is TOLD the required fields, their
+ * types and enum values instead of inferring the shape from prose. One
+ * deterministic text block per schema; no model calls, no drift between
+ * prompt and validator — both read the same Zod definition.
+ */
+export function outputContract(schema: z.ZodType): string {
+  const shape = describeZod(schema, 0, new Set<z.ZodType>());
+  return ["REQUIRED OUTPUT SHAPE (return one JSON object exactly matching this; no markdown fences, no surrounding text):", shape].join("\n");
+}
+
+function describeZod(schema: z.ZodType, depth: number, seen: Set<z.ZodType>): string {
+  const pad = "  ".repeat(depth);
+  if (seen.has(schema)) return `${pad}<recursive>`;
+  seen.add(schema);
+  const inner = (s: z.ZodType): string => describeZod(s, depth, seen);
+  if (schema instanceof z.ZodObject) {
+    const shape = schema.shape as Record<string, z.ZodType>;
+    const entries = Object.entries(shape);
+    // Zod v4: optional keys carry an `optional` marker on their type; a key
+    // whose unwrapped type is ZodOptional/ZodDefault is not required.
+    const isRequired = (v: z.ZodType): boolean =>
+      !(v instanceof z.ZodOptional) && !(v instanceof z.ZodDefault);
+    return entries
+      .map(([k, v]) => {
+        const req = isRequired(v);
+        const bare = v instanceof z.ZodOptional || v instanceof z.ZodDefault ? v.def.innerType as z.ZodType : v;
+        const kind = bare instanceof z.ZodString
+          ? "string"
+          : bare instanceof z.ZodNumber
+            ? "number"
+            : bare instanceof z.ZodBoolean
+              ? "boolean"
+              : bare instanceof z.ZodArray
+                ? (bare.def.element as z.ZodType) instanceof z.ZodObject
+                  ? `array of objects:\n${inner(bare.def.element as z.ZodType).trimEnd()}`
+                  : `array of ${(bare.def.element as z.ZodType) instanceof z.ZodString ? "string" : (bare.def.element as z.ZodType) instanceof z.ZodNumber ? "number" : "json"}`
+                : bare instanceof z.ZodNullable
+                  ? `${inner(bare.def.innerType as z.ZodType).trim()} | null`
+                  : bare instanceof z.ZodEnum
+                    ? `one of: ${Object.keys(bare.def.entries as Record<string, string>).map((o) => JSON.stringify(o)).join(" | ")}`
+                    : bare instanceof z.ZodObject
+                      ? inner(bare).trim()
+                      : "string";
+        return `${pad}- "${k}" (${req ? "required" : "optional"}): ${kind}`;
+      })
+      .join("\n");
+  }
+  if (schema instanceof z.ZodNullable) return inner(schema.def.innerType as z.ZodType);
+  if (schema instanceof z.ZodOptional || schema instanceof z.ZodDefault) {
+    return `${inner(schema.def.innerType as z.ZodType)}${schema instanceof z.ZodOptional ? " (optional)" : " (default applied if absent)"}`;
+  }
+  if (schema instanceof z.ZodArray) return inner(schema.def.element as z.ZodType);
+  return `${pad}string`;
+}
+
 /** Validate a model's structured output; retry once with targeted feedback on failure. */
 export function validateStructured<T>(schema: z.ZodType<T>, raw: string): { ok: true; value: T } | { ok: false; error: string; feedback: string } {
   let parsed: unknown;

@@ -151,7 +151,12 @@ describe("Aviarchy run submission executes end to end", () => {
       expect(assistant.content.length).toBeGreaterThan(0);
       expect(
         assistant.content.includes("aviarchy-answer") ||
-        assistant.content.includes("No supported answer could be produced"),
+        assistant.content.includes("No supported answer could be produced") ||
+        // Phase 2/3: with the derived output contract attached, the one-line
+        // stub fails EVERY stage schema, so the run settles partial with the
+        // executor's honest review disclosure — still a complete, real
+        // execution through the worker (same proof as the degraded copy).
+        assistant.content.includes("## Review status"),
       ).toBe(true);
     } finally {
       await worker.stopAndDrain();

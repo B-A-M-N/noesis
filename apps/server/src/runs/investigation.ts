@@ -3,8 +3,8 @@ import type { AcceptedBehavioralPolicy, ContentPart, DispatchRequest, EffortSele
 import type { McpClientManager, SourceService } from "@noesis/sources";
 import { estimateTokens, newId, sha256 } from "@noesis/sources/util";
 import { cropRegionPng } from "../storage/images.js";
-import { TEMPLATES, validateStructured, shouldStop, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
-import type { PromptTemplate } from "@noesis/runtime";
+import { TEMPLATES, validateStructured, outputContract, shouldStop, verifyAcceptedPolicy, frozenPolicyTextForExecution } from "@noesis/runtime";
+import type { InvestigationOutcome, PromptTemplate } from "@noesis/runtime";
 import { Repository } from "../db/repository.js";
 import type { BlobStore } from "../storage/blobs.js";
 import type { SecretVault } from "../storage/vault.js";
@@ -389,6 +389,11 @@ export async function runInvestigation(
   let sourceDependent = false;
   let allProposalsRejected = false;
   let acceptedEvidenceCount = 0;
+  // Phase 3: executor-owned outcome inputs (see the outcome block below).
+  let validatedRejectedCount = 0;
+  // Actual critique destination captured at the critique stage — the basis
+  // for the independence disclosure (never the model's self-report).
+  let routedCritiqueIdentity: { connectionId: string; modelId: string } | null = null;
   let comparisonJson: string | null = null;
   let critiqueJson: string | null = null;
   let frameJson: string | null = null;
@@ -672,27 +677,6 @@ export async function runInvestigation(
     }
 
     const template = TEMPLATES[stage];
-    const built = buildStageInput(stage, {
-      question,
-      priorHistory,
-      sourceMaterial,
-      frameJson,
-      checksJson,
-      evidencePackets,
-      comparisonJson,
-      critiqueJson,
-      synthesisRaw,
-      remoteReceipts,
-      sourceToolFiles,
-    });
-    stageWindows[stage] = built.truncated;
-    const input = built.input;
-    const stepId = newId("step");
-    const orderIndex = stages.indexOf(stage);
-    db.prepare(
-      "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
-    ).run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
-
     const allowToolsOnStage = stage === "frame" || stage === "checks" || stage === "evidence";
     const stageTools = allowToolsOnStage ? turnTools.tools : [];
 
@@ -750,6 +734,37 @@ export async function runInvestigation(
           | { context_tokens: number | null }
           | undefined)?.context_tokens ?? null
       : windowTokens;
+    // Reviewer §3.2: the planner previously sized stages to fixed 32k/48k
+    // fallbacks because the known model window was never forwarded. Build
+    // the stage input AFTER routing resolution with the REAL per-stage
+    // window and output reserve, so material fills the destination window
+    // and the final-payload fit rule sees the same numbers the planner used.
+    const built = buildStageInput(stage, {
+      question,
+      priorHistory,
+      sourceMaterial,
+      frameJson,
+      checksJson,
+      evidencePackets,
+      comparisonJson,
+      critiqueJson,
+      synthesisRaw,
+      remoteReceipts,
+      sourceToolFiles,
+      windowTokens: stageWindow,
+      maxOutputTokens: stageMaxOutputTokens,
+    });
+    // Preserve a previously-set truncation flag: `built.truncated` is this
+    // stage's coarse slice flag only — overwriting with it (old behavior)
+    // could erase an earlier per-file clipping warning from the coverage
+    // record (reviewer §3.2).
+    stageWindows[stage] = Boolean(stageWindows[stage] || built.truncated);
+    const input = built.input;
+    const stepId = newId("step");
+    const orderIndex = stages.indexOf(stage);
+    db.prepare(
+      "INSERT INTO steps (id, run_id, order_index, kind, status, input_digest, result_digest, created_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)",
+    ).run(stepId, runId, orderIndex, stage, sha256(JSON.stringify(input)).slice(0, 32), new Date().toISOString());
     // Stage lifecycle events (audit P1-2): clients see progress at every
     // stage boundary instead of silence. Live token streaming rides ONLY
     // the synthesis stage — the terminal narrative — via a per-stage
@@ -953,6 +968,7 @@ export async function runInvestigation(
         // Genuinely open-ended requests with no evidence claims at all stay eligible
         // for completion (no proposals, no scoped inputs, no receipts, no tool rounds).
         const proposedEvidence = validated.rejected > 0;
+        validatedRejectedCount = validated.rejected;
         // §5 bookkeeping: source-dependent iff the run had scoped material,
         // receipts, or tool rounds (i.e. source context existed), or proposals
         // were made against it.
@@ -983,6 +999,10 @@ export async function runInvestigation(
         break;
       case "critique": {
         critiqueJson = result.raw;
+        // Phase 3: capture the ACTUAL critique destination (routed or turn)
+        // while it is known. The outcome block derives independence from this
+        // — never from the model's sameModelReview self-report.
+        routedCritiqueIdentity = { connectionId: stageConnectionId, modelId: stageModelId };
         // Deterministic self-review disclosure (audit Edit 1.3.3): the old
         // prompt asked the LLM to GUESS whether it was reviewing itself.
         // This is computable from the routing decision alone.
@@ -1200,6 +1220,64 @@ export async function runInvestigation(
     }
   }
 
+  // Phase 3 (reviewer §6): executor-owned investigation outcome. The model's
+  // reviewStatus self-report is NOT authoritative — the executor derives the
+  // operational facts from what it can PROVE: which stages ran and completed
+  // (steps rows), whether the critique destination differed from the synthesis
+  // destination, which sources were actually inspected vs. inaccessible or
+  // truncated (evidence collector + coverage arrays). Persisted in
+  // consumed_json so every consumer (chat, document, Aviarchy export) reads
+  // one executor-owned record instead of re-deriving from model claims.
+  const stepRows = db
+    .prepare("SELECT kind, status FROM steps WHERE run_id = ? ORDER BY order_index")
+    .all(runId) as Array<{ kind: string; status: string }>;
+  const critiqueStep = stepRows.find((s) => s.kind === "critique");
+  const synthesisStep = stepRows.find((s) => s.kind === "synthesis");
+  const critiqueRan = critiqueStep != null;
+  const critiqueCompleted = critiqueStep?.status === "complete";
+  const plannedCritique = stages.includes("critique");
+  const reviewOutcome: InvestigationOutcome["review"] = {
+    status: !plannedCritique ? "skipped" : critiqueCompleted ? "completed" : critiqueRan ? "partial" : "failed",
+    independence: !critiqueRan
+      ? "none"
+      : routedCritiqueIdentity != null && (routedCritiqueIdentity.connectionId !== connectionId || routedCritiqueIdentity.modelId !== modelId)
+        ? "different-model"
+        : "same-model",
+    completedChecks: stepRows.filter((s) => s.status === "complete").map((s) => s.kind),
+    unresolvedObjections: (() => {
+      try {
+        return critiqueJson ? ((JSON.parse(critiqueJson) as { disagreementsUnresolved?: string[] }).disagreementsUnresolved ?? []) : [];
+      } catch {
+        return [];
+      }
+    })(),
+  };
+  const inspectedSourceCount = evidencePackets.length + remoteReceipts.length;
+  const investigationOutcome: InvestigationOutcome = {
+    status: partial ? (stopReason === "cancelled" ? "cancelled" : "partial") : "completed",
+    review: reviewOutcome,
+    coverage: {
+      requestedSources: material.files.length,
+      inspectedSources: inspectedSourceCount,
+      inaccessibleSources: [...inaccessibleSources],
+      truncatedSources: [...coverageLimits],
+    },
+    limitations: [
+      ...(stopReason ? [stopReason] : []),
+      ...(inaccessibleSources.length > 0 ? inaccessibleSources.map((s) => `inaccessible: ${s}`) : []),
+      ...(allProposalsRejected ? [`all ${validatedRejectedCount} proposed evidence items were rejected`] : []),
+      ...(synthesisStep?.status !== "complete" ? ["synthesis did not complete with validated output"] : []),
+    ],
+  };
+  repo.runs.updateRunConsumed(runId, {
+    ...JSON.parse(repo.runs.getRun(runId)?.consumed_json ?? "{}"),
+    investigationOutcome,
+  });
+  repo.runs.appendEventAuto(runId, "activity", {
+    summary: `outcome: ${investigationOutcome.status}; review ${reviewOutcome.status} (${reviewOutcome.independence}); ${inspectedSourceCount} sources inspected`,
+    detail: { investigationOutcome },
+  });
+
   // §4.3: one shared pure coverage-summary formatter for the assistant response
   // and the saved document, so a published document carries the same limitations
   // disclosure the chat shows (or is withheld when nothing supported survives).
@@ -1216,6 +1294,9 @@ export async function runInvestigation(
       frameJson,
       synthesisRaw,
       editsRaw,
+      // Phase 3: executor-owned facts take precedence over the synthesis's
+      // own reviewStatus claim in the renderer.
+      outcome: investigationOutcome,
     },
     stopReason,
     partial,
@@ -1421,7 +1502,11 @@ async function runStage(params: {
             // rides ahead of the standing instructions, exactly once per
             // stage request — reconstructed from the frozen snapshot, never
             // re-resolved from live configuration.
-            text: `${params.template.system}${params.behavioralPolicyText ? `\n\n${params.behavioralPolicyText}` : ""}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
+            // Phase 2 (reviewer §5): the output contract is DERIVED from the
+            // stage's Zod schema — required fields, types and enum values are
+            // stated explicitly instead of inferred from prose. Same source of
+            // truth as validateStructured, so prompt and validator cannot drift.
+            text: `${params.template.system}\n\n${outputContract(params.template.schema)}${params.behavioralPolicyText ? `\n\n${params.behavioralPolicyText}` : ""}${params.standingInstructions.length > 0 ? `\n\n${params.standingInstructions.join("\n")}` : ""}${detailGuidance}`,
           },
         ],
       },

@@ -182,6 +182,9 @@ export function renderInvestigationAnswer(
     frameJson: string | null;
     synthesisRaw?: string | null;
     editsRaw?: string | null;
+    /** Executor-owned outcome (Phase 3). When present, its review facts
+     * override the synthesis's own reviewStatus self-report. */
+    outcome?: import("@noesis/runtime").InvestigationOutcome;
   },
   stopReason: string | null,
   partial: boolean,
@@ -240,7 +243,36 @@ export function renderInvestigationAnswer(
   if (workScope !== "write" && parts.critiqueJson && !critique) {
     lines.push("## Review status", "", "The critique stage ran but its output could not be parsed; see the run events for the raw record.", "");
   }
-  if (synth?.reviewStatus === "omitted") {
+  // Phase 3 (reviewer §6): executor-owned review disclosure. When the
+  // outcome is present the RUNTIME's facts are authoritative — the
+  // synthesis model cannot claim a review happened (or hide one that
+  // failed) by setting reviewStatus itself.
+  const outcome = parts.outcome;
+  if (outcome) {
+    const reviewLines: string[] = [];
+    switch (outcome.review.status) {
+      case "skipped":
+        reviewLines.push("No independent critique ran for this investigation (not planned for this scope/effort). The answer was not adversarially reviewed.");
+        break;
+      case "failed":
+        reviewLines.push("A critique stage was planned but never produced a validated record. The answer was NOT adversarially reviewed despite the plan.");
+        break;
+      case "partial":
+        reviewLines.push("The critique ran but its output could not be fully validated; treat the review as incomplete.");
+        break;
+      case "completed":
+        reviewLines.push(
+          outcome.review.independence === "same-model"
+            ? "The critique was produced by the SAME model that produced the answer (same connection and model); treat its independence accordingly."
+            : "The critique ran with a different destination than the answer.",
+        );
+        break;
+    }
+    for (const obj of outcome.review.unresolvedObjections.slice(0, 5)) {
+      reviewLines.push(`- Unresolved objection: ${obj}`);
+    }
+    if (reviewLines.length > 0) lines.push("## Review status", "", ...reviewLines, "");
+  } else if (synth?.reviewStatus === "omitted") {
     lines.push("## Review status", "", "No independent critique ran for this investigation (effort/detail below the threshold, or the stage was skipped). The answer was not adversarially reviewed.", "");
   } else if (critique?.sameModelReview) {
     lines.push("## Review status", "", "The critique was produced by the SAME model that produced the answer (same connection and model); treat its independence accordingly.", "");
