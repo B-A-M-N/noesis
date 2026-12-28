@@ -265,7 +265,6 @@ console.log("RESTORE TEST PASSED");
   const opsBase = mkdtempSync(join(tmpdir(), "noesis-ops-fault-"));
   const fx = join(opsBase, "fixture");
   mkdirSync(fx, { recursive: true });
-  mkdirSync(fx, { recursive: true });
   const fxDb = openDatabase(join(fx, "noesis.db"));
   runMigrations(fxDb.db);
   // The fault cases operate at the manifest/schema/blob layer. A referenced
@@ -274,6 +273,7 @@ console.log("RESTORE TEST PASSED");
   // entities via direct SQL (FK-valid, no bootstrap flow).
   const { persistSource, persistSnapshot } = await import("../apps/server/src/db/source-store.js");
   const opsBlobs = new BlobStore(join(fx, "storage"));
+  const nowIso = new Date().toISOString();
   const userId = "user-ops-fault";
   const chatId = "chat-ops-fault";
   fxDb.db.prepare("INSERT INTO users (id, password_hash, password_salt, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(userId, "x", "s", nowIso, nowIso);
