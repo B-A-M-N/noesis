@@ -338,6 +338,30 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(verStill[0]!.text).toBe("Overview body v1");
   });
 
+  it("4c · Markdown and JSON exports carry equivalent provenance (B4)", async () => {
+    // Reuse the write document from scenario 4 (evidence-backed revision).
+    const doc = handles.db
+      .prepare("SELECT id FROM documents WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(chatId) as { id: string } | undefined;
+    expect(doc).toBeDefined();
+    const json = await api(`/api/v1/documents/${doc!.id}/export?format=json`);
+    expect(json.status).toBe(200);
+    const jsonBody = (await jsonOf(json)) as Record<string, unknown>;
+    const jsonText = JSON.stringify(jsonBody);
+    const md = await api(`/api/v1/documents/${doc!.id}/export?format=markdown`);
+    expect(md.status).toBe(200);
+    const mdText = await md.text();
+    // Failing-before (B4): the old Markdown rendered titles + text only —
+    // no evidence locators, no claim IDs, no section attribution.
+    const evidenceIds = ((jsonBody["evidence"] as Array<Record<string, unknown>>) ?? []).map((e) => String(e["evidenceId"]));
+    for (const eid of evidenceIds) expect(mdText).toContain(eid);
+    const sectionClaims = ((jsonBody["sectionClaims"] as Array<Record<string, unknown>>) ?? []) as Array<Record<string, unknown>>;
+    for (const sc of sectionClaims) {
+      expect(mdText).toContain(String(sc["section_id"]));
+      expect(mdText).toContain(String(sc["claim_id"]));
+    }
+  });
+
   it("5 · degraded paths disclose limits instead of inventing success", async () => {
     scenario = "degraded";
     const turn = await submitTurn(chatId, { text: "fix everything", workScope: "investigate" });

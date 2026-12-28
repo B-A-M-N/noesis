@@ -334,6 +334,43 @@ export function registerDocumentRoutes(
     for (const section of sections) {
       lines.push(`## ${section.title}`, "", section.text, "");
     }
+    // B4 export parity: the Markdown carries the same canonical provenance
+    // the JSON does — frozen evidence chain and section→claim attribution in
+    // human-readable form. It is a PROJECTION of the JSON DTO, not an
+    // independently maintained format: no fields exist here that the JSON
+    // omits (and vice versa, modulo rendering).
+    const versionId = String(version["id"] ?? "");
+    const evidenceRows = ctx.db
+      .prepare(
+        `SELECT e.id, e.source_id, e.source_version_id, e.locator, e.excerpt, e.truncated, e.retrieved_at,
+                ce.relation, c.statement, c.id AS claim_id, c.type AS claim_type, c.status AS claim_status
+         FROM dependencies d
+         JOIN claims c ON c.id = d.to_id AND d.from_kind = 'document_version' AND d.to_kind = 'claim'
+         JOIN claim_evidence ce ON ce.claim_id = c.id
+         JOIN excerpts e ON e.id = ce.evidence_id
+         WHERE d.from_id = ?`,
+      )
+      .all(versionId) as Array<Record<string, unknown>>;
+    const sectionClaimRows = ctx.db
+      .prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?")
+      .all(versionId) as Array<Record<string, unknown>>;
+    const dependencyRows = ctx.db
+      .prepare("SELECT from_id, from_kind, to_id, to_kind FROM dependencies WHERE from_id = ?")
+      .all(versionId) as Array<Record<string, unknown>>;
+    if (evidenceRows.length > 0 || sectionClaimRows.length > 0) {
+      lines.push("---", "## Evidence & dependencies", "");
+      for (const e of evidenceRows) {
+        lines.push(
+          `- [${e.relation}] "${e.excerpt}" — ${e.locator} (source ${e.source_id} @ ${e.source_version_id}${e.truncated ? ", truncated" : ""}) substantiates: "${e.statement}" [${e.claim_id}]`,
+        );
+      }
+      for (const sc of sectionClaimRows) {
+        lines.push(`- Section \`${sc.section_id}\` ← claim \`${sc.claim_id}\` (${sc.relation})`);
+      }
+      if (dependencyRows.length > 0) {
+        lines.push("", `Dependencies: ${dependencyRows.map((d) => `${d.from_kind}:${d.from_id} → ${d.to_kind}:${d.to_id}`).join("; ")}`);
+      }
+    }
     lines.push("---", `*Exported revision ${revision} · ${new Date().toISOString()}*`);
     reply.header("content-type", "text/markdown; charset=utf-8");
     reply.header("content-disposition", `attachment; filename="${safeFilename(title, id, revision, "md")}"`);
