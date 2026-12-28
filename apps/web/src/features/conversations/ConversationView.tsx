@@ -39,6 +39,8 @@ export interface ConversationViewProps {
    * contract-registered stage.started/stage.completed events. */
   stageInProgress: string | null;
   lastStageFailed: string | null;
+  /** C3: SSE transport failed after retries; the run may still be alive. */
+  streamDisconnected: boolean;
   /** Active/last run ID for actionable failure reporting (Copy details). */
   activeRunId: string | null;
   /** The inspectable run for the Context panel (active OR last finished). */
@@ -155,6 +157,7 @@ export function ConversationView({
   runState,
   stageInProgress,
   lastStageFailed,
+  streamDisconnected,
   activeRunId,
   inspectRunId,
   subagentActivity,
@@ -601,6 +604,15 @@ export function ConversationView({
         <div className="error-banner" role="alert">
           {error.message}
           <CopyErrorDetails error={error} runId={activeRunId ?? undefined} />
+        </div>
+      )}
+
+      {/* C3: transport-level disconnect. Distinct from a run failure: the
+          displayed partial answer is preserved; reconciling happens against
+          the authoritative run record, never by re-submitting a turn. */}
+      {streamDisconnected && runState === "running" && (
+        <div className="fallback-notice" role="status" data-testid="stream-disconnected">
+          <span>Live connection to this run was lost after repeated retries. Your partial answer is preserved; reload to reconnect — the run continues server-side.</span>
         </div>
       )}
 

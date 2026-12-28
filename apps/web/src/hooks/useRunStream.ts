@@ -1,5 +1,5 @@
 import { useRef, useCallback } from "react";
-import { openRunStream } from "../api.js";
+import { api, openRunStream } from "../api.js";
 import type { RunEvent, Message } from "@noesis/contracts";
 
 export interface SubagentActivityItem {
@@ -37,6 +37,10 @@ export interface RunStreamSlice {
   stageInProgress: string | null;
   /** Last stage that ended unsuccessfully; cleared on the next stage start. */
   lastStageFailed: string | null;
+  /** C3: the SSE transport itself failed after retry exhaustion — distinct
+   * from the RUN's state (which the server owns). The displayed partial
+   * answer stays; the user gets an explicit reconnect affordance. */
+  streamDisconnected: boolean;
 }
 
 export interface RunStreamOptions {
@@ -88,6 +92,7 @@ export function useRunStream(options: RunStreamOptions) {
         toolActivity: [],
         stageInProgress: null,
         lastStageFailed: null,
+        streamDisconnected: false,
       }));
       optionsRef.current.setMessages((messages) =>
         messages.some((m) => m.id === messageId)
@@ -312,8 +317,44 @@ export function useRunStream(options: RunStreamOptions) {
               break;
           }
         },
+        // C3 (review §C3): retry exhaustion is a TRANSPORT failure, not a
+        // run failure. Keep the displayed partial answer, surface an explicit
+        // disconnected state, then reconcile ONCE against the authoritative
+        // run record: a run that finished while the stream was down is not
+        // lost — it just stopped being streamed. Never submit a second turn
+        // to reconnect; never fabricate a terminal event.
         () => {
-          // Reconnect is attempted internally; a permanent failure preserves partial answer.
+          const currentSub = activeSubRef.current;
+          if (!currentSub || currentSub.runId !== runId) return; // stale stream
+          if (subscribedChatId && optionsRef.current.getChatId() !== subscribedChatId) return;
+          optionsRef.current.patch((s) => ({ ...s, streamDisconnected: true }));
+          const { onTerminalReconcile } = optionsRef.current;
+          void api
+            .getRun(runId)
+            .then((res) => {
+              if (activeSubRef.current?.runId !== runId) return;
+              const state = String((res as unknown as { run?: { state?: string } }).run?.state ?? "");
+              if (["completed", "failed", "cancelled", "partial"].includes(state)) {
+                cleanupRef.current?.();
+                cleanupRef.current = null;
+                if (activeSubRef.current?.runId === runId) activeSubRef.current = null;
+                optionsRef.current.patch((s) => ({
+                  ...s,
+                  runState: state,
+                  activeRunId: null,
+                  lastRunId: runId,
+                  streamingMessageId: null,
+                  streamDisconnected: false,
+                }));
+                if (subscribedChatId && onTerminalReconcile) onTerminalReconcile(subscribedChatId, subscribedBranchId);
+              }
+              // Still running: the disconnected banner stays; the user can
+              // reconnect explicitly (reload or the run-detail path).
+            })
+            .catch(() => {
+              // Authoritative status unreachable (e.g. offline): keep the
+              // partial answer and the disconnected state; nothing invented.
+            });
         },
       );
       cleanupRef.current = cleanup;

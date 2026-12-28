@@ -71,6 +71,7 @@ interface AppState {
   toolActivity: ToolActivityItem[];
   stageInProgress: string | null;
   lastStageFailed: string | null;
+  streamDisconnected: boolean;
   error: ConversationError | null;
   fallbackNotice: { runId: string; explanation: string } | null;
   showSettings: boolean;
@@ -118,6 +119,7 @@ export default function App() {
     toolActivity: [],
     stageInProgress: null,
     lastStageFailed: null,
+    streamDisconnected: false,
     error: null,
     fallbackNotice: null,
     showSettings: false,
@@ -862,6 +864,7 @@ export default function App() {
         runState={state.runState}
         stageInProgress={state.stageInProgress}
         lastStageFailed={state.lastStageFailed}
+        streamDisconnected={state.streamDisconnected}
         subagentActivity={state.subagentActivity}
         toolActivity={state.toolActivity}
         error={state.error}
