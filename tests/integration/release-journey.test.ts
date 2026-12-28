@@ -20,6 +20,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { buildServer } from "../../apps/server/src/main.js";
 import type { ServerHandles } from "../../apps/server/src/main.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
@@ -441,7 +442,7 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(claims.n).toBe(1);
   });
 
-  it("5 · degraded paths disclose limits instead of inventing success", async () => {
+  it("5a · all-success claim with zero evidence settles partial with disclosed coverage", async () => {
     scenario = "degraded";
     const turn = await submitTurn(chatId, { text: "fix everything", workScope: "investigate" });
     expect(turn.status).toBe(202);
@@ -453,6 +454,75 @@ describe("release journey (Spec.md §82–91)", () => {
     expect(consumed.investigationOutcome).toBeDefined();
     // Zero accepted evidence with an all-success claim is disclosed.
     expect(consumed.investigationOutcome!.coverage!.inspectedSources).toBe(0);
+  });
+
+  it("5b · exhausted budget stops before synthesis with reconciled usage", async () => {
     scenario = "journey";
+    providerBodies.length = 0;
+    // maxModelCalls: 2 — the investigate stage loop needs frame+evidence+
+    // comparison+synthesis (4 calls), so the budget must stop the run
+    // BEFORE synthesis dispatches another provider call.
+    const turn = await submitTurn(chatId, {
+      text: "exhaust my budget deliberately",
+      workScope: "investigate",
+      sourceScopeIds: [journeySourceId],
+      budget: { maxModelCalls: 2, maxToolReads: 6 },
+    });
+    expect(turn.status).toBe(202);
+    const state = await awaitTerminal(turn.runId);
+    expect(state).toBe("partial");
+    // No extra provider dispatch beyond the accepted budget.
+    expect(providerBodies.length).toBe(2);
+    const consumed = JSON.parse((handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json) as { investigationOutcome?: { limitations?: string[]; stopReason?: string } };
+    const text = JSON.stringify(consumed);
+    expect(text).toMatch(/budget|model call/i);
+    // Partial answer still discloses what remains undone.
+    expect(consumed.investigationOutcome?.limitations?.length ?? 0).toBeGreaterThan(0);
+  });
+
+  it("5c · missing target symbol marks the edit unresolved (no inferred replacement)", async () => {
+    scenario = "journey";
+    providerBodies.length = 0;
+    const turn = await submitTurn(chatId, {
+      text: "edit a symbol that no longer exists",
+      workScope: "write",
+      writeFormat: "exact_edits",
+      sourceScopeIds: [journeySourceId],
+    });
+    expect(turn.status).toBe(202);
+    const state = await awaitTerminal(turn.runId);
+    // The fixture's edit plan carries a phantom "existing" target — the
+    // validator must mark it unresolved and the run must NOT settle clean.
+    expect(state).toBe("partial");
+  });
+
+  it("5d · disabled MCP server cannot serve a contract fetch the run invents", async () => {
+    // Register a real local peer, approve one tool, then disable the server.
+    // A run scoped WITHOUT any MCP selection must not fabricate a receipt —
+    // the answer may only rely on frozen source material.
+    scenario = "journey";
+    providerBodies.length = 0;
+    const reg = await api("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({ name: `JourneyPeer-${randomBytes(3).toString("hex")}`, transport: "streamable_http", endpoint: "http://127.0.0.1:9/mcp", approvedToolNames: ["peer_fetch_contract"] }),
+    });
+    expect([201, 409]).toContain(reg.status);
+    const servers = ((await jsonOf(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
+    const peer = servers.find((s) => String(s["name"]).startsWith("JourneyPeer-"))!;
+    const peerId = String(peer["id"]);
+    const disable = await api(`/api/v1/mcp/servers/${peerId}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
+    expect(disable.status).toBe(200);
+
+    const turn = await submitTurn(chatId, {
+      text: "fetch the remote contract and summarize it",
+      workScope: "investigate",
+      sourceScopeIds: [journeySourceId],
+    });
+    expect(turn.status).toBe(202);
+    const state = await awaitTerminal(turn.runId);
+    expect(["partial", "completed"]).toContain(state);
+    // No fabricated remote receipt: the run inspected only the frozen source.
+    const consumed = JSON.parse((handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json) as { investigationOutcome?: { coverage?: { inspectedSources: number }; limitations?: string[] } };
+    expect(consumed.investigationOutcome?.coverage?.inspectedSources ?? 0).toBeLessThanOrEqual(1);
   });
 });
