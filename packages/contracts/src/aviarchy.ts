@@ -35,8 +35,9 @@ export const AviarchyProjectBindingView = z.object({
 });
 export type AviarchyProjectBindingView = z.infer<typeof AviarchyProjectBindingView>;
 
-/** Artifact-producing work scopes only — the run path never accepts `chat`. */
-export const AviarchyRunWorkScope = z.enum(["investigate", "review", "write"]);
+/** Orchestratable run scopes — the run path never accepts `chat`. `workflow`
+ * produces conversational tool-loop runs (no document artifact). */
+export const AviarchyRunWorkScope = z.enum(["workflow", "investigate", "review", "write"]);
 export type AviarchyRunWorkScope = z.infer<typeof AviarchyRunWorkScope>;
 
 export const AviarchyRunDetail = z.enum(["adaptive", "brief", "standard", "comprehensive"]);

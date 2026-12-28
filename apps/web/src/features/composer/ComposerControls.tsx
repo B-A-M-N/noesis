@@ -27,6 +27,7 @@ const DETAIL_OPTIONS = [
 
 const SCOPE_OPTIONS = [
   { value: "chat", label: "Chat" },
+  { value: "workflow", label: "Workflow" },
   { value: "investigate", label: "Investigate" },
   { value: "review", label: "Review" },
   { value: "write", label: "Write" },

@@ -872,7 +872,11 @@ export async function acceptTurn(
           ctx.db,
           userId,
           body.behavioralProfile != null ? { profileId: body.behavioralProfile } : null,
-          body.workScope === "chat" ? undefined : INVESTIGATION_STAGES,
+          // Only investigation scopes freeze per-stage policies. Workflow
+          // runs the conversational tool loop (no stage acceptance).
+          body.workScope === "chat" || body.workScope === "workflow"
+            ? undefined
+            : INVESTIGATION_STAGES,
         ).accepted,
         writeFormat: body.writeFormat ?? null,
         temperature: body.temperature ?? null,

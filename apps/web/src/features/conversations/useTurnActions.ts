@@ -340,8 +340,10 @@ export function useTurnActions(deps: TurnActionsDeps) {
         (priorSettings["imageSelections"] as Array<{ selectionId: string; revisionId: string; delivery: "crop" | "crop_and_overview" | "full" }>) ?? [];
       const priorSourceScopeIds = (priorSettings["sourceScopeIds"] as string[]) ?? [];
       const ws = priorSettings["workScope"];
-      const priorWorkScope: "chat" | "investigate" | "review" | "write" =
-        ws === "investigate" || ws === "review" || ws === "write" ? ws : "chat";
+      // Preserve the original scope on edit/resend — including workflow —
+      // so editing a workflow turn cannot silently downgrade it to chat.
+      const priorWorkScope: "chat" | "workflow" | "investigate" | "review" | "write" =
+        ws === "investigate" || ws === "review" || ws === "write" || ws === "workflow" ? ws : "chat";
       // §2.3: capture the view's token; scope the edit to the chat it started in.
       const actionToken = nav.capture();
       const targetChatId = activeChatId;

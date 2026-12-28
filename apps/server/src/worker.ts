@@ -6,7 +6,7 @@ import { readAcceptedOperation, buildAcceptedInput } from "./runs/accepted-input
 import { safeProviderError } from "./runs/dispatch-attempt.js";
 import { resolveBehavioralPolicy } from "./behavioral/resolve.js";
 import { INVESTIGATION_STAGES } from "@noesis/runtime";
-import { BehavioralProfileId } from "@noesis/contracts";
+import { BehavioralProfileId, WorkScope } from "@noesis/contracts";
 import { ToolResultCache } from "./runs/tool-cache.js";
 import { tickScheduler, markOccurrenceQueued, markOccurrenceFinished, staleClaims, type ScheduledJobRow, getSchedule } from "./automations/scheduler.js";
 
@@ -190,7 +190,11 @@ export class RunWorker {
           config["behavioralProfile"] != null && BehavioralProfileId.safeParse(config["behavioralProfile"]).success
             ? { profileId: BehavioralProfileId.parse(config["behavioralProfile"]) }
             : null,
-          ((config["workScope"] as string) ?? "chat") === "chat" ? undefined : INVESTIGATION_STAGES,
+          // Workflow runs the conversational tool loop: no investigation
+          // stage policies to freeze or verify (same shape as chat).
+          ((config["workScope"] as string) ?? "chat") === "chat" || config["workScope"] === "workflow"
+            ? undefined
+            : INVESTIGATION_STAGES,
         ).accepted,
       },
     });
@@ -245,7 +249,7 @@ export class RunWorker {
         chatId,
         branchId,
         parentMessageId: userMessage?.id ?? null,
-        workScope: ((frozen["workScope"] as string) ?? "chat") as "chat" | "investigate" | "review" | "write",
+        workScope: WorkScope.catch("chat").parse((frozen["workScope"] as string | undefined) ?? "chat"),
         connectionId: (frozen["connectionId"] as string | null) ?? null,
         modelId: (frozen["modelId"] as string | null) ?? null,
         frozenInput: frozen,
