@@ -14,8 +14,8 @@ import type { ConnectionKind } from "@noesis/contracts";
 import { createAdapter } from "@noesis/providers";
 import type { LeaseToken } from "./dispatch-attempt.js";
 import type { RoutingResponsibility } from "../conversations/model-routing.js";
-import { executeExternalToolCall, parseToolArguments, resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
-import { executeSourceToolCall, materializeSourceFiles, SOURCE_TOOL_NAMES } from "./source-tools.js";
+import { resolveTurnTools, type ResolvedToolEntry } from "./tools.js";
+import { materializeSourceFiles } from "./source-tools.js";
 import {
   gatherFrozenMaterial,
   validateFrozenEvidence,
@@ -25,7 +25,6 @@ import {
   buildStageInput,
   gatherPriorBranchHistory,
   readResourceKey,
-  stableResourceArgs,
   type RemoteReceipt,
 } from "./investigation-plan.js";
 import type { MaterialFile } from "./evidence-store.js";
@@ -54,7 +53,6 @@ import { elapsedMs } from "./investigation/stage-runner.js";
  */
 
 /** Parse a stored canonical stable-args JSON string; malformed input yields a marker object. */
-import { renderInvestigationAnswer, formatCoverageSummary } from "./investigation-report.js";
 import { resolveModelEffort } from "../conversations/resolve-model-settings.js";
 
 export type { MaterialFile, ValidatedEvidencePacket } from "./evidence-store.js";
@@ -1276,7 +1274,7 @@ export async function runInvestigation(
       stageWindows,
     },
   );
-  const { answer, terminalState, documentId, stopReason: settlementStopReason } = settlement;
+  const { stopReason: settlementStopReason } = settlement;
   return { stopReason: settlementStopReason ?? undefined, partial };
 }
 /**

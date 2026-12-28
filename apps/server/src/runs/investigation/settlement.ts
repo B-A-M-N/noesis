@@ -52,8 +52,7 @@ export function settleInvestigation(
 ): { answer: string; terminalState: string; documentId: string | null; stopReason: string | null } {
   const {
     evidencePackets, inaccessibleSources, coverageLimits, evidenceJson,
-    routedCritiqueIdentity, comparisonJson, critiqueJson, frameJson,
-    synthesisRaw, editsRaw, stageWindows,
+    comparisonJson, critiqueJson, frameJson, synthesisRaw, editsRaw,
   } = state;
   // `partial` / `stopReason` are ASSIGNED by this phase — always accessed via
   // state.* so the writes land on the caller's InvestigationState.
