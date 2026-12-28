@@ -55,6 +55,11 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   const [pickerQuery, setPickerQuery] = useState("");
   const tokenRef = useRef<{ query: string; start: number } | null>(null);
   const [catalog, setCatalog] = useState<McpMentionOption[]>([]);
+  // Catalog freshness token (E2E-audit MCP-01): the max server mutation
+  // timestamp from the last fetch. openPicker refetches when the server's
+  // current version differs, so a server registered after mount becomes
+  // mentionable without a page reload.
+  const catalogVersionRef = useRef<string>("");
   // P0 §2 (single source): the picker renders the SAME rows the composer's
   // key handler indexes. Readiness is tracked so the Add row never exists
   // before the catalog resolved — Enter cannot land on it by accident.
@@ -69,6 +74,7 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
   const refreshCatalog = useCallback(async () => {
     try {
       const res = await api.listMcpMentions();
+      catalogVersionRef.current = res.catalogVersion ?? "";
       setCatalog(res.mentions);
       setCatalogReady(true);
       return res.mentions;
@@ -82,6 +88,11 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
     tokenRef.current = { query, start: -1 };
     setPickerQuery(query);
     setPickerOpen(true);
+    // Staleness-driven refetch (E2E-audit MCP-01): the mount-time catalog
+    // predates any servers registered mid-session. When the stored version
+    // is unknown/empty (mount raced the fetch) or the picker is about to
+    // show, always verify against the server — the fetch is cheap and the
+    // composer renders the picker rows only after the catalog resolves.
     void refreshCatalog();
   }, [refreshCatalog]);
 

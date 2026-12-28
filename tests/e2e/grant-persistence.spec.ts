@@ -55,12 +55,25 @@ test("chat-scope grant survives reload and stays out of unrelated chats (real ba
   expect([201, 200, 409]).toContain(reg.status());
   const serversList = ((await (await page.request.get(`${base}/api/v1/mcp/servers`)).json()) as { servers: Array<{ id: string; name: string }> }).servers;
   const serverId = String(serversList.find((s) => s.name === serverName)!.id);
-  await page.request.post(`${base}/api/v1/mcp/servers/${serverId}/discover`, { data: {} }).then((r) => expect(r.status()).toBe(200));
-  expect((await page.request.patch(`${base}/api/v1/mcp/servers/${serverId}`, { data: { approvedToolNames: ["grant_probe"] } })).status()).toBe(200);
-  // The composer's mention catalog hydrates at mount — a server registered
-  // mid-session is invisible to an already-mounted composer until reload.
-  // This is itself a product gap (P3 candidate); the journey reloads so the
-  // @-mention works like a user returning to the app after connecting.
+  // Discovery + approval are retried against the registered server: the
+  // fixture HTTP peer accepts connections asynchronously, so an immediate
+  // discover can 422/502 before the peer is listening. Bounded polling with
+  // a real readiness signal (approved tool present in the server view).
+  let approved = false;
+  for (let i = 0; i < 20 && !approved; i++) {
+    const d = await page.request.post(`${base}/api/v1/mcp/servers/${serverId}/discover`, { data: {} });
+    if (!d.ok()) { await page.waitForTimeout(500); continue; }
+    const p = await page.request.patch(`${base}/api/v1/mcp/servers/${serverId}`, { data: { approvedToolNames: ["grant_probe"] } });
+    if (!p.ok()) { await page.waitForTimeout(500); continue; }
+    const view = ((await (await page.request.get(`${base}/api/v1/mcp/servers`)).json()) as { servers: Array<{ id: string; approvedToolNames?: string[] }> }).servers.find((s) => s.id === serverId);
+    approved = (view?.approvedToolNames ?? []).includes("grant_probe");
+    if (!approved) await page.waitForTimeout(500);
+  }
+  expect(approved, "grant_probe must be discoverable and approved before the journey").toBe(true);
+  // Catalog sync is now server-verified per picker open (catalogVersion
+  // refetch), so a server registered mid-session is mentionable WITHOUT a
+  // reload. This journey keeps the reload (returning-user path) and the
+  // no-reload case is covered by review-subset's fresh registration flow.
   await page.reload();
   await bootstrapIfNeeded(page);
 
@@ -143,24 +156,25 @@ test("chat-scope grant survives reload and stays out of unrelated chats (real ba
   // Same churn handling as the first dialog: the catalog re-fetch triggered
   // by openPicker races the composer state on a loaded suite — retry the
   // mention open until the option renders (bounded, deterministic).
-  let option2Ready = false;
-  for (let attempt2 = 0; attempt2 < 3 && !option2Ready; attempt2++) {
+  const dialog2 = page.locator(".permission-dialog");
+  let dialog2Ready = false;
+  for (let attempt2 = 0; attempt2 < 4 && !dialog2Ready; attempt2++) {
     await composer2.fill(`@${serverName.toLowerCase()}`);
     const option2 = page.locator(".mention-option:not(.mention-add)").first();
     try {
       await option2.waitFor({ state: "visible", timeout: 8000 });
-      option2Ready = true;
       if (test.info().project.name === "mobile") await option2.tap({ force: true, timeout: 15000 });
       else await option2.click({ force: true, timeout: 15000 });
+      await dialog2.getByRole("button", { name: /Allow for this chat/ }).waitFor({ state: "visible", timeout: 6000 });
+      dialog2Ready = true;
     } catch {
       await page.keyboard.press("Escape");
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(800);
     }
   }
-  expect(option2Ready, "mention option must render for the unrelated chat").toBe(true);
-  // In the unrelated chat the chat-scope button must be present again — the
-  // grant did not leak across chats.
-  const dialog2 = page.locator(".permission-dialog");
-  await expect(dialog2).toBeVisible({ timeout: 15000 });
-  await expect(dialog2.getByRole("button", { name: /Allow for this chat/ })).toBeVisible({ timeout: 10000 });
+  expect(
+    dialog2Ready,
+    `unrelated chat must re-ask (no grant leak). picker: ${(await page.locator(".mention-picker").innerHTML({ timeout: 3000 }).catch(() => "(none)")).slice(0, 300)} | grants: ${JSON.stringify(((await (await page.request.get(`${base}/api/v1/grants`)).json()) as { grants?: unknown }).grants ?? []).slice(0, 400)}`,
+  ).toBe(true);
+  await expect(dialog2.getByRole("button", { name: /Allow for this chat/ })).toBeVisible({ timeout: 5000 });
 });

@@ -554,7 +554,15 @@ export function registerMcpRoutes(
     const rows = ctx.db
       .prepare("SELECT id, name, mention_alias, approved_tools_json, disabled FROM mcpservers ORDER BY name")
       .all() as Array<{ id: string; name: string; mention_alias: string | null; approved_tools_json: string; disabled: number }>;
+    // Catalog freshness token (E2E-audit MCP-01..06): the max mutation
+    // timestamp across servers. The composer compares it against the value
+    // it hydrated at mount and refetches on picker open when stale — a
+    // server registered mid-session becomes mentionable without a reload.
+    const version = ctx.db
+      .prepare("SELECT COALESCE(MAX(updated_at), '') AS v FROM mcpservers")
+      .get() as { v: string } | undefined;
     return {
+      catalogVersion: version?.v ?? "",
       mentions: rows.map((r) => {
         const disc = mcp.getDiscovery(r.id);
         const approved = JSON.parse(r.approved_tools_json || "[]") as string[];

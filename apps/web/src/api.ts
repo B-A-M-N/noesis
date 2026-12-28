@@ -473,6 +473,7 @@ export const api = {
   // §4 mention catalog: sanitized display data for the composer picker.
   listMcpMentions: () =>
     request<{
+      catalogVersion?: string;
       mentions: Array<{
         serverId: string;
         name: string;
