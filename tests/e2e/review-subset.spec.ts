@@ -45,7 +45,12 @@ for (const size of [3, 185]) {
 // Allow-once. This pins the REAL chat-scope path end to end: the chip,
 // the persisted grant, and the chip's survival across reload.
 for (const size of [3]) {
-  test(`chat-scope grant persists after reload (catalog of ${size})`, async ({ page }) => {
+  // P1-05 labeling (review): this test intercepts /api/v1/grants with an
+  // in-memory mock — the BROWSER INTERACTION is real, the BACKEND grant
+  // persistence is NOT exercised here. Real backend persistence is covered
+  // by tests/e2e/grant-persistence.spec.ts (live API, no interception) and
+  // by the integration suite's chat-scope grant test.
+  test(`chat-scope grant persists after reload — MOCKED grants API, browser interaction only (catalog of ${size})`, async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem("noesis-connect-dismissed", "1"));
     const tools = Array.from({ length: size }, (_, i) => "sample_tool_" + i);
     const grantsState: Array<Record<string, unknown>> = [];
