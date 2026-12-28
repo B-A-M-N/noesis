@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import { CreateDocumentRequest, ReviseDocumentRequest, ExportDocumentRequest } from "@noesis/contracts";
 import { newId } from "@noesis/sources/util";
+import { writeDocumentRevision } from "../documents/revision-writer.js";
 import type { ServerContext } from "../context.js";
 import { redactSecrets } from "../storage/vault.js";
 import { validate, notFound, conflict } from "./http.js";
@@ -132,135 +133,23 @@ export function registerDocumentRoutes(
     const body = validate(ReviseDocumentRequest, request.body, reply);
     if (!body) return;
 
-    const tx = ctx.db.transaction(() => {
-      const doc = ctx.db.prepare("SELECT * FROM documents WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-      if (!doc) return { status: "not_found" as const };
-      if (doc["current_revision"] !== body.baseRevision) {
-        return { status: "conflict" as const, actual: doc["current_revision"] as number };
-      }
-      const newRevision = (doc["current_revision"] as number) + 1;
-      const now = new Date().toISOString();
-      const newVersionId = newId("dv");
-      // Phase 6b (reviewer §5.3): an OMITTED editRecords field means the
-      // client did not touch the structured edit list (e.g. a manual title
-      // or paragraph save) — carry the base revision's records forward.
-      // An EXPLICIT empty array is an intentional removal and is stored as
-      // such. The old `?? []` default silently emptied the new revision's
-      // edit list on every manual save.
-      let effectiveEditRecords: unknown[];
-      if (body.editRecords === undefined) {
-        const baseRow = ctx.db
-          .prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
-          .get(id, body.baseRevision) as { edit_records_json: string } | undefined;
-        effectiveEditRecords = baseRow ? (JSON.parse(baseRow.edit_records_json) as unknown[]) : [];
-      } else {
-        effectiveEditRecords = body.editRecords;
-      }
-      ctx.db
-        .prepare(
-          "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(
-          newVersionId,
-          id,
-          newRevision,
-          body.author,
-          body.baseRevision,
-          JSON.stringify(body.sections),
-          JSON.stringify(effectiveEditRecords),
-          body.changeSummary ?? null,
-          now,
-        );
-      // Provenance (§append): per-section evidence carry-forward. Each
-      // UNCHANGED section keeps its own claims; a changed or newly added
-      // section inherits nothing until revalidated — never silently claimed.
-      // Stable section IDs come from the model publisher (or are matched by
-      // title when the client preserved them); legacy revisions without
-      // section rows fall back to the document-level dependency copy only
-      // when the ENTIRE document is unchanged.
-      const priorVersionId = ctx.db
-        .prepare("SELECT id FROM document_versions WHERE document_id = ? AND revision = ?")
-        .get(id, body.baseRevision) as { id: string } | undefined;
-      if (priorVersionId) {
-        const priorSections = JSON.parse(
-          (ctx.db.prepare("SELECT sections_json FROM document_versions WHERE id = ?").get(priorVersionId.id) as { sections_json: string }).sections_json,
-        ) as Array<{ id?: string; title?: string; text?: string }>;
-        const canonSection = (s: { title?: string; text?: string }) => JSON.stringify([s.title ?? null, s.text ?? null]);
-        const priorById = new Map(priorSections.filter((s) => s.id).map((s) => [s.id as string, s]));
-        const priorByCanon = new Map(priorSections.map((s) => [canonSection(s), s]));
-        // Build the section→claim map for the prior version: prefer seeded
-        // section rows (migration 16 publisher); fall back to deriving them
-        // from the version-level dependency edges by claim statement.
-        const seeded = ctx.db
-          .prepare("SELECT section_id, claim_id, relation FROM section_claims WHERE version_id = ?")
-          .all(priorVersionId.id) as Array<{ section_id: string; claim_id: string; relation: string }>;
-        let sectionEdges = seeded;
-        if (seeded.length === 0) {
-          // §F: never infer support by phrase matching. Legacy versions with
-          // only document-level edges keep that honest scope — the edges are
-          // carried forward at the document level (below), not re-attributed
-          // to whichever section happens to contain the claim text.
-          sectionEdges = [];
-        }
-        const copiedClaims = new Set<string>();
-        for (const sec of body.sections as Array<{ id?: string; title?: string; text?: string }>) {
-          const prior = (sec.id ? priorById.get(sec.id) : undefined) ?? priorByCanon.get(canonSection(sec));
-          if (!prior || canonSection(prior) !== canonSection(sec)) continue;
-          // Unchanged section: copy its own claims.
-          const secId = prior.id ?? sec.id;
-          for (const edge of sectionEdges.filter((e) => e.section_id === secId)) {
-            ctx.db
-              .prepare("INSERT OR IGNORE INTO section_claims (version_id, section_id, claim_id, relation) VALUES (?, ?, ?, ?)")
-              .run(newVersionId, secId!, edge.claim_id, edge.relation);
-            copiedClaims.add(edge.claim_id);
-          }
-        }
-        // Document-level dependency edges: carry forward the claims still
-        // referenced by any preserved section (export reads these). Legacy
-        // document-wide references remain when no finer attribution exists.
-        if (sectionEdges.length > 0) {
-          for (const claimId of copiedClaims) {
-            ctx.db
-              .prepare(
-                "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
-              )
-              .run(newId("dep"), newVersionId, claimId, now);
-          }
-        } else {
-          // §F honest scope: when only document-level attribution exists
-          // (legacy rows or an omitted citation mapping), the edges stay at
-          // their document-level scope as long as ANY prior section is
-          // preserved unchanged. A new editorial note inherits nothing —
-          // but it also cannot erase document-level provenance. Never
-          // re-attributed to individual sections; whole-document equality
-          // is not required (an appended note does not void prior support).
-          const preservedAny = (body.sections as Array<{ id?: string; title?: string; text?: string }>).some(
-            (sec) => {
-              const prior = (sec.id ? priorById.get(sec.id) : undefined) ?? priorByCanon.get(canonSection(sec));
-              return prior != null && canonSection(prior) === canonSection(sec);
-            },
-          );
-          if (preservedAny) {
-            for (const edge of ctx.db
-              .prepare("SELECT to_id AS claim_id FROM dependencies WHERE from_id = ? AND from_kind = 'document_version'")
-              .all(priorVersionId.id) as Array<{ claim_id: string }>) {
-              ctx.db
-                .prepare(
-                  "INSERT INTO dependencies (id, from_id, from_kind, to_id, to_kind, created_at) VALUES (?, ?, 'document_version', ?, 'claim', ?)",
-                )
-                .run(newId("dep"), newVersionId, edge.claim_id, now);
-            }
-          }
-        }
-      }
-      ctx.db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ?").run(newRevision, now, id);
-      return { status: "ok" as const, currentRevision: newRevision };
-    });
+    // B3: the ONE shared transactional revision writer. Identity checks and
+    // response shaping stay here; compare-and-set, edit-record semantics
+    // and provenance carry-forward are the writer's single implementation.
+    const tx = () =>
+      writeDocumentRevision(ctx.db, {
+        documentId: id,
+        baseRevision: body.baseRevision,
+        author: body.author,
+        sections: body.sections as Array<{ id?: string; title?: string; text?: string }>,
+        editRecords: body.editRecords,
+        changeSummary: body.changeSummary ?? null,
+      });
 
     const res = tx();
-    if (res.status === "not_found") return notFound(reply, "Document not found");
-    if (res.status === "conflict") return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: res.actual });
-    return { document: { id, currentRevision: res.currentRevision } };
+    if (!res.ok && res.status === "not_found") return notFound(reply, "Document not found");
+    if (!res.ok && res.status === "conflict") return conflict(reply, "Revision conflict", { expected: body.baseRevision, actual: res.actualRevision });
+    return { document: { id, currentRevision: res.revision } };
   });
 
   /** Restore a previous revision as a new immutable revision atomically. */

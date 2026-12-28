@@ -617,4 +617,60 @@ describe("Aviarchy service integration", () => {
     const row = handles.db.prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = 2").get(docId) as { edit_records_json: string };
     expect(JSON.parse(row.edit_records_json)).toEqual(JSON.parse(editRecords));
   });
+
+  it("B3: Aviarchy revision preserves unchanged-section provenance and rejects a stale base with 409", async () => {
+    const principalResponse = await api("/api/v1/service-principals", {
+      method: "POST",
+      body: JSON.stringify({ name: "B3 probe", scopes: ["aviarchy:bindings:write", "aviarchy:runs:submit"] }),
+    });
+    const principalBody = await principalResponse.json() as { servicePrincipal: { id: string }; token: string };
+    const auth = { authorization: "Bearer " + principalBody.token };
+    const created = await fetch(baseUrl + "/api/v1/integrations/aviarchy/project-bindings", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ aviarchyProjectRef: "6d3eab40-9f2c-4d7e-b3b8-0a5f2e9d4c73", actorRef: "b3-actor" }),
+    });
+    expect(created.status).toBe(201);
+    const bindingId = (await created.json() as { binding: { id: string } }).binding.id;
+
+    const now = new Date().toISOString();
+    const chatId = `chat_b3_${Date.now()}`;
+    const branchId = `br_b3_${Date.now()}`;
+    const docId = `doc_b3_${Date.now()}`;
+    const claimId = `claim_b3_${Date.now()}`;
+    handles.db.exec(`
+      INSERT INTO chats (id, project_id, title, created_at, updated_at) VALUES ('${chatId}', NULL, 'B3 chat', '${now}', '${now}');
+      INSERT INTO branches (id, chat_id, parent_id, head_message_id, created_at) VALUES ('${branchId}', '${chatId}', NULL, NULL, '${now}');
+      INSERT INTO runs (id, chat_id, branch_id, binding_id, state, work_scope, budget_json, consumed_json, fencing_generation, created_at)
+        VALUES ('run_b3_link', '${chatId}', '${branchId}', '${bindingId}', 'completed', 'write', '{}', '{}', 0, '${now}');
+      INSERT INTO documents (id, chat_id, branch_id, title, format, current_revision, created_at, updated_at)
+        VALUES ('${docId}', '${chatId}', '${branchId}', 'B3 doc', 'markdown', 1, '${now}', '${now}');
+      INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at)
+        VALUES ('dv_b3_1', '${docId}', 1, 'model', 0, '[{"id":"sec_a","title":"A","text":"stable evidence text"},{"id":"sec_b","title":"B","text":"will change"}]', '[]', 'seed', '${now}');
+      INSERT INTO claims (id, branch_id, statement, type, status, created_at) VALUES ('${claimId}', '${branchId}', 'A holds', 'fact', 'verified', '${now}');
+      INSERT INTO section_claims (version_id, section_id, claim_id, relation) VALUES ('dv_b3_1', 'sec_a', '${claimId}', 'supports');
+    `);
+
+    // Unchanged sec_a + changed sec_b through the Aviarchy path: the
+    // section claim must carry forward (the old Aviarchy writer dropped it).
+    const rev = await fetch(`${baseUrl}/api/v1/integrations/aviarchy/bindings/${bindingId}/documents/${docId}/revisions`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ baseRevision: 1, author: "user", sections: [{ id: "sec_a", title: "A", text: "stable evidence text" }, { id: "sec_b", title: "B", text: "changed!" }], changeSummary: "b3 push" }),
+    });
+    expect([200, 201]).toContain(rev.status);
+    const claims = handles.db.prepare("SELECT section_id, claim_id FROM section_claims WHERE version_id = (SELECT id FROM document_versions WHERE document_id = ? AND revision = 2)").all(docId) as Array<{ section_id: string; claim_id: string }>;
+    expect(claims).toEqual([{ section_id: "sec_a", claim_id: claimId }]);
+
+    // Concurrent-writer shape: the second writer on the same base gets 409
+    // with the actual revision, never a 500 or a lost update.
+    const stale = await fetch(`${baseUrl}/api/v1/integrations/aviarchy/bindings/${bindingId}/documents/${docId}/revisions`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ baseRevision: 1, author: "user", sections: [{ id: "sec_a", title: "A", text: "stable evidence text" }, { id: "sec_b", title: "B", text: "also changed" }] }),
+    });
+    expect(stale.status).toBe(409);
+    const staleBody = await stale.json() as { error?: { actualRevision?: number } };
+    expect(staleBody.error?.actualRevision).toBe(2);
+  });
 });

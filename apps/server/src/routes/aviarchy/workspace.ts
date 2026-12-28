@@ -6,6 +6,7 @@ import type { Repository } from "../../db/repository.js";
 import { sendError, requireScope } from "./shared.js";
 import { AviarchyDocumentRevisionRequestContract, AviarchyDecisionReverseRequestContract, AviarchyContextPreviewRequestContract } from "./shared.js";
 import { bindingOwnsChat, requiresActiveBinding } from "./shared.js";
+import { writeDocumentRevision } from "../../documents/revision-writer.js";
 import { randomUUID } from "node:crypto";
 import { resolveBehavioralPolicy } from "../../behavioral/resolve.js";
 import { INVESTIGATION_STAGES } from "@noesis/runtime";
@@ -200,28 +201,29 @@ export function registerAviarchyWorkspace(app: FastifyInstance, ctx: Pick<Server
     // `AND current_revision = ?` guard — two concurrent writers with the
     // same base revision cannot both win (one gets 409, never a 500 or a
     // lost update).
+    // B3: the shared transactional revision writer. The Aviarchy path now
+    // gets the SAME provenance carry-forward as the in-app route — pushing
+    // a revision through the integration previously dropped per-section
+    // evidence and document-level dependency edges (review §B3).
     const result = db.transaction(() => {
-      const current = db.prepare("SELECT current_revision FROM documents WHERE id = ?").get(documentId) as { current_revision: number } | undefined;
-      if (!current || current.current_revision !== body.baseRevision) {
-        return { conflict: true as const, actual: current?.current_revision ?? null };
+      const r = writeDocumentRevision(db, {
+        documentId,
+        baseRevision: body.baseRevision,
+        author: body.author,
+        sections: body.sections,
+        // H-5 semantics preserved: Aviarchy never sends editRecords — the
+        // base revision's structured records carry forward untouched.
+        editRecords: undefined,
+        changeSummary: body.changeSummary ?? null,
+      });
+      if (!r.ok) {
+        return r.status === "conflict" ? { conflict: true as const, actual: r.actualRevision } : { notFound: true as const };
       }
-      const newRevision = current.current_revision + 1;
-      const now = new Date().toISOString();
-      const versionId = `dv_${randomUUID()}`;
-      // H-5 (audit): carry forward the base revision's structured edit
-      // records — an Aviarchy-pushed revision must not silently erase the
-      // Write-mode/in-app edit history.
-      const baseRow = db
-        .prepare("SELECT edit_records_json FROM document_versions WHERE document_id = ? AND revision = ?")
-        .get(documentId, body.baseRevision) as { edit_records_json: string } | undefined;
-      const carriedEditRecordsJson = baseRow?.edit_records_json ?? "[]";
-      db.prepare(
-        "INSERT INTO document_versions (id, document_id, revision, author, base_revision, sections_json, edit_records_json, change_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(versionId, documentId, newRevision, body.author, body.baseRevision, JSON.stringify(body.sections), carriedEditRecordsJson, body.changeSummary ?? null, now);
-      const upd = db.prepare("UPDATE documents SET current_revision = ?, updated_at = ? WHERE id = ? AND current_revision = ?").run(newRevision, now, documentId, current.current_revision);
-      if (upd.changes !== 1) return { conflict: true as const, actual: current.current_revision };
-      return { conflict: false as const, newRevision, versionId };
+      return { conflict: false as const, newRevision: r.revision, versionId: r.versionId };
     })();
+    if ("notFound" in result && result.notFound) {
+      return reply.code(404).send({ error: { code: "document_not_found", message: "Document not found" } });
+    }
     if (result.conflict) {
       return reply.code(409).send({ error: { code: "revision_conflict", message: "Revision conflict", expected: body.baseRevision, actualRevision: result.actual } });
     }
