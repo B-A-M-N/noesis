@@ -1,9 +1,9 @@
 # Noesis — Production Readiness (2026-12-28)
 
-Branch `review/noesis-analysis`. Audited baseline `c616435`; remediation committed as
-`35c59cb` (security), `b67922e` (events purge CLI), `2216c0e` (audit docs), plus the post-audit
-correction commit (round-2 hardening + documentation sync). Scope: single-owner standalone Noesis
-+ Aviarchy integration surface.
+Branch `review/noesis-analysis`. Audited baseline `c616435`; remediation and corrections committed
+as `35c59cb` (security), `b67922e` (events purge CLI), `2216c0e` (audit docs), `3be3709`
+(round-2 hardening), `14ce31e` (doc sync), `49fce08` (cutover record), `a54ad6e` (systemd unit).
+Scope: single-owner standalone Noesis + Aviarchy integration surface.
 
 ## Verdict
 
@@ -65,9 +65,6 @@ PRODUCTION-AUDIT.md with the probe evidence that falsified them.
   intended — cookies would otherwise travel unencrypted).
 - `redactSecrets` remains a blocklist with fail-closed substring collisions (e.g. `tokenize`);
   an allowlist migration is P4 and was not taken unilaterally.
-- The FI keys in the vault were rotated in-place via direct SQL; the connections'
-  `config_revision` was not incremented by that path — the next Settings → Connections save will
-  normalize it (revision bumps are enforced on API writes).
 
 ## Deployment prerequisites
 

@@ -35,10 +35,9 @@ export function parseDuration(raw: string): number | null {
 }
 
 /**
- * Delete all event rows of terminal runs finished before the cutoff, inside
- * the caller's transaction (the CLI wraps this in db.transaction). Returns
- * the number of rows deleted. Run rows themselves are never touched — only
- * the archival event stream.
+ * Delete all event rows of terminal runs finished before the cutoff in one
+ * transaction. Returns the number of rows deleted. Run rows themselves are
+ * never touched — only the archival event stream.
  */
 export function purgeOldTerminalEvents(db: import("better-sqlite3").Database, cutoffIso: string): number {
   const run = db.transaction(() =>

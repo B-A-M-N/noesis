@@ -70,7 +70,7 @@ try {
   } else if (target === 0) {
     console.log("[noesis] nothing to purge.");
   } else {
-    const deleted = db.transaction(() => purgeOldTerminalEvents(db, cutoff))();
+    const deleted = purgeOldTerminalEvents(db, cutoff);
     const after = (db.prepare("SELECT COUNT(*) n FROM events").get() as { n: number }).n;
     console.log(`[noesis] purged ${deleted} event rows (${total} -> ${after}).`);
     console.log("[noesis] tip: run `pnpm db:vacuum` to reclaim disk space.");

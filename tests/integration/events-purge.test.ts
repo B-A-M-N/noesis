@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations, openDatabase } from "../../apps/server/src/db/schema.js";
+import { resolve } from "node:path";
 import { Repository } from "../../apps/server/src/db/repository.js";
 import { purgeOldTerminalEvents, countEventsOfTerminalRunsFinishedBefore, parseDuration } from "../../apps/server/src/cli/events-purge-core.js";
 
@@ -46,6 +47,8 @@ function finishRun(db: Database.Database, repo: Repository, runId: string, state
 function countEvents(db: Database.Database, runId: string): number {
   return (db.prepare("SELECT COUNT(*) n FROM events WHERE run_id = ?").get(runId) as { n: number }).n;
 }
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 describe("parseDuration (events-purge-core)", () => {
   it("accepts d/h/m suffixes and bare days", () => {
@@ -93,7 +96,7 @@ describe("events purge CLI (end-to-end via tsx)", () => {
     const runCli = (args: string[]): { out: string; status: number } => {
       try {
         const out = execFileSync("node", ["--import", "tsx", "apps/server/src/cli/events-purge.ts", ...args], {
-          cwd: "/home/bamn/Noesis",
+          cwd: REPO_ROOT,
           env: { ...process.env, NOESIS_DATA_DIR: dataDir },
           encoding: "utf8",
         });
@@ -109,7 +112,9 @@ describe("events purge CLI (end-to-end via tsx)", () => {
     expect(dry.status).toBe(0);
     expect(dry.out).toContain("dry run");
     expect(dry.out).toContain("finished before");
-    const { db: checkDb } = openDatabase(join(dataDir, "noesis.db"), { readonly: true });
+    // openDatabase(path) has no options param — use better-sqlite3 directly
+    // for read-only verification handles.
+    const checkDb = new Database(join(dataDir, "noesis.db"), { readonly: true });
     // 2 deltas + 2 terminal markers (one per finalized run)
     expect((checkDb.prepare("SELECT COUNT(*) n FROM events").get() as { n: number }).n).toBe(4);
     checkDb.close();
@@ -118,7 +123,7 @@ describe("events purge CLI (end-to-end via tsx)", () => {
     const live = runCli(["--older-than", "90d"]);
     expect(live.status).toBe(0);
     expect(live.out).toContain("purged 2 event rows (4 -> 2)");
-    const { db: after } = openDatabase(join(dataDir, "noesis.db"), { readonly: true });
+    const after = new Database(join(dataDir, "noesis.db"), { readonly: true });
     // recent run keeps its delta + terminal marker
     expect((after.prepare("SELECT COUNT(*) n FROM events").get() as { n: number }).n).toBe(2);
     expect((after.prepare("SELECT COUNT(*) n FROM runs").get() as { n: number }).n).toBe(2);

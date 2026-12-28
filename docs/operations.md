@@ -23,7 +23,7 @@ umask 077 && openssl rand -hex 32 > "$HOME/.noesis-master.key"
 Start the server (foreground):
 
 ```bash
-NOESIS_DATA_DIR="$HOME/.noesis-data" \
+NOESIS_DATA_DIR="$HOME/.noesis" \
 NOESIS_MASTER_KEY="$HOME/.noesis-master.key" \
 NOESIS_HOST=127.0.0.1 NOESIS_PORT=8787 \
   node --enable-source-maps apps/server/dist/main.js
@@ -77,7 +77,7 @@ endpoint, disk space, data directory permissions.
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/api/v1/operator/backup \
   -H 'content-type: application/json' \
-  -b "$(ls ~/.noesis-data/*.cookie 2>/dev/null || true)" \
+  -b "$(ls ~/.noesis/*.cookie 2>/dev/null || true)" \
   --cookie <your-session-cookie> \
   -d '{"path": "/backups/noesis-$(date +%F-%H%M)"}'
 ```
@@ -154,13 +154,13 @@ only useful for long-lived installs with many never-deleted chats.
 
 ```bash
 # See what would go (deletes nothing):
-NOESIS_DATA_DIR=~/.noesis-data pnpm events:purge --older-than 90d --dry-run
+NOESIS_DATA_DIR=~/.noesis pnpm events:purge --older-than 90d --dry-run
 
 # Purge events of terminal runs finished before the cutoff:
-NOESIS_DATA_DIR=~/.noesis-data pnpm events:purge --older-than 90d
+NOESIS_DATA_DIR=~/.noesis pnpm events:purge --older-than 90d
 
 # Reclaim disk space (server must be stopped — VACUUM needs exclusive access):
-NOESIS_DATA_DIR=~/.noesis-data pnpm db:vacuum
+NOESIS_DATA_DIR=~/.noesis pnpm db:vacuum
 ```
 
 Events of non-terminal runs are never touched, so live replay cannot break.

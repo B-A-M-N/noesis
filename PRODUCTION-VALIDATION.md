@@ -1,7 +1,7 @@
 # Noesis — Production Validation (2026-12-27/28)
 
-Branch `review/noesis-analysis`; audited baseline `c616435`, remediation committed through
-`2216c0e` plus the post-audit correction commit. Timestamps UTC. All commands executed from
+Branch `review/noesis-analysis`; audited baseline `c616435`; remediation and corrections committed
+through the range `35c59cb..HEAD`. Timestamps UTC. All commands executed from
 `/home/bamn/Noesis`.
 
 ## Automated gates
@@ -113,7 +113,7 @@ Executed after the corrections commit, in this order:
 enabled, `Restart=on-failure`, linger on) rather than a session-owned process — verified active
 past the agent-session lifecycle, `bootstrapped: true`. Operation:
 `systemctl --user status|restart|stop noesis.service`; logs via
-`journalctl --user -u noesis.service` (also mirrored to `~/.noesis/server.log`). The old
+`journalctl --user -u noesis.service` (journald only — no unbounded log file). The old
 omp-daemon `noesis-live` registration is retired; the empty pre-cutover data dir remains at
 `~/.noesis-empty-pre-cutover/`.
 
@@ -121,7 +121,8 @@ omp-daemon `noesis-live` registration is retired; the empty pre-cutover data dir
 
 No schema changes in this remediation package (v1–v40 ladder unchanged). Migration ladder
 exercised by `restore-p0.test.ts` against synthetic historical layouts, including the D1
-convergence guards — 13/13 pass. The live DB migration itself is part of the pending cutover.
+convergence guards — 13/13 pass. The live database was migrated `v30 → v40` during the cutover
+(2026-12-28, integrity ok — see the Live cutover transcript above).
 
 ## Release-gate status
 
@@ -132,7 +133,7 @@ convergence guards — 13/13 pass. The live DB migration itself is part of the p
 | Security findings resolved | ✅ F-1/F-2/F-5/F-8 fixed with fails-before evidence; round-2 hardening applied |
 | No unresolved P0/P1 | ✅ (none found) |
 | No unresolved actionable P2/P3 in scope | ✅ (F-10 resolved via manual CLI: `pnpm events:purge` + `pnpm db:vacuum`) |
-| Migrations preserve data | ✅ (no new migrations; legacy-layout suite passes; live-DB migration pending cutover) |
+| Migrations preserve data | ✅ (no new migrations; legacy-layout suite passes; live DB migrated v30 → v40, integrity ok) |
 | Standalone operation | ✅ (bootstrap→chat→completion flows, incl. on a restored copy) |
 | Integration contracts | ✅ (Aviarchy route suite incl. requireScope pin) |
 | Responsive frontend | ✅ (Playwright desktop + 360×740) |
