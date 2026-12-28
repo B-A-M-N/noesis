@@ -27,8 +27,23 @@ export function Security({ onError }: SecurityProps) {
 
 /** Personal access tokens: headless API access. Secret shown exactly once. */
 export function TokensSection() {
-  const [tokens, setTokens] = useState<Array<Record<string, unknown>> | null>(null);
+  type ExpirationChoice = "15m" | "1h" | "24h" | "7d" | "30d" | "never";
+
+const EXPIRATION_LABELS: Array<{ value: ExpirationChoice; label: string }> = [
+  { value: "15m", label: "15 minutes" },
+  { value: "1h", label: "1 hour" },
+  { value: "24h", label: "24 hours" },
+  { value: "7d", label: "7 days" },
+  { value: "30d", label: "30 days" },
+  { value: "never", label: "Never expires" },
+];
+
+const [tokens, setTokens] = useState<Array<Record<string, unknown>> | null>(null);
   const [name, setName] = useState("");
+  // P2-01: expiration presets — the API and client already accepted
+  // expiresAt; the UI just never exposed it. "never" stays an explicit
+  // choice, not a silent default.
+  const [expiration, setExpiration] = useState<ExpirationChoice>("30d");
   const [createdSecret, setCreatedSecret] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,7 +63,17 @@ export function TokensSection() {
     if (!name.trim()) return;
     setBusy(true);
     try {
-      const res = await api.createToken({ name: name.trim() });
+      const minutes: Record<ExpirationChoice, number | null> = {
+        "15m": 15,
+        "1h": 60,
+        "24h": 24 * 60,
+        "7d": 7 * 24 * 60,
+        "30d": 30 * 24 * 60,
+        never: null,
+      };
+      const effectiveMinutes = minutes[expiration];
+      const expiresAt = effectiveMinutes === null ? null : new Date(Date.now() + effectiveMinutes * 60_000).toISOString();
+      const res = await api.createToken({ name: name.trim(), expiresAt });
       setCreatedSecret(res.secret);
       setName("");
       await load();
@@ -85,26 +110,44 @@ export function TokensSection() {
           </div>
         </div>
       )}
-      <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+      <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Token name (e.g. CI script)" aria-label="Token name" maxLength={200} style={{ flex: 1, maxWidth: 260 }} />
+        <select value={expiration} onChange={(e) => setExpiration(e.target.value as ExpirationChoice)} aria-label="Token expiration" style={{ fontSize: 12 }}>
+          {EXPIRATION_LABELS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
         <button type="button" className="btn primary" onClick={() => void create()} disabled={busy || name.trim() === ""}>
           {busy ? "Creating…" : "Create token"}
         </button>
       </div>
       {tokens === null && <p role="status">Loading…</p>}
       {tokens?.length === 0 && <p style={{ fontSize: 13 }}>No API tokens.</p>}
-      {tokens?.map((t) => (
-        <div key={String(t["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
-          <span style={{ flex: 1 }}>{String(t["name"])}</span>
-          <code style={{ color: "var(--text-muted)" }}>{String(t["prefix"])}…</code>
-          <span style={{ color: "var(--text-muted)" }}>
-            {typeof t["lastUsedAt"] === "string" ? `last used ${new Date(t["lastUsedAt"] as string).toLocaleDateString()}` : "never used"}
-          </span>
-          <button type="button" onClick={() => void revoke(String(t["id"]))} aria-label={`Revoke token ${String(t["name"])}`}>
-            Revoke
-          </button>
-        </div>
-      ))}
+      {tokens?.map((t) => {
+        const expires = typeof t["expiresAt"] === "string" ? new Date(t["expiresAt"] as string) : null;
+        const expired = expires !== null && expires.getTime() <= Date.now();
+        return (
+          <div key={String(t["id"])} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, padding: "4px 0" }}>
+            <span style={{ flex: 1 }}>{String(t["name"])}</span>
+            <code style={{ color: "var(--text-muted)" }}>{String(t["prefix"])}…</code>
+            <span style={{ color: expired ? "var(--error, #c33)" : "var(--text-muted)" }}>
+              {expires === null
+                ? "no expiration"
+                : expired
+                  ? `expired ${expires.toLocaleDateString()}`
+                  : `expires ${expires.toLocaleString()}`}
+            </span>
+            <span style={{ color: "var(--text-muted)" }}>
+              {typeof t["lastUsedAt"] === "string" ? `last used ${new Date(t["lastUsedAt"] as string).toLocaleDateString()}` : "never used"}
+            </span>
+            <button type="button" onClick={() => void revoke(String(t["id"]))} aria-label={`Revoke token ${String(t["name"])}`}>
+              Revoke
+            </button>
+          </div>
+        );
+      })}
       {error && <div className="error-banner" role="alert">{error}</div>}
     </>
   );
