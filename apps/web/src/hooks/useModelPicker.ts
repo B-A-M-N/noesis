@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { api } from "../api.js";
+import { api, ApiError } from "../api.js";
 
 const STORAGE_KEY = "noesis-model";
 
@@ -22,6 +22,7 @@ export interface ModelCatalogRow {
 export function useModelPicker(
   projectDefaultModelRefId?: string | null,
   branchModelRefId?: string | null,
+  onUnauthorized?: () => void,
 ) {
   // Release review P0 (first-run readiness): the initial discovery must be a
   // discriminated state, not a boolean that is set on BOTH success and
@@ -39,6 +40,14 @@ export function useModelPicker(
   const [autoSelectedModelId, setAutoSelectedModelId] = useState<string>("");
   const [deliberateModelId, setDeliberateModelId] = useState<string>("");
   const [connectionNameById, setConnectionNameById] = useState<Map<string, string>>(new Map());
+  /** Monotonic request sequence: a slow response from an older load must
+   * never overwrite the state a newer load (or a retry) already produced. */
+  const requestSeqRef = useRef(0);
+  /** True once a load has actually resolved. A later refresh failing must
+   * not tear down a workspace the user is already working in. */
+  const hasResolvedOnceRef = useRef(false);
+  /** Non-destructive notice for a failed post-ready refresh. */
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const selectModel = useCallback((opaqueId: string) => {
     setDeliberateModelId(opaqueId);
@@ -51,8 +60,14 @@ export function useModelPicker(
   }, []);
 
   const loadModelPicker = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    // Retry (or any pre-first-resolution load) should show progress rather
+    // than the stale failed state.
+    if (!hasResolvedOnceRef.current) setDiscovery("pending");
     try {
       const [connRes, modelRes] = await Promise.all([api.listConnections(), api.listModels()]);
+      // A newer load has already started: discard this response entirely.
+      if (seq !== requestSeqRef.current) return;
       const conns = connRes.connections as Array<Record<string, unknown>>;
       const rows = (modelRes.models as Array<Record<string, unknown>>).map((m) => ({
         id: String(m["id"]),
@@ -92,13 +107,29 @@ export function useModelPicker(
         }
       }
       setAutoSelectedModelId(resolved);
+      hasResolvedOnceRef.current = true;
+      setRefreshError(null);
       setDiscovery("ready");
-    } catch {
-      // A failed discovery is NOT a resolved empty catalog: report it
-      // distinctly so the shell can retry instead of claiming readiness.
-      setDiscovery("failed");
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      // Auth loss is not a catalog failure: hand it to the shell so it can
+      // return to Sign in instead of showing a misleading model error.
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      // A failed INITIAL discovery is not a resolved empty catalog: report
+      // it distinctly so the shell can retry instead of claiming readiness.
+      if (!hasResolvedOnceRef.current) {
+        setDiscovery("failed");
+        return;
+      }
+      // Post-ready refresh failure: keep the working workspace and surface a
+      // non-destructive notice. Unmounting an open chat over a transient
+      // network blip is strictly worse than a stale-but-usable catalog.
+      setRefreshError(err instanceof Error ? err.message : "Could not refresh the model catalog.");
     }
-  }, []);
+  }, [onUnauthorized]);
 
   // Precedence: deliberate explicit pick -> active branch model -> valid project default -> saved/auto default.
   const validDeliberate = deliberateModelId && models.some((m) => m.id === deliberateModelId) ? deliberateModelId : "";
@@ -120,6 +151,8 @@ export function useModelPicker(
     connectionsLoaded,
     discoveryReady,
     discoveryFailed,
+    /** Non-destructive notice for a failed post-ready catalog refresh. */
+    refreshError,
     hasConnection,
     models,
     selectedModelId,

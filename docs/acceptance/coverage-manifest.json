@@ -427,7 +427,7 @@
    "missingAssertions": "",
    "fixtureDependencies": "Use a temporary HOME, isolated data, synthetic key, fake systemctl and health responder. Real unit tests run only on disposable hosts.",
    "lastVerifiedCommit": "8b6baea",
-   "evidenceArtifact": "Dockerfile container rehearsal (see Dockerfile): image built; with NOESIS_MASTER_KEY_INLINE the container serves /api/v1/health, serves apps/web/dist index.html (200), has pdftotext 22.12.0, bootstraps the owner, and after `docker restart` still reports bootstrapped:true with a 200 login (data volume persisted). Without a master key it fails closed with an explicit error.",
+   "evidenceArtifact": "scripts/docker-rehearsal.sh (docker build + run: fails closed without a key, reports the built commit as .build instead of \"dev\", serves the web bundle, persists the database across docker restart)",
    "firstAttemptResult": "pass",
    "retryResult": null
   },

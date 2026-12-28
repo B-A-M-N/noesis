@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 import type { McpMentionOption } from "./McpMentionPicker.js";
 import { MentionCatalogStore } from "./mention-catalog.js";
+import { subscribeMentionCatalogInvalidation } from "../../shared/mcpMentionCache.js";
 
 export interface SelectedMcp {
   serverId: string;
@@ -108,6 +109,18 @@ export function useMcpMentions(branchId: string | null | undefined, chatId: stri
       catalogStoreRef.current?.invalidate();
     };
   }, []);
+
+  // P1-4: a Settings mutation (approve/revoke/disable/rename) invalidates the
+  // shared mention cache; the mounted composer must drop its in-flight work
+  // and refetch, or the picker shows the pre-mutation approved set.
+  useEffect(() => {
+    return subscribeMentionCatalogInvalidation(() => {
+      invalidateCatalog();
+      setCatalog([]);
+      setCatalogReady(false);
+      void refreshCatalog();
+    });
+  }, [invalidateCatalog, refreshCatalog]);
 
   const openPicker = useCallback((query: string) => {
     tokenRef.current = { query, start: -1 };

@@ -41,7 +41,12 @@ export async function expectAuthenticatedSession(page: Page): Promise<void> {
 export async function bootstrapIfNeeded(page: Page): Promise<void> {
   await page.goto("/");
   // Wait for the app to render one of its pre-auth or main screens.
-  const first = page.locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?')").first();
+  // An already-signed-in context with ZERO connections shows "Connect a
+  // model" instead of the composer: without this branch the helper timed out
+  // waiting for #setup-secret / 'Sign in' / 'What are you working on?'.
+  const first = page
+    .locator("#setup-secret, h1:has-text('Sign in'), h1:has-text('What are you working on?'), h1:has-text('Connect a model')")
+    .first();
   await first.waitFor({ state: "visible", timeout: 10_000 });
   const setupVisible = await page.locator("#setup-secret").isVisible();
   if (setupVisible) {
@@ -60,7 +65,8 @@ export async function bootstrapIfNeeded(page: Page): Promise<void> {
       await page.getByRole("button", { name: "Skip for now" }).click();
     }
     await expectAuthenticatedSession(page);
-    return;
+    // Fall through: a fresh bootstrap must get the SAME composer-ready
+    // guarantee as a sign-in run. Returning here skipped it.
   }
   // Already bootstrapped but this context has no session: sign in.
   const signInVisible = await page.locator("h1:has-text('Sign in')").isVisible();
@@ -108,11 +114,10 @@ export async function openSidebarIfNeeded(page: Page): Promise<void> {
       // control becoming hit-testable) instead of a fixed 250 ms sleep —
       // under load the drawer transition outlives the sleep and the next
       // click lands on the backdrop.
-      await page.locator("aside.sidebar.open").waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
-      await page
-        .getByRole("button", { name: "Settings", exact: true })
-        .waitFor({ state: "visible", timeout: 5_000 })
-        .catch(() => {});
+      // Fail loudly: swallowing these let the next click land on the backdrop
+      // and produced misleading downstream failures.
+      await page.locator("aside.sidebar.open").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByRole("button", { name: "Settings", exact: true }).waitFor({ state: "visible", timeout: 5_000 });
     }
   }
 }

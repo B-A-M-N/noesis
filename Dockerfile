@@ -47,6 +47,21 @@ COPY --from=build --chown=noesis:noesis /app/apps/web/dist ./apps/web/dist
 COPY --from=build --chown=noesis:noesis /app/package.json ./package.json
 COPY --from=build --chown=noesis:noesis /app/pnpm-workspace.yaml ./pnpm-workspace.yaml
 
+# Build identity: /api/v1/health reports `.build` from `.release-commit` in
+# the RELEASE ROOT (auth.ts resolves four levels up from dist/routes/). For
+# this image that root is /app. Without it the container reports "dev", which
+# makes a containerized deployment unverifiable by identity checks.
+ARG NOESIS_BUILD_COMMIT=dev
+ARG NOESIS_SCHEMA_VERSION=""
+RUN printf '%s\n' "${NOESIS_BUILD_COMMIT}" > /app/.release-commit \
+  && chmod 0444 /app/.release-commit \
+  && chown noesis:noesis /app/.release-commit \
+  && if [ -n "${NOESIS_SCHEMA_VERSION}" ]; then \
+       printf '%s\n' "${NOESIS_SCHEMA_VERSION}" > /app/.release-schema; \
+       chmod 0444 /app/.release-schema; \
+       chown noesis:noesis /app/.release-schema; \
+     fi
+
 # Persistent storage and secret mount points.
 RUN mkdir -p /data /run/secrets && chown -R noesis:noesis /data /run/secrets
 

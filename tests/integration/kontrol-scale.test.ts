@@ -167,12 +167,10 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
   });
 
   it("discovers 186 tools and the annotation-aware review proposes exactly the 12+1 read-only subset", async () => {
-    const reg = await api("/api/v1/mcp/servers", {
-      method: "POST",
-      body: JSON.stringify({ name: "KontrolScale", transport: "streamable_http", endpoint: `http://127.0.0.1:${fixturePort}/mcp`, approvedToolNames: [], toolTimeoutMs: 180_000 }),
-    });
-    expect(reg.status).toBe(201);
-    const serverId = String(((await json(reg))["server"] as Record<string, unknown>)["id"]);
+    // `beforeEach` already ensured the registration (release review P2-1):
+    // registering a second "KontrolScale" here left duplicate rows that other
+    // tests then resolved ambiguously.
+    const serverId = await ensureServer();
     const disc = await api(`/api/v1/mcp/servers/${serverId}/discover`, { method: "POST", body: "{}" });
     expect(disc.status).toBe(200);
     const servers = ((await json(await api("/api/v1/mcp/servers")))["servers"] as Array<Record<string, unknown>>);
@@ -491,7 +489,7 @@ describe("Kontrol-scale MCP validation (isolated fixtures)", () => {
     // on top of operator approval.
     const grant = await api("/api/v1/grants", {
       method: "POST",
-      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: serverId }),
+      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: "global" }),
     });
     expect([201, 409]).toContain(grant.status);
     const call = await api("/api/v1/mcp/tools/call", {

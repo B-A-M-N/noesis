@@ -158,7 +158,10 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
     //    promotion wins the symlink race deterministically; both unit writes
     //    pin their explicit target (no `current`-based validation), so the
     //    resulting unit references one complete release.
-    const packed = packRelease(home, "candidate-a", {}, ["--allow-worktree"]);
+    // Pack from a ref, not the work tree: `release-use.sh` now refuses a
+    // non-promotable `worktree-*` identity on a real promotion (release
+    // review P0-1), and this test is about the concurrent-promotion race.
+    const packed = packRelease(home, "candidate-a", {}, ["--from-ref", "HEAD"]);
     expect(packed.ok).toBe(true);
     // The stub must answer with the identity the packed release declares.
     const candSha = readFileSync(join(releases, "candidate-a", ".release-commit"), "utf8").trim();

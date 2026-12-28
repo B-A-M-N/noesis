@@ -63,7 +63,9 @@ describe("acceptance manifest integrity", () => {
           ? existsSync(resolve(ROOT, p.slice(0, p.indexOf("*")).replace(/\/[^/]*$/, "")))
           : existsSync(resolve(ROOT, p)),
       );
-      const command = /vitest|playwright|pnpm|bash |docker build|Dockerfile/.test(artifact);
+      // `docker build` is a real command; the bare word "Dockerfile" is not —
+      // prose mentioning the file must not satisfy the evidence gate.
+      const command = /vitest|playwright|pnpm|bash |docker build/.test(artifact);
       const replayable = anyPathExists || command;
       if (!replayable || !/^[0-9a-f]{7,40}$/.test(commit)) offenders.push(String(e["id"]));
     }

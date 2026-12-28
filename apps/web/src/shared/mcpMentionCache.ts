@@ -30,7 +30,32 @@ export async function fetchMentions(): Promise<McpMentionOption[]> {
   return mentionCache.items;
 }
 
+// Settings mutations call invalidateMentionCache(); a mounted composer's
+// MentionCatalogStore must hear about it too, otherwise the picker keeps a
+// stale approved-set until the next open (release review P1-4: the store's
+// invalidateCatalog had no callers at all). One listener list is enough —
+// there is one composer per workspace.
+type InvalidationListener = () => void;
+const listeners = new Set<InvalidationListener>();
+
+/** Subscribe to catalog invalidations. Returns an unsubscribe function. */
+export function subscribeMentionCatalogInvalidation(listener: InvalidationListener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 export function invalidateMentionCache(): void {
   mentionCache.items = [];
   mentionCache.at = 0;
+  // Snapshot the listener set: a listener may unsubscribe during dispatch.
+  const snapshot = Array.from(listeners);
+  for (const listener of snapshot) {
+    try {
+      listener();
+    } catch {
+      // A broken listener must never break a settings mutation.
+    }
+  }
 }

@@ -540,13 +540,21 @@ export function registerMcpRoutes(
       // the NEW credential (or none after a clear), never the stale one.
       bearerToken: body.bearerToken !== undefined ? (body.bearerToken === "" ? undefined : body.bearerToken) : cfg.bearerToken,
     });
-    // P0 (release review, MCP grant persistence): the discovery cache carries
-    // per-tool `approved` flags derived at discovery time. Without
-    // re-hydrating, a tool approved (or revoked) AFTER discovery kept its
-    // stale flag: the UI showed it approved while the call path rejected it
-    // as unapproved — the grant-persistence journey's desktop failure.
-    const cachedDiscovery = mcp.getDiscovery(id);
-    if (cachedDiscovery) mcp.hydrateDiscovery(cachedDiscovery);
+    // P1-2 (release review): `registerConfig` already rewrites the cached
+    // per-tool `approved` flags, so a hot cache needs nothing here. But
+    // `disconnect()` (called on disable) DELETES the cache entry while the
+    // discovery itself stays persisted in `mcpservers.discovery_json`.
+    // Re-enabling without re-discovering therefore left `getDiscovery()`
+    // undefined and every call was rejected as "unknown; run discovery
+    // first" until a restart. Restore it from the persisted JSON.
+    if (!nextDisabled && !mcp.getDiscovery(id) && dbRow.discovery_json) {
+      try {
+        mcp.hydrateDiscovery(JSON.parse(dbRow.discovery_json) as Parameters<typeof mcp.hydrateDiscovery>[0]);
+      } catch {
+        // Malformed persisted discovery is not fatal: the next explicit
+        // /discover rebuilds it. Never resurrect an unparseable cache.
+      }
+    }
     if (nextDisabled) {
       await mcp.disconnect(id).catch(() => {});
     }

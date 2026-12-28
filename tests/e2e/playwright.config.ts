@@ -77,12 +77,12 @@ export default defineConfig({
     ...(process.env.NOESIS_E2E_EXTRA_BROWSERS === "1" ? [
       {
         name: "firefox-core",
-        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
+        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence|model-refresh-resilience)\.spec\.ts/,
         use: { browserName: "firefox", viewport: { width: 1280, height: 800 } },
       },
       {
         name: "webkit-core",
-        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
+        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence|model-refresh-resilience)\.spec\.ts/,
         use: { browserName: "webkit", viewport: { width: 1280, height: 800 } },
       },
     ] : []),

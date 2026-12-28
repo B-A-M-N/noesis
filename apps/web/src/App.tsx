@@ -266,6 +266,7 @@ export default function App() {
   const {
     discoveryReady,
     discoveryFailed,
+    refreshError,
     hasConnection,
     models,
     selectedModelId,
@@ -275,7 +276,7 @@ export default function App() {
     clearDeliberateModel,
     loadModelPicker,
     getDeliberateModelId,
-  } = useModelPicker(activeProjectDefaultModelRefId, state.activeBranchModelRefId);
+  } = useModelPicker(activeProjectDefaultModelRefId, state.activeBranchModelRefId, () => setConnected(false));
 
   const {
     pickerFiles,
@@ -732,6 +733,17 @@ export default function App() {
       className={`app-shell${autoRail ? " ws-auto-rail" : ""}`}
       data-pane-overlay={overlayMode ? "true" : undefined}
     >
+      {/* A failed refresh after the catalog resolved must never unmount the
+          workspace the user is working in. Surface it as a dismissible
+          notice; the existing catalog stays usable. */}
+      {refreshError && (
+        <div className="error-banner" role="status">
+          {refreshError}{" "}
+          <button className="link-btn" onClick={() => void loadModelPicker()}>
+            Retry
+          </button>
+        </div>
+      )}
       <Sidebar
         chats={state.chats}
         projects={state.projects}

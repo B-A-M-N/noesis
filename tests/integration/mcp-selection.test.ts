@@ -478,4 +478,79 @@ describe("MCP per-turn selection boundaries", () => {
     const frozen = JSON.parse(row.frozen_input_json) as { mcpSelection?: { mode: string } };
     expect(frozen.mcpSelection?.mode).not.toBe("selected");
   });
+
+  /**
+   * P1-2 (release review): `PATCH {disabled:true}` calls `mcp.disconnect()`,
+   * which DELETES the discovery cache entry while the discovery itself stays
+   * persisted in `mcpservers.discovery_json`. Re-enabling used to leave
+   * `getDiscovery()` undefined, so every call was refused with
+   * "unknown; run discovery first" until a restart or a manual re-discover.
+   */
+  test("R: disabling then re-enabling a server restores its discovery cache", async () => {
+    const name = `sel-recheck-${randomBytes(4).toString("hex")}`;
+    const regRes = await api("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        transport: "streamable_http",
+        endpoint: `http://127.0.0.1:${mcpPeerPort}/mcp`,
+        approvedToolNames: ["echo"],
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const serverId = String(((await json(regRes))["server"] as Record<string, unknown>)["id"]);
+
+    // Discover once so the cache is warm and the discovery is persisted.
+    const disc = await api(`/api/v1/mcp/servers/${serverId}/discover`, { method: "POST", body: "{}" });
+    expect(disc.status).toBe(200);
+
+    // Disable: this is what evicts the in-memory discovery cache.
+    const off = await api(`/api/v1/mcp/servers/${serverId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ disabled: true }),
+    });
+    expect(off.status).toBe(200);
+
+    // Re-enable WITHOUT re-discovering. The persisted discovery must be
+    // rehydrated, so a subsequent call reaches the peer instead of being
+    // rejected as an unknown tool.
+    const on = await api(`/api/v1/mcp/servers/${serverId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ disabled: false, approvedToolNames: ["echo"] }),
+    });
+    expect(on.status).toBe(200);
+
+    // Manual invocation is grant-gated: the operator grant is what the UI
+    // creates alongside approval. Without it the call is refused for
+    // authorization, which would mask the discovery-cache question.
+    const grant = await api("/api/v1/grants", {
+      method: "POST",
+      body: JSON.stringify({ subjectKind: "mcp_server", subjectId: serverId, scope: "global", scopeId: "global" }),
+    });
+    expect([200, 201]).toContain(grant.status);
+
+    const call = await api("/api/v1/mcp/tools/call", {
+      method: "POST",
+      body: JSON.stringify({ serverId, toolName: "echo", arguments: { message: "after-reenable" } }),
+    });
+    expect(call.status).toBe(200);
+    const callBody = await json(call);
+    // The OLD defect surfaced as a failed result carrying
+    // "unknown; run discovery first" — the cache had been evicted and never
+    // restored. A restored cache reaches the peer instead.
+    expect(JSON.stringify(callBody)).not.toContain("run discovery first");
+    expect((callBody["result"] as Record<string, unknown>)["ok"]).toBe(true);
+
+    // Revoking approval must deny immediately (cache flags follow the PATCH).
+    const revoke = await api(`/api/v1/mcp/servers/${serverId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ approvedToolNames: [] }),
+    });
+    expect(revoke.status).toBe(200);
+    const denied = await api("/api/v1/mcp/tools/call", {
+      method: "POST",
+      body: JSON.stringify({ serverId, toolName: "echo", arguments: { message: "should-be-denied" } }),
+    });
+    expect(JSON.stringify(await json(denied))).toMatch(/not approved|not authorized/i);
+  });
 });
