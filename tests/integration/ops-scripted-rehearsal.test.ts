@@ -116,8 +116,9 @@ function useRelease(home: string, name: string, unitName: string, extraEnv: Reco
     {
       env: {
         ...process.env,
+        ...extraEnv,
         HOME: home,
-        PATH: `${extraEnv.PATH}:${process.env.PATH}`,
+        PATH: `${extraEnv.PATH ?? ""}:${process.env.PATH}`,
       },
       encoding: "utf8",
       timeout: 60_000,
@@ -388,10 +389,12 @@ describe("OPS · scripted release/backup rehearsals (real scripts, isolated fixt
       const h = home; // isolated per outer test
       const bin = stubWith(c.body);
       const unit = `noesis-fault-${Math.random().toString(36).slice(2, 6)}`;
-      const r = useRelease(h, "cand", unit, { PATH: bin }, ["--port", "18999"]);
+      const r = useRelease(h, "cand", unit, { PATH: bin, NOESIS_HEALTH_TIMEOUT: "1" }, ["--port", "18999"]);
       expect(r.status, `${c.name}: must exit nonzero`).not.toBe(0);
-      expect(r.out, `${c.name}: must not print live-release success`).not.toContain("live release:");
-      expect(r.out, `${c.name}: must state the expected build`).toContain(EXPECTED);
+      // `out` merges stdout+stderr (the script reports diagnostics on stderr).
+      const combined = r.out;
+      expect(combined, `${c.name}: must not print live-release success`).not.toContain("live release:");
+      expect(combined, `${c.name}: must state the expected build`).toContain(EXPECTED);
     }
 
     // Positive control: the correct identity DOES pass and flips current.

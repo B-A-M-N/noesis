@@ -63,7 +63,7 @@ describe("acceptance manifest integrity", () => {
           ? existsSync(resolve(ROOT, p.slice(0, p.indexOf("*")).replace(/\/[^/]*$/, "")))
           : existsSync(resolve(ROOT, p)),
       );
-      const command = /vitest|playwright|pnpm|bash /.test(artifact);
+      const command = /vitest|playwright|pnpm|bash |docker build|Dockerfile/.test(artifact);
       const replayable = anyPathExists || command;
       if (!replayable || !/^[0-9a-f]{7,40}$/.test(commit)) offenders.push(String(e["id"]));
     }

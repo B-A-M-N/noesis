@@ -153,9 +153,12 @@ systemctl --user restart "${UNIT_NAME%.service}"
 EXPECTED_BUILD="$(cat "${TARGET}/.release-commit" 2>/dev/null || echo unknown)"
 EXPECTED_SCHEMA="$(cat "${TARGET}/.release-schema" 2>/dev/null || echo "")"
 HEALTH_URL="http://127.0.0.1:${PORT}/api/v1/health"
+# Poll budget in seconds (default 30). Tests lower it so a deliberately
+# wrong identity fails fast; production keeps the full startup window.
+HEALTH_TIMEOUT="${NOESIS_HEALTH_TIMEOUT:-30}"
 HEALTH_OK=0
 BODY=""
-for i in $(seq 1 30); do
+for i in $(seq 1 "$HEALTH_TIMEOUT"); do
   BODY="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null)" || { sleep 1; continue; }
   # Reject redirects-to-anything and non-JSON before trusting any field.
   if ! printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1; then sleep 1; continue; fi
