@@ -39,6 +39,11 @@ let baseUrl = "";
 let cookie = "";
 let dir = "";
 const providerBodies: Array<Record<string, unknown>> = [];
+/** Unique payload the scripted provider sends through the echo tool; the
+ * round-trip proof is this marker coming back in the role:"tool" message. */
+const TOOL_CALL_MARKER = `sel-marker-${randomBytes(6).toString("hex")}`;
+/** Run ID pinned by test I so test J asserts on it, not on whatever ran last. */
+let testOneRunId: string | null = null;
 
 let mcpPeerPort = 0;
 let fixtureChild: import("node:child_process").ChildProcess | null = null;
@@ -82,6 +87,11 @@ beforeAll(async () => {
   fixtureChild = child;
 
   // Scripted chat_completions provider capturing every request body.
+  // P1-04: tool-result detection is STRUCTURED — the provider parses the
+  // messages array, finds the role:"tool" message whose tool_call_id
+  // matches the call it issued, and checks the echoed payload. Substring
+  // matching ("echo" anywhere in the body) could pass because the tool
+  // DEFINITION was offered, not because the result round-tripped.
   provider = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -91,17 +101,36 @@ beforeAll(async () => {
         res.end(JSON.stringify({ data: [{ id: "fixture" }] }));
         return;
       }
-      providerBodies.push(JSON.parse(body) as Record<string, unknown>);
+      const parsed = JSON.parse(body) as { messages?: Array<Record<string, unknown>> };
+      providerBodies.push(parsed as Record<string, unknown>);
       // The chat-completions adapter always streams (SSE); answer in kind.
       res.writeHead(200, { "content-type": "text/event-stream" });
       const sse = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
-      const hasToolResult = JSON.stringify(body).includes("echo");
+      const messages = parsed.messages ?? [];
+      // Round 1: request the tool with schema-valid arguments carrying a
+      // unique marker the fixture will echo back verbatim. P1-04: the call
+      // uses the NAMESPACED alias exactly as the server advertised it in
+      // this request's tools array (e.g. "alpha_echo") — a bare "echo" is
+      // not resolvable through the per-turn authorized alias map.
       const wantsTool = providerBodies.length === 1;
       if (wantsTool) {
-        sse({ id: "c1", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "echo", arguments: "{}" } }] } }] });
+        const offered = ((parsed as { tools?: Array<{ function?: { name?: string } }> }).tools ?? [])
+          .map((t) => String(t.function?.name ?? t.name ?? ""))
+          .filter((n) => n.includes("echo"));
+        const toolName = offered[0] ?? "echo";
+        sse({ id: "c1", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: toolName, arguments: JSON.stringify({ message: TOOL_CALL_MARKER }) } }] } }] });
         sse({ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
       } else {
-        sse({ id: "c2", choices: [{ index: 0, delta: { role: "assistant", content: hasToolResult ? "ECHO_USED_FINAL" : "PLAIN_FINAL" } }] });
+        // Round 2: verify the tool result STRUCTURALLY — a role:"tool"
+        // message with tool_call_id === "call_1" whose content contains
+        // the echoed marker.
+        const toolMsg = messages.find(
+          (m) => m["role"] === "tool" && m["tool_call_id"] === "call_1",
+        );
+        const content = typeof toolMsg?.["content"] === "string" ? toolMsg["content"] : "";
+        const resultRoundTripped = content.includes(`echo:${TOOL_CALL_MARKER}`);
+        if (process.env["SEL_DEBUG"]) console.log("SEL-DEBUG round2 toolMsg:", JSON.stringify(messages.filter((m) => m["role"] === "tool")));
+        sse({ id: "c2", choices: [{ index: 0, delta: { role: "assistant", content: resultRoundTripped ? "ECHO_USED_FINAL" : "PLAIN_FINAL" } }] });
         sse({ id: "c2", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
       }
       res.write("data: [DONE]\n\n");
@@ -205,10 +234,23 @@ async function submitTurn(chatId: string, bodyExtra: Record<string, unknown>): P
 
 async function drainWorker(): Promise<void> {
   // The worker is stopped in beforeAll (fixture hygiene); a bounded start +
-  // drain processes the queued run deterministically.
+  // drain processes the queued run deterministically. P1-04: poll the run
+  // to a terminal state instead of a fixed sleep — fast machines pass
+  // immediately, slow CI gets the full window, and a HUNG run fails the
+  // test instead of silently asserting on stale rows.
   handles.worker.start();
-  await new Promise((r) => setTimeout(r, 800));
+  await stopAndDrainWhenTerminal(30_000);
   await handles.worker.stopAndDrain();
+}
+
+/** Bounded poll until every queued run row is terminal (or timeout). */
+async function stopAndDrainWhenTerminal(timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const pending = handles.db.prepare("SELECT COUNT(*) n FROM runs WHERE state IN ('queued','running')").get() as { n: number };
+    if (pending.n === 0 || Date.now() > deadline) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 describe("MCP per-turn selection boundaries", () => {
@@ -243,11 +285,23 @@ describe("MCP per-turn selection boundaries", () => {
     expect(toolNames.length).toBeGreaterThan(0);
     for (const n of toolNames) expect(n.toLowerCase()).toContain("echo");
     // The MCP peer actually received the call: the final answer reflects
-    // the tool result the fixture echoed back.
+    // the tool result the fixture echoed back. P1-04: the provider fixture
+    // itself verified the structured round-trip (role:"tool" message with
+    // tool_call_id "call_1" carrying echo:<marker>) — the assistant's
+    // final text says ECHO_USED_FINAL only when that held, so requiring
+    // `completed` here proves the full chain, not just tool-offer.
     const runRow = handles.db
-      .prepare("SELECT state, error FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
-      .get(chatId) as { state: string; error: string | null };
-    expect(["completed", "partial"]).toContain(runRow.state);
+      .prepare("SELECT id, state, error FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(chatId) as { id: string; state: string; error: string | null };
+    expect(runRow.state).toBe("completed");
+    // P1-04: J asserts on THIS run explicitly — no inter-test ordering.
+    testOneRunId = runRow.id;
+    const finalText = handles.db
+      .prepare(
+        "SELECT content FROM messages WHERE chat_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(chatId) as { content: string } | undefined;
+    expect(finalText?.content ?? "").toContain("ECHO_USED_FINAL");
 
     void s2; void s3;
   });
@@ -297,9 +351,10 @@ describe("MCP per-turn selection boundaries", () => {
     // would have failed per-call (alpha_read is approved on all three, but
     // only Alpha was accepted). Assert the accepted tool list recorded for
     // that run contained ONLY alpha aliases.
-    const run = handles.db
-      .prepare("SELECT frozen_input_json FROM runs ORDER BY created_at DESC LIMIT 1")
-      .get() as { frozen_input_json: string };
+    expect(testOneRunId, "test I must have pinned its run ID").toBeTruthy();
+    const run = handles.db.prepare("SELECT frozen_input_json FROM runs WHERE id = ?").get(testOneRunId!) as {
+      frozen_input_json: string;
+    };
     const frozen = JSON.parse(run.frozen_input_json) as { acceptedTools?: string[] };
     expect((frozen.acceptedTools ?? []).every((t) => t.includes("echo"))).toBe(true);
     expect(frozen.acceptedTools?.length ?? 0).toBeGreaterThan(0);
