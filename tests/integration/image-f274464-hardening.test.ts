@@ -151,10 +151,15 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
     for (let i = 0; i < 200 && genCalls === 0; i++) await new Promise((r) => setTimeout(r, 15));
     expect(genCalls).toBe(1);
 
-    const runRow = handles.db.prepare("SELECT id, fencing_generation FROM runs LIMIT 1").get() as {
+    // The only in-flight run: correlate as the single non-terminal run
+    // (audit: no unordered global pick over terminal rows).
+    const runRow = handles.db
+      .prepare("SELECT id, fencing_generation FROM runs WHERE state IN ('queued','running') ORDER BY created_at LIMIT 1")
+      .get() as {
       id: string;
       fencing_generation: number;
     };
+    expect(runRow.id).toBeTruthy();
     handles.db
       .prepare("UPDATE runs SET lease_owner = 'replacement', lease_expires_at = ?, fencing_generation = fencing_generation + 1 WHERE id = ?")
       .run(Date.now() + 60_000, runRow.id);
@@ -217,7 +222,10 @@ describe("f274464 hardening: fenced publication, revision CAS/state, branch scop
     for (let i = 0; i < 200 && editCalls === 0; i++) await new Promise((r) => setTimeout(r, 15));
     expect(editCalls).toBe(1);
 
-    const editRun = handles.db.prepare("SELECT id, fencing_generation FROM runs ORDER BY created_at DESC LIMIT 1").get() as {
+    // Correlate through the asset's owning chat (audit: never "the newest
+    // row" globally).
+    const editChatId = String((handles.db.prepare("SELECT chat_id FROM image_assets WHERE id = ?").get(assetId) as { chat_id: string } | undefined)?.chat_id ?? "");
+    const editRun = handles.db.prepare("SELECT id, fencing_generation FROM runs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1").get(editChatId) as {
       id: string;
       fencing_generation: number;
     };

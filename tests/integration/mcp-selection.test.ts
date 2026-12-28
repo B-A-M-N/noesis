@@ -223,13 +223,14 @@ async function activeGrantIds(): Promise<string[]> {
   return grants.filter((g) => g["revoked_at"] == null).map((g) => String(g["id"]));
 }
 
-async function submitTurn(chatId: string, bodyExtra: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+async function submitTurn(chatId: string, bodyExtra: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown>; runId: string }> {
   const branchId = (handles.db.prepare("SELECT active_branch_id AS b FROM chats WHERE id = ?").get(chatId) as { b: string }).b;
   const res = await api(`/api/v1/chats/${chatId}/turns`, {
     method: "POST",
     body: JSON.stringify({ text: "use the tool", branchId, idempotencyKey: `sel_${randomBytes(6).toString("hex")}`, ...bodyExtra }),
   });
-  return { status: res.status, body: await json(res) };
+  const parsed = await json(res);
+  return { status: res.status, body: parsed, runId: String(parsed["runId"] ?? "") };
 }
 
 async function drainWorker(): Promise<void> {
@@ -270,12 +271,12 @@ describe("MCP per-turn selection boundaries", () => {
     // Save connection models to catalog.
     
     const sel = { mode: "selected", servers: [{ serverId: s1 }] };
-    const { status, body } = await submitTurn(chatId, { mcpSelection: sel, modelRefId: mref1 });
+    const { status, body, runId } = await submitTurn(chatId, { mcpSelection: sel, modelRefId: mref1 });
     expect(status).toBe(202);
     await drainWorker();
     const runState = handles.db
-      .prepare("SELECT state, error FROM runs ORDER BY created_at DESC LIMIT 1")
-      .get() as { state: string; error: string | null };
+      .prepare("SELECT state, error FROM runs WHERE id = ?")
+      .get(runId) as { state: string; error: string | null };
 
     // The provider saw tools ONLY from Alpha.
     expect(providerBodies.length).toBeGreaterThanOrEqual(1);

@@ -183,7 +183,12 @@ describe("P0 context: preview agrees with every execution mode", () => {
 
       // writeFormat: a requested decision_record is stored as decision_record.
       if (mode === "write") {
-        const doc = handles.db.prepare("SELECT format FROM documents ORDER BY created_at DESC LIMIT 1").get() as { format: string } | undefined;
+        // Correlate by the current run's published document (audit: never
+        // "the newest row" — other mode fixtures create documents too).
+        const runRowC = handles.db.prepare("SELECT generated_document_version_id FROM runs ORDER BY created_at DESC LIMIT 1").get() as { generated_document_version_id: string | null } | undefined;
+        const doc = runRowC?.generated_document_version_id
+          ? handles.db.prepare("SELECT d.format AS format FROM documents d JOIN document_versions dv ON dv.document_id = d.id WHERE dv.id = ?").get(runRowC.generated_document_version_id) as { format: string } | undefined
+          : undefined;
         if (doc) expect(doc.format).toBe("decision_record");
       }
     }

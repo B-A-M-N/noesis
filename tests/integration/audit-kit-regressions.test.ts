@@ -95,7 +95,7 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
           answer = last?.content ?? "";
         }
         void evRows;
-        return { state: row.state, events, wire: requests.slice(), answer };
+        return { runId, state: row.state, events, wire: requests.slice(), answer };
       }
       await new Promise((r) => setTimeout(r, 35));
     }
@@ -776,10 +776,18 @@ describe("ef7c265 audit-kit regressions: MCP protocol, Chat detail plan, Review/
     const unsup = await runScope("unsupported");
     expect(unsup.state).toBe("partial");
 
-    await runScope("write");
+    const writeRun = await runScope("write");
+    expect(writeRun.runId).toBeTruthy();
+    // The write answer must carry the edit cards; correlate the published
+    // document through the run's linkage and require the edit_records to be
+    // a JSON array (never a fenced dump or empty string).
+    const runRow = handles.db.prepare("SELECT generated_document_version_id FROM runs WHERE id = ?").get(writeRun.runId) as { generated_document_version_id: string | null } | undefined;
+    const docVersionId = runRow?.generated_document_version_id
+      ?? (handles.db.prepare("SELECT id FROM document_versions ORDER BY created_at DESC LIMIT 1").get() as { id: string }).id;
+    expect(docVersionId).toBeTruthy();
     const doc = handles.db
-      .prepare("SELECT edit_records_json FROM document_versions ORDER BY created_at DESC LIMIT 1")
-      .get() as { edit_records_json: string };
+      .prepare("SELECT edit_records_json FROM document_versions WHERE id = ?")
+      .get(docVersionId) as { edit_records_json: string };
     expect(Array.isArray(JSON.parse(doc.edit_records_json))).toBe(true);
   });
 });

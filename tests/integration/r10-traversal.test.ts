@@ -101,7 +101,9 @@ const settleMainApp = async (page: import("@playwright/test").Page): Promise<voi
 };
 
 describe("R10 bounded traversal", () => {
-  it("older backfill then newer then older returns to the same bounded range", async () => {
+  // 120s: the browser launch + full traversal under parallel-suite load
+  // exceeds the default 60s (CI timed out with all steps green except time).
+  it("older backfill then newer then older returns to the same bounded range", { timeout: 120_000 }, async () => {
     const { chromium } = await import("@playwright/test");
     const browser = await chromium.launch();
     const ctx = await browser.newContext({ baseURL: baseUrl, viewport: { width: 1440, height: 900 } });

@@ -333,11 +333,13 @@ describe("Write output persistence", () => {
     expect(msg.content).toContain("EDITMARK");
     expect(msg.content).toContain("SYNTHMARK");
     expect(msg.content).not.toContain("COMPAREMARK");
-    const docs = handles.db.prepare("SELECT id FROM document_versions").all();
-    expect(docs.length).toBeGreaterThan(0);
-    const version = handles.db.prepare("SELECT sections_json FROM document_versions ORDER BY created_at DESC LIMIT 1").get() as { sections_json: string };
+    // Correlate by the run's published document version (audit: never
+    // "the newest row" across the whole table).
+    const runDocVersion = handles.db.prepare("SELECT generated_document_version_id FROM runs WHERE id = ?").get(runId) as { generated_document_version_id: string | null };
+    expect(runDocVersion.generated_document_version_id).toBeTruthy();
+    const version = handles.db.prepare("SELECT sections_json FROM document_versions WHERE id = ?").get(runDocVersion.generated_document_version_id) as { sections_json: string };
     expect(version.sections_json).toContain("EDITMARK");
-    const docRow = handles.db.prepare("SELECT id FROM documents ORDER BY created_at DESC LIMIT 1").get() as { id: string };
+    const docRow = handles.db.prepare("SELECT document_id AS id FROM document_versions WHERE id = ?").get(runDocVersion.generated_document_version_id) as { id: string };
     await api(`documents/${docRow.id}`);
     expect(JSON.parse(resBody) as { revisions: unknown[] }).toHaveProperty("revisions");
     expect(resBody).toContain("EDITMARK");

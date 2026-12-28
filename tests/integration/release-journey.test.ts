@@ -635,7 +635,9 @@ describe("release journey (Spec.md §82–91)", () => {
     });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
-    expect(["partial", "completed"]).toContain(state);
+    // A source-dependent run with zero accepted evidence cannot settle clean:
+    // the withholding policy (settlement §5) or the partial policy applies.
+    expect(state).toBe("partial");
     // No fabricated remote receipt: the run inspected only the frozen source.
     const consumed = JSON.parse((handles.db.prepare("SELECT consumed_json FROM runs WHERE id = ?").get(turn.runId) as { consumed_json: string }).consumed_json) as { investigationOutcome?: { coverage?: { inspectedSources: number }; limitations?: string[] } };
     expect(consumed.investigationOutcome?.coverage?.inspectedSources ?? 0).toBeLessThanOrEqual(1);
@@ -679,7 +681,10 @@ describe("release journey (Spec.md §82–91)", () => {
     });
     expect(turn.status).toBe(202);
     const state = await awaitTerminal(turn.runId);
-    expect(["partial", "completed"]).toContain(state);
+    // The fixture's evidence payload cites the PRE-refresh excerpt verbatim;
+    // after the refresh those bytes are gone from the frozen material, so
+    // the proposal is rejected and the run settles partial.
+    expect(state).toBe("partial");
 
     // Two versions now exist for the source.
     const versions = handles.db
