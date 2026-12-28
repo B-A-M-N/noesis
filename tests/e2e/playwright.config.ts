@@ -73,5 +73,22 @@ export default defineConfig({
         // Does not certify physical phones or WebKit.
       },
     },
+    // Firefox/WebKit (audit Phase 5): core journeys only. The full UI
+    // matrix stays Chromium desktop+mobile; these two projects certify
+    // that the critical paths render and stream on the other engines.
+    // Enabled when NOESIS_E2E_EXTRA_BROWSERS is set (CI nightly), not on
+    // every push — the extra two engines roughly triple e2e wall time.
+    ...((process.env.NOESIS_E2E_EXTRA_BROWSERS ?? "") !== "" ? [
+      {
+        name: "firefox-core",
+        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
+        use: { viewport: { width: 1280, height: 800 } },
+      },
+      {
+        name: "webkit-core",
+        testMatch: /tests\/e2e\/(app|review-auth|webui-completions|expanded-analysis|grant-persistence)\.spec\.ts/,
+        use: { viewport: { width: 1280, height: 800 } },
+      },
+    ] : []),
   ],
 });
